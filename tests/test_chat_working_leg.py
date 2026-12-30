@@ -19,7 +19,9 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+from chat_rows import continue_chat, give_chats
 from httpx import ASGITransport, AsyncClient
+from scan_state import from_scan
 
 from agentdeck.app import create_app
 from agentdeck.chat_identity import LegStanding, working_leg
@@ -180,7 +182,7 @@ def _chat_app(
     )
     app = create_app(config)
     state = app.state.app_state
-    app.state.budget_db.ensure_session_chats((WORKING_KEY,))
+    give_chats(app.state.budget_db, (WORKING_KEY,))
     for key, label, status, activity in (
         (WORKING_KEY, "main", SessionStatus.LIVE, BUSY),
         (QUIET_KEY, "alt", quiet_status, quiet_activity),
@@ -201,7 +203,7 @@ def _chat_app(
                 ),
             )
         )
-    chat = app.state.budget_db.append_chat_leg(WORKING_KEY, QUIET_KEY)
+    chat = continue_chat(app.state.budget_db, WORKING_KEY, QUIET_KEY)
     # Re-admit both legs now the chain exists, the way a scan would.
     for key in chat.legs:
         state.update_session(state.sessions[key])
@@ -304,6 +306,7 @@ async def test_a_handed_off_chat_whose_new_leg_hit_its_limit_stays_there(tmp_pat
         lambda: tuple(state.sessions.values()),
         state.chat_current_session_key,
         lambda message: scheduled.append(message) or message,
+        look=lambda: from_scan,
     )
     assert retries.reconcile(now=NOW) == 1
     assert [(m.due_at, m.quota_retry[0]) for m in scheduled] == [(reset, QUIET_KEY)]
@@ -445,7 +448,7 @@ async def test_a_stored_message_follows_the_working_leg_and_a_move_by_another_pr
     # Warm the local index immediately before the other connection commits.
     assert db.chat_by_id(chat.chat_id).legs[-1] == QUIET_KEY
     other = Db(tmp_path / "budgets.db")
-    other.append_chat_leg(QUIET_KEY, "claude_code:alt:unseen")
+    continue_chat(other, QUIET_KEY, "claude_code:alt:unseen")
     other.close()
     await service.dispatch_due()
     await service._chat_tasks[chat.chat_id]
@@ -467,12 +470,12 @@ async def test_receipt_before_session_discovery(tmp_path, monkeypatch, moved):
     if provider == "codex":
         app.state.collector.accounts.append(Account("codex:alt", "codex", "alt", tmp_path))
     leg = f"{provider}:alt:unseen:thread"
-    db.append_chat_leg(QUIET_KEY, leg)
+    continue_chat(db, QUIET_KEY, leg)
     now = datetime.now(UTC)
     db.record_scheduled_message(ScheduledMessage("one", chat.chat_id, "text", now, now))
     assert db.claim_scheduled_message("one", leg, service._owner)
     if moved:
-        db.append_chat_leg(leg, "claude_code:main:another")
+        continue_chat(db, leg, "claude_code:main:another")
     client = AsyncMock()
     client.delivered.return_value = True
     monkeypatch.setattr(

@@ -35,6 +35,8 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 class ServerConfig(BaseModel):
     bind: str = "127.0.0.1"
     port: int = 8756
+    # The new chat list and chat page at /trial/chats (#6719). Only a trial copy sets this.
+    trial_chats: bool = False
 
 
 class PollingConfig(BaseModel):
@@ -603,6 +605,14 @@ class ServicesConfig(BaseModel):
     socket: str = ""
 
 
+class BackgroundConfig(BaseModel):
+    """``own_program``: chats are followed and the Works list is built in a program of their own,
+    apart from the one that serves the pages (#6909). Read at every start and update of the web
+    service, so an update takes it back too."""
+
+    own_program: bool = False
+
+
 class WorkControllerTest(BaseModel):
     """One test the Work Controller runs on every head it may merge (#5824)."""
 
@@ -815,10 +825,10 @@ class AccountConfig(BaseModel):
     @field_validator("provider")
     @classmethod
     def _known_provider(cls, v: str) -> str:
-        from .providers import PROVIDERS  # local import: providers never import config
+        from .providers import PROVIDER_IDS  # local import: providers never import config
 
-        if v not in PROVIDERS:
-            raise ValueError(f"unknown provider {v!r}; known: {sorted(PROVIDERS)}")
+        if v not in PROVIDER_IDS:
+            raise ValueError(f"unknown provider {v!r}; known: {sorted(PROVIDER_IDS)}")
         return v
 
     @field_validator("label")
@@ -1066,6 +1076,7 @@ class AppConfig(BaseModel):
     github_webhook: GitHubWebhookConfig = Field(default_factory=GitHubWebhookConfig)
     epic_preview: EpicPreviewConfig = Field(default_factory=EpicPreviewConfig)
     services: ServicesConfig = ServicesConfig()
+    background: BackgroundConfig = BackgroundConfig()
     work_controller: WorkControllerConfig = WorkControllerConfig()
     review: ReviewConfig = ReviewConfig()
     auto_dream: AutoDreamConfig = AutoDreamConfig()

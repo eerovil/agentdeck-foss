@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 
 import pytest
+from told_texts import SHELF, told
 
 from agentdeck import github_identity
 from agentdeck.models import (
@@ -20,6 +21,7 @@ from agentdeck.models import (
     question_parts,
     waits_on_person,
 )
+from agentdeck.providers import account_health
 from agentdeck.providers.codex import (
     APPROVALS_REVIEWER_CONFIG_OVERRIDE,
     LOGIN_SHELL_CONFIG_OVERRIDE,
@@ -37,12 +39,12 @@ from agentdeck.providers.codex.appserver import (
 )
 from agentdeck.providers.codex.diagnostics import redact_diagnostic
 from agentdeck.providers.delivery import DELIVERY_RETRY_HORIZON_S, SessionDeliveryFence
-from agentdeck.providers.instructions import (
-    agentdeck_session_instructions,
+from agentdeck.providers.session_guide_markers import strip_session_guide
+from agentdeck.providers.session_roles import (
     relocation_notice,
     wrap_session_guide,
 )
-from agentdeck.providers.session_guide_markers import strip_session_guide
+from agentdeck.rule_text import start_block
 
 #: Only a guard against a hang: these waits take milliseconds, but a loaded full-suite
 #: run once stalled one past a 1 s limit after its work had finished (#5488, #5490).
@@ -53,6 +55,7 @@ def _server(tmp_path: Path) -> CodexAppServer:
     return CodexAppServer(
         Account("codex:test", "codex", "test", tmp_path),
         persistent_backend=False,
+        shelf=SHELF,
     )
 
 
@@ -124,6 +127,7 @@ async def test_app_server_enables_live_web_search(tmp_path, monkeypatch):
         process_factory=factory,
         persistent_backend=False,
         artifact_root=tmp_path / "artifacts",
+        shelf=SHELF,
     )
     server._request = AsyncMock(return_value={})
     server._notify = AsyncMock()
@@ -187,7 +191,7 @@ bearer_token_env_var = "ABACUS_MCP_TOKEN"
     socket = tmp_path / "agentdeck-app-server-test" / "control.sock"
     socket.parent.mkdir()
     socket.touch()
-    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path))
+    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path), shelf=SHELF)
     monkeypatch.setattr(
         server,
         "_backend_identity",
@@ -280,7 +284,7 @@ bearer_token_env_var = "ABACUS_MCP_TOKEN"
 
 def _running_service(tmp_path, monkeypatch, environ, **properties):
     """A server whose service systemd shows as running, started with ``environ``."""
-    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path))
+    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path), shelf=SHELF)
     socket = tmp_path / "control.sock"
     monkeypatch.setattr(server, "_backend_identity", lambda: ("backend.service", socket))
     monkeypatch.setattr("agentdeck.providers.codex.appserver._PROC_ROOT", tmp_path / "proc")
@@ -343,7 +347,7 @@ async def test_the_idle_refresh_does_not_compare_this_process_temp_folder(
     tmp_path, monkeypatch
 ):
     """The runtime's TMPDIR differs from a chat's: comparing it would never settle."""
-    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path))
+    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path), shelf=SHELF)
     run = AsyncMock()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", run)
 
@@ -434,9 +438,12 @@ async def test_backend_refresh_cannot_race_an_accepting_turn(tmp_path, monkeypat
 
 def test_persistent_backend_identity_is_isolated_by_runtime_scope(tmp_path):
     account = Account("codex:test", "codex", "test", tmp_path)
-    live = CodexAppServer(account, backend_scope="/run/user/1000/agentdeck/runtime.sock")
+    live = CodexAppServer(
+        account, backend_scope="/run/user/1000/agentdeck/runtime.sock", shelf=SHELF
+    )
     staging = CodexAppServer(
-        account, backend_scope="/run/user/1000/agentdeck-staging/runtime.sock"
+        account, backend_scope="/run/user/1000/agentdeck-staging/runtime.sock",
+        shelf=SHELF,
     )
 
     live_unit, live_socket = live._backend_identity()
@@ -536,6 +543,7 @@ async def test_app_server_injects_agentdeck_url(tmp_path):
         base_url="http://127.0.0.1:8756",
         process_factory=factory,
         persistent_backend=False,
+        shelf=SHELF,
     )
     server._request = AsyncMock(return_value={})
     server._notify = AsyncMock()
@@ -593,6 +601,7 @@ async def test_app_server_does_not_inherit_another_sessions_identity(
         base_url="http://127.0.0.1:8756",
         process_factory=factory,
         persistent_backend=False,
+        shelf=SHELF,
     )
     server._request = AsyncMock(return_value={})
     server._notify = AsyncMock()
@@ -683,6 +692,7 @@ async def test_cancelled_app_server_start_stops_the_process_and_readers(tmp_path
         Account("codex:test", "codex", "test", tmp_path),
         process_factory=factory,
         persistent_backend=False,
+        shelf=SHELF,
     )
     server._request = request
     start_task = asyncio.create_task(server.start())
@@ -995,6 +1005,7 @@ async def test_permission_prompt_override_updates_thread_and_replays_on_resume(t
         Account("codex:test", "codex", "test", tmp_path),
         persistent_backend=False,
         permission_prompts_allowed=lambda thread_id: thread_id in allowed,
+        shelf=SHELF,
     )
     server.start = AsyncMock()
     server._owned.add("thread-1")
@@ -1047,6 +1058,7 @@ async def test_bypass_lifts_the_sandbox_replays_on_resume_and_puts_it_back(tmp_p
         Account("codex:test", "codex", "test", tmp_path),
         persistent_backend=False,
         bypass_permissions_on=lambda thread_id: thread_id in bypassed,
+        shelf=SHELF,
     )
     server.start = AsyncMock()
     server._owned.add("thread-1")
@@ -1180,9 +1192,7 @@ async def test_a_thread_start_receives_its_role_block(tmp_path):
     result = await server.create_thread(tmp_path, role="work")
 
     assert result.accepted and result.session_id == "thread-work"
-    assert calls[0][1]["developerInstructions"] == agentdeck_session_instructions(provider="codex",
-        role="work"
-    )
+    assert calls[0][1]["developerInstructions"] == start_block("work", told("work", "codex", None))
     # No subagent cap of our own: Codex's default applies (#2482), so a thread with
     # nothing else to configure sends no config at all.
     assert "config" not in calls[0][1]
@@ -1193,6 +1203,7 @@ async def test_a_primary_thread_installs_no_worker_hooks(tmp_path):
         Account("codex:test", "codex", "test", tmp_path),
         persistent_backend=False,
         artifact_root=tmp_path / "artifacts",
+        shelf=SHELF,
     )
     server.start = AsyncMock()
     server._ensure_command_artifact_hooks = AsyncMock(return_value=InjectResult(True))
@@ -1209,6 +1220,7 @@ async def test_existing_codex_thread_can_receive_artifact_hooks_before_next_turn
         Account("codex:test", "codex", "test", tmp_path),
         persistent_backend=False,
         artifact_root=tmp_path / "artifacts",
+        shelf=SHELF,
     )
     server.start = AsyncMock()
     server._owned.add("thread-1")
@@ -1441,9 +1453,7 @@ async def test_owned_thread_start_steer_and_interrupt(tmp_path):
         "thread/start",
         {
             "cwd": str(tmp_path),
-            "developerInstructions": agentdeck_session_instructions(
-                provider="codex", role="delegated"
-            ),
+            "developerInstructions": start_block("delegated", told("delegated", "codex", None)),
             "ephemeral": False,
             "threadSource": "agentdeck",
             "sandbox": "workspace-write",
@@ -1451,8 +1461,8 @@ async def test_owned_thread_start_steer_and_interrupt(tmp_path):
             "approvalPolicy": "on-request",
         },
     )
-    assert calls[0][1]["developerInstructions"] == agentdeck_session_instructions(provider="codex",
-        role="delegated"
+    assert calls[0][1]["developerInstructions"] == start_block(
+        "delegated", told("delegated", "codex", None)
     )
     assert server.active_turn("thread-1") == "turn-1"
     assert calls[1] == (
@@ -1537,7 +1547,9 @@ def test_a_turn_the_account_refused_names_the_refusal(tmp_path):
     """#1519, against the payload codex 0.150.0 actually sends: a `failed` turn carries a
     `TurnError` whose `codexErrorInfo` names the cause, and exactly one cause means the
     account could not run a turn at all."""
-    refused = _completed(_server(tmp_path), {
+    server = _server(tmp_path)
+    server._usage_cache_dir = tmp_path / "usage"
+    refused = _completed(server, {
         "id": "turn-1",
         "status": "failed",
         "error": {
@@ -1552,6 +1564,9 @@ def test_a_turn_the_account_refused_names_the_refusal(tmp_path):
 
     assert refused[1] == "failed"
     assert refused[2].startswith("usage_limit_exceeded: You've hit your usage limit.")
+    # #6894: and every place that picks an account hears of it.
+    kept = account_health.open_circuit(tmp_path / "usage", "codex:test")
+    assert kept is not None and kept.evidence == refused[2]
 
 
 async def test_waiting_on_a_refused_turn_names_the_usage_limit(tmp_path):
@@ -1599,7 +1614,10 @@ def test_the_rollouts_snake_case_spelling_of_the_same_cause_is_read_too(tmp_path
     {"id": "turn-1", "status": "failed", "error": "usageLimitExceeded"},
 ])
 def test_only_a_usage_limit_is_reported_as_a_refusal(tmp_path, turn):
-    assert _completed(_server(tmp_path), turn)[2] == ""
+    server = _server(tmp_path)
+    server._usage_cache_dir = tmp_path
+    assert _completed(server, turn)[2] == ""
+    assert account_health.open_circuit(tmp_path, "codex:test") is None
 
 
 async def test_wait_for_owned_thread_completion(tmp_path):
@@ -2188,6 +2206,7 @@ def _web_only_server(tmp_path: Path, web_only=lambda _thread_id: False):
         Account("codex:test", "codex", "test", tmp_path),
         persistent_backend=False,
         web_only=web_only,
+        shelf=SHELF,
     )
     server.start = AsyncMock()
     calls: list[tuple[str, dict]] = []
@@ -2318,6 +2337,7 @@ async def test_recovery_cuts_off_a_running_web_only_chat_instead_of_resuming_it(
         Account("codex:test", "codex", "test", tmp_path),
         persistent_backend=False,
         web_only=web_only,
+        shelf=SHELF,
     )
     calls: list[tuple[str, dict]] = []
     rollouts = tmp_path / "sessions" / "2026" / "11" / "14"
@@ -2401,6 +2421,7 @@ def _questions_server(tmp_path: Path) -> CodexAppServer:
         Account("codex:test", "codex", "test", tmp_path),
         persistent_backend=False,
         open_questions_path=tmp_path / "open-questions" / "test.json",
+        shelf=SHELF,
     )
     server.start = AsyncMock()
     server._owned.add("thread-1")
@@ -2437,7 +2458,7 @@ async def test_an_async_question_opens_a_box_its_answer_reaches_codex_once(tmp_p
     sent = _record_starts(server)
     steered = asyncio.Event()
 
-    async def steer(thread_id, turn_id, message, images):
+    async def steer(thread_id, turn_id, message, images, client_id=None):
         await steered.wait()
         sent.append(message)
         return InjectResult(True)

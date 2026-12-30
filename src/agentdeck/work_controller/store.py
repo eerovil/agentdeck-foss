@@ -3,9 +3,10 @@
 One connection, opened by the services process alone. Every state change that must not
 happen twice runs in one short ``BEGIN IMMEDIATE`` transaction with no network call inside:
 the reservation of an attempt, the phase flip just before a send, the completion. Attempts
-live in the existing ``work_actions`` table (an unsettled row may have landed and is never
-repeated); their ``result`` column holds a JSON object with the attempt's ``phase``, what it
-was for and, for a review, its verdict and findings (#5842).
+live in the existing ``work_actions`` table (a sent, unsettled row may have landed and is never
+repeated, but for a review ``take_back_lost`` proves never ran); their ``result`` column holds a
+JSON object with the attempt's ``phase``, what it was for and, for a review, its verdict and
+findings (#5842).
 
 Besides the deck's ``works`` row of each Work (its id comes from its issue), the tables are
 defined in ``schema.py``:
@@ -34,7 +35,9 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ..db import ensure_deck_schema
+from ..chats import ChatReads
+from ..core.door import never_started
+from ..db import StartChoice, ensure_deck_schema
 from ..sqlite_open import OPEN_LOCK_WAIT_S, sync_by_journal_mode, use_wal
 from . import policy as p
 
@@ -192,16 +195,8 @@ class WorkStore:
         ``chat_id`` (a restart continues a chat under a new session key). A leg of the same
         chat counts too, its alias followed: a usage move continues the chat on another
         account before ``note_chat`` may have named it, and it must keep the Work (#5827)."""
-        canon = "COALESCE((SELECT chat_id FROM chat_aliases WHERE alias_chat_id = {c}), {c})"
-        legs = {session_key} | {
-            str(key)
-            for (key,) in self._rows(
-                f"SELECT l2.session_key FROM chat_legs l1 JOIN chat_legs l2"
-                f" ON {canon.format(c='l2.chat_id')} = {canon.format(c='l1.chat_id')}"
-                " WHERE l1.session_key = ?",
-                (session_key,),
-            )
-        }
+        with self._lock:
+            legs = {session_key, *ChatReads(self._conn).sessions_beside(session_key)}
         found = []
         for work_id, detail in self._rows(
             "SELECT work_id, detail FROM work_lifecycle WHERE event = 'started' ORDER BY seq DESC"
@@ -690,7 +685,8 @@ class WorkStore:
         """Settle the press on its issue and, unless its agent is known not to have started,
         make that agent the Work's start: the start attempt is written ``sent`` with the
         agent's token, branch and checkout, so the Controller never sends one of its own.
-        Empty when linked; else why not."""
+        What the press picked (``choice``) is saved for the Work in the same transaction, so
+        every later start of it follows the pick (#6838). Empty when linked; else why not."""
         work_id = p.work_id_of(issue)
         intent = p.start_intent(work_id)
         with self._tx(durable=True) as c:
@@ -702,8 +698,33 @@ class WorkStore:
                 return "this press has no open record"
             record = _load(row[0])
             _settle(c, f"nw:{press}", "done", {"issue": issue})
-            if record.get("early") == "none":
+            early = record.get("early") != "none"
+            choice = StartChoice(**(record.get("choice") or {}))
+            if not early and not any(choice):
                 return ""  # nothing started: the Controller starts the agent
+            start = c.execute(
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (intent,)
+            ).fetchone()
+            reserved = _load(start[1]) if start else {}
+            if start is not None and (start[0] is not None or reserved.get("phase") != "new"):
+                return "the Work Controller had already started an agent for it"
+            if any(choice):
+                c.execute(
+                    "INSERT OR REPLACE INTO work_start_choices"
+                    " (work_id, account_key, model, effort, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (work_id, *choice, _now()),
+                )
+            if not early:
+                if start is not None:
+                    # Reserved before the pick was known: its account is chosen again.
+                    c.execute(
+                        "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                        (
+                            json.dumps({**reserved, "account": "", "waits": "", "retry_at": 0}),
+                            intent,
+                        ),
+                    )
+                return ""
             c.execute(
                 "INSERT OR IGNORE INTO works(work_id, source_kind, source_key, created_at)"
                 " VALUES (?, 'github_issue', ?, ?)",
@@ -711,13 +732,8 @@ class WorkStore:
             )
             detail = {k: record.get(k) for k in _EARLY_START_KEYS}
             detail.update(new_work=press, phase="sent")
-            row = c.execute(
-                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (intent,)
-            ).fetchone()
-            if row is None:
+            if start is None:
                 _insert(c, intent, work_id, "wc_start", {})
-            elif row[0] is not None or _load(row[1]).get("phase") != "new":
-                return "the Work Controller had already started an agent for it"
             # A start the Controller reserved but has not sent yet is taken over: its send
             # is refused, as the phase is no longer ``new``.
             c.execute(
@@ -727,14 +743,20 @@ class WorkStore:
             # Its agent's token already bound: the link is its start, in this same
             # transaction (#5880). One bound later starts it at its bind (``start_on_bind``).
             token = str(detail.get("token") or "")
-            bound = c.execute(
-                "SELECT t.session_key, l.chat_id FROM session_tokens t"
-                " LEFT JOIN chat_legs l ON l.session_key = t.session_key WHERE t.token = ?",
-                (token,),
-            ).fetchone()
-            if token and bound:
-                start_on_bind(c, token, str(bound[0]), str(bound[1] or ""))
+            session = ChatReads(c).session_of(token)
+            if token and session:
+                chat = ChatReads(c).ids_of([session]).get(session, "")
+                start_on_bind(c, token, session, chat)
         return ""
+
+    def start_choice(self, work_id: str) -> StartChoice | None:
+        """The account, model and effort a person picked for the Work (#4181), or None. A
+        failed read raises: read as "no pick", it would start or move the Work elsewhere."""
+        rows = self._rows(
+            "SELECT account_key, model, effort FROM work_start_choices WHERE work_id = ?",
+            (work_id,),
+        )
+        return StartChoice(*rows[0]) if rows else None
 
     def finish_new_work(self, press: str, outcome: Mapping) -> None:
         """Record what the early start gave. One known not to have started, already linked
@@ -759,9 +781,7 @@ class WorkStore:
                 "SELECT outcome, result FROM work_actions WHERE action_id = ?", (intent,)
             ).fetchone()
             data = _load(start[1]) if start else {}
-            bound = c.execute(
-                "SELECT 1 FROM session_tokens WHERE token = ?", (str(data.get("token") or ""),)
-            ).fetchone()
+            bound = ChatReads(c).session_of(str(data.get("token") or ""))
             if start is None or start[0] is not None or data.get("new_work") != press or bound:
                 return
             c.execute(
@@ -825,7 +845,7 @@ class WorkStore:
             ).fetchone()
             result = _load(row[1]) if row else {}
             token = str(result.get("token") or attempt)
-            bound = c.execute("SELECT 1 FROM session_tokens WHERE token = ?", (token,)).fetchone()
+            bound = ChatReads(c).session_of(token)
             if row is None or row[0] is not None or result.get("phase") != "sent" or bound:
                 return False
             result["phase"] = "new"
@@ -834,6 +854,76 @@ class WorkStore:
                 (json.dumps(result), attempt),
             )
         return True
+
+    def take_back_lost(self, attempt: str) -> bool:
+        """[Help] Put a review whose start surely never ran back to ``new``, once; lost again, it
+        is settled failed and the agent is told (#6917). Stops a second reviewer: only with no
+        chat on its token and the core's own word, and the id stays, which the core starts once."""
+        with self._tx(durable=True) as c:
+            row = c.execute(
+                "SELECT outcome, result, reserved_at FROM work_actions WHERE action_id = ?",
+                (attempt,),
+            ).fetchone()
+            result = _load(row[1]) if row else {}
+            if row is None or row[0] is not None or result.get("phase") != "sent":
+                return False
+            # A row from before ``sent_at`` may have been sent a second ago, by a closing worker.
+            age = datetime.now(UTC) - datetime.fromisoformat(row[2])
+            if "sent_at" not in result and age.total_seconds() < p.LOST_START_S:
+                return False
+            token = str(result.get("token") or attempt)
+            if ChatReads(c).session_of(token) or not never_started(c, attempt):
+                return False
+            if result.get("lost"):
+                why = "its start was lost twice on the way to the agents"
+                return _settle(c, attempt, "failed", {"reason": why})
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps({**result, "phase": "new", "lost": True}), attempt),
+            )
+        return True
+
+    def start_again(self, work_id: str) -> bool:
+        """The owner's "Try the start again" (#6887): the refused start is ``new`` once more.
+        Stops a second agent: it keeps its ticket, for which the runtime starts one chat at
+        most. After a conflict over that ticket it keeps its account too, whose runtime alone
+        knows what the ticket did. False when it was not refused, or an agent is there."""
+        with self._tx(durable=True) as c:
+            row = _refused_start(c, work_id)
+            if row is None or row[0] != "failed":
+                return False
+            keep = {k: v for k, v in row[1].items() if k in ("checkout", "account", "pinned")}
+            if row[1].get("reason") == "client_action_conflict":
+                keep["pinned"] = True
+            if not keep.get("pinned"):
+                keep.pop("account", None)
+            c.execute(
+                "UPDATE work_actions SET outcome = NULL, settled_at = NULL, result = ?"
+                " WHERE action_id = ?",
+                (json.dumps({**keep, "phase": "new"}), p.start_intent(work_id)),
+            )
+        return True
+
+    def join(self, work_id: str, session_key: str, chat: str) -> str:
+        """Make a chat started by hand the main chat of a Work whose own start was refused
+        (#6887); why not, or empty. Stops a second agent: only a refused start is taken, and
+        it settles in the same transaction, so nothing sends it afterwards."""
+        intent = p.start_intent(work_id)
+        with self._tx(durable=True) as c:
+            token = ChatReads(c).token_of(session_key)
+            if not token or token.startswith("wc-review:"):
+                return "this chat cannot be a Work's main chat; start one from the deck"
+            row = _refused_start(c, work_id)
+            if row is None:
+                return "its start was not refused, so it has its own agent or will get one"
+            detail = {"session_key": session_key, "attempt": intent, "chat_id": chat}
+            _lifecycle(c, work_id, "started", {**detail, "joined": True})
+            c.execute(
+                "UPDATE work_actions SET outcome = NULL WHERE action_id = ?",
+                (intent,),
+            )
+            _settle(c, intent, "done", {"session_key": session_key, "token": token})
+        return ""
 
     def settle(self, attempt: str, outcome: str, detail: Mapping | None = None) -> None:
         with self._tx() as c:
@@ -995,12 +1085,18 @@ class WorkStore:
                 (since,),
             )
             if _load(result).get("bound")
-        ] + self._rows(
-            "SELECT a.action_id, a.work_id FROM work_actions a JOIN session_tokens t"
-            " ON t.token = json_extract(a.result, '$.token')"
-            " WHERE a.action = 'wc_review' AND a.outcome IS NULL AND t.created_at >= ?",
-            (since,),
-        )
+        ] + self._reviews_bound_since(datetime.fromisoformat(since))
+
+    def _reviews_bound_since(self, since: datetime) -> list[tuple[str, str]]:
+        reviews = {
+            str(token): (str(attempt), str(work_id))
+            for attempt, work_id, token in self._rows(
+                "SELECT action_id, work_id, json_extract(result, '$.token') FROM work_actions"
+                " WHERE action = 'wc_review' AND outcome IS NULL"
+            )
+        }
+        with self._lock:
+            return [reviews[t] for t in ChatReads(self._conn).sessions_of(reviews, since=since)]
 
     def open_test_jobs(self) -> dict[str, set[str]]:
         """``work id -> job ids`` of each test run sent to the queue and not settled (#5893)."""
@@ -1015,20 +1111,31 @@ class WorkStore:
 
     def bound(self, tokens: list[str]) -> dict[str, str]:
         """``token -> session key`` for each token the runtime bound to a chat."""
-        if not tokens:
-            return {}
-        marks = ",".join("?" * len(tokens))
-        return {
-            str(t): str(k)
-            for t, k in self._rows(
-                f"SELECT token, session_key FROM session_tokens WHERE token IN ({marks})",
-                tuple(tokens),
-            )
-        }
+        with self._lock:
+            return ChatReads(self._conn).sessions_of(tokens)
 
 
 #: What New work's early start gives the Work's start attempt (#5868).
 _EARLY_START_KEYS = ("account", "checkout", "cwd", "branch", "token")
+
+
+def _refused_start(c: sqlite3.Connection, work_id: str) -> tuple[str | None, dict] | None:
+    """The outcome and detail of the Work's start when it was refused and surely no agent
+    runs: the runtime or the deck said no, no chat holds its ticket, nothing started."""
+    row = c.execute(
+        "SELECT outcome, result FROM work_actions WHERE action_id = ?", (p.start_intent(work_id),)
+    ).fetchone()
+    result = _load(row[1]) if row else {}
+    asked = result.get("reason") and (result.get("party") or "owner") == "owner"
+    if row is None or not (
+        row[0] == "failed" or (row[0] is None and asked and result["phase"] == "new")
+    ):
+        return None
+    begun = c.execute(
+        "SELECT 1 FROM work_lifecycle WHERE work_id = ? AND event = 'started'", (work_id,)
+    ).fetchone()
+    token = str(result.get("token") or p.start_intent(work_id))
+    return None if begun or ChatReads(c).session_of(token) else (row[0], result)
 
 
 def start_on_bind(c: sqlite3.Connection, token: str, session_key: str, chat: str = "") -> str:
@@ -1122,7 +1229,7 @@ def _speaker(c: sqlite3.Connection, attempt: str, token: str) -> tuple[str, str 
         why = "this review attempt was refused; it cannot report"
     elif result.get("phase") != "sent":
         why = "this review was never started"
-    elif not c.execute("SELECT 1 FROM session_tokens WHERE token = ?", (token,)).fetchone():
+    elif ChatReads(c).session_of(token) is None:
         why = "no reviewer chat holds this review yet"
     else:
         why = ""

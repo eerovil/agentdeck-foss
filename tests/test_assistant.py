@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from chat_rows import continue_chat, give_chats
 
 from agentdeck import assistant as assistant_module
 from agentdeck.assistant import (
@@ -679,8 +680,8 @@ async def test_opening_any_leg_of_a_chat_clears_the_chats_card(tmp_path):
     state = AppState(db=db)
     old_leg = _finished(tmp_path, key="codex:test:old-leg", session_id="old-leg")
     new_leg = _finished(tmp_path, key="codex:test:new-leg", session_id="new-leg")
-    db.ensure_session_chats((old_leg.key, new_leg.key))
-    db.append_chat_leg(old_leg.key, new_leg.key)
+    give_chats(db, (old_leg.key, new_leg.key))
+    continue_chat(db, old_leg.key, new_leg.key)
     state.update_session(new_leg)
     assistant = _service(tmp_path, state=state)
     await assistant.refresh()
@@ -844,8 +845,8 @@ async def test_a_failed_live_predecessor_cannot_steal_a_finished_successors_card
         session_id="finished-successor",
         last_activity=_recently(1),
     )
-    db.ensure_session_chats((source_key, target_key))
-    db.append_chat_leg(source_key, target_key)
+    give_chats(db, (source_key, target_key))
+    continue_chat(db, source_key, target_key)
     state.update_session(source)
     state.update_session(replace(target, status=SessionStatus.LIVE, thinking=True))
     assistant = _service(tmp_path, state=state)
@@ -1353,8 +1354,8 @@ async def test_child_activity_follows_parent_chat_rollover(tmp_path):
     )
     state.update_session(new_parent)
     state.update_session(child)
-    db.ensure_session_chats((old_parent.key, new_parent.key))
-    db.append_chat_leg(old_parent.key, new_parent.key)
+    give_chats(db, (old_parent.key, new_parent.key))
+    continue_chat(db, old_parent.key, new_parent.key)
     state.mark_delegated_session(child.key, old_parent.key)
     assistant = _service(tmp_path, state=state)
 
@@ -1375,8 +1376,8 @@ async def test_absent_unread_child_follows_an_absent_old_parent_leg(tmp_path):
         tmp_path, key="codex:test:new-parent", session_id="new-parent"
     )
     child_key = "codex:unread:child"
-    db.ensure_session_chats((old_parent_key, new_parent.key))
-    db.append_chat_leg(old_parent_key, new_parent.key)
+    give_chats(db, (old_parent_key, new_parent.key))
+    continue_chat(db, old_parent_key, new_parent.key)
     state.update_session(new_parent)
     state.mark_delegated_session(child_key, old_parent_key)
     assistant = _service(tmp_path, state=state)
@@ -1861,7 +1862,7 @@ async def test_a_pass_asks_each_chats_current_leg_once(tmp_path, monkeypatch):
 async def test_a_mute_lease_running_out_unmutes_without_another_change(tmp_path):
     """No 60 s pass notices a lease end any more, so its end is a deadline (#2865): the
     Deckhand loop wakes at it, drops the lease and republishes the row unmuted, and an
-    open chat page wakes at the same moment through ``presentation_deadline``."""
+    open chat page wakes at the same moment."""
     import asyncio
 
     from agentdeck.models import MUTE_LEASE_POLICIES, MUTE_SOURCE_BOSS
@@ -1875,8 +1876,6 @@ async def test_a_mute_lease_running_out_unmutes_without_another_change(tmp_path)
     )
     assert state.sessions[session.key].muted
     assert state.mute_lease_deadline() == lease.expires_at
-    assert state.presentation_deadline() is not None
-    assert state.presentation_deadline() <= lease.expires_at
     assistant = _service(tmp_path, state=state)
     task = asyncio.create_task(assistant._loop())
     try:

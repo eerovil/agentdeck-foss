@@ -96,7 +96,6 @@ body {
    nothing at all while the queue is idle. */
 #job-queue-slot { display: contents; }
 #mac-runner-slot { display: contents; }
-#session-model { display: contents; }
 /* The top bar's new Needs you list (#3239). Its wrapper and slot draw nothing, so the
    icon sits in the row like its neighbours; the panel hangs below the bar, adding no
    height to it. Lit in the accent blue while something is new: a thing for you to look
@@ -544,12 +543,12 @@ body.usage-open .limit-bars { display: flex; }
    rows does not jitter. */
 .dh-dot { padding: 0; width: 10px; height: 10px; align-self: center;
   background: currentColor; border-color: currentColor; }
-.dh-waiting  { color: var(--warn); }   /* the agent asked you a question */
+.dh-waiting { color: var(--warn); }   /* the agent asked you a question */
 .dh-finished { color: var(--remote); } /* finished, work awaiting your review */
-.dh-merged   { color: var(--wt-cloud); }        /* finished handoff whose PR merged */
+.dh-merged  { color: var(--wt-cloud); }        /* finished handoff whose PR merged */
 /* Repository lifecycle, not "nobody knows": grey is what `?` and `…` mean below,
    so a closed card takes the same cloud hue its issue badge already uses. */
-.dh-closed   { color: var(--wt-cloud); }
+.dh-closed  { color: var(--wt-cloud); }
 /* A review passed on the commit this row speaks for right now (#2121). The tick
    is in the pill's own words, so all this adds is a firmer fill — deliberately
    no hue of its own, because hue here means the Deckhand state and a second
@@ -700,7 +699,7 @@ body.session-list-page .session-sidebar-head { display: none; }
 /* A phone's chat header gives that room to the title: the dot already says it (#6054).
    A failed turn keeps its word. */
 @media (max-width: 480px) {
-  .session-detail-head .status-tag:not(.failed) { position: absolute; width: 1px; height: 1px;
+  .session-detail-head .status-tag:not(.failed, .known) { position: absolute; width: 1px; height: 1px;
     padding: 0; overflow: hidden; clip-path: inset(50%); }
 }
 .detail-meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
@@ -771,28 +770,6 @@ body.session-list-page .session-sidebar-head { display: none; }
   background: var(--bg); color: var(--fg); }
 .session-title-editor .deck-setting-error, .session-title-editor .account-save-ok {
   margin: 4px 0 0; }
-/* ⚙ Model (#1665): the same collapsed-chip shape as ✎ Rename, for the same
-   reason — the chat's model preference costs no default height until opened. */
-.session-model-preference { display: inline-block; }
-.session-model-preference > summary { cursor: pointer; list-style: none;
-  user-select: none; }
-.session-model-preference > summary::-webkit-details-marker { display: none; }
-.session-model-preference[open] { display: block; width: 100%; }
-.session-model-preference-form { display: flex; flex-wrap: wrap; align-items: center;
-  gap: 6px; margin-top: 6px; }
-.session-model-preference select { font: inherit; font-size: 13px; padding: 4px 7px;
-  border-radius: 6px; border: 1px solid var(--line); background: var(--bg);
-  color: var(--fg); }
-.session-model-preference-note { flex: 1 0 100%; margin: 0; font-size: 12px;
-  color: var(--muted); }
-.session-model-preference-error { color: var(--crit); font-size: 12px; }
-.session-model-preference-saved { color: var(--live); font-size: 12px; }
-.todos { margin: 8px 0 14px; }
-
-.todos h3 { font-size: 12px; text-transform: uppercase; color: var(--muted); margin: 0 0 6px; }
-.todo { font-size: 13px; padding: 3px 0; }
-.todo-status { display: inline-block; min-width: 74px; color: var(--muted); font-size: 11px; }
-.todo.completed { color: var(--muted); text-decoration: line-through; }
 
 .subagent-activity { margin: 0 0 12px; padding: 8px 10px; border: 1px solid
   color-mix(in srgb, var(--wt-cloud) 40%, var(--line)); border-radius: var(--radius);
@@ -972,46 +949,22 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .ev-head-meta { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; margin-left: 8px; }
 /* Side chats (#2485): ↗ branches after a reply, ↩ sends a side chat's reply back.
    Small and with negative margins, so a reply's head row keeps its height. */
-.fork-toggle, .send-back-toggle, .rollback-toggle { flex: none; width: 24px; height: 24px; margin: -5px -5px -5px 0;
+.fork-toggle, .send-back-toggle { flex: none; width: 24px; height: 24px; margin: -5px -5px -5px 0;
   padding: 0; border: 0; border-radius: 6px; color: var(--muted); background: transparent;
   font: inherit; font-size: 14px; line-height: 24px; cursor: pointer; }
-.fork-toggle:hover, .fork-toggle:focus-visible, .send-back-toggle:hover, .rollback-toggle:hover, .rollback-toggle:focus-visible,
+.fork-toggle:hover, .fork-toggle:focus-visible, .send-back-toggle:hover,
 .send-back-toggle:focus-visible { color: var(--remote);
   background: color-mix(in srgb, var(--remote) 12%, transparent); }
-/* Roll back (#3474): the dialog says what goes back and what stays, in two paragraphs. */
-.rollback-dialog .fork-banner + .fork-banner { margin-top: 8px; }
-/* #2027: the way out of a row the agent took and never wrote down. It sits in
-   the head row the caption already occupies, and its negative margins keep its
-   margin box inside that line, so a dismissible row is no taller than any other
-   while the button itself stays a thumb-sized target. */
-.pending-dismiss { flex: none; width: 24px; height: 24px; margin: -6px -6px -6px 6px;
-  padding: 0; border: 0; border-radius: 6px; color: var(--muted); background: transparent;
-  font: inherit; font-size: 13px; line-height: 24px; text-align: center;
-  opacity: .85; cursor: pointer; }
-.pending-dismiss:hover, .pending-dismiss:focus-visible {
-  opacity: 1; color: var(--crit);
-  background: color-mix(in srgb, var(--crit) 12%, transparent); }
-.pending-dismiss:disabled { opacity: .45; cursor: progress; }
 .message-state { margin-left: auto; color: var(--muted); font-size: 10px;
   text-transform: none; letter-spacing: 0; }
 .message-state.unacknowledged { color: var(--warn); }
-.optimistic-message.sending { opacity: .78; }
-.optimistic-message.failed { border-left-color: var(--crit); }
-.optimistic-message.failed .message-state { color: var(--crit); }
 /* #1171: a refused send has to say why. It only exists on a failed row, so it
    costs no vertical space in the normal composer/transcript flow. */
 .message-error { margin-top: 3px; color: var(--crit); font-size: 12px; }
-.send-retry { margin-left: auto; font-size: 12px; padding: 0 8px; }
 /* #2662: a send that failed after it was queued. Like the refused row above it
    only exists after a failure, so its button costs no space otherwise. */
 .ev.user.unsent-message { border-left-color: var(--crit); }
 .unsent-message .message-state.failed { color: var(--crit); }
-.unsent-resend { display: block; margin-top: 6px; padding: 4px 10px; border: 1px solid var(--crit);
-  border-radius: 6px; color: var(--fg); background: transparent; font: inherit;
-  font-size: 12px; cursor: pointer; }
-.unsent-resend:hover, .unsent-resend:focus-visible {
-  background: color-mix(in srgb, var(--crit) 12%, transparent); }
-.unsent-resend:disabled { opacity: .45; cursor: progress; }
 .ev-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ev-time { flex: none; color: var(--muted); font-variant-numeric: tabular-nums;
   font-weight: 400; text-transform: none; letter-spacing: 0; white-space: nowrap; }
@@ -1122,8 +1075,6 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
     color: var(--muted); font-weight: 600; overflow-wrap: anywhere; }
   .md-table-stackable td[data-label=""]::before { display: none; }
 }
-.load-earlier { display: block; width: 100%; padding: 8px; margin-bottom: 4px; cursor: pointer;
-  background: var(--panel2); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius); }
 .session-history-more { display: flex; align-items: center; justify-content: space-between; gap: 10px;
   width: 100%; margin: 8px 0 2px; padding: 9px 11px; cursor: pointer;
   color: var(--muted); background: var(--panel2); border: 1px solid var(--line);
@@ -1132,18 +1083,6 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   color: var(--fg); border-color: var(--remote); }
 .session-history-more span { font-size: 0.78rem; }
 .session-history-note { margin: 8px 2px 2px; color: var(--muted); font-size: 0.78rem; }
-
-/* claude.ai deep link — at the very bottom of the page (not sticky), so it's
-   only in view once you've scrolled to the end of the transcript */
-.chat-bar { margin: 12px -12px 0; padding: 10px 12px;
-  padding-bottom: calc(10px + env(safe-area-inset-bottom, 0));
-  background: var(--panel); border-top: 1px solid var(--line); }
-.chat-bar-row { display: flex; align-items: center; gap: 8px; }
-.chat-bar-row .acct-badge { flex: none; font-size: 12px; padding: 4px 8px; }
-.chat-link { flex: 1; display: block; text-align: center; text-decoration: none; font-weight: 600;
-  color: var(--remote); background: var(--panel2); border: 1px solid var(--line);
-  border-radius: var(--radius); padding: 10px; }
-.chat-link:active { background: var(--line); }
 
 .continue-chat { margin: 10px 0 4px; padding: 10px 12px; border: 1px solid var(--line);
   border-radius: var(--radius); background: var(--panel); }
@@ -1159,7 +1098,7 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   color: white; background: var(--remote); font-weight: 600; }
 .continue-chat button:disabled { opacity: .55; }
 .continue-actions { display: flex; flex: none; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
-.continue-actions button[name="mode"][value="handoff"] {
+.continue-actions button[value="handoff"] {
   color: var(--remote); background: var(--panel2); border: 1px solid var(--remote); }
 .continue-chat .inject-result { min-height: 0; margin: 7px 0 0; }
 .continue-chat .inject-result:empty { display: none; }
@@ -1169,40 +1108,17 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   .continue-actions button { flex: 1; min-width: 0; }
 }
 
-.inject-form { position: sticky; bottom: 0; z-index: 5; margin: 12px -4px 0; padding: 12px;
+.chat-writer { position: sticky; bottom: 0; z-index: 5; margin: 12px -4px 0; padding: 12px;
   padding-bottom: calc(12px + env(safe-area-inset-bottom, 0)); border: 1px solid var(--line);
   border-radius: 10px; background: color-mix(in srgb, var(--panel) 94%, transparent);
   box-shadow: 0 -8px 24px color-mix(in srgb, var(--bg) 70%, transparent);
   backdrop-filter: blur(12px); }
-.inject-form label { display: block; margin-bottom: 7px; font-weight: 600; }
-/* Start new work from a reply (#3171): a modal, so the chat and its composer stay put. */
-.fork-dialog { box-sizing: border-box; width: min(520px, calc(100vw - 24px)); padding: 0;
-  border: 1px solid var(--remote); border-radius: 10px; color: var(--fg); background: var(--panel); }
-.fork-dialog::backdrop { background: rgb(0 0 0 / .45); }
-.fork-form { padding: 14px; }
-.fork-title { margin: 0 0 6px; font-size: 16px; }
-.fork-form label { display: block; margin: 10px 0 6px; font-weight: 600; }
-.fork-form textarea, .fork-form select { box-sizing: border-box; width: 100%; padding: 9px;
-  border: 1px solid var(--line); border-radius: 8px; color: var(--fg); background: var(--bg);
-  font: inherit; }
-.fork-form textarea { resize: vertical; }
-.fork-banner { margin: 0; color: var(--muted); font-size: 13px; }
-.fork-error { margin: 8px 0 0; color: var(--crit); font-size: 13px; }
-.fork-form .composer-actions { justify-content: flex-end; margin-top: 12px; }
-.fork-result { position: static; min-height: 0; width: auto; height: auto; margin-top: 8px; }
-.fork-result:empty { display: none; }
-.side-chat-origin, .side-chat-origin form { display: contents; }
-.side-chat-origin .chip a { color: var(--remote); }
-.side-chat-origin button.chip { border: 0; font: inherit; font-size: 12px; cursor: pointer;
-  color: var(--remote); }
-.side-chat-origin button.chip:disabled { color: var(--muted); cursor: not-allowed; }
-.side-chat-send-status { font-size: 12px; color: var(--crit); }
-.side-chat-send-status:empty { display: none; }
+.chat-writer label { display: block; margin-bottom: 7px; font-weight: 600; }
 .composer-input { position: relative; width: 100%; }
-.inject-form textarea { box-sizing: border-box; width: 100%; resize: vertical;
+.chat-writer textarea { box-sizing: border-box; width: 100%; resize: vertical;
   padding: 9px; border: 1px solid var(--line); border-radius: 8px;
   color: var(--fg); background: var(--bg); font: inherit; }
-.inject-form textarea:focus { outline: none; border-color: var(--remote); }
+.chat-writer textarea:focus { outline: none; border-color: var(--remote); }
 .composer-suggestions { position: absolute; right: 0; bottom: calc(100% + 6px); left: 0;
   z-index: 8; max-height: min(320px, 48vh); overflow-y: auto; padding: 5px;
   border: 1px solid var(--line); border-radius: 9px; background: var(--panel);
@@ -1240,48 +1156,8 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   font-size: 12px; pointer-events: none; }
 .image-input { position: absolute; width: 1px !important; height: 1px; padding: 0 !important;
   margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0 !important; }
-/* "Also post to issue" (#2416): the chip shows the issue and lights up while ticked, so
-   the state is visible after typing, when the placeholder is gone. Same collapsed height as
-   the other composer menus; the panel opens over the transcript. */
-/* Not `position: relative`, like the phrase menu: the panel spans the composer instead of
-   hanging off a chip near the left edge of a phone. */
-.issue-post-menu { flex: none; }
-.issue-post-menu summary { display: flex; align-items: center; height: 29px; box-sizing: border-box;
-  padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted);
-  background: var(--panel2); font-size: 12px; font-weight: 600; cursor: pointer; list-style: none;
-  white-space: nowrap; }
-.issue-post-menu summary::-webkit-details-marker { display: none; }
-.issue-post-menu[open] summary { color: var(--fg); border-color: var(--remote); }
-.issue-post-menu.is-on summary { color: var(--bg); background: var(--remote); border-color: var(--remote); }
-.issue-post-menu:not([open]) .issue-post-menu-panel { display: none; }
-.issue-post-menu-panel { position: absolute; right: 0; bottom: calc(100% + 6px); left: 0; z-index: 8;
-  box-sizing: border-box; padding: 9px; border: 1px solid var(--line);
-  border-radius: 8px; background: var(--panel); box-shadow: 0 8px 24px color-mix(in srgb, #000 28%, transparent); }
-.issue-post-menu-panel label { display: flex; align-items: center; gap: 7px; margin: 0;
-  color: var(--fg); font-size: 13px; font-weight: 600; }
-.issue-post-menu-panel p { margin: 7px 0 0; color: var(--muted); font-size: 11px; line-height: 1.35; }
-/* Above the pinned composer rather than in the page flow, where the composer would cover it,
-   and out of the composer's grid, so it costs the composer no height. */
-.issue-post-notice { position: absolute; right: 8px; bottom: calc(100% + 6px); left: 8px; z-index: 6;
-  display: flex; align-items: flex-start; gap: 6px; padding: 7px 9px;
-  border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--fg);
-  font-size: 13px; line-height: 1.35; box-shadow: 0 6px 18px color-mix(in srgb, #000 22%, transparent); }
-.issue-post-notice.is-failed, .issue-post-notice.is-unknown, .issue-post-notice.is-restarting,
-.issue-post-notice.is-unrecorded { border-color: color-mix(in srgb, var(--crit) 55%, transparent);
-  background: color-mix(in srgb, var(--crit) 14%, var(--panel)); }
-.issue-post-notice.is-uncertain { border-color: color-mix(in srgb, var(--warn) 60%, transparent);
-  background: color-mix(in srgb, var(--warn) 14%, var(--panel)); }
-.issue-post-notice span { flex: 1 1 auto; overflow-wrap: anywhere; }
-.issue-post-notice a { flex: none; color: inherit; text-decoration: none; }
-.issue-post-notice-dismiss { flex: none; padding: 0 4px !important; border: 0 !important;
-  color: var(--muted) !important; background: transparent !important; line-height: 1.2; }
-.wd-issue-post { margin-top: .2rem; }
-/* Messages held while the runtime restarts (#2847) reuse the waiting bubble's look. */
-.held-messages:empty { display: none; }
-.held-message .ev-head { gap: 8px; }
-.held-message-note { margin-top: 4px; color: var(--muted); font-size: 11px; }
 /* Deliberately not `position: relative`: the panel is anchored to the sticky
-   `.inject-form` so it spans the composer's width instead of hanging off a
+   `.chat-box` so it spans the composer's width instead of hanging off a
    30px chip and running past the left edge of a phone. */
 .phrase-menu { flex: none; }
 .phrase-menu summary { display: flex; align-items: center; justify-content: center;
@@ -1299,10 +1175,10 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   box-shadow: 0 10px 30px color-mix(in srgb, #000 38%, transparent); }
 .phrase-menu-hint { margin: 0 0 8px; color: var(--muted); font-size: 11px; line-height: 1.35; }
 .phrase-menu-list { display: flex; flex-wrap: wrap; gap: 6px; }
-.inject-form .phrase-chip { padding: 7px 11px !important; border: 1px solid var(--line);
+.chat-box .phrase-chip { padding: 7px 11px !important; border: 1px solid var(--line);
   border-radius: 999px; color: var(--fg) !important; background: var(--panel2) !important;
   font-size: 13px; font-weight: 600; cursor: pointer; }
-.inject-form .phrase-chip:hover, .inject-form .phrase-chip:active {
+.chat-box .phrase-chip:hover, .chat-box .phrase-chip:active {
   border-color: var(--remote); }
 /* Dictation (#2456) takes the quick-phrase chip's size, so the composer's
    height is unchanged; it stays hidden until the browser can actually listen. */
@@ -1314,11 +1190,11 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
    (#3409, #3470), so it shows only where there is one and the browser can record. */
 .speech-supported .voice-control { display: none; }
 .voice-recordable .voice-control[data-host-speech] { display: inline-flex; }
-.inject-form .voice-button { -webkit-touch-callout: none; user-select: none; }
+.chat-box .voice-button { -webkit-touch-callout: none; user-select: none; }
 /* Pocket mode (#4792): 🌙 shows only while a talk is on; its black screen covers
    everything and takes every touch (pocket_mode.js). */
-.inject-form .voice-control .pocket-button { display: none; margin-left: 5px; }
-.voice-on .inject-form .voice-control .pocket-button { display: flex; }
+.chat-box .voice-control .pocket-button { display: none; margin-left: 5px; }
+.voice-on .chat-box .voice-control .pocket-button { display: flex; }
 /* Another page open over the deck chat while the talk stays there (#4959,
    deck_voice_hold.js). Pocket mode's black screen still draws above it. */
 .deck-voice-frame { position: fixed; inset: 0; z-index: 2000; display: flex;
@@ -1353,37 +1229,37 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .pocket-knob { position: absolute; top: 3px; left: 3px; display: flex; align-items: center;
   justify-content: center; width: 42px; height: 40px; border-radius: 20px; color: #888;
   background: #1c1c1c; font-size: 18px; }
-.inject-form .voice-button[aria-pressed="true"] { animation: none;
+.chat-box .voice-button[aria-pressed="true"] { animation: none;
   border-color: var(--remote); background: color-mix(in srgb, var(--remote) 25%, var(--panel2)); }
 /* 🎤 is the talk's microphone in the deck chat (#3540): on, listening, or waiting for "Hey Jarvis"
    (#3425, #3476), where the microphone is live but not for a message. */
-.inject-form [data-voice-mic] { -webkit-touch-callout: none; user-select: none; }
-.inject-form [data-voice-mic][data-voice-hears] { border-color: var(--remote); color: var(--fg);
+.chat-box [data-voice-mic] { -webkit-touch-callout: none; user-select: none; }
+.chat-box [data-voice-mic][data-voice-hears] { border-color: var(--remote); color: var(--fg);
   background: color-mix(in srgb, var(--remote) 25%, var(--panel2)); }
-.inject-form [data-voice-mic][data-voice-state="listening"] {
+.chat-box [data-voice-mic][data-voice-state="listening"] {
   border-color: var(--crit); background: color-mix(in srgb, var(--crit) 30%, var(--panel2));
   animation: speech-pulse 1.2s ease-in-out infinite; }
-.inject-form [data-voice-mic][data-voice-state="waiting"] { border-color: var(--crit); }
+.chat-box [data-voice-mic][data-voice-state="waiting"] { border-color: var(--crit); }
 .voice-mic-menu { position: absolute; left: 0; bottom: calc(100% + 6px); z-index: 9;
   display: flex; flex-direction: column; min-width: 190px; padding: 4px;
   border: 1px solid var(--line); border-radius: 9px; background: var(--panel);
   box-shadow: 0 10px 30px color-mix(in srgb, #000 38%, transparent); }
-.inject-form .voice-mic-menu button { padding: 9px 10px; border: 0; border-radius: 6px;
+.chat-box .voice-mic-menu button { padding: 9px 10px; border: 0; border-radius: 6px;
   color: var(--fg); background: transparent; font-size: 13px; text-align: left; cursor: pointer; }
-.inject-form .voice-mic-menu button[aria-checked="true"] { font-weight: 700;
+.chat-box .voice-mic-menu button[aria-checked="true"] { font-weight: 700;
   background: color-mix(in srgb, var(--remote) 20%, var(--panel2)); }
-.inject-form .voice-mic-menu button[aria-checked="true"]::before { content: "✓ "; }
-.inject-form .voice-control .speech-status { left: auto; right: 0; max-width: 70vw;
+.chat-box .voice-mic-menu button[aria-checked="true"]::before { content: "✓ "; }
+.chat-box .voice-control .speech-status { left: auto; right: 0; max-width: 70vw;
   overflow: hidden; text-overflow: ellipsis; }
 /* In the deck chat 🎤 and 🎧 stand at the left edge, where it would run off it (#6440). */
-.inject-form[data-voice-live]:not([data-voice-kitchen]) .voice-control .speech-status {
+.chat-box[data-voice-live] .voice-control .speech-status {
   left: 0; right: auto; max-width: 250px; }
-.inject-form .speech-button, .new-chat .speech-button { display: flex; align-items: center;
+.chat-box .speech-button, .new-chat .speech-button { display: flex; align-items: center;
   justify-content: center; box-sizing: border-box; width: 30px; height: 29px; padding: 0;
   border: 1px solid var(--line); border-radius: 8px; color: var(--muted);
   background: var(--panel2); font-size: 14px; line-height: 1; cursor: pointer;
   -webkit-tap-highlight-color: transparent; }
-.inject-form .speech-button[aria-pressed="true"], .new-chat .speech-button[aria-pressed="true"] {
+.chat-box .speech-button[aria-pressed="true"], .new-chat .speech-button[aria-pressed="true"] {
   border-color: var(--crit); background: color-mix(in srgb, var(--crit) 30%, var(--panel2));
   animation: speech-pulse 1.2s ease-in-out infinite; }
 @keyframes speech-pulse {
@@ -1394,7 +1270,7 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   background: var(--panel); font-size: 12px; white-space: nowrap;
   box-shadow: 0 6px 18px color-mix(in srgb, #000 30%, transparent); }
 .speech-status.is-listening { padding: 0; }
-.inject-form .speech-status button, .new-chat .speech-status button { padding: 4px 8px;
+.chat-box .speech-status button, .new-chat .speech-status button { padding: 4px 8px;
   border: 0; color: var(--fg); background: none; font: inherit; font-weight: 600;
   cursor: pointer; }
 .stop-sound-setting { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
@@ -1411,105 +1287,85 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .attached-file-name { max-width: 120px; padding: 0 7px; overflow: hidden;
   color: var(--fg); font-size: 11px; line-height: 1.2; text-overflow: ellipsis;
   white-space: nowrap; }
-.ev-file { display: inline-flex; max-width: min(260px, 100%); padding: 7px 9px;
-  overflow: hidden; border: 1px solid var(--line); border-radius: 7px;
-  color: var(--fg); background: var(--bg); font-size: 12px; text-overflow: ellipsis;
-  white-space: nowrap; }
-.inject-form .paste-remove, .new-chat .paste-remove {
+.chat-box .paste-remove, .new-chat .paste-remove {
   position: absolute; top: -7px; right: -7px; width: 19px; height: 19px;
   padding: 0; border: 1px solid var(--line); border-radius: 50%; background: var(--panel2);
   color: var(--fg); font: 15px/16px sans-serif; cursor: pointer; }
 .paste-count { color: var(--muted); font-size: 11px; }
-.inject-form button, .new-chat button, .fork-form button {
+.chat-writer button, .new-chat button {
   padding: 8px 16px; border: 0;
   border-radius: 8px; color: white; background: var(--live); font-weight: 600; }
-.inject-form button:disabled, .new-chat button:disabled,
-.fork-form button:disabled { opacity: .55; }
-.fork-form button.fork-cancel { color: var(--fg); background: var(--panel2); }
+.chat-writer button:disabled, .new-chat button:disabled { opacity: .55; }
 .repository-pick { display: flex; gap: 6px; }
 .repository-pick select { flex: 1 1 auto; min-width: 0; }
 .repository-pick .show-all-repositories { flex: none; padding: 0 10px; color: var(--fg);
   background: var(--panel2); font-size: 12px; }
 .composer-actions { display: flex; align-items: center; justify-content: space-between;
   gap: 10px; margin-top: 8px; }
-.composer-hint { flex: 1; min-width: 0; overflow: hidden; color: var(--muted);
-  font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .composer-controls { display: flex; align-items: center; gap: 7px; }
-.inject-form .stop-button { background: var(--crit); }
+.chat-writer .stop-button { background: var(--crit); }
 /* The message box (#4313): one box with ＋ inside it on the left, and text that starts one
    line high and grows as you type. Its "Message" label is for screen readers, except when
    it warns that the box starts a new chat. */
-.inject-form > .composer-label { position: absolute; width: 1px; height: 1px; margin: 0;
+.chat-box > .composer-label { position: absolute; width: 1px; height: 1px; margin: 0;
   overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.inject-form[data-cold-new-chat] > .composer-label { position: static; width: auto; height: auto;
-  margin-bottom: 7px; clip: auto; }
 .composer-box { display: flex; align-items: flex-end; box-sizing: border-box;
   border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .composer-box:focus-within { border-color: var(--remote); }
 /* The browser fits the box to its text whatever changes it: typing, a send that empties it
-   from code, a quick phrase, dictation, a new width (#4330). side_chat_panel.js covers a
-   browser without field-sizing. */
-.inject-form .composer-box textarea { flex: 1; min-width: 0; height: auto; min-height: 38px;
+   from code, a quick phrase, dictation, a new width (#4330). A browser without
+   field-sizing keeps the one line. */
+.chat-writer .composer-box textarea { flex: 1; min-width: 0; height: auto; min-height: 38px;
   max-height: 40vh; padding: 8px 6px; border: 0; border-radius: 8px; background: transparent;
   resize: none; overflow-y: auto; field-sizing: content; }
-.inject-form .composer-box .image-picker { flex: none; justify-content: center; box-sizing: border-box;
+.chat-box .composer-box .image-picker { flex: none; justify-content: center; box-sizing: border-box;
   width: 30px; height: 30px; margin: 0 0 4px 4px; padding: 0; border: 0; border-radius: 6px;
   overflow: hidden; background: transparent; white-space: nowrap; font-size: 0; }
-.inject-form .composer-box .image-picker::before { content: "＋"; font-size: 18px; }
-.inject-form .composer-box .paste-hint { display: none; }
-.can-read-clipboard .inject-form .composer-box .clipboard-image-button,
-.app-screenshot .inject-form .composer-box .clipboard-image-button { flex: none;
+.chat-box .composer-box .image-picker::before { content: "＋"; font-size: 18px; }
+.chat-box .composer-box .paste-hint { display: none; }
+.can-read-clipboard .chat-box .composer-box .clipboard-image-button,
+.app-screenshot .chat-box .composer-box .clipboard-image-button { flex: none;
   width: 30px; height: 30px; margin: 0 0 4px 0; border: 0; border-radius: 6px;
   background: transparent; font-size: 16px; }
 .app-screenshot .clipboard-image-button,
-.app-screenshot .inject-form .composer-box .clipboard-image-button {
+.app-screenshot .chat-box .composer-box .clipboard-image-button {
   box-shadow: inset 0 0 0 2px var(--remote); }
 /* The tools sit on the left and Send on the right, so nothing moves when Stop comes: the
    room once held for it (#3545) goes. Send and Stop are squares, ↑ and ■. */
-.inject-form .composer-actions { justify-content: flex-start; gap: 6px; margin-top: 6px; }
-.inject-form .composer-actions .composer-controls { margin-left: auto; gap: 6px; }
-.inject-form .composer-hint { flex: 0 1 auto; }
-.inject-form .composer-controls :is(button[type="submit"], .stop-button) { display: inline-flex;
+.chat-writer .composer-actions { justify-content: flex-start; gap: 6px; margin-top: 6px; }
+.chat-writer .composer-actions .composer-controls { margin-left: auto; gap: 6px; }
+.chat-writer .composer-controls :is(button[type="submit"], .stop-button) { display: inline-flex;
   align-items: center; justify-content: center; box-sizing: border-box; width: 34px; height: 34px;
   padding: 0; font-size: 0; }
-.inject-form .composer-controls button[type="submit"]::after { content: "↑"; font-size: 19px; }
+.chat-writer .composer-controls button[type="submit"]::after { content: "↑"; font-size: 19px; }
 /* Stop is a submit button too (of interrupt-form), so its ■ must outrank Send's ↑ (#4336). */
-.inject-form .composer-controls button.stop-button::after { content: "■"; font-size: 14px; }
+.chat-writer .composer-controls button.stop-button::after { content: "■"; font-size: 14px; }
 /* Where the box's message goes: the chat, or its one side chat (#4313). Side chat is
    purple, as are the box and Send while it is on, so you can see where a message goes. */
 .side-switch { display: inline-flex; flex: none; padding: 2px; border: 1px solid var(--line);
   border-radius: 7px; background: var(--bg); }
-.inject-form .side-switch button { position: relative; padding: 3px 10px; border-radius: 5px;
+.chat-writer .side-switch :is(button, a) { position: relative; padding: 3px 10px; border-radius: 5px;
   color: var(--muted); background: transparent; font-size: 12px; font-weight: 600;
   white-space: nowrap; }
-.inject-form .side-switch button[aria-selected="true"] { color: var(--fg); background: var(--panel2); }
-.inject-form .side-switch button[data-side-mode="side"][aria-selected="true"] { color: #fff;
+.chat-writer .side-switch :is(button, a):is([aria-selected="true"], [aria-current]) { color: var(--fg); background: var(--panel2); }
+.chat-writer .side-switch :is(button, a)[data-side-mode="side"]:is([aria-selected="true"], [aria-current]) { color: #fff;
   background: var(--wt-cloud); }
 .side-switch-dot { position: absolute; top: 2px; right: 3px; width: 7px; height: 7px;
   border-radius: 50%; background: var(--wt-cloud); }
-.inject-form.side-mode .composer-box { border-color: var(--wt-cloud); }
-.inject-form.side-mode .composer-controls button[type="submit"] { background: var(--wt-cloud); }
+.chat-writer.side-mode .composer-box { border-color: var(--wt-cloud); }
+.chat-writer.side-mode .composer-controls button[type="submit"] { background: var(--wt-cloud); }
 /* The side chat takes the chat's place on every width; its cards are the chat's own. Only
    the chat's title stays above it; the chat's info and controls step out. */
-.session-detail.side-mode .transcript-stage > :not(.side-view) { display: none; }
-.session-detail.side-mode > :is(.detail-links, .todos, #subagent-activity,
+.session-detail.side-mode .transcript-stage > :not(.side-view, .chat-bubbles, .chat-trouble) { display: none; }
+.session-detail.side-mode > :is(.detail-links, #subagent-activity,
   .session-action-bar, .wm-strip) { display: none; }
 .side-view-head { display: flex; align-items: center; gap: 8px; padding: 0 0 6px; }
-.side-view-back { flex: none; padding: 4px 10px; border: 1px solid var(--line);
+.side-view-back { flex: none; text-decoration: none; padding: 4px 10px; border: 1px solid var(--line);
   border-radius: var(--radius); color: var(--fg); background: var(--panel); font: inherit;
   font-size: 13px; font-weight: 600; white-space: nowrap; cursor: pointer; }
 .side-view-title { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); font-size: 13px;
   font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.side-view-open { flex: none; padding: 2px 6px; color: var(--muted); font-size: 17px;
-  text-decoration: none; }
-.side-view-log { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
-.side-view-empty, .side-view-note { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
-.side-view-pending { opacity: .7; }
-.side-view-error { margin: 8px 0 0; color: var(--crit); font-size: 13px; }
-.side-view-foot { padding: 8px 0 0; }
-.side-view-foot .chip { padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius);
-  color: var(--fg); background: var(--panel); font: inherit; font-size: 13px; font-weight: 600;
-  cursor: pointer; }
+.side-view-empty { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
 /* Why a worker died, when the deck can name it (#1546). Present only on a chat
    whose worker was killed for a stated reason, so it costs no height otherwise. */
 .worker-exit-notice { margin: 8px 2px; padding: 7px 9px; border-radius: 8px;
@@ -1518,18 +1374,8 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   color: var(--fg); font-size: 13px; line-height: 1.35; }
 .inject-result { min-height: 1.4em; margin: 8px 2px; color: var(--muted); }
 .inject-result.failed { color: var(--crit); }
-.inject-form > .inject-result { position: absolute; top: 12px; right: 12px;
-  width: 18px; height: 18px; min-height: 0; margin: 0; pointer-events: none; }
-.inject-form > .inject-result:empty { display: none; }
 .send-spinner { display: block; width: 18px; height: 18px; border: 2px solid var(--line);
   border-top-color: var(--remote); border-radius: 50%; animation: send-spin .7s linear infinite; }
-.inject-form > .inject-result.failed { display: grid; place-items: center; border-radius: 50%;
-  background: var(--crit); color: white; font-size: 12px; font-weight: 800; }
-.inject-form > .inject-result.failed.has-detail { display: flex; align-items: flex-start;
-  gap: 6px; width: min(420px, calc(100% - 24px)); height: auto; min-height: 18px;
-  padding: 6px 8px; border-radius: 8px; line-height: 1.25; text-align: left; }
-.inject-result.failed.has-detail .send-error { flex: none; }
-.inject-result.failed.has-detail span:last-child { font-weight: 600; }
 @keyframes send-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .send-spinner { animation: none; } }
 
@@ -1550,7 +1396,6 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   animation-play-state: paused !important;
 }
-
 
 .new-chat { margin-bottom: 10px; border: 1px solid var(--line);
   border-radius: var(--radius); background: var(--panel); }
@@ -1586,7 +1431,7 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 /* New work (#2415) borrows the New chat box. On the chat page it sits in the controls row:
    a chip-sized line while closed, the row's full width once opened. */
 .new-work-check { display: flex; align-items: center; gap: 6px; }
-.new-chat .new-work-check input, .wd-issue-tick input { width: auto; margin: 0; padding: 0; }
+.new-chat .new-work-check input { width: auto; margin: 0; padding: 0; }
 .new-work-note { margin: 2px 0 0; color: var(--muted); font-size: 11px; }
 .new-work .composer-actions > span { color: var(--muted); font-size: 11px; }
 .new-work-receipt { margin: 0; font-size: 13px; }
@@ -1648,9 +1493,6 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .pending-interaction { margin: 14px 0; padding: 14px; border: 1px solid #d79b27;
   border-radius: 12px; background: color-mix(in srgb, #d79b27 10%, var(--panel));
   overflow-wrap: anywhere; }
-.question-gone { display: flex; align-items: flex-start; gap: 10px; margin: 14px 0; padding: 10px 14px;
-  border: 1px solid #d79b27; border-radius: 10px; }
-.question-gone p { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; white-space: pre-line; }
 .pending-interaction:empty { display: none; }
 .pending-interaction:not(:has(h2)):not(.fr-panel-box) { display: none; }
 .question-advice { margin: 8px 0; padding: 7px 10px; border-left: 3px solid var(--live);
@@ -1770,29 +1612,27 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   body.work-page.mobile-list-open .back { visibility: visible; }
   /* The picker's track is sized to the picker and the actions' track yields, so
      a crowded row shrinks the price, never the picker to a sliver (#2456). */
-  .inject-form { display: grid; grid-template-columns: auto minmax(0, 1fr);
+  .chat-writer { display: grid; grid-template-columns: auto minmax(0, 1fr);
     gap: 6px 8px; margin-top: 8px; padding: 8px;
     padding-bottom: calc(8px + env(safe-area-inset-bottom, 0)); }
-  .inject-form > .inject-result { top: 8px; right: 8px; }
-  .inject-form > label[for="inject-message"] { grid-column: 1 / -1; margin: 0; font-size: 12px; }
-  .inject-form .composer-input { grid-column: 1 / -1; width: 100%; }
-  .inject-form textarea { width: 100%; height: 58px; min-height: 58px;
+  .chat-writer > label[for="inject-message"] { grid-column: 1 / -1; margin: 0; font-size: 12px; }
+  .chat-writer .composer-input { grid-column: 1 / -1; width: 100%; }
+  .chat-writer textarea { width: 100%; height: 58px; min-height: 58px;
     padding: 7px 8px; resize: vertical; }
   /* An icon-sized ＋ chip like its neighbours. The words stay in the label for
      screen readers; only their glyphs are sized away. */
-  .inject-form .image-picker { grid-column: 1; grid-row: 3; align-self: center;
+  .chat-writer .image-picker { grid-column: 1; grid-row: 3; align-self: center;
     justify-content: center; box-sizing: border-box; width: 30px; height: 29px;
     margin: 0; padding: 0; overflow: hidden; white-space: nowrap; font-size: 0; }
-  .inject-form .image-picker::before { content: "＋"; font-size: 14px; }
-  .inject-form .paste-hint { display: none; }
-  .inject-form .composer-actions { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start;
+  .chat-writer .image-picker::before { content: "＋"; font-size: 14px; }
+  .chat-writer .paste-hint { display: none; }
+  .chat-writer .composer-actions { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start;
     gap: 5px; margin: 0; }
-  .inject-form .composer-hint { display: none; }
   /* The row must be allowed to shrink, or the grid track it sits in stays as
      wide as its content and the buttons leave the composer. */
-  .inject-form .composer-actions { min-width: 0; }
-  .inject-form .paste-previews { grid-column: 1 / -1; grid-row: 3; margin-top: 1px; }
-  .inject-form button { padding: 7px 14px; }
+  .chat-writer .composer-actions { min-width: 0; }
+  .chat-writer .paste-previews { grid-column: 1 / -1; grid-row: 3; margin-top: 1px; }
+  .chat-writer button { padding: 7px 14px; }
   /* Typing in another box on the chat page (a title, an answer, search, the Mac
      runner): the keyboard already takes half the screen, so the chat box steps
      out of sight. It keeps its space in the page, so nothing jumps; display:none
@@ -1800,62 +1640,57 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   body:has(:is(textarea, input:not([type="checkbox"], [type="radio"], [type="button"],
       [type="submit"], [type="reset"], [type="file"], [type="range"], [type="color"],
       [type="hidden"], [type="image"]), [contenteditable=""],
-      [contenteditable="true"], [contenteditable="plaintext-only"]):focus:not(.inject-form *))
-    .session-detail .inject-form { position: static; visibility: hidden; }
+      [contenteditable="true"], [contenteditable="plaintext-only"]):focus:not(.chat-writer *))
+    .session-detail .chat-writer { position: static; visibility: hidden; }
   /* While the keyboard is up (mobile_session_stack.js), the pills and the Work's buttons
      step out and the spare room under the chat goes, so the chat runs down to the box. A
      pill is pressed with the keyboard closed (#3810). */
   .session-detail.keyboard-up .session-action-bar { display: none; }
   .session-detail.keyboard-up .transcript-stage { padding-bottom: 6px; }
-  .session-detail.keyboard-up .inject-form { margin-top: 4px; }
+  .session-detail.keyboard-up .chat-writer { margin-top: 4px; }
   /* The box's own rows (#4313): the box, then the tools under it, then attachments. A
      warning that the box starts a new chat goes above them all. */
-  .inject-form .composer-input { grid-row: 1; }
-  .inject-form[data-cold-new-chat] > .composer-label { grid-row: 1; }
-  .inject-form[data-cold-new-chat] .composer-input { grid-row: 2; }
-  .inject-form[data-cold-new-chat] .composer-actions { grid-row: 3; }
-  .inject-form[data-cold-new-chat] .paste-previews { grid-row: 4; }
-  .inject-form textarea { height: auto; min-height: 38px; padding: 8px 6px; resize: none;
+  .chat-writer .composer-input { grid-row: 1; }
+  .chat-writer textarea { height: auto; min-height: 38px; padding: 8px 6px; resize: none;
     field-sizing: content; }
-  .inject-form .composer-actions button:not(.side-switch button) { padding: 6px 10px; }
-  .inject-form .composer-controls :is(button[type="submit"], .stop-button) { width: 30px;
+  .chat-writer .composer-actions button:not(.side-switch :is(button, a)) { padding: 6px 10px; }
+  .chat-writer .composer-controls :is(button[type="submit"], .stop-button) { width: 30px;
     height: 30px; padding: 0; }
-  .inject-form .side-switch button { padding: 3px 8px; }
-  .inject-form :is(.speech-button, .phrase-menu summary) {
+  .chat-writer .side-switch :is(button, a) { padding: 3px 8px; }
+  .chat-writer :is(.speech-button, .phrase-menu summary) {
     padding-top: 4px; padding-bottom: 4px; }
   /* While typing, the tools row steps out too and Send moves inside the box, so the box
      is all that is left above the keyboard. Stop waits in the tools row, which Back brings
      back: beside Send under a thumb, a miss would stop the turn (#4336). Send shares the
      box's own grid cell, so nothing under the box can push it off the box's edge. */
-  .session-detail.keyboard-up .inject-form .composer-actions > :not(.composer-controls),
-  .session-detail.keyboard-up .inject-form .composer-controls
+  .session-detail.keyboard-up .chat-writer .composer-actions > :not(.composer-controls),
+  .session-detail.keyboard-up .chat-writer .composer-controls
     > :not(button[type="submit"]:not(.stop-button)) { display: none; }
-  .session-detail.keyboard-up .inject-form .composer-actions { position: relative; z-index: 1;
+  .session-detail.keyboard-up .chat-writer .composer-actions { position: relative; z-index: 1;
     grid-row: 1; grid-column: 1 / -1; justify-self: end; align-self: end; margin: 0 4px 3px 0; }
-  .session-detail.keyboard-up .inject-form[data-cold-new-chat] .composer-actions { grid-row: 2; }
-  .session-detail.keyboard-up .inject-form .composer-box textarea { padding-right: 46px; }
+  .session-detail.keyboard-up .chat-writer .composer-box textarea { padding-right: 46px; }
   /* A bigger Send, with a 44px tap area around it. */
-  .session-detail.keyboard-up .inject-form .composer-controls button[type="submit"] {
+  .session-detail.keyboard-up .chat-writer .composer-controls button[type="submit"] {
     position: relative; width: 34px; height: 34px; }
-  .session-detail.keyboard-up .inject-form .composer-controls button[type="submit"]::before {
+  .session-detail.keyboard-up .chat-writer .composer-controls button[type="submit"]::before {
     content: ""; position: absolute; inset: -5px; }
 }
 /* Most phones need the switch's short words, Main and Side, for the fullest tools row
-   (🎤, 🎧, ⚡ and an issue chip) to fit beside Stop and Send. */
+   (🎤, 🎧 and ⚡) to fit beside Stop and Send. */
 @media (max-width: 430px) {
-  .inject-form .side-switch-more { display: none; }
+  .chat-writer .side-switch-more { display: none; }
 }
 /* The narrowest phones need tighter tools for Send to fit beside the switch. */
 @media (max-width: 380px) {
-  .inject-form .composer-actions, .inject-form .composer-actions .composer-controls { gap: 4px; }
-  .inject-form .composer-actions button:not(.side-switch button),
-  .inject-form .composer-actions .phrase-menu summary { padding-left: 7px; padding-right: 7px; }
-  .inject-form .side-switch button { padding: 3px 6px; }
+  .chat-writer .composer-actions, .chat-writer .composer-actions .composer-controls { gap: 4px; }
+  .chat-writer .composer-actions button:not(.side-switch :is(button, a)),
+  .chat-writer .composer-actions .phrase-menu summary { padding-left: 7px; padding-right: 7px; }
+  .chat-writer .side-switch :is(button, a) { padding: 3px 6px; }
 }
 /* Under 340px the fullest row cannot fit at all; Stop and Send go to a line of their own
    rather than off the edge. */
 @media (max-width: 340px) {
-  .inject-form .composer-actions { flex-wrap: wrap; row-gap: 6px; }
+  .chat-writer .composer-actions { flex-wrap: wrap; row-gap: 6px; }
 }
 
 @media (max-width: 999px) and (prefers-reduced-motion: reduce) {
@@ -2288,9 +2123,7 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 .fr-panel-who { font-weight: 600; }
 .fr-panel-question { font-weight: 600; overflow-wrap: anywhere; white-space: pre-wrap; }
 .fr-panel .pending-interaction { margin: .3rem 0; }
-.fr-reply textarea { width: 100%; box-sizing: border-box; font: inherit; }
 .fr-reply-bar { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; margin-top: .25rem; }
-.fr-reply-send { margin-left: auto; }
 .fr-panel-links { font-size: .78rem; display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
 /* Later (#5341): its three times show only after a tap on it, under the links. */
 .fr-later-open { margin-left: auto; }
@@ -2345,11 +2178,8 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-status.is-attention .wd-status-head { color: var(--warn); }
 .wd-status-summary { margin: 0; color: var(--fg); overflow-wrap: anywhere; }
 .wd-mark { display: inline-block; min-width: .8em; margin-right: .25rem; text-align: center; }
-.wd-message-result:empty { display: none; }
 .wd-receipt { margin: 0; font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; }
 .wd-receipt.is-refused, .wd-receipt.is-uncertain, .wd-receipt.is-failed { color: var(--warn); }
-.wd-message-retry { margin-left: .3rem; padding: .1rem .55rem; color: var(--fg); background: var(--panel2);
-  border: 1px solid var(--warn); border-radius: 6px; font: inherit; font-size: .78rem; cursor: pointer; }
 .wd-facts { list-style: none; margin: 0; padding: 0; }
 .wd-facts > li { overflow-wrap: anywhere; }
 .wd-facts > li + li { margin-top: .15rem; }
@@ -2533,38 +2363,6 @@ details.ev.chat-note > summary .ev-time { margin-left: auto; flex: none; }
 .wm-arrow.wm-from-done { opacity: .45; }
 .wm-head { fill: var(--muted); }
 
-/* Asks before a message wakes a costly chat whose cache has gone (#4169). */
-.cold-chat { position: sticky; bottom: 0; z-index: 5; margin: 12px -4px 0; padding: 12px;
-  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0)); border: 1px solid var(--line);
-  border-radius: 10px; background: color-mix(in srgb, var(--panel) 94%, transparent);
-  box-shadow: 0 -8px 24px color-mix(in srgb, var(--bg) 70%, transparent);
-  backdrop-filter: blur(12px); }
-.cold-chat-text { margin: 0 0 10px; }
-.cold-chat-buttons { display: flex; gap: 8px; }
-.cold-chat-buttons button { flex: 1; padding: 10px 12px; border: 0; border-radius: 8px;
-  color: white; background: var(--remote); font-weight: 600; }
-.cold-chat-buttons button.secondary { color: var(--remote); background: var(--panel2);
-  border: 1px solid var(--remote); }
-/* A new chat started from the composer says so on a line of its own, not in the
-   send badge's corner. */
-.inject-form > .inject-result.start-status { position: static; grid-column: 1 / -1;
-  width: auto; height: auto; min-height: 1.4em; margin: 8px 2px 0; padding: 0;
-  border-radius: 0; background: none; color: var(--muted); font-size: inherit;
-  font-weight: inherit; pointer-events: auto; }
-.inject-form > .inject-result.start-status.failed { color: var(--crit); }
-/* So does the reason a new chat was refused: the badge's corner cannot hold a sentence (#6334). */
-.inject-form[data-cold-new-chat] > .inject-result.failed { position: static; display: block;
-  grid-column: 1 / -1; width: auto; height: auto; margin: 8px 2px 0; padding: 0; border-radius: 0;
-  background: none; color: var(--crit); font-size: 13px; font-weight: inherit; line-height: 1.35;
-  pointer-events: auto; }
-.inject-form[data-cold-new-chat] > .inject-result.failed .send-error { display: none; }
-.calm .inject-form[data-cold-new-chat] > .inject-result.failed { margin: 0; padding: 0 12px 10px; }
-/* Once the new chat runs, the box keeps only the line that links to it (#4169). */
-.inject-form[data-cold-started] > :not(#inject-result) { display: none !important; }
-.inject-form[data-cold-started] > .inject-result.start-status { margin-top: 0; }
-.inject-form[data-cold-new-chat] .image-picker,
-.inject-form[data-cold-new-chat] .clipboard-image-button,
-.inject-form[data-cold-new-chat] .issue-post-menu { display: none !important; }
 /* A tapped page link shows at once that it was taken (nav_feedback.js, #4876): a thin
    moving bar fixed along the top of the screen, which adds no height, and the link dimmed. */
 html.nav-pending body::before {
@@ -2615,201 +2413,6 @@ body:has(.work-presentation[open]) { overflow: hidden; }
   .subagent-row.working .subagent-state, .subagent-row.quiet .subagent-state { animation: none; }
 }
 
-/* The chat page's own look (#6121): answers sit straight on the page, your messages are soft
-   bubbles, steps are one quiet line and the message box is one card. It is scoped to `.calm`,
-   which only session.html carries: the kitchen screen, the front page and the new-chat form
-   keep the shared rules above. */
-.calm, body.session-page:not(.mobile-list-open):has(.calm) .topbar {
-  --bg: #111318; --panel: #191c23; --panel2: #20242d; --fg: #e4e7ed; --muted: #8d96a6;
-  --line: #2a2f3a; --mine: #1f2b45; --remote: #7ea4ff; --live: #4cc07c; --warn: #d8a64a;
-  --crit: #ef6f68; }
-@media (prefers-color-scheme: light) {
-  .calm, body.session-page:not(.mobile-list-open):has(.calm) .topbar {
-    --bg: #fff; --panel: #fff; --panel2: #f1f3f6; --fg: #171a21; --muted: #667080;
-    --line: #e3e6ec; --mine: #eaf0fb; --remote: #2f5fd0; --live: #1a7f3f; --warn: #935f05;
-    --crit: #c93a34; }
-}
-.calm { --chat-head-line: 42px; color: var(--fg); background: var(--bg); }
-
-/* the pinned header: the same buttons without their frames */
-.calm .session-detail-head { gap: 2px; font-size: 14px; }
-.calm .session-detail-head :is(.last-user-jump, .chat-more-open, .choices-open, .session-work-link, .session-helper-link, .session-extra-add) {
-  height: 34px; min-width: 34px; border-color: transparent; border-radius: 8px; background: none; }
-.calm .session-detail-head :is(.last-user-jump, .chat-more-open, .choices-open, .session-work-link, .session-helper-link, .session-extra-add):is(:hover, :focus-visible) {
-  background: var(--panel2); }
-.calm :is(.session-work-link, .session-helper-link) { color: var(--remote); font-size: 13px; }
-.calm .status-tag { font-size: 12px; text-transform: none; letter-spacing: 0; }
-
-/* messages */
-.calm :is(.transcript, .side-view-log) { gap: 0; }
-.calm :is(.transcript, .side-view-log) > * { margin-top: 10px; }
-.calm .ev { padding: 0; border: 0; border-radius: 0; background: none; }
-.calm .ev:is(.user, .assistant, .system):not(.ev-folded) { display: flex; flex-direction: column;
-  margin-top: 16px; }
-.calm .ev-text { font-size: 15.5px; line-height: 1.62; }
-.calm .ev.message-collapse-ready:not(.message-expanded) > .ev-message-body {
-  max-height: calc(3 * 15.5px * 1.62 + 10px + var(--quote-room, 0px)); }
-.calm .ev.user:not(.ev-folded) { align-items: flex-end; width: fit-content; max-width: 86%;
-  margin: 26px 0 0 auto; }
-.calm .ev.user > :is(.ev-message-body, .ev-text) { max-width: 100%; padding: 10px 14px;
-  border-radius: 12px; background: var(--mine); }
-.calm .ev.user > .ev-text + .ev-text { margin-top: 4px; }
-/* A table is a size container and adds no width of its own, so its bubble takes the full share. */
-.calm .ev.user:not(.ev-folded):has(.md-table-scroll) { width: 86%; }
-.calm .ev.user > :is(.ev-message-body, .ev-text):has(.md-table-scroll) { width: 100%; }
-.calm :is(.optimistic-message.failed, .unsent-message) > :is(.ev-message-body, .ev-text) {
-  box-shadow: inset 0 0 0 1px var(--crit); }
-.calm .ev.user .message-error { text-align: right; }
-.calm .unsent-resend { margin-left: auto; }
-/* The time and a message's buttons stand under it. Who wrote it is plain to see, so the name is
-   for screen readers, except on a turn that failed and on a system message. */
-.calm .ev:not(.ev-folded) > .ev-head { order: 5; align-items: center; justify-content: flex-start;
-  gap: 8px; margin: 4px 0 0; font-size: 12px; text-transform: none; letter-spacing: 0; }
-.calm .ev-head-meta { align-items: center; margin-left: 0; }
-.calm .message-state { margin-left: 0; font-size: 12px; }
-.calm .ev:not(.failed, .system) .ev-role { position: absolute; width: 1px; height: 1px; overflow: hidden;
-  clip-path: inset(50%); }
-.calm .ev-model { display: none; }
-.calm .ev-head button { margin-right: 0; }
-/* a question the agent asked: the text of a reply under the open question box's own heading */
-.calm .ev-question { display: block; margin: 0; color: var(--fg); font-size: 15.5px; line-height: 1.62; }
-.calm .ev-question::before { content: "Question"; display: block; color: var(--remote);
-  font-size: 13px; font-weight: 600; }
-.calm .ev-question .q-dot { display: none; }
-.calm .ev-question .q-text { font-weight: 400; }
-/* a GitHub comment: a thin-edged card, as the agent never sees it, with a reply's text */
-.calm details.ev.chat-note { margin-top: 16px; padding: 10px 14px; border: 1px solid var(--line);
-  border-radius: 8px; background: none; }
-.calm .chat-note-icon { display: none; }
-.calm .chat-note-label a { color: var(--fg); text-decoration: none; }
-.calm .chat-note-badge { padding: 0; border: 0; font-size: 12px; }
-.calm .chat-note-badge::before { content: "· "; }
-.calm .chat-note-body { margin-top: 8px; font-size: 14.5px; line-height: 1.55; }
-.calm .chat-note-md li { margin: 4px 0; }
-.calm .chat-note-md pre { padding: 10px 12px; border-radius: 8px; }
-.calm .chat-note-md table { font-size: 13px; }
-.calm .chat-note-md :is(th, td) { padding: 6px 12px 6px 0; border-width: 0 0 1px; text-align: left;
-  vertical-align: top; }
-.calm .chat-note-md th { color: var(--muted); font-weight: 600; }
-.calm .chat-note-foot { margin-top: 8px; font-size: 12px; }
-.calm .chat-note-foot a { text-decoration: none; }
-.calm .ev.assistant.failed .ev-text { color: var(--crit); }
-
-/* text: a little more air around lists, code and tables */
-.calm .ev-text[data-md] ul { margin: 8px 0; padding-left: 20px; }
-.calm .ev-text[data-md] li { margin: 4px 0; }
-.calm .ev-text[data-md] .md-h { margin: 14px 0 4px; font-size: 1.08em; }
-.calm .ev-text[data-md] > :first-child { margin-top: 0; }
-.calm .ev-text .md-code { margin: 4px 0; }
-.calm .ev-text[data-md] pre { padding: 12px 36px 12px 14px; border-radius: 8px; line-height: 1.5; }
-.calm .ev-text .md-table-scroll { margin: 2px 0; border-radius: 8px; }
-.calm .ev-text :is(th, td) { border-right: 0; }
-.calm .ev-text th { color: var(--muted); background: none; font-weight: 600; }
-
-/* steps: one quiet line, and quiet rows when it is open */
-.calm :is(.transcript, .side-view-log) > .ev:is(.tool, .ev-folded):not(.subagent-update) { margin-top: 0; }
-.calm .transcript > :not(.tool, .ev-folded, .tool-block-summary) + .ev.tool { margin-top: 10px; }
-.calm .tool-block-summary { padding: 4px 0; border: 0; background: none; font-size: 13px; }
-.calm .tool-block-summary .tool-block-count, .calm .ev.tool:not(.subagent-update) .tool-name { color: var(--fg);
-  font-size: 13px; font-weight: 600; }
-.calm :is(.tool-block-summary, details.ev.tool > summary, .ev.ev-folded)::before { content: "";
-  flex: none; align-self: center; box-sizing: border-box; width: 7px; height: 7px; margin: 0 4px 0 2px;
-  border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
-.calm :is(.tool-block-summary.open, details.ev.tool[open] > summary, .ev.ev-folded.ev-unfolded)::before {
-  content: ""; transform: rotate(45deg); }
-.calm details.ev.tool > summary, .calm .tool-call-head { align-items: center; min-height: 28px;
-  font-size: 13px; text-transform: none; letter-spacing: 0; }
-.calm .ev.tool-call > .tool-call-head { padding-left: 21px; }
-.calm .ev.tool-call.tool-run-item > :is(summary, .tool-call-head) > .tool-name { display: inline; }
-.calm .tool-run-count { display: none; }
-.calm .tool-peek { flex: 1; }
-.calm details.ev.tool > .ev-text { margin: 2px 0 8px 21px; padding: 10px 12px; border-radius: 8px;
-  background: var(--panel2); font-size: 12px; line-height: 1.5; }
-.calm .ev.ev-folded, .calm .ev.ev-folded.tool-quiet:not(.ev-unfolded) { padding: 5px 0 5px 21px; }
-.calm .ev.ev-folded::before, .calm .ev.ev-folded.tool-quiet:not(.ev-unfolded)::before { left: 0; top: 11px; }
-.calm .ev.ev-folded:not(.ev-unfolded) > .ev-text { font-size: 13px; }
-.calm details.ev.deck-notice > .ev-text, .calm details.deck-notes > .ev-text { padding: 8px 12px; border: 0;
-  border-radius: 8px; background: var(--panel2); line-height: 1.5; }
-
-/* working now: a plain line with a dot, not a floating card */
-.calm #tool-activity { right: 0; bottom: 4px; left: 0; max-width: none; }
-.calm .ev.tool-wait { padding: 4px 0; background: var(--bg); box-shadow: none; font-size: 13px; }
-.calm .ev.tool-wait::before { content: ""; flex: none; width: 8px; height: 8px; margin: 0 9px 0 2px;
-  border-radius: 50%; background: var(--remote); animation: calm-working 1.4s ease-in-out infinite; }
-@media (hover: none) and (pointer: coarse) {
-  .calm .ev.tool-wait::before { animation: none; }
-}
-@media (prefers-reduced-motion: reduce) { .calm .ev.tool-wait::before { animation: none; } }
-@keyframes calm-working { 50% { opacity: .3; } }
-
-/* the message box: one card, the text on top and the tools under it. The form keeps the page's
-   colour round the card, so the chat never shows through below it. */
-.calm .inject-form { --card-gap: calc(8px + env(safe-area-inset-bottom, 0)); --edge: var(--line);
-  container: calm-box / inline-size; gap: 0; margin: 10px 0 0; padding: 0 0 var(--card-gap); border: 0; border-radius: 0;
-  background: var(--bg); box-shadow: 0 -14px 14px -4px var(--bg), 0 16px 0 var(--bg); backdrop-filter: none; }
-.calm .inject-form::before { content: ""; position: absolute; inset: 0 0 var(--card-gap); z-index: -1;
-  border: 1px solid var(--edge); border-radius: 8px; background: var(--panel); }
-.calm .inject-form:focus-within { --edge: var(--remote); }
-.calm .inject-form.side-mode { --edge: var(--wt-cloud); }
-.calm .inject-form[data-cold-new-chat] > .composer-label { margin: 0; padding: 10px 12px 0; }
-.calm .inject-form[data-cold-started] { padding: 12px 12px calc(12px + var(--card-gap)); }
-.calm .inject-form .paste-previews:not(:empty) { margin: 0; padding: 4px 10px 10px; }
-.calm .inject-form .composer-box { border: 0; background: none; }
-.calm .inject-form .composer-box textarea { min-height: 42px; padding: 10px 12px 8px 4px; font-size: 16px;
-  line-height: 1.45; }
-.calm .inject-form[data-cold-new-chat] .composer-box textarea { padding-left: 12px; }
-.calm .inject-form .composer-box :is(.image-picker, .clipboard-image-button) { align-self: flex-start;
-  width: 34px; height: 34px; margin: 4px 0 0 4px; color: var(--muted); font-size: 0; }
-.calm .inject-form .composer-box .clipboard-image-button { margin-left: 0; }
-.calm .inject-form .composer-actions { gap: 2px; margin: 0; padding: 0 6px 6px; }
-.calm .inject-form .composer-hint { padding-left: 6px; }
-.calm .side-switch { border: 0; background: var(--panel2); }
-.calm .inject-form .side-switch button { padding: 5px 9px; }
-.calm .inject-form .side-switch button[aria-selected="true"]:not([data-side-mode="side"]) {
-  background: var(--bg); box-shadow: 0 1px 2px rgb(0 0 0 / .14); }
-.calm .inject-form :is(.speech-button, .phrase-menu summary) { width: 34px; height: 34px;
-  font-size: 0; }
-.calm .inject-form :is(.speech-button:not([aria-pressed="true"], [data-voice-hears], [data-voice-state]), .phrase-menu summary) {
-  border-color: transparent; background: none; }
-.calm .inject-form :is(.speech-button, .phrase-menu summary, .clipboard-image-button)::before { content: "";
-  flex: none; width: 19px; height: 19px; background: currentColor;
-  -webkit-mask: var(--icon) center / contain no-repeat; mask: var(--icon) center / contain no-repeat; }
-.calm .speech-button { --icon: url("icon-mic.svg"); }
-.calm .voice-button { --icon: url("icon-headphones.svg"); }
-.calm .pocket-button { --icon: url("icon-moon.svg"); }
-.calm .phrase-menu { --icon: url("icon-bolt.svg"); }
-.calm .clipboard-image-button { --icon: url("icon-clipboard.svg"); }
-.calm .issue-post-menu:not(.is-on) summary { border-color: transparent; background: none; }
-.calm .inject-form .composer-controls :is(button[type="submit"], .stop-button) { width: 34px; height: 34px;
-  color: var(--bg); background: var(--remote); }
-.calm .inject-form.side-mode .composer-controls button[type="submit"]:not(.stop-button) { color: #fff; background: var(--wt-cloud); }
-.calm .inject-form .composer-controls button[type="submit"].stop-button { color: var(--crit); background: var(--panel2); }
-
-/* the agent's question: each option is a row to press */
-.calm .pending-interaction { border-color: var(--remote); border-radius: 8px; background: var(--panel); }
-.calm .pending-interaction h2 { color: var(--remote); font-size: 14px; }
-.calm .interaction-option { padding: 11px 12px; }
-.calm .interaction-option input { accent-color: var(--remote); }
-.calm .interaction-option:has(:checked) { border-color: var(--remote);
-  background: color-mix(in srgb, var(--remote) 10%, transparent); }
-.calm .interaction-actions { align-items: stretch; }
-.calm .pending-interaction button:not(.interaction-dismiss, .secondary, .danger) { min-height: 38px;
-  color: var(--bg); }
-
-@media (max-width: 999px) {
-  .session-detail.calm.keyboard-up .inject-form .composer-actions { margin: 0 4px 4px 0; padding: 0; }
-}
-@media (min-width: 1000px) {
-  /* The shadow carries the pane's colour over the gap to the column line on its left. */
-  body.session-page .calm { padding: 0 12px 20px 4px; box-shadow: -12px 0 0 var(--bg); }
-}
-/* The fullest tools row needs smaller buttons to keep Send inside a narrow box: on a phone, and in
-   the middle-sized window's third column. So it asks the box's width, not the screen's. */
-@container calm-box (max-width: 440px) {
-  .calm .inject-form :is(.speech-button, .phrase-menu summary) { width: 30px; }
-  .calm .inject-form .side-switch button { padding: 5px 7px; }
-  .calm .inject-form .side-switch-more { display: none; }
-}
 /* What stands in a Work's place until it is there, or says that it could not be read (#6688). */
 .work-column-loading { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .6rem;
   margin: 2rem 0; padding: 0 .8rem; color: var(--muted); font-size: .85rem; }

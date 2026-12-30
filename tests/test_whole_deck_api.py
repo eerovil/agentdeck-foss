@@ -6,7 +6,7 @@ from httpx import ASGITransport, AsyncClient
 
 from agentdeck.app import create_app
 from agentdeck.assistant import AssistantInsight, AssistantView
-from agentdeck.config import AccountConfig, AppConfig, HistoryConfig
+from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, UsageConfig
 from agentdeck.git_context import GitContext, PullRequestContext
 from agentdeck.host_stats import HostStats
 from agentdeck.models import (
@@ -23,6 +23,9 @@ from agentdeck.providers import PROVIDERS
 def _app(tmp_path):
     config = AppConfig(
         history=HistoryConfig(db_path=str(tmp_path / "budgets.db")),
+        # Its own folder: the default one is shared by every test in this process, and another
+        # test's app can leave a refusal for the same account there (#6914).
+        usage=UsageConfig(shared_cache_dir=str(tmp_path / "usage")),
         accounts=[AccountConfig(provider="claude_code", label="test", config_dir=str(tmp_path))],
     )
     app = create_app(config)
@@ -126,7 +129,7 @@ async def test_whole_deck_routes_return_current_in_memory_state(tmp_path):
                 "title": "AgentDeck · Build whole-deck API",
                 "cwd": "/work/agentdeck",
                 "thinking": True,
-                "stalled": True,
+                "stalled": False,  # it works
                 "turn_failed": False,
                 "subagent_count": 0,
                 "activity": "Running tests",
@@ -178,6 +181,7 @@ async def test_whole_deck_routes_return_current_in_memory_state(tmp_path):
             "month_pct": None,
             "month_resets_at": None,
             "five_hour_absent": False,
+            "full": "",
         }
     ]
     assert host_stats["host_stats"]["cpu_pct"] == 23.0

@@ -17,7 +17,7 @@ the case that cost a real run (#3038): a suite spilled to this host on a night
 when the desktop was down must not be judged by its pod times. A submitter who knows
 better asks with ``agentdeck job submit --max-minutes``; ``0`` means no limit.
 
-Small on purpose, like ``verification_baselines``: one JSON file next to
+Small on purpose: one JSON file next to
 ``jobs.json``, and losing it costs only the default limit, so every failure
 path degrades quietly rather than raising.
 """

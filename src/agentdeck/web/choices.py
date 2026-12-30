@@ -80,7 +80,8 @@ def _records(db: Any, chat_id: str | None):
     one, args = ("=?", (chat_id,)) if chat_id else (" IS NOT NULL", ())
     claims = db._query_or_raise(
         "SELECT question_key,question,answer,claimed_at,source,answer_digest,chat_id"
-        f" FROM question_answer_claims WHERE chat_id{one} ORDER BY claimed_at,rowid",
+        f" FROM question_answer_claims WHERE source != 'pending_form' AND chat_id{one}"
+        " ORDER BY claimed_at,rowid",
         args,
     )
     sends = db._query_or_raise(

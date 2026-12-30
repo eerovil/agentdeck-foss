@@ -85,7 +85,6 @@
 .wd-resolution-text > :last-child { margin-bottom: 0; }
 /* The issue's own text (#4101). Shut, a long one shows three lines in its summary, whose
    small capitals it must not take; `work_view.ISSUE_PREVIEW_LINES` says the same three. */
-.wd-issue-tick { margin: .6rem 0; font-size: .85rem; color: var(--muted); }
 .wd-issue-preview { max-height: 4.35em; overflow: hidden; margin-top: .2rem; color: var(--fg);
   font-size: .85rem; letter-spacing: 0; text-transform: none;
   -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
@@ -93,7 +92,6 @@
 /* A blank line would spend one of the three lines on nothing. */
 .wd-issue-preview br + br, .wd-issue-preview .code-copy { display: none; }
 .wd-issue[open] .wd-issue-preview { display: none; }
-.wd-resolution-behind { color: var(--warn); }
 .wd-summary-fold > summary { cursor: pointer; }
 .wd-summary-fold > .wd-status-detail { margin-top: .2rem; }
 .wd-status-detail { margin: .1rem 0 0; color: var(--muted); overflow-wrap: anywhere; }

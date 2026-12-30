@@ -5,7 +5,7 @@
     the drafts script and the refusal note treat both alike (#5409 review). -#}
 <div class="wd-question-box" data-fr-box data-wd-box="{{ box.session_key }}">
 {%- with session_key = box.session_key, interaction = box.interaction, advice = box.advice, scoped = true %}
-{% include "partials/pending_interaction.html" %}
+{% include "partials/chat_questions.html" if request is defined and request.app.state.chat_pages.door else "partials/pending_interaction.html" %}
 {%- endwith %}
 </div>
 {%- endfor %}

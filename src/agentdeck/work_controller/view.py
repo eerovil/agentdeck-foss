@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .policy import LIVE_ACTION, NEEDS_PRESS
+from .policy import LIVE_ACTION, NEEDS_PRESS, START_FAILED
 
 log = logging.getLogger(__name__)
 
@@ -133,6 +133,11 @@ class ControllerView:
             return None
         others = (b for b in self.blockers if b.party != OWNER)
         return next(iter(self.owner_blockers), None) or next(others, None)
+
+    @property
+    def start_offered(self) -> bool:
+        """The start was refused, so the owner may have it tried again (#6887)."""
+        return self.known and not self.silent and self.has(START_FAILED)
 
     def has(self, cause: str, party: str = OWNER) -> bool:
         return any(b.cause == cause and b.party == party for b in self.blockers)

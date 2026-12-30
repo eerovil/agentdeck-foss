@@ -59,7 +59,9 @@ def facts_mark(card: Any) -> str:
             output.label,
             output.state,
             output.head,
-            output.conflicting,
+            # GitHub's merge conflict until #6840, always no since: taking the place out would
+            # change every saved mark, and each Work's stop would look new.
+            False,
         )
         for output in getattr(card, "outputs", ())
     )

@@ -64,9 +64,10 @@
     return body;
   }
 
-  function measure(row, force) {
+  // Make the row ready to be measured, or return null when it must be left alone.
+  function clamp(row, force) {
     var body = prepare(row);
-    if (!body) return;
+    if (!body) return null;
     var expanded = row.classList.contains('message-expanded');
     // Measuring costs the reader their place when the row is open. To read the
     // overflow we have to clamp the message back to three lines, and that
@@ -76,17 +77,25 @@
     // agent works, that reads as the transcript jumping to the bottom once a
     // second (#1845). An open row is already known to overflow and its text
     // does not change, so only a deliberate resize re-measures it.
-    if (expanded && !force) return;
+    if (expanded && !force) return null;
     row.classList.remove('message-expanded');
+    return {row: row, body: body, expanded: expanded, overflows: false};
+  }
+
+  function overflows(body) {
     // A quote the message opens with is cut to two lines of its own, so the words
     // under it stay in sight (#6180).
     var quote = body.querySelector(':scope > .ev-text > blockquote:first-child');
-    var overflows = [body, quote].some(function (box) {
+    return [body, quote].some(function (box) {
       return box && box.scrollHeight > box.clientHeight + 1;
     });
-    row.classList.toggle('message-collapsible', overflows);
-    if (overflows && expanded) row.classList.add('message-expanded');
-    if (!overflows) {
+  }
+
+  function settle(item) {
+    var row = item.row;
+    row.classList.toggle('message-collapsible', item.overflows);
+    if (item.overflows && item.expanded) row.classList.add('message-expanded');
+    if (!item.overflows) {
       var button = row.querySelector('.message-collapse-toggle');
       // The observer watches childList changes, including textContent writes.
       // Do not keep scheduling ourselves after a short message has settled.
@@ -97,8 +106,25 @@
     }
   }
 
+  // Change every row, then read every height, then write every result. A read
+  // after a change makes the browser lay out the whole page, so going row by
+  // row cost one layout per message and froze a phone for seconds (#6931).
+  function scanAll(scopes, force) {
+    var rows = new Set();
+    scopes.forEach(function (scope) {
+      messageRows(scope).forEach(function (row) { rows.add(row); });
+    });
+    var items = [];
+    rows.forEach(function (row) {
+      var item = clamp(row, force);
+      if (item) items.push(item);
+    });
+    items.forEach(function (item) { item.overflows = overflows(item.body); });
+    items.forEach(settle);
+  }
+
   function scan(scope, force) {
-    messageRows(scope).forEach(function (row) { measure(row, force); });
+    scanAll([scope], force);
   }
 
   function init() {
@@ -135,8 +161,7 @@
         // it so even a genuine re-measure leaves them where they were.
         var pane = force ? scrollPane() : null;
         var anchor = pane ? pane.scrollTop : 0;
-        if (pendingScopes.has(transcript)) scan(transcript, force);
-        else pendingScopes.forEach(function (scope) { scan(scope, force); });
+        scanAll(pendingScopes.has(transcript) ? [transcript] : pendingScopes, force);
         pendingScopes.clear();
         if (pane && pane.scrollTop !== anchor) pane.scrollTop = anchor;
       });

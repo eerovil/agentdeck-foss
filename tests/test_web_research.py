@@ -338,12 +338,13 @@ def test_html_to_text_drops_scripts_and_keeps_paragraphs():
 
 def test_research_runs_on_the_least_used_fresh_codex_account():
     usage = [
-        {"account_key": "claude_code:main", "five_hour_pct": 0.0},
-        {"account_key": "codex:a", "five_hour_pct": 70.0},
-        {"account_key": "codex:b", "five_hour_pct": 10.0, "seven_day_pct": 40.0},
-        {"account_key": "codex:c", "five_hour_pct": 1.0, "stale": True},
-        {"account_key": "codex:d", "five_hour_pct": None},
-        {"account_key": "codex:e", "five_hour_pct": 0.0, "seven_day_pct": 100.0},
+        {"account_key": "claude_code:main", "five_hour_pct": 0.0, "full": ""},
+        {"account_key": "codex:a", "five_hour_pct": 70.0, "full": ""},
+        {"account_key": "codex:b", "five_hour_pct": 10.0, "seven_day_pct": 40.0, "full": ""},
+        {"account_key": "codex:c", "five_hour_pct": 1.0, "stale": True, "full": ""},
+        {"account_key": "codex:d", "five_hour_pct": None, "full": ""},
+        {"account_key": "codex:e", "five_hour_pct": 0.0, "seven_day_pct": 100.0, "full": "week"},
+        {"account_key": "codex:f", "five_hour_pct": 0.0},  # does not say: not known to have room
     ]
     assert research_account(usage) == "codex:b"  # e has its week used up; b's fullest is 40
     usage[2]["seven_day_pct"] = 80.0
@@ -366,9 +367,8 @@ def test_research_command_delegates_read_only_to_codex_and_prints_its_answer(mon
 
     def handler(request):
         if request.url.path == "/api/usage":
-            return httpx.Response(
-                200, json={"usage": [{"account_key": "codex:codex", "five_hour_pct": 2.0}]}
-            )
+            row = {"account_key": "codex:codex", "five_hour_pct": 2.0, "full": ""}
+            return httpx.Response(200, json={"usage": [row]})
         if request.method == "POST":
             posted.append((request.url.path, json.loads(request.content)))
             if old_deck:

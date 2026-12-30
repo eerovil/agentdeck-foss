@@ -32,12 +32,12 @@ def configured_own_logins() -> frozenset[str]:
     return frozenset(login.casefold() for login in logins if login)
 
 
-def _latest_chat(state, chat_ids: Iterable[str]) -> str | None:
+def _latest_chat(state, chat_ids: Iterable[str], chats=None) -> str | None:
     """The most recently active of these chats, by its working leg's last activity."""
     best: tuple[datetime, str] | None = None
     floor = datetime.min.replace(tzinfo=UTC)
     for chat_id in dict.fromkeys(chat_ids):
-        chat = state.chat_by_id(chat_id)
+        chat = chats.chat_by_id(chat_id) if chats else state.chat_by_id(chat_id)
         session = state.current_session_for_chat(chat) if chat is not None else None
         if session is None:
             session = state.sessions.get(chat_id)
@@ -154,7 +154,7 @@ def owner_of_pull(state, repository: str, number: int) -> Owner | None:
     return _place_pull(state, legs, state.work_projection)
 
 
-def _place_pull(state, legs: dict[str, str], projection) -> Owner | None:
+def _place_pull(state, legs: dict[str, str], projection, chats=None) -> Owner | None:
     """``owner_of_pull``'s rule for the legs that registered one pull request.
 
     ``legs`` maps each leg to the Work its registration named, "" for none. A registration
@@ -162,7 +162,8 @@ def _place_pull(state, legs: dict[str, str], projection) -> Owner | None:
     weighed, however long ago the others last moved (#4125). The Work the chosen chat's
     registration named wins while the chat is still in it (#3392); otherwise the one Work the
     chat joined. ``projection`` is called only once a chat or a named Work is found, and the
-    caller may hand the same projection to every pull request it places.
+    caller may hand the same projection, and one chat map (``chats``), to every pull request
+    it places.
     """
     from .work import WorkRef
 
@@ -170,18 +171,19 @@ def _place_pull(state, legs: dict[str, str], projection) -> Owner | None:
         ref = WorkRef.from_work_id(work_id)
         return ref is not None and any(
             (work.repository.lower(), work.number) == (ref.repository, ref.number)
-            for work in projection().works_chat_joined(state.chat_identity_key(leg))
+            for work in projection().works_chat_joined(state.chat_identity_key(leg, chats))
         )
 
     named_legs = [leg for leg, work_id in legs.items() if work_id and joined_named(leg, work_id)]
-    chat = _latest_chat(state, (state.chat_identity_key(leg) for leg in named_legs or legs))
+    ids = (state.chat_identity_key(leg, chats) for leg in named_legs or legs)
+    chat = _latest_chat(state, ids, chats)
     if chat is None:
         return None
     works = projection().works_chat_joined(chat)
     named = {
         (ref.repository, ref.number)
         for leg, work_id in legs.items()
-        if state.chat_identity_key(leg) == chat
+        if state.chat_identity_key(leg, chats) == chat
         and (ref := WorkRef.from_work_id(work_id)) is not None
     }
     placed = [work for work in works if (work.repository.lower(), work.number) in named]
@@ -223,10 +225,11 @@ def pulls_by_work(
         return projected
 
     found: dict[str, set[str]] = {}
+    chats = state.chat_snapshot()
     for (repository, number), legs in legs_by_pull.items():
         if only is not None and (repository, number) not in only:
             continue
-        owner = _place_pull(state, legs, projection)
+        owner = _place_pull(state, legs, projection, chats)
         if owner is not None:
             found.setdefault(owner[1].lower(), set()).add(f"{repository}#{number}")
     return {work: tuple(sorted(pulls)) for work, pulls in found.items()}

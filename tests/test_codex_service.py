@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from told_texts import SHELF
 from websockets.asyncio.server import unix_serve
 
 from agentdeck.config import (
@@ -200,7 +201,7 @@ async def core(service, monkeypatch):
 
     async def connect(**options):
         account = Account("codex:main", "codex", "main", service.root)
-        client = CodexAppServer(account, persistent_backend=True, **options)
+        client = CodexAppServer(account, persistent_backend=True, **options, shelf=SHELF)
         made.append(client)
         await client.start()
         return client
@@ -566,7 +567,7 @@ async def test_s8_a_new_codex_version_makes_the_service_outdated(
 ):
     codex = SimpleNamespace(communicate=AsyncMock(return_value=(b"codex-cli 0.180.0\n", None)))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=codex))
-    client = CodexAppServer(Account("codex:main", "codex", "main", tmp_path))
+    client = CodexAppServer(Account("codex:main", "codex", "main", tmp_path), shelf=SHELF)
     hello = {"userAgent": f"agentdeck/{running} (Fedora 45.0.0; x86_64)"} if running else {}
     assert await client._backend_version_stale(hello, {}) is stale
 
@@ -581,6 +582,7 @@ async def test_s9_an_update_waits_only_for_what_a_restart_would_cut(
         Account("codex:main", "codex", "main", tmp_path),
         persistent_backend=setting,
         web_only=lambda _thread: web_only,
+        shelf=SHELF,
     )
     client._owned.add("chat")
     client._note_turn("chat", "turn")
@@ -605,6 +607,7 @@ async def test_s10_with_the_setting_off_a_left_over_service_is_stopped_first(
         Account("codex:main", "codex", "main", tmp_path),
         persistent_backend=False,
         process_factory=child,
+        shelf=SHELF,
     )
     socket = tmp_path / "run" / "control.sock"
     monkeypatch.setattr(client, "_backend_identity", lambda: ("codex-test.service", socket))

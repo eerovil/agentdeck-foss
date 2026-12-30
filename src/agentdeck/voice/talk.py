@@ -15,6 +15,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterable, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, NamedTuple, Protocol
 
 from . import ear as hearing
@@ -149,9 +150,11 @@ class Talk:
         self.spoke_at = now()
         self.answer: Answer | None = None
         self.nudge: float | None = None  # when to ask for the rest; 0 once asked
+        self.called = False  # by its name, and nothing said since has been answered
         self.correct = False
         self.notes: list[str] = []
         self.tell: list[str] = list(timeline.state.get("tell") or [])
+        self.again_at = 0  # the frame of what ``place.again`` asks for
         self.facts, self.facts_at, self.reading_facts = Facts(), 0.0, False
         self.failures = self.mind_failures = self.play_failures = 0
         self.rested_at: float | None = now()
@@ -274,6 +277,10 @@ class Talk:
             self._pump()
         return line
 
+    def talk_over(self) -> None:
+        self.mouth.over = True
+        self._pump()
+
     def drop(self, source: str) -> None:
         lines = self.mouth.of(source)
         mine = lines or self.answer is not None and self.answer.source == source
@@ -306,11 +313,14 @@ class Talk:
                 self.ear.rest()
         self.greeted = True
 
-    def _on_gone(self, send: Callable[[dict], None]) -> None:
+    def _on_gone(self, send: Callable[[dict], None], update: bool = False) -> None:
         """The page is gone: what it was playing was not heard, and what was being heard is
-        asked for again."""
+        asked for again. ``update``: this process stops, and the page goes on with the next."""
         if self.send is not send:
             return
+        clean = update and not self.mid_phrase()
+        for part in self.parts:
+            part.line_breaks(clean)
         if self.sounds or self.current or (self.speech and self.ear.speaking):
             if not self.ear.resting:
                 self._again()
@@ -413,7 +423,7 @@ class Talk:
                 self.page(type="hearing", on=True, duck=event.over)
                 for part in self.parts:
                     part.speech(event.frame)
-            case hearing.CutIn():
+            case hearing.CutIn() if not self.mouth.over:  # else they spoke before it began
                 self._stop_voice("They talked over it.")
                 self.mouth.held = True
             case hearing.Phrase():
@@ -525,6 +535,7 @@ class Talk:
         if woke and ear.resting and ear.speaking and ear.first == heard.frame:
             self.named_at = (heard.frame, 0 if goes_on else heard.spoken)
             self._wake(True, named=True)
+            self.called = True
             self._heard_event(hearing.Began(heard.frame, over=False))
         elif sound is not None and sound.entry is None and sound.frame == heard.frame:
             # The phrase ended meanwhile. A look at all of it may mishear what this one heard.
@@ -542,6 +553,7 @@ class Talk:
             return
         if woke:
             self._wake(True, named=True)
+            self.called = True
         if woke and goes_on:
             sound.named, sound.entry = True, self._new_speech(sound.frame)
             self.sounds.appendleft(sound)
@@ -590,7 +602,7 @@ class Talk:
             elif not self._unheard(sound.frame, "another voice" if other else "no words in it"):
                 # After a question it may have been a short answer.
                 if reply is None or found is None or not other and self._just_asked(sound.entry.at):
-                    self._again()
+                    self._again(sound.frame)
         self._next_sound()
         self._settle()
 
@@ -605,11 +617,14 @@ class Talk:
         self.pcm[entry.n] = b"" if sound.named else pcm
         self.ear.stir(self.now())
         self.nudge = None
+        if sound.frame >= self.again_at:
+            self._not_again()
         # Words that grow keep their first phrase's number, so the page knows a new matter.
         first = self.timeline.of("heard", "waiting")[0].n
         self.page(type="you", n=first, text=" ".join(self._unanswered()))
         if any([part.heard(entry, sound.frame) for part in self.parts]):
             self._answered([entry])
+            self.called = False
             self.page(type="status", text="nothing")
 
     def _settle(self) -> None:
@@ -619,7 +634,7 @@ class Talk:
             return
         self.mouth.held = False
         waiting = self.timeline.of("heard", "waiting")
-        if self.send is not None and waiting and self.nudge is None:
+        if self.send is not None and waiting and self.nudge is None and not self.mouth.over:
             if self.answer is None or self.answer.asked_text != self._unanswered():
                 self.ask()
         self._pump()
@@ -628,12 +643,27 @@ class Talk:
     def _unheard(self, frame: int, why: str) -> bool:
         return any([part.unheard(frame, why) for part in self.parts])
 
-    def _again(self) -> None:
+    def _again(self, frame: int | None = None) -> None:
+        """Ask them to say again what was not made out: a sound that began at ``frame``, else
+        what has just been lost."""
+        self.again_at = self.ear.received if frame is None else frame
         if self.place.again not in self.tell:
             self.tell.append(self.place.again)
 
+    def _not_again(self) -> None:
+        """They have gone on in words. Asked to repeat, they would think these were not
+        understood, and say what they want twice (#6897)."""
+        again = self.place.again
+        self.tell = [text for text in self.tell if text != again]
+        # On its way to being said; one that has begun is theirs to talk over.
+        self.mouth.lines = [
+            line for line in self.mouth.lines if line.text != again or line.entry is not None
+        ]
+
     def _just_asked(self, at: float) -> bool:
-        """Whether a sound that began ``at`` came soon after a question."""
+        """Whether a sound that began ``at`` came soon after a question, with no words yet."""
+        if self.timeline.of("heard", "waiting"):
+            return False
         said = self.timeline.of("said")
         if not said or "?" not in said[-1].text or said[-1].text == self.place.again:
             return False
@@ -667,7 +697,7 @@ class Talk:
             self.tell.append(UNANSWERED)
         self._answered(waiting)
         self.ear.rest(self.now() if quiet else None)
-        self.nudge, self.rested_at = None, self.now()
+        self.nudge, self.rested_at, self.called = None, self.now(), False
         self.page(type="resting", beep=True)
         for part in self.parts:
             part.rests()
@@ -718,6 +748,8 @@ class Talk:
         notes, self.notes = self.notes, []
         so_far = self.so_far(but=asked)
         tells = [text for part in self.parts for text in part.tells(asked)]
+        if self.place.clock:
+            tells.insert(0, f"The clock: {datetime.now():%A %d %B %Y, %H:%M}")
         entry = self.timeline.add("ask", state="open")
         words = [e.text for e in asked]
         self.answer = Answer(entry, asked, words, note, notes, self.now(), source, only)
@@ -732,6 +764,9 @@ class Talk:
                 ),
             )
         )
+
+    def waiting(self) -> list[str]:
+        return sorted(text for kind, text in self.facts.rows if kind == "asks")
 
     def line(self, entry: Entry) -> str:
         return told(entry, self.place.speaker)
@@ -784,6 +819,7 @@ class Talk:
             self.nudge = None
             self._answer_over()
         if answer.asked:
+            self.called &= self.nudge is not None  # else that was the answer to it
             self.ports.record(
                 {
                     "id": f"{self.timeline.id}:{n}",
@@ -920,6 +956,9 @@ class Talk:
         if self.mouth.overdue(now):
             self._on_failed()
             return
+        if self.mouth.over and not (self.mouth.busy or self.answer):
+            self.mouth.over = False
+            self._settle()  # what they said meanwhile
         hears = bool(self.ear.speaking or self.sounds or self.current)
         if not (hears or self.mouth.busy or self.answer or self.nudge or self.ear.resting):
             if self.timeline.of("heard", "waiting"):
@@ -941,7 +980,7 @@ class Talk:
         if not (hears or self.mouth.busy or self.answer) and still:
             if self.nudge and now > self.nudge:
                 self.nudge = 0
-                self.ask(NUDGE)
+                self.ask(self.called and self.place.called or NUDGE)
             elif self.tell and self.nudge is None:
                 self.say(self.tell.pop(0), "own")
             elif self.ear.resting:

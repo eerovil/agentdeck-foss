@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{# The rewritten chat page (#6682, #6735), drawn by web/chat/page.py. Its scripts are in
+   static/chat and its styles in static/chat/page.css. The names that the kept scripts look for
+   (tool groups, swipes, the Work's dock, the changes) are listed in tests/test_chat_page.py. #}
+{% block title %}{% if session.cwd and session.cwd.name %}{{ session.cwd.name[:14] }}{% else %}agentdeck{% endif %}{% endblock %}
+{% block body_class %}{% if session_pane %}session-pane-page{% else %}session-page session-stack-page{% endif %}{% endblock %}
+{% block topbar_nav %}<a class="back" href="/" aria-label="back to all sessions"
+  data-agentdeck-action="open_session_list">←</a><button type="button"
+  class="diff-toggle" data-session-diff-open aria-expanded="false" aria-controls="session-diff"
+  aria-label="Show this chat's diff" title="Diff">±</button>{% endblock %}
+{# session_navigation.js adds to this address with `&`, so it always has a `?`. #}
+{% block body_sse %}sse-connect="/events/sessions/{{ session.key }}/story?page=1{% if work_id %}&amp;work={{ work_id | urlencode }}{% endif %}"{% endblock %}
+
+{% block limit_bars %}{% include "partials/limit_bars.html" %}{% endblock %}
+
+{% block content %}
+<div class="session-layout">
+{% if not detail_navigation and not session_pane %}
+<aside class="session-sidebar" aria-label="Works" data-list-path="/" data-list-empty
+       {%- if work_path %} data-work-path="{{ work_path }}"{% endif %}></aside>
+{% endif %}
+{% if not session_pane %}
+<section class="session-diff" id="session-diff" aria-label="Worktree diff" tabindex="-1"
+         aria-hidden="true" inert>
+  <div class="session-diff-head">
+    <button type="button" class="session-diff-close" data-session-diff-close
+            aria-label="Close diff">←</button>
+    <h2>Diff</h2>
+    <button type="button" class="session-diff-refresh" data-session-diff-refresh
+            aria-label="Reload diff" title="Reload">↻</button>
+  </div>
+  {# What the body shows while its fragment is in flight. Kept here rather than
+     built in script so the markup and its wording live with the rest of the
+     pane; it sits outside the body, which the fragment replaces wholesale. #}
+  <template data-session-diff-loading>
+    <p class="diff-loading" role="status">
+      <span class="diff-spinner" aria-hidden="true"></span>Reading this chat's checkout…</p>
+  </template>
+  <div class="session-diff-body" data-session-diff-body>
+    <p class="diff-empty">Opening the diff reads this chat's checkout.</p>
+  </div>
+</section>
+{% endif %}
+<section class="session-detail calm chat-page{% if writing == "side" %} side-mode{% endif %}" aria-label="Selected chat"
+         {% if panels.unknown %}data-unknown="true"{% endif %}
+         data-session-key="{{ session.key }}" data-chat="{{ chat }}"
+         data-session-path="{{ request.url.path }}"
+         data-session-title="{{ session.display_title }}"
+         {%- if is_deck_chat %} data-deck-chat="{{ deck_chat_path }}"{% endif %}
+         {%- if work_id %} data-chat-work-id="{{ work_id }}"{% endif %}
+         {%- if chats_work_path %} data-chat-work-path="{{ chats_work_path }}"{% endif %}
+         data-diff-url="{% if session.cwd %}/partials/sessions/{{ session.key }}/diff{% endif %}">
+{% if page_work %}
+<template data-chat-work data-path="{{ work_path }}"
+          data-stream="{{ page_work.stream_url }}" data-title="{{ page_work.title }}">
+{{ page_work.html|safe }}</template>
+{% endif %}
+<span data-chat-story sse-swap="story" hx-swap="none" hidden></span>
+<div class="session-detail-head">
+<div id="session-status" data-panel="head">{{ panels.head|safe }}</div>
+<button type="button" class="last-user-jump" data-last-user-jump hidden
+        aria-label="Scroll up to your latest message" title="Scroll up to your latest message">
+  <span aria-hidden="true">⤒</span>
+</button>
+<button type="button" class="choices-open" popovertarget="chat-choices"
+        aria-label="Choices made in this chat" title="Choices made in this chat">
+  <span aria-hidden="true">☑</span>
+</button>
+<button type="button" class="chat-more-open" popovertarget="chat-more"
+        aria-label="Chat details and controls" title="Chat details and controls">
+  <span aria-hidden="true">⋯</span>
+</button>
+{% if work_path and not session_pane %}
+<a class="session-work-link" href="{{ work_path }}" aria-label="Open this chat's Work"
+   title="Open this chat's Work">Work</a>
+{% endif %}
+{% if helper %}
+<a class="session-helper-link" href="/helpers#helper-{{ helper }}" aria-label="Helpers' token use and limits"
+   title="Helpers' token use and limits">Usage</a>
+{% endif %}
+{% if not session_pane %}
+<button type="button" class="session-extra-add" data-session-extra-add
+        aria-label="Move this chat to an extra pane" title="Move this chat to an extra pane">
+  <span aria-hidden="true">▥</span><span>Move to extra</span>
+</button>
+{% endif %}
+<div id="session-use-info" class="use-info" popover>
+  <div id="session-use-numbers" data-panel="use-info">{{ panels['use-info']|safe }}</div>
+</div>
+</div>
+{% include "partials/chat_details.html" %}
+<div class="transcript-stage" data-fork-legs="{{ fork_legs|default([])|tojson|forceescape }}" data-working="{{ working|tojson }}">
+  <button type="button" class="chat-earlier" data-chat-earlier{% if not more %} hidden{% endif %}>Load earlier</button>
+  {% if is_side or writing == "side" %}
+  {% set main = main_key or session.key %}
+  <div class="side-view">
+    <div class="side-view-head">
+      <a class="side-view-back" href="/sessions/{{ main }}">← Main chat</a>
+      <span class="side-view-title">Side chat · main keeps working</span>
+      {% if is_side %}<a class="chip" href="/sessions/{{ main }}?writing=side&amp;replace=1">New side chat</a>{% endif %}
+    </div>
+    {% if writing %}<p class="side-view-empty">Ask something on the side. Nothing you write here reaches the main chat until you send it back.</p>{% endif %}
+  </div>
+  {% endif %}
+  {# `data-bottom-follow-ready` keeps session_bottom_follow.js away: reader.js does that here. #}
+  <div class="transcript" data-session-key="{{ session.key }}" data-bottom-follow-ready="true">
+    {{- lines }}</div>
+  <div class="chat-bubbles" data-chat-bubbles aria-live="polite"></div>
+  <div id="tool-activity" data-panel="activity"></div>
+</div>
+<div id="subagent-activity" data-panel="subagents">{{ panels.subagents|safe }}</div>
+<div id="session-action-bar" class="session-action-bar">
+  <div class="session-related-links" data-panel="related-links">{{ panels['related-links']|safe }}</div>
+  {% if work_id %}
+  <div class="session-work-actions" data-session-work-actions>
+    <div class="session-work-actions-row" sse-swap="work-actions" hx-swap="innerHTML">{{ work_buttons|safe }}</div>
+    <div class="work-action-result" aria-live="polite"></div>
+  </div>
+  {% endif %}
+</div>
+<p class="chat-trouble" data-panel="warning" role="status">{{ panels.warning }}</p>
+<p class="chat-trouble" data-chat-trouble role="status"{% if not unread %} hidden{% endif %}>
+  {%- if unread %}The chat could not be read just now. Trying again.{% endif %}</p>
+<span id="chat-jump-slot" sse-swap="chat_jump" hidden></span>
+{% include "partials/map_strip.html" %}
+<div data-panel="steps">{{ panels.steps|safe }}</div>
+<div id="pending-interaction-slot" data-panel="questions">{{ panels.questions|default('')|safe }}</div>
+<div data-closed-answers></div>
+<div data-private-answered role="status"></div>
+{% if writing_problem %}<p role="status">{{ writing_problem }}</p>{% endif %}
+{% if can_send %}
+{% include "partials/chat_box.html" %}
+{% else %}
+<p class="chat-read-only">This page cannot send to this chat.</p>
+{% endif %}
+</section>
+</div>
+{% endblock %}

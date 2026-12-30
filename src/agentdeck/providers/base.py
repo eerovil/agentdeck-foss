@@ -156,14 +156,6 @@ class NewSessionDefaults(NamedTuple):
     effort: str | None = None
 
 
-class HeldStartText(NamedTuple):
-    """The deck's start text as a chat's own log shows it (#6669)."""
-
-    #: The compaction it was written after, or ``start``.
-    since: str
-    text: str
-
-
 @dataclass(frozen=True)
 class BackgroundCommand:
     """A shell command a chat's CLI left running (#6137). ``command`` never reaches a page:
@@ -275,6 +267,21 @@ class SessionProvider(ABC):
         """
         del account, sessions
 
+    #: Where each chat's file is, by the account's folder and the chat's id.
+    _paths: dict[tuple[str, str], Path]
+
+    def known_file(self, account: Account, session_id: str) -> Path | None:
+        """The chat's file as the last scan found it; never looks on the disk."""
+        return self._paths.get((str(account.root), session_id))
+
+    def learn_files(self, account: Account, files: Iterable[tuple[Session, Path]]) -> None:
+        """Take in what another program's scan found (#6909), in a thread.
+
+        A program that does not scan would else search the whole folder for each chat.
+        """
+        root = str(account.root)
+        self._paths.update({(root, one.session_id): path for one, path in files})
+
     def new_session_defaults(
         self, account: Account, *, model_override: str | None = None
     ) -> NewSessionDefaults:
@@ -353,6 +360,9 @@ class SessionProvider(ABC):
 
     # --- optional hooks (non-abstract) ---------------------------------
 
+    async def prepare_sweep(self, account: Account) -> None:  # noqa: B027 -- optional
+        """Read off the event loop what the next ``sweep_liveness`` goes by (#6889)."""
+
     def sweep_liveness(
         self, account: Account, sessions: list[Session], state: AppState
     ) -> list[Session]:
@@ -370,11 +380,6 @@ class SessionProvider(ABC):
         exits, or this deadline falls due; "thinking ends N s after the last write"
         is a deadline, not a reason to look every few seconds. None: nothing pends.
         """
-        return None
-
-    def held_start_text(self, account: Account, session: Session) -> HeldStartText | None:
-        """The start text the chat holds, or None when unknown or when this provider hands
-        a changed one over itself (#6669)."""
         return None
 
     def ruled_chat(self, account: Account, session: Session) -> RuledChat | None:

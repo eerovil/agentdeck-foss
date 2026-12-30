@@ -10,60 +10,6 @@
 {%- if not rows_only %}
 <div id="poller-instances" class="poller-list" sse-swap="pollers" hx-swap="keyed-rows">
 {%- endif %}
-  {% if builder_runs %}
-    {# Builder runs in flight (#268). Collapsed, and absent entirely when there are none, so it
-       adds no height to the page at rest (AGENTS.md). The summary already says who holds each
-       one, because a run that needs a handover must be visible without opening anything. #}
-    {% call keyed("details", "poller-runs", "builder-runs", "keep-open", "pollers-builder-runs") %}
-      <summary>
-        Builder {{ 'run' if builder_runs|length == 1 else 'runs' }}:
-        {% for view in builder_runs %}<code>{{ view.run.project }}</code> on {{ view.label }}
-          {%- if view.run.holding %} <span class="pill warn">held</span>{% endif %}
-          {%- if not loop.last %}, {% endif %}
-        {% endfor %}
-      </summary>
-      {% for view in builder_runs %}
-      <article class="poller-run" data-project="{{ view.run.project }}">
-        <p class="small">
-          <strong>{{ view.run.project }}</strong> — {{ view.run.detail }}
-          {% if view.session_key %}
-            (<a href="/sessions/{{ view.session_key }}">the chat</a>)
-          {% endif %}
-        </p>
-        <p class="small muted">
-          Manifest <code>{{ view.run.manifest }}</code>,
-          overlay <code>{{ view.run.overlay }}</code>.
-          {% if view.run.fallbacks %}
-            Legacy fallback order:
-            {% for key in view.run.fallbacks %}<code>{{ key }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.
-          {% endif %}
-        </p>
-        {% if view.run.holding %}
-          {# A held Builder run remains visible until it can continue. #}
-          <p class="small warn">Held — {{ view.run.detail }}</p>
-        {% endif %}
-        {% if view.can_hand_over %}
-          <form hx-post="/pollers/builder/{{ view.run.project }}/handover"
-                hx-target="#poller-instances" hx-swap="outerHTML">
-            {# The intent id is rendered from the run, so a double-submitted page presses the
-               same handover rather than starting a second leg on one draft. #}
-            <input type="hidden" name="intent" value="{{ view.run.handover_intent }}">
-            <button type="submit">Continue on {{ view.successor }}</button>
-          </form>
-        {% elif view.working %}
-          <p class="small muted">
-            Its turn is still running — a handover waits for it, so the turn is never lost.
-          </p>
-        {% elif not view.successor %}
-          <p class="small muted">No account is left after {{ view.label }}.</p>
-        {% endif %}
-        {# The Builder stops at a validated draft; only the operator knows when it was taken up. #}
-        <button type="button" class="small" hx-post="/pollers/builder/{{ view.run.project }}/forget"
-                hx-target="#poller-instances" hx-swap="outerHTML">Forget this run</button>
-      </article>
-      {% endfor %}
-    {% endcall %}
-  {% endif %}
   {% if not instances %}
     <p class="muted">No Poller Instance is installed on this host yet.</p>
     <p class="muted small">Looked under <code>{{ poller_root }}</code>.</p>

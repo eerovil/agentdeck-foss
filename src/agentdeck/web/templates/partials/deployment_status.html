@@ -6,9 +6,10 @@
    selection lives inside it. #}
 {% set deployment = deployment_status() %}
 {% if deployment.available %}
+{% set behind = 'Not yet on the new version: ' ~ (deployment.behind | join(', ') or 'Frontend') ~ '.' %}
 <details class="deployment-status{% if deployment.blocked %} deployment-status-blocked{% elif not deployment.in_sync %} deployment-status-pending{% endif %}">
   <summary aria-label="Deployment status"
-           title="{% if deployment.blocked %}Deploy blocked: {{ deployment.blocked_reason }}{% elif deployment.in_sync %}Frontend and runtime are in sync{% else %}Runtime deployment pending{% endif %}">
+           title="{% if deployment.blocked %}Deploy blocked: {{ deployment.blocked_reason }}{% elif deployment.in_sync %}Every program is on the same version{% else %}{{ behind }}{% endif %}">
     <span class="deployment-status-dot" aria-hidden="true"></span>
     <span>deploy</span>
   </summary>
@@ -27,10 +28,11 @@
     {% endif %}
     {% if deployment.blocked %}
     <p class="deployment-status-note">Deploy blocked: {{ deployment.blocked_reason }}</p>
+    {% if deployment.behind %}<p class="deployment-status-note">{{ behind }}</p>{% endif %}
     {% elif deployment.in_sync %}
-    <p class="deployment-status-note">Frontend and runtime are in sync.</p>
+    <p class="deployment-status-note">Every program is on the same version.</p>
     {% else %}
-    <p class="deployment-status-note">Runtime deployment pending.</p>
+    <p class="deployment-status-note">{{ behind }}</p>
     {% endif %}
   </div>
 </details>
@@ -52,6 +54,40 @@
     <p class="deployment-status-note">{{ github_suspension_sentence(item) }}{% if item.detail %} GitHub said: “{{ item.detail }}”{% endif %}</p>
     {% endfor %}
     <p class="deployment-status-note github-status-fix">Reinstate it, or point these owners at another authority in ~/.config/agentdeck/github-authority.toml. The first call that works clears this.</p>
+  </div>
+</details>
+{% endif %}
+{# A repository whose changes bring no notice from GitHub (#6840): what the deck shows of it
+   falls behind without anything failing. Pushed when one begins or ends. #}
+{% set silent = github_silences() %}
+{% if silent %}
+<details class="deployment-status deployment-status-blocked github-status">
+  <summary aria-label="GitHub sends no notices" title="GitHub sends no notices">
+    <span class="deployment-status-dot" aria-hidden="true"></span>
+    <span>GitHub silent</span>
+  </summary>
+  <div class="deployment-status-panel">
+    <strong>GitHub sends no notices</strong>
+    {% for item in silent %}
+    <p class="deployment-status-note">{{ item.repository }}: the last notice came {{ item.heard | reltime_ago }}, but something changed there {{ item.changed | reltime_ago }}. What the deck shows of it may be out of date.</p>
+    {% endfor %}
+    <p class="deployment-status-note github-status-fix">Check the repository's webhook on GitHub (Settings → Webhooks, Recent Deliveries). The next notice clears this.</p>
+  </div>
+</details>
+{% endif %}
+{# The background program is silent (#6909): lists and states are its last ones. Pushed when it
+   goes silent or is heard again. #}
+{% set old_since = not_live_since() %}
+{% if old_since %}
+<details class="deployment-status deployment-status-blocked not-live-status">
+  <summary aria-label="Not live since {{ old_since | chat_time }}" title="Not live since {{ old_since | chat_time }}">
+    <span class="deployment-status-dot" aria-hidden="true"></span>
+    <span>Not live since {{ old_since | chat_time }}</span>
+  </summary>
+  <div class="deployment-status-panel">
+    <strong>Not live since {{ old_since | chat_time }}</strong>
+    <p class="deployment-status-note">The deck's background program does not answer, so the lists and what each chat is doing are from that time. You can still write to a chat. It is started again by itself.</p>
+    <p class="deployment-status-note">To go back to one program, set <code>own_program = false</code> under <code>[background]</code> in the deck's settings and restart the web service.</p>
   </div>
 </details>
 {% endif %}

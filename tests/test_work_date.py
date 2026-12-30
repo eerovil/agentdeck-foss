@@ -23,6 +23,7 @@ from test_work_ui import NOW, WORK, _add, _app, _attention, _board, _closed, _in
 from test_work_unstarted import _backlog, _issue
 
 from agentdeck import epic_branch, work_date
+from agentdeck.chat_state import State, Why, Word
 from agentdeck.db import Db
 from agentdeck.web.work_view import SECTION_INPUTS, load_work_detail
 from agentdeck.work import WorkRef
@@ -285,6 +286,21 @@ async def test_a_passed_date_goes_once_a_turn_begins_after_it(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_core_that_was_silent_for_a_while_ends_no_date(tmp_path, monkeypatch):
+    """#6869: the turn that ran over the moment is the same one when the deck sees it again."""
+    app, _record = _deck(tmp_path, monkeypatch)
+    db, day = app.state.control_db, datetime.now(UTC) - timedelta(minutes=1)
+    db.set_work_date(WORK.work_id, day, [], CHAT)
+    works = State(Word.WORKING, Why.TURN, CHAT, turn_open=True)
+    silent = State(Word.NOT_KNOWN, Why.NO_CORE, CHAT, confirmed=False)
+    for state in (works, silent, works):
+        app.state.app_state.told_for_pages = lambda *_, state=state: lambda session: state
+        app.state.app_state.sessions_changed()
+        await _chat(app)
+        assert db.work_date(WORK.work_id) is not None, state.word
+
+
+@pytest.mark.asyncio
 async def test_an_agent_takes_a_date_off(tmp_path, monkeypatch):
     """A7."""
     app, _record = _deck(tmp_path, monkeypatch)
@@ -504,7 +520,7 @@ async def test_a_date_the_deck_cannot_check_or_store_is_refused(tmp_path, monkey
         if one and broken["cached"]:
             raise sqlite3.OperationalError("disk I/O error")
         if one and broken["degraded"]:
-            work_view._degraded("merge_checks")
+            work_view._degraded("work_dates")
         return {**lookup(refs), **{ref: record for ref in refs if ref[1] == 4100}}
 
     monkeypatch.setattr(app.state.issues, "cached_issues", cached)
@@ -567,6 +583,8 @@ async def test_an_issue_the_deck_holds_no_record_of_gets_a_date(tmp_path, monkey
     answer = _put(client, _in(days=3), path=path)
     assert answer.status_code == 200, answer.text
     assert reads == [4100, 4100]
+    # Listed for its date alone, it has a page too, with no kept pass to draw it from (#6909).
+    assert await load_work_detail(app, WorkRef("eerovil/agentdeck", 4100))
 
 
 @pytest.mark.asyncio

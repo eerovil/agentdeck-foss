@@ -6,7 +6,6 @@ import asyncio
 import logging
 import re
 from collections.abc import Iterable
-from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,26 +15,19 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 
 from .. import (
     chat_read,
+    github_silence,
     github_suspension,
-    issue_post,
     live_prototype,
-    meta_chat,
-    step_questions,
-    voice_log,
 )
-from ..chat_transcript import chat_event_id, load_chat_transcript
-from ..composer_phrases import composer_phrases
-from ..composer_suggestions import composer_suggestions
-from ..memory_retry import wake_pending as memory_wake_pending
+from ..chat_transcript import chat_event_id
+from ..core.records import HANDING_OVER, READ, TAKEN, WAITING
 from ..providers import PROVIDERS
-from ..providers.base import DETAIL_WINDOW, SessionProvider
+from ..providers.base import SessionProvider
 from ..usage_week_chart import WEEK, ZEROED_LOOKBACK, week_chart, week_start
 from .account_settings import choice_label, effective_new_session_defaults
-from .action_timing import action_timing, timing_span
-from .background_view import has_background
+from .chat.page import chat_page
 from .deps import (
     get_accounts,
-    get_config,
     get_db,
     get_state,
     get_templates,
@@ -43,30 +35,20 @@ from .deps import (
     resolve_session,
 )
 from .render import (
-    SessionView,
     all_accounts_chart,
-    render_chat_notes,
-    render_chat_transcript,
-    render_session_fragments,
-    session_labels,
 )
 from .routes_actions import (
-    _inject_failure,
     _require_same_origin,
-    session_can_write_handoff,
-    session_title_context,
     starting_chat_context,
 )
-from .routes_mac_runner import session_context as mac_runner_session_context
-from .routes_rollback import rollback_context
-from .routes_works import chat_page_work_path, new_work_form
-from .side_chat import side_chat_context
+from .routes_works import new_work_form
 
 router = APIRouter()
 
 #: A turn or a range of turns: 7, 3-7 or 5-. Nine digits so ``int`` cannot refuse it.
 _TURNS_RE = re.compile(r"(?P<first>\d{1,9})(?:(?P<open>-)(?P<last>\d{0,9}))?")
 logger = logging.getLogger(__name__)
+STOP_ANSWER_S = 100.0  # the runtime has 90 s to stop a container
 
 
 def _show_new_chat_cwd_option(cwd: Path) -> bool:
@@ -254,6 +236,7 @@ def _github_health() -> dict[str, object]:
     return {
         "state": "suspended" if suspended else "ok",
         "suspended": [item.as_dict() for item in suspended],
+        "silent": [item.repository for item in github_silence.silences()],
     }
 
 
@@ -391,6 +374,9 @@ async def stop_container(request: Request, container_id: str, view: str = "") ->
     sweep = getattr(request.app.state, "container_sweep", None)
     if sweep is None or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
         answer = {"stopped": False, "reason": "no such container"}
+    elif (copy := getattr(request.app.state, "page_copy", None)) is not None:
+        # The background program sweeps (#6911). No answer is a 503, "Not confirmed".
+        answer = await copy.ask("stop_container", container_id, wait=STOP_ANSWER_S)
     else:
         answer = await sweep.stop_unowned(container_id)
     notice = (
@@ -945,24 +931,6 @@ def _cold_chat(
 
 
 @router.get(
-    "/sessions/{session_key}/cold-chat",
-    response_class=JSONResponse,
-    dependencies=[Depends(require_access)],
-)
-async def session_cold_chat(request: Request, session_key: str) -> JSONResponse:
-    """Ask again, for a chat page a person comes back to (#4169).
-
-    Read once when the tab shows again with an empty message box, never on a timer.
-    """
-    account, session, provider = resolve_session(request, session_key)
-    session = get_state(request).sessions.get(session.key) or session
-    found = _cold_chat(request, account, session, provider)
-    return JSONResponse(
-        {"ask": found is not None} | ({"cost": found.cost, "stamp": found.stamp} if found else {})
-    )
-
-
-@router.get(
     "/sessions/starting/{token}",
     dependencies=[Depends(require_access)],
 )
@@ -986,6 +954,8 @@ async def starting_chat(request: Request, token: str) -> RedirectResponse:
         context = await starting_chat_context(request, token)
         if context["session_key"]:
             destination = context["chat_url"] or f"/sessions/{context['session_key']}"
+            if request.query_params.get("pane") == "extra" and "?" not in destination:
+                destination += "?pane=extra"
             return RedirectResponse(destination, status_code=303)
         under_way, fallback = _start_under_way(request, token, context)
         if not under_way or loop.time() >= deadline:
@@ -1011,7 +981,11 @@ def _start_under_way(request: Request, token: str, context: dict) -> tuple[bool,
     under_way = context["starting_state"] == "starting"
     prefix = new_work_start.token_of("")
     if not token.startswith(prefix):
-        return under_way, "/"
+        # The new chat page starts its chats in the core, which alone knows of them until then.
+        door = request.app.state.chat_pages.door
+        start = door.send_of(token) if door and not under_way else None
+        going_on = (WAITING, HANDING_OVER, TAKEN, READ)
+        return under_way or bool(start and start.state in going_on), "/"
     found = controller_store(request).new_work(token.removeprefix(prefix))
     if found is None:
         return under_way, "/"
@@ -1037,322 +1011,6 @@ def _live_page_links(request: Request, session_key: str, repository: str = "") -
     }
 
 
-async def _render_session_detail(
-    request: Request,
-    session_key: str,
-    *,
-    template: str = "session.html",
-    extra: dict | None = None,
-) -> HTMLResponse:
-    """The chat page, or with ``template`` another page built on the same context
-    (``extra`` adds to it)."""
-    session_pane = request.query_params.get("pane") == "extra"
-    detail_navigation = (
-        request.headers.get("x-agentdeck-session-navigation") == "detail"
-        or session_pane
-    )
-    from .work_view import StepTimes, _page_thread
-
-    times = StepTimes(getattr(request.state, "received_at", None))
-    account, session, provider = resolve_session(request, session_key)
-    templates = get_templates(request)
-    accounts = get_accounts(request)
-    state = get_state(request)
-    # The deck chat (#3403) is titled the first time any of its pages opens, which is
-    # where its first start's "Open it" link lands.
-    is_deck_chat = meta_chat.is_deck_chat(state, get_db(request), session.key)
-    if is_deck_chat:
-        meta_chat.name_deck_chat(state, session.key)
-    with timing_span(request, "transcript"):
-        chat_transcript = await load_chat_transcript(
-            chat_keys=state.chat_session_keys(session.key),
-            current_session_key=session.key,
-            sessions=state.sessions,
-            accounts_by_key={item.key: item for item in accounts},
-            providers=PROVIDERS,
-            account_labels=session_labels(accounts),
-            window=DETAIL_WINDOW,
-            rollover_reasons=state.chat_rollover_reasons(session.key),
-        )
-    times.lap("transcript")
-    detail = chat_transcript.detail
-    session = state.sessions.get(session.key) or session
-    # Only the current leg has a live queue behind it; a historical leg's
-    # colliding seq must never adopt a pending row (#1265).
-    observed_messages = request.app.state.injector.observe_transcript(
-        session.key, detail.events
-    )
-    # A failed transcript read never reaches this point, so it cannot clear the
-    # chat's attention colour (#2599): only a transcript the boss could read
-    # counts as opening the chat.
-    state.mark_session_opened(session.key)
-    from datetime import UTC, datetime
-
-    from ..models import ACTIVITY_LOOKBACK, Capability, SessionStatus
-    from .render import (
-        _usage_rows,
-        pending_injection_messages,
-        resolve_activity_label,
-            session_issue_chips,
-        session_pull_request_chips,
-    )
-
-    recent_events = detail.events[-ACTIVITY_LOOKBACK:]
-    last_ev = recent_events[-1] if recent_events else None
-    live = session.status == SessionStatus.LIVE
-    progress_at = session.last_progress or session.last_activity
-    age = (
-        (datetime.now(UTC) - progress_at).total_seconds()
-        if progress_at
-        else 1e9
-    )
-    presentation = state.session_presentation()
-    label = resolve_activity_label(
-        has_question=bool(session.question),
-        live=live,
-        streaming=bool(session.thinking),
-        last_event=last_ev,
-        age_s=age,
-        has_working_subagent=presentation.has_working_subagent(session),
-        lifecycle_active=session.lifecycle_active,
-        recent_events=recent_events,
-    )
-    effective_session = presentation.display(session)
-    assistant = request.app.state.assistant
-    # Read before the fragment view: the PR chips are a live fragment, so the
-    # first paint and every later SSE push must render from the same context.
-    # This read never shells out — an unresolved context refreshes behind the
-    # page and arrives on the stream (see ``Assistant.session_context``, #766).
-    with timing_span(request, "git_context"):
-        git_context = assistant.session_context(session)
-    pull_requests = session_pull_request_chips(git_context)
-    interaction = provider.pending_interaction(account, session)
-    fragment_view = SessionView(
-        current=session,
-        effective=effective_session,
-        busy=label is not None,
-        label=label,
-        age=age,
-        active_child_sessions=presentation.active_child_sessions(session),
-        interaction=interaction,
-        issues=session_issue_chips(session),
-        pull_requests=pull_requests,
-        memory_waking=memory_wake_pending(
-            session, request.app.state.scheduled_messages.pending_ids()
-        ),
-        has_background=has_background(request.app, session),
-        **step_questions.view_parts(request.app, session, interaction),
-    )
-    times.lap("chips")
-    labels = session_labels(accounts)
-    account_label = labels.get(session.account_key)
-    # A chat page carries no chat list and no New chat form (#2603), so the directory
-    # picker that form needs is never scanned for here.
-    controls_context = await _session_list_controls_context(
-        request, accounts, state, include_cwd_options=False
-    )
-    # The one Work that owns the chat, if any — for a shared chat, the one it was opened from
-    # (#2567). The chat's header links up to it, however the chat was opened (#2512), and
-    # opening the chat counts as looking at that Work: a phone's front-page row opens the
-    # chat instead of the Work page. A chat page loaded on its own also sits beside the front
-    # page and that Work — the columns opening it from the front page builds (#2346); only
-    # the full page mounts them, through ``work_column_path``.
-    from ..work_overview import work_href
-    from .routes_helpers import helper_of_chat
-    from .work_view import (
-        chat_map_strip,
-        chat_work_id,
-        note_work_opened,
-        render_chat_work_actions,
-    )
-
-    work_id = chat_work_id(
-        request.app,
-        state.chat_identity_key(session.key),
-        wanted=request.query_params.get("work", ""),
-    )
-    work_path = work_href(work_id) if work_id is not None else None
-    # The Work's own buttons under the chat's Issue/PR chips (#2972), then live (#6126).
-    work_buttons = render_chat_work_actions(templates, request.app, work_id, session.key)
-    if work_id is not None:
-        await note_work_opened(request.app, work_id)
-    times.mode = "in_place" if detail_navigation else "full"
-    page_work = None
-    # The Work goes behind a phone's chat and beside a computer's (#6187). The browser reads it
-    # after the chat is open, so a slow Work never holds its chat up (#6688).
-    chats_work_path = ""
-    if work_id is not None and template == "session.html" and not session_pane:
-        chats_work_path = chat_page_work_path(request.app, work_id)
-    if work_id is None and template == "session.html" and not session_pane:
-        from .routes_messages import chat_page_matter
-
-        # The matter without a ticket this chat was asked about (#6480), in the Work's place.
-        if (matter := chat_page_matter(request, session.key)) is not None:
-            work_path, page_work = matter["path"], matter
-    # Continuing in the same account is allowed: the new chat re-reads the source
-    # transcript, so it works whether or not the destination account matches.
-    continue_chat_accounts = list(controls_context["new_chat_accounts"])
-    inject_failure_message, inject_failure_resets_at = _inject_failure(
-        request, session.key, request.app.state.injector.status(session.key)
-    )
-    # "Also post to issue" (#2416) is offered only when the chat belongs to exactly one Work.
-    issue_post_target = issue_post.issue_post_target(state, session.key)
-    can_inject = request.app.state.config.inject.enabled and (
-        Capability.INJECT in session.capabilities
-        or request.app.state.injector.can_queue(session.key)
-        # A send while the runtime restarts is held for it (#2847).
-        or provider.runtime_unreachable(account, session)
-    )
-    times.lap("context")
-    suggestions = ()
-    if can_inject and template == "session.html":
-        with timing_span(request, "suggestions"):
-            suggestions = await _page_thread(times, composer_suggestions, account, session.cwd)
-        times.lap("suggestions")
-        times.begin("render")
-    resp = templates.TemplateResponse(
-        request,
-        template,
-        {
-            "detail_navigation": detail_navigation,
-            "session_pane": session_pane,
-            "session": effective_session,
-            "session_fragments": render_session_fragments(templates, fragment_view),
-            "inject_failure_message": inject_failure_message,
-            "inject_failure_resets_at": inject_failure_resets_at,
-            "detail": detail,
-            "rendered_transcript": render_chat_transcript(
-                templates,
-                chat_transcript,
-                observed_messages=observed_messages,
-                store=getattr(request.app.state, "control_db", None),
-                chat_id=state.chat_identity_key(session.key),
-            ),
-            "rendered_chat_notes": render_chat_notes(
-                templates,
-                getattr(request.app.state, "control_db", None),
-                state.chat_identity_key(session.key),
-            ),
-            # Chat-level, so a switch while the page is open leaves the stream a
-            # cursor that still says which leg the reader had reached (#1267).
-            "transcript_after_seq": chat_transcript.current.event_id(
-                chat_transcript.after_seq
-            ),
-            "work_path": work_path,
-            "helper": helper_of_chat(request, session.key),
-            "work_column_path": None if detail_navigation else work_path,
-            "work_id": work_id,
-            "page_work": page_work,
-            "chats_work_path": chats_work_path,
-            # Unsent text is kept under the chat's first part, which never changes (#6688).
-            "draft_part": state.chat_session_keys(session.key)[0],
-            # Opened just now: the top bar's list leaves it out before the rebuild has (#3289).
-            "seen_now": (work_id,) if work_id is not None else (),
-            "work_buttons": work_buttons,
-            # A wayfinder ticket's chat (#3696): its map above the question form.
-            "map_strip": chat_map_strip(request.app, work_id),
-            "pending_messages": pending_injection_messages(
-                request.app.state.injector.status(session.key)
-            ),
-            # A pending row in a chat that is mid-turn must not claim the agent
-            # ignored it (#2016).
-            "session_busy": request.app.state.injector.session_busy(session.key),
-            "held_messages": request.app.state.scheduled_messages.visible(
-                state.chat_identity_key(session.key)
-            ),
-            # which account (main/alt) this session belongs to
-            "account_label": account_label,
-            # The deck chat (#3403): its top-bar link reads as the current page.
-            "is_deck_chat": is_deck_chat,
-            # Its address as cards and jumps link it, which may differ from this page's
-            # (#4959: a link to it from a page open over it closes that page).
-            "deck_chat_path": state.chat_path_for_session(session.key) if is_deck_chat else "",
-            "can_inject": can_inject,
-            "inject_max_chars": request.app.state.config.inject.max_message_chars,
-            "cold_chat": _cold_chat(
-                request, account, session, provider, interaction_open=interaction is not None
-            ),
-            "issue_post_target": issue_post_target,
-            "issue_post_notice": issue_post.notice(
-                getattr(request.app.state, "control_db", None), issue_post_target
-            ),
-            "composer_suggestions": [asdict(item) for item in suggestions],
-            "composer_phrases": composer_phrases(get_db(request)),
-            **session_title_context(request, effective_session),
-            "permission_prompts_available": (
-                Capability.PERMISSION_PROMPTS in session.capabilities
-            ),
-            "permission_prompts_enabled": provider.permission_prompts_allowed(
-                account, session
-            ),
-            "permission_prompt_error": None,
-            "bypass_permissions_available": (
-                Capability.BYPASS_PERMISSIONS in session.capabilities
-            ),
-            "bypass_permissions_enabled": provider.bypass_permissions_on(account, session),
-            "bypass_permissions_next_turn": provider.permission_prompts_next_turn(
-                account, session
-            ),
-            "bypass_permissions_error": None,
-            **mac_runner_session_context(request, session.key),
-            **side_chat_context(request, session.key),
-            **rollback_context(request, session.key),
-            "voice_log_saved": voice_log.has_saved(
-                get_config(request).voice.state_path,
-                get_state(request).chat_session_keys(session.key),
-            ),
-            **_live_page_links(
-                request, session.key, git_context.repository if git_context else ""
-            ),
-            "new_work": new_work_form(
-                request,
-                session_key=session.key,
-                issues=session.issues,
-                repository=git_context.repository if git_context else None,
-            ),
-            "permission_prompts_next_turn": provider.permission_prompts_next_turn(
-                account, session
-            ),
-            "continue_chat_accounts": (
-                continue_chat_accounts
-                if controls_context["new_chat_enabled"]
-                and Capability.TRANSCRIPT in session.capabilities
-                and session.cwd is not None
-                else []
-            ),
-            "continue_chat_can_handoff": (
-                request.app.state.config.inject.enabled
-                and session_can_write_handoff(session, account.provider_id)
-            ),
-            "git_context": git_context,
-            # topbar usage bars, rendered server-side so they paint immediately
-            # (the per-session SSE stream then keeps them live over one socket).
-            "rows": _usage_rows(accounts, state, request.app.state.auth_watch),
-            "host": state.host_stats,
-            "containers": getattr(state, "container_report", None),
-            "active_account_key": session.account_key,
-            **controls_context,
-            **(extra or {}),
-        },
-    )
-    resp.headers["Cache-Control"] = "no-cache"
-    # The same URL answers with and without the deck sidebar depending on this
-    # header. Say so, so no cache can hand the sidebar-less body to a plain
-    # visit — a chat page with no list under it has no way back (#2047).
-    resp.headers["Vary"] = "X-AgentDeck-Session-Navigation"
-    times.lap("render")
-    if not session_pane:
-        # In-place opens have their own action timing header, but need the same slow log.
-        _note_slow_page(
-            resp,
-            "chat page",
-            session.key,
-            times,
-            header=not detail_navigation and action_timing(request) is None,
-        )
-    return resp
-
-
 @router.get(
     "/chats/{chat_id}",
     response_class=HTMLResponse,
@@ -1362,7 +1020,7 @@ async def _render_session_detail(
 async def chat_detail(
     request: Request,
     chat_id: str,
-) -> HTMLResponse:
+) -> Response:
     state = get_state(request)
     chat = state.chat_by_id(chat_id)
     if chat is None:
@@ -1370,7 +1028,7 @@ async def chat_detail(
     session = state.current_session_for_chat(chat)
     if session is None:
         raise HTTPException(status_code=404, detail="chat has no available session")
-    return await _render_session_detail(request, session.key)
+    return await chat_page(request, session.key)
 
 
 @router.get(
@@ -1382,7 +1040,7 @@ async def chat_detail(
 async def session_detail(
     request: Request,
     session_key: str,
-) -> HTMLResponse:
+) -> Response:
     """Permanent alias from any concrete leg to its durable chat.
 
     A chat id answers here too: a Work row whose chat had no leg in the snapshot
@@ -1397,4 +1055,4 @@ async def session_detail(
         if session is None:
             raise HTTPException(status_code=404, detail="chat has no available session")
         session_key = session.key
-    return await _render_session_detail(request, session_key)
+    return await chat_page(request, session_key)

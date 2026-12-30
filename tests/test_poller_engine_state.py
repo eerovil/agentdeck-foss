@@ -26,10 +26,7 @@ def test_paths_derive_siblings_from_base(tmp_path):
     assert paths.backup == tmp_path / "state.json.bak"
     assert paths.lock == tmp_path / "state.json.lock"
     assert paths.controls == tmp_path / "controls.json"
-    assert paths.ownership == tmp_path / "ownership.json"
     assert not hasattr(paths, "stop_ack_dir")  # the Runtime proves a stop now (#2159)
-    assert paths.dispatch_ack_dir == tmp_path / "dispatch-acks"
-    assert paths.dispatch_defer_dir == tmp_path / "dispatch-deferrals"
 
 
 def test_transaction_round_trips(tmp_path):

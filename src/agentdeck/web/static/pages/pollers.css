@@ -38,18 +38,6 @@
     overflow-wrap: anywhere; text-align: right; }
 }
 
-/* --- Poller Builder launch (#181) ------------------------------------------
-   Collapsed by default, and the account chips wrap rather than scroll, so the
-   form costs no height until it is opened and none of it is off-screen on a
-   phone once it is. */
-.poller-build { margin: .4rem 0 .8rem; }
-.poller-build-form { display: flex; flex-direction: column; gap: .5rem; margin: .5rem 0; }
-.poller-build-form label { display: flex; flex-direction: column; gap: .2rem; font-size: .9rem; }
-.poller-build-form input[type="text"] { padding: .4rem .5rem; }
-.poller-accounts { border: 1px solid var(--line, #2a2e35); border-radius: 8px; padding: .4rem .6rem; }
-.poller-accounts legend { font-size: .82rem; opacity: .8; }
-.poller-accounts .chip { display: inline-flex; align-items: center; gap: .3rem; margin: .15rem .35rem .15rem 0; }
-
 /* --- Worker accounts (#901) ------------------------------------------------
    Lives inside the Controls block, so it costs no height at rest. The table is
    three narrow columns and wraps nothing: on a phone the account key takes the
@@ -63,15 +51,4 @@
 .poller-worker-accounts td code { overflow-wrap: anywhere; }
 .poller-worker-accounts button { margin-top: .4rem; font-size: .85rem; padding: .3rem .55rem; }
 
-/* --- Builder runs in flight (#268) -----------------------------------------
-   Also collapsed, and rendered at all only while a run exists, so a host with
-   no Builder running pays nothing for it. The summary wraps instead of
-   truncating: which account holds a run is the one thing worth reading from
-   the closed state on a phone. */
 .poller-last-failure { overflow-wrap: anywhere; }
-.poller-runs { margin: .4rem 0 .8rem; }
-.poller-runs > summary { overflow-wrap: anywhere; }
-.poller-run { border-top: 1px solid var(--line, #2a2e35); margin-top: .5rem; padding-top: .5rem; }
-.poller-run:first-of-type { border-top: 0; }
-.poller-run p { margin: .25rem 0; overflow-wrap: anywhere; }
-.poller-run .warn { color: var(--warn); }

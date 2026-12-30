@@ -27,26 +27,25 @@ Two rules make the loader safe to build on:
 * **Collect all problems, then fail closed.** Validation never stops at the first mistake:
   it returns every problem with a location and a fix, and nothing runs while the report
   is non-empty. Two files that must agree with each other produce mistakes in bunches, and a
-  Builder conversation that surfaces them one wake at a time is useless.
+  check that surfaces them one wake at a time is useless.
 * **One contract number, exact match, refuse and point.** The engine is pinned to a single
   contract; an older or newer file is refused with the migration to run, never interpreted.
   This is #116's "no historical compatibility matrix" applied to configuration.
 
 Stdlib-only: the engine reads these files on every wake and stays free of third-party imports,
-so parsing is ``tomllib``. Authoring and migrating them is the Builder's job (#181), not
-this module's.
+so parsing is ``tomllib``. Writing and migrating them is not this module's job.
 """
 
 from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-# The one contract this engine speaks. Bump only with a Builder migration that rewrites
+# The one contract this engine speaks. Bump only with a migration that rewrites
 # every project's files before the new engine goes live (#116).
 CONTRACT = 1
 
@@ -87,40 +86,6 @@ class Role(Enum):
     BLOCKED = "Blocked"
 
 
-# Optional columns: a board without any of them still works. Backlog simply never has anything
-# parked in it. Ready to merge (#1099) is where a release attempt that did not merge comes to
-# rest — a failed merge, or a review that asked for changes — instead of being mixed into
-# Blocked and In review, where neither reads as "approved, just did not land". Human review
-# pending (#1465) is the one column nothing automatic ever writes: a person moves a card into
-# it, or a worker is explicitly asked to report it, and the engine only has to leave it alone
-# afterwards. A project that has not made a column keeps exactly the old destinations, so all
-# of this is additive.
-OPTIONAL_ROLES = (Role.BACKLOG, Role.READY_TO_MERGE, Role.HUMAN_REVIEW_PENDING)
-REQUIRED_ROLES = tuple(role for role in Role if role not in OPTIONAL_ROLES)
-
-# What a worker's terminal marker calls each ending, and the board role that ending means.
-#
-# A marker carries the worker's own finish token, not a column name, and most tokens happen to
-# spell their column once the underscores become spaces — which is why a reader that only maps
-# column spellings looked correct for years. ``resolved`` is the one that does not: it is #1410's
-# "Done, with nothing to merge", and no board has a *Resolved* column. Read as a column name it
-# survives as the raw word, reaches a status write no board has an option for, and is
-# retried on every wake forever (#1939). The mapping is here rather than beside the worker-control
-# command because both the command that writes a marker and the adapter that reads one back have
-# to agree about it.
-FINISH_ROLES: dict[str, str] = {
-    "in_review": Role.IN_REVIEW.value,
-    "needs_more_info": Role.NEEDS_INFO.value,
-    "blocked": Role.BLOCKED.value,
-    "human_review_pending": Role.HUMAN_REVIEW_PENDING.value,
-    "resolved": Role.DONE.value,
-    # Not an ending a worker may report: only what a map card's ``resolved`` comes to rest as.
-    # A marker still has to read back as Todo, or recovering that ending writes the Done the
-    # marker literally says and closes the map.
-    "todo": Role.TODO.value,
-}
-
-
 _MERGE_METHODS = ("merge", "squash", "rebase")
 
 # How far a worker may deploy when a requester on its card explicitly asks it to (#2656). The
@@ -157,11 +122,6 @@ def status_label(role: Role) -> str:
     that there is no board whose capitalization could differ, so a project has nothing to name.
     """
     return f"{STATUS_LABEL_PREFIX}{role.value.strip().lower().replace(' ', '-')}"
-
-
-def status_labels() -> tuple[str, ...]:
-    """Every `status:*` label, in role order. What provisioning creates in a repository."""
-    return tuple(status_label(role) for role in Role)
 
 
 def role_of_status_labels(labels: Iterable[str]) -> Role | None:
@@ -422,19 +382,11 @@ class Manifest:
     def code_repos(self) -> tuple[str, ...]:
         return tuple(repo.id for repo in self.repos if repo.holds_code)
 
-    def auto_deploy_repos(self) -> frozenset[str]:
-        return frozenset(repo.id for repo in self.repos if repo.auto_deploys)
-
     def review_only_repos(self) -> frozenset[str]:
         """The repositories whose review pass alone proves a pull request (#2729)."""
         return frozenset(
             repo.id for repo in self.repos if repo.verification == VERIFICATION_REVIEW_ONLY
         )
-
-    def artifact_repo(self) -> str:
-        """The repository this project commits screenshot evidence to, if it named one."""
-        return next((repo.id for repo in self.repos if repo.holds_artifacts), "")
-
 
 @dataclass(frozen=True)
 class Overlay:
@@ -498,7 +450,7 @@ def _contract(raw: dict, label: str, report: Report) -> int:
         report.add(
             f"{label}.contract",
             f"contract {value} is {direction} this engine's contract {CONTRACT}",
-            "run the Builder migration for this project first",
+            "rewrite this project's file for this engine's contract first",
         )
     return value
 
@@ -727,8 +679,8 @@ def _parse_extension_hooks(name: str, value: object, report: Report) -> tuple[st
 # controls are off, is a mistake somebody has to find offline rather than while wondering why
 # nothing ships.
 AUTO_RELEASE = "auto_release"
-#: A ``[[repos]]`` switch the deck's router alone reads (#4326): pre-review-done there also
-#: refuses a head with no test run, or Python code changed with no test.
+#: A ``[[repos]]`` switch that is only checked (#4326): nothing reads it since the Work
+#: Controller took over merging (#6875). It asked for a test run and a changed test.
 CHECK_TESTS = "check_tests"
 #: ``[[repos]]`` keys the runtime's job admission rule reads (#4399), to decide which test jobs
 #: a repository takes: the guarded list's path (a non-empty string) and its limit (a positive
@@ -739,32 +691,14 @@ LIGHT_REVIEW_LIMIT = "light_review_limit"
 #: by, a list of words or a string split as a shell would (``["bin/test.sh", "--fast"]``). The
 #: deck runs it itself after a base update, and a light pull request merges on it.
 TEST_COMMAND = "test_command"
-#: A ``[[repos]]`` key the deck's release alone reads (#4445): the words of the commit status or
-#: deployment environment that is this repository's production deploy, such as Drone's
-#: ``promote/production``. The deploy wait the deck registers on a merge is named by it, so it
-#: reads commit statuses and counts a later deploy that contains the merge.
+#: A ``[[repos]]`` key that is only checked (#4445): nothing reads it since the Work Controller
+#: took over merging (#6875). It holds the words of the commit status or deployment environment
+#: that is this repository's production deploy, such as Drone's ``promote/production``.
 DEPLOY_NAME = "deploy_name"
-#: A ``[[repos]]`` key the deck's router alone reads (#4794): the label it keeps on a Work's
-#: issue in this repository while every pull request registered for the Work has merged.
+#: A ``[[repos]]`` key that is only checked (#4794): nothing reads it since the Work Controller
+#: took over merging (#6875). It names a label for a Work's issue once its pull requests merged.
 PUBLISHED_LABEL = "published_label"
 _AUTO_RELEASE_CAPABILITIES = ("guarded_release", "merge_review")
-
-
-# The engine's own verify turn, and the rebase turn beside it, without the merge (#2375). A
-# project whose releases a person still starts — one that ships to a live store — needs its
-# reviewed heads verified all the same, and before this only a project that merged on its own
-# bits ever got the turn. Unset, it follows `auto_release`, so a project that says nothing keeps
-# exactly the behaviour it had.
-VERIFY_TURN = "verify_turn"
-
-
-def verify_turn(capabilities: Mapping) -> bool:
-    """Whether the engine reads the release bits to ask for rebase and verify turns (#2375).
-
-    ``auto_release`` implies it: merging on the bits needs the bits read. ``verify_turn = false``
-    beside ``auto_release = true`` is not a way to merge unverified, so it is ignored there.
-    """
-    return bool(capabilities.get(AUTO_RELEASE) or capabilities.get(VERIFY_TURN))
 
 
 def _checked_auto_release(capabilities: dict, report: Report) -> dict:
@@ -1260,10 +1194,9 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 "a pull request",
             )
             checks_required = False
-        # Read by the deck's release alone (#4172): this repository merges on a passed review
-        # and green tests while the project's other ones wait for a person's Merge. The engine
-        # keeps no field for it; it only
-        # refuses a value the deck could misread, or one on a repository with no pull requests.
+        # Only checked (#4172): nothing reads a repository's own switch since the Work
+        # Controller took over merging (#6875). The engine keeps no field for it; it refuses
+        # a value that is not a switch, or one on a repository with no pull requests.
         releases = entry.get(AUTO_RELEASE, False)
         if not isinstance(releases, bool) or (releases and not flags["holds_code"]):
             report.add(
@@ -1272,8 +1205,7 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 "set it only where this repository's reviewed, tested pull requests should "
                 "merge with nobody pressing Merge",
             )
-        # Read by the deck's router alone (#4326), as ``auto_release`` is: its
-        # pre-review-done also asks for a test run and a changed test here.
+        # Only checked (#4326), as ``auto_release`` is: nothing reads it (#6875).
         checks_tests = entry.get(CHECK_TESTS, False)
         if not isinstance(checks_tests, bool) or (checks_tests and not flags["holds_code"]):
             report.add(
@@ -1302,7 +1234,7 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 "must be a positive whole number, and only beside light_review",
                 "set it to how many light merges come before the review point (default 15)",
             )
-        # Read by the deck alone (#5068), as ``check_tests`` is.
+        # Read by the deck alone (#5068); the engine keeps no field for it.
         test_command = entry.get(TEST_COMMAND)
         if test_command is not None and (
             not _command_words(test_command) or not flags["holds_code"]
@@ -1313,7 +1245,7 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 " that holds code",
                 'set it to the pull-request test command, for example ["bin/test.sh", "--fast"]',
             )
-        # Read by the deck's release alone (#4445), as ``check_tests`` is.
+        # Only checked (#4445), as ``check_tests`` is: nothing reads it (#6875).
         deploy_name = entry.get(DEPLOY_NAME)
         if deploy_name is not None and (
             not isinstance(deploy_name, str)
@@ -1327,7 +1259,7 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 'set it to the words of the deploy\'s commit status, for example'
                 ' "promote/production"',
             )
-        # Read by the deck's router alone (#4794), as ``check_tests`` is.
+        # Only checked (#4794), as ``check_tests`` is: nothing reads it (#6875).
         published = entry.get(PUBLISHED_LABEL)
         if published is not None and (
             not isinstance(published, str)
@@ -1599,7 +1531,7 @@ def cross_check(manifest: Manifest, overlay: Overlay, report: Report) -> None:
         report.add(
             "overlay.contract",
             f"contract {overlay.contract} does not match the manifest's {manifest.contract}",
-            "regenerate the overlay with the Builder so both files share one contract",
+            "rewrite the older file so both share one contract",
         )
     by_id = {repo.id: repo for repo in manifest.repos}
     for repo in manifest.repos:
@@ -1684,9 +1616,6 @@ def cross_check(manifest: Manifest, overlay: Overlay, report: Report) -> None:
             )
 
 
-ExtensionValidator = object  # a callable (name, block, report) -> None; see #112
-
-
 def _validate_extensions(
     manifest: Manifest, overlay: Overlay, validators: dict | None, report: Report
 ) -> None:
@@ -1736,8 +1665,8 @@ def inspect(
 ) -> Draft:
     """The offline check: parse, validate shapes, cross-reference the two files.
 
-    No network and no credentials are needed, so the Builder's draft loop and a read-only
-    ``inspect`` can both run it as often as they like. Every problem found is reported at
+    No network and no credentials are needed, so ``inspect`` can
+    run it as often as it likes. Every problem found is reported at
     once; a non-empty report means the project is not ready.
     """
     report = Report()
@@ -1797,25 +1726,9 @@ class PollerConfig:
     def checkout(self, repo_id: str) -> str:
         return workspace_checkout(self.manifest, self.overlay, repo_id)
 
-    def worker_checkouts(self) -> dict[str, str]:
-        """Each issue repository's effective code checkout on this host."""
-        return worker_checkouts(self.manifest, self.overlay)
-
     def borrowed_workspaces(self) -> dict[str, str]:
         """Issue repositories that borrow a checkout, and the code repository each borrows."""
         return borrowed_workspaces(self.manifest)
-
-    def code_checkouts(self) -> dict[str, str]:
-        """Every code repository this project holds, and its checkout on this host."""
-        return code_checkouts(self.manifest, self.overlay)
-
-    def artifact_evidence(self) -> tuple[str, str]:
-        """Where screenshot evidence is committed: `owner/repo` and its checkout here."""
-        return artifact_evidence(self.manifest, self.overlay)
-
-    def closing_keyword_policies(self) -> dict[str, str]:
-        """Each code repository's declared pull request closing-keyword policy (#1734)."""
-        return closing_keyword_policies(self.manifest)
 
     @property
     def org(self) -> str:
@@ -1828,61 +1741,9 @@ def workspace_checkout(manifest: Manifest, overlay: Overlay, repo_id: str) -> st
     return overlay.checkouts.get(owner, "")
 
 
-def worker_checkouts(manifest: Manifest, overlay: Overlay) -> dict[str, str]:
-    """Each issue repository's effective code checkout on this host."""
-    return {
-        repo.id: checkout
-        for repo in manifest.repos
-        if repo.holds_issues and (checkout := workspace_checkout(manifest, overlay, repo.id))
-    }
-
-
 def borrowed_workspaces(manifest: Manifest) -> dict[str, str]:
     """Issue repositories that borrow a checkout, and the code repository each borrows."""
     return {repo.id: repo.workspace for repo in manifest.repos if repo.workspace}
-
-
-def code_checkouts(manifest: Manifest, overlay: Overlay) -> dict[str, str]:
-    """Every code repository this project holds, and where this host cloned it (#1578).
-
-    ``worker_checkouts`` answers "where is this card worked", which is one directory. This
-    answers "what code does this project own", which can be more: a project whose work spans
-    a second repository — an owned fork that holds no issues, say — needs its worker to know
-    that the other checkout exists, because the card cannot live in a tracker the fork does
-    not have and nothing else in the brief would ever name it.
-    """
-    return {
-        repo.id: checkout
-        for repo in manifest.repos
-        if repo.holds_code and (checkout := overlay.checkouts.get(repo.id, ""))
-    }
-
-
-def closing_keyword_policies(manifest: Manifest) -> dict[str, str]:
-    """Every code repository this project holds, and whether `Closes #n` is allowed there.
-
-    Only code repositories appear, because only they receive a pull request. A repository
-    absent from the answer is the default: AgentDeck's own generic instruction stands, which
-    is exactly what every project got before the field existed (#1734).
-    """
-    return {
-        repo.id: repo.closing_keywords for repo in manifest.repos if repo.holds_code
-    }
-
-
-def artifact_evidence(manifest: Manifest, overlay: Overlay) -> tuple[str, str]:
-    """The evidence repository as `owner/repo`, and where this host cloned it (#1791).
-
-    Both halves or neither: a name with no clone is somewhere the worker cannot push, and a
-    clone with no name is a directory it cannot address in an embed. Answering `("", "")` is
-    what leaves a project that named no evidence repository committing screenshots exactly
-    where it always did.
-    """
-    repo_id = manifest.artifact_repo()
-    checkout = overlay.checkouts.get(repo_id, "") if repo_id else ""
-    if not repo_id or not checkout:
-        return "", ""
-    return f"{manifest.board.org}/{repo_id}", checkout
 
 
 def load(manifest_path: str | Path, overlay_path: str | Path) -> PollerConfig:

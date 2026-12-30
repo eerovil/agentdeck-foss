@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
+from scan_state import from_scan
+
 from agentdeck.db import Db
 from agentdeck.memory_retry import (
     DELAY,
@@ -50,6 +52,7 @@ def _service(tmp_path, sessions, work_of=lambda session: WORK):
         scheduled.schedule,
         scheduled.exists,
         scheduled.ids_with_prefix_since,
+        look=lambda: from_scan,
     )
     return store, scheduled, service
 

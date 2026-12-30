@@ -30,7 +30,6 @@ time; a stored grouping taxonomy would be the boss-facing roll-up #414 rejected.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import functools
 import hashlib
 import json
@@ -43,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import gh_cli, merge_checks, poller_ops, wayfinder_map
+from . import gh_cli, poller_ops, wayfinder_map
 from .git_context import GitContext, GitContextResolver
 from .github_cache import GitHubMetadata, GitHubMetadataCache
 from .kanban import KanbanRef, KanbanTitleCache
@@ -58,8 +57,19 @@ _ISSUE_FIELDS = "number,title,url,state,labels,updatedAt,assignees,createdAt"
 # ``closingIssuesReferences`` is GitHub's own link from a pull request to the issues it closes,
 # in any repository: the one structural link a Work card in an issues-only repository has to
 # its pull request in a code repository (#2226).
-_PULL_FIELDS = "number,title,url,headRefName,baseRefName,isDraft,closingIssuesReferences"
+_PULL_FIELDS = "number,title,url,headRefName,baseRefName,isDraft,closingIssuesReferences,updatedAt"
 _PULL_FIELDS_TAG = hashlib.sha256(_PULL_FIELDS.encode()).hexdigest()[:8]
+# What ``clean_up`` deletes a week after it was read: the answers agents' ``gh`` got, which it
+# serves for minutes, then key forms nothing writes any more.
+_FORGOTTEN = (
+    "gh-shim:v1:",
+    "gh-shim:v2:",
+    "issue-list:v2:",
+    "issue-thread:v1:",
+    "pr-branch:v1:",
+    "pr-merge-checks:",
+    "sub-issues:v1:",
+)
 # One sub-issue of a parent issue (#3622): it may be in another repository.
 _SUB_ISSUES_JQ = (
     '[.[] | {repository: (.repository_url | split("/") | .[-2:] | join("/")), '
@@ -516,6 +526,8 @@ class IssueResolver:
 
     COMMAND_TIMEOUT_S = 10.0
     MAX_ISSUES = 100
+    # Quiet open pull requests read again in one ten-minute round.
+    QUIET_PULLS_MAX = 8
 
     def __init__(
         self,
@@ -528,9 +540,6 @@ class IssueResolver:
         self._gh = shutil.which("gh")
         self._metadata = metadata_cache or GitHubMetadataCache(cache_path)
         self._command_limit = asyncio.Semaphore(4)
-        #: Told when ``refresh_pull_rows`` rewrote rows from GitHub, so the Work router's
-        #: backstop looks again at a row that was a draft (#3903); None tells nobody.
-        self.on_pull_rows: Callable[[], object] | None = None
 
     def read_board(self) -> BoardView:
         return poller_ops.read_board(self._poller_root)
@@ -558,24 +567,6 @@ class IssueResolver:
         }
         values = self._metadata.peek_values(keys, strict=True, wait_s=self._wait_s())
         return {keys[key]: value for key, value in values.items() if isinstance(value, dict)}
-
-    def cached_parents(
-        self, repositories: Iterable[str], *, label: str
-    ) -> dict[tuple[str, int], dict]:
-        """Every cached issue record of ``repositories`` that names sub-issue counts or holds
-        ``label``, keyed ``(repository, number)``; local reads only (#5594). The text match is
-        wide: the caller judges the record. A failed read raises."""
-        found: dict[tuple[str, int], dict] = {}
-        for repository in repositories:
-            prefix = f"issue:v1:{repository.lower()}#"
-            rows = self._metadata.peek_prefix(
-                prefix, holding=('"subIssues":{', json.dumps(label)), wait_s=self._wait_s()
-            )
-            for key, value in rows.items():
-                number = key.removeprefix(prefix)
-                if number.isdecimal() and isinstance(value, dict):
-                    found[(repository, int(number))] = value
-        return found
 
     async def refresh_issue_records(
         self, refs: Iterable[tuple[str, int]], *, limit: int, ignore_backoff: bool = False
@@ -640,48 +631,43 @@ class IssueResolver:
         values = self._metadata.peek_values(keys, strict=True)
         return {keys[key]: value for key, value in values.items() if isinstance(value, dict)}
 
-    def stale_pull_rows(
-        self, refs: Iterable[tuple[str, int, str]], older_than_s: float
-    ) -> list[tuple[str, int, str]]:
-        """The ``(repository, number, head)`` refs whose cached row was read from GitHub, or
-        written by a webhook, at least ``older_than_s`` ago (#3217); local reads only. A pull
-        request with no row is left to whatever resolves it first."""
-        found = []
-        for ref in refs:
-            age = self._metadata.peek(f"pr-ref:v1:{ref[0].lower()}:{ref[1]}").age_s
-            if age is not None and age >= older_than_s:
-                found.append(ref)
+    async def refresh_quiet_pulls(self, *, older_than_s: float, skip: Iterable[str]) -> list[str]:
+        """Read again a few open pull requests nothing has told of for ``older_than_s``, the
+        longest unread first; the keys asked about (#6840). A merge whose notice never came
+        left its row open for good (#3217). ``skip`` holds the ones tried lately, so one that
+        cannot be read never keeps the others waiting."""
+        overdue = await asyncio.to_thread(self._metadata.overdue, "pr-ref:v1:", older_than_s)
+        tried = set(skip)
+        keys = [key for key in overdue if key not in tried][: self.QUIET_PULLS_MAX]
+        refs = [key.removeprefix("pr-ref:v1:").rsplit(":", 1) for key in keys]
+        await self.refresh_pull_rows(
+            [(repository, int(number)) for repository, number in refs], limit=len(refs)
+        )
+        return keys
+
+    def clean_up(self) -> int:
+        """Delete GitHub's old answers nobody comes back to (#6840); how many went. A worker
+        thread's call. Only the forms named here: an unknown one is kept."""
+        week = 7 * 24 * 3600.0
+        gone = sum(self._metadata.purge(prefix, week) for prefix in _FORGOTTEN)
+        current = f"pull-list:v1:{_PULL_FIELDS_TAG}:"
+        return gone + self._metadata.purge("pull-list:v1:", week, keep=current)
+
+    def list_changes(self) -> dict[str, list[object]]:
+        """When each watched repository's listed issues and pull requests last changed, as
+        GitHub said. A worker thread's call."""
+        found: dict[str, list[object]] = {}
+        for repository in self.read_board().issue_repositories:
+            keys = (f"issue-list:v1:{repository.lower()}", self._pull_cache_key(repository))
+            rows = [self._metadata.peek(key, strict=True).value for key in keys]
+            found[repository] = [
+                row.get("updatedAt")
+                for listed in rows
+                if isinstance(listed, list)
+                for row in listed
+                if isinstance(row, dict)
+            ]
         return found
-
-    def cached_merge_checks(
-        self, refs: Iterable[tuple[str, int]]
-    ) -> dict[tuple[str, int], dict]:
-        """Each armed pull request's last required-check row (``merge_checks.parse``), keyed
-        like ``cached_pulls``, in one cache read and never a GitHub call (#2275). A failed
-        read raises."""
-        keys = {
-            merge_checks.cache_key(repository, number): (repository, number)
-            for repository, number in refs
-        }
-        values = self._metadata.peek_values(keys, strict=True)
-        return {keys[key]: value for key, value in values.items() if isinstance(value, dict)}
-
-    async def refresh_merge_checks(self, refs: Iterable[tuple[str, int]], *, limit: int) -> int:
-        """Re-read at most ``limit`` armed pull requests' required checks once their cached
-        row has aged out (#2275); ``git_context``'s fetch, through this shared cache.
-
-        The oldest rows first, none read before them (#4217): a row still fresh costs no read
-        but took one of the ``limit`` places, so past ``limit`` candidates the same few were
-        asked every time and the rest never had their conflicts read."""
-        wanted = list(dict.fromkeys(refs))
-
-        def age(ref: tuple[str, int]) -> float:
-            found = self._metadata.peek(merge_checks.cache_key(*ref)).age_s
-            return float("inf") if found is None else found
-
-        wanted.sort(key=age, reverse=True)
-        resolver = GitContextResolver(metadata_cache=self._metadata)
-        return await resolver.refresh_merge_checks(wanted, limit=limit)
 
     async def refresh_pull_rows(self, refs: Iterable[tuple[str, int]], *, limit: int) -> int:
         """Re-read at most ``limit`` pull requests' cached rows from GitHub (#2236).
@@ -690,33 +676,7 @@ class IssueResolver:
         size; ``git_context``'s own fetch, through this resolver's shared cache.
         """
         resolver = GitContextResolver(metadata_cache=self._metadata)
-        read = await resolver.refresh_pulls(refs, limit=limit)
-        if read and self.on_pull_rows is not None:
-            with contextlib.suppress(Exception):
-                self.on_pull_rows()
-        return read
-
-    async def reread_merged_pull(
-        self, repository: str, number: int, *, retry_after_s: float | None = None
-    ) -> bool:
-        """Read a pull request the deck saw merge again (#5032); whether its row now reads
-        settled (not ``OPEN``).
-
-        Its row is marked stale first, so a read that fails still leaves it to the Work
-        overview's backfill within minutes rather than an hour. A read another process had in
-        flight from before the merge holds the row's lease, and may store ``OPEN`` over the
-        mark: so a row still open is marked and read once more after that lease ran out."""
-        key = f"pr-ref:v1:{repository.lower()}:{number}"
-        wait = self._metadata.LEASE_S if retry_after_s is None else retry_after_s
-        for attempt in range(2):
-            if attempt:
-                await asyncio.sleep(wait)
-            await asyncio.to_thread(self._metadata.expire, key)
-            await self.refresh_pull_rows([(repository, number)], limit=1)
-            held = (await asyncio.to_thread(self._metadata.peek, key)).value
-            if isinstance(held, dict) and str(held.get("state", "")).upper() not in {"", "OPEN"}:
-                return True
-        return False
+        return await resolver.refresh_pulls(refs, limit=limit)
 
     def cached(self) -> IssueBacklog:
         """The last shared issue lists, without refreshing or calling GitHub."""
@@ -1078,15 +1038,6 @@ class IssueResolver:
         ``sub_issues`` or child's ``issues`` delivery marks the row out of date, and the day
         only covers a lost delivery. Shared across processes like every other row here."""
         return (await self._sub_issues_lookup(repository, number))[0]
-
-    async def sub_issues_now(
-        self, repository: str, number: int
-    ) -> tuple[tuple[dict, ...] | None, bool]:
-        """The sub-issues read from GitHub now, whatever the cache holds, and whether that
-        read happened (#5354): a part's event may reach its epic's chat before the status
-        cache marked the list out of date. A failed read gives the held list and False."""
-        found, lookup = await self._sub_issues_lookup(repository, number, force=True)
-        return found, bool(found is not None and lookup.complete and lookup.refreshed)
 
     async def _sub_issues_lookup(
         self, repository: str, number: int, *, force: bool = False
@@ -1463,16 +1414,6 @@ class PendingItem:
         if self.issue is not None and labels:
             return any(self.issue.has_label(label) for label in labels)
         return False
-
-    @property
-    def owned_by_label(self) -> bool:
-        """The live issue is open and carries an ownership label (#866)."""
-        labels = self.ownership_labels or (
-            (self.ownership_label,) if self.ownership_label else ()
-        )
-        if self.issue is None or not self.issue.is_open or not labels:
-            return False
-        return any(self.issue.has_label(label) for label in labels)
 
     @property
     def waiting(self) -> bool:

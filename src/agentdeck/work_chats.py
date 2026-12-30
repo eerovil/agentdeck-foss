@@ -21,7 +21,17 @@ from .work_actions import ActionButton
 from .work_attention import ISSUE_CLOSED, NEEDS_ANSWER, START, UNSTARTED
 from .work_facts import MERGED
 from .work_overview import WorkCard
-from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, FrontRow, FrontSections, part_kind
+from .work_story import (
+    FINISHED,
+    IN_PROGRESS,
+    NEEDS_YOU,
+    PARKED_WAIT,
+    FrontRow,
+    FrontSections,
+    named_wait,
+    part_kind,
+)
+from .work_waits import NOBODY, PARTS, REMINDER, Wait
 
 # What a row is, which draws its face, its line and the chip that lists it.
 ASK = "ask"  # asks a question
@@ -36,9 +46,13 @@ PARK = "park"
 FOLDS = frozenset({WAIT, DONE, PARK})
 
 _FLOOR = datetime.min.replace(tzinfo=UTC)
+_NEVER = datetime.max.replace(tzinfo=UTC)
 # ``<kind> until 14:20`` or ``until Dec 18 09:00`` (``clock``): the next look.
 _UNTIL = re.compile(r",? until ((?:[A-Z][a-z]{2} \d{1,2} )?\d{1,2}:\d{2})")
 _LEAD = re.compile(r"^[\w.-]*#\d+: ")  # a child's ``#12: `` or ``repo#12: ``
+_SHA = re.compile(r"\b([0-9a-f]{7})[0-9a-f]{5,33}\b")  # a commit: its first seven are enough
+# The day in "until Tue 5 Jan 2027 23:12", as short as a phone's row needs it (#6944).
+_DAY = re.compile(r"\buntil [A-Z][a-z]{2} (\d{1,2} [A-Z][a-z]{2})(?: \d{4})?(?= \d{1,2}:\d{2})")
 _ASKED = re.compile(r"^answer in the chat: ")
 # How a chat ended without a next step (the retired Work status line, #5826), after what is known of
 # the live check: the reader wants the agent's own words, else that note.
@@ -77,7 +91,7 @@ class ChatRow:
     emoji: str
     title: str
     state: str
-    label: str  # the bold start of the line: the question, what it waits for
+    label: str  # the bold start of the line: the question, what it waits for (its own line)
     line: str
     foot: str
     at: datetime | None  # the row's place in the list and the time it shows
@@ -165,6 +179,41 @@ def _placed(row: FrontRow, state: str, since: Mapping[str, datetime]) -> datetim
     return moved.replace(minute=moved.minute // 10 * 10, second=0, microsecond=0)
 
 
+def _known_wait(row: FrontRow) -> Wait | None:
+    """What an idle row waits for, when that has words and an actor (without one they
+    say why nobody can tell); not on a Work held until a date."""
+    idle = row.status.headline == "Waiting" and row.status.kind != PARKED_WAIT
+    wait = named_wait(row.card) if idle else None
+    return wait if wait is not None and wait.who and wait.what else None
+
+
+def _waits_for(row: FrontRow) -> str:
+    """What a waiting row waits for (#6944), "" when nobody can say: from its waits, never from
+    its live check's note, which can be days old. An epic names the wait that ends first, its
+    own or an open part's, unless it is set aside itself."""
+    own = _known_wait(row.own or row)
+    found = [("", own)] if own is not None and own.kind != PARTS else []
+    if own is None or own.who != NOBODY:
+        home = row.card.source_label.rpartition("#")[0]
+        for part in row.children:
+            wait = _known_wait(part)
+            if wait is None or wait.who == NOBODY or part_kind(part, row.held) != "waiting":
+                continue  # one parked until the person writes is not what the epic waits for
+            repository, _, number = part.card.source_label.rpartition("#")
+            name = "" if repository == home else repository.rpartition("/")[2]
+            found.append((f"{name}#{number}", wait))
+    if not found:
+        return own.full_line.rstrip(".") if own is not None else ""
+    # A nested epic's "its open sub-issues" says least.
+    ref, wait = min(found, key=lambda item: (item[1].kind == PARTS, item[1].until or _NEVER))
+    text = _SHA.sub(r"\1", wait.full_line.rstrip("."))
+    if not ref:
+        return text
+    if wait.kind == REMINDER:
+        return text.replace(": ", f" for {ref}: ", 1)
+    return text.replace("Waiting for ", f"Waiting for {ref}: ", 1)
+
+
 def _says(row: FrontRow, state: str) -> tuple[str, str]:
     """(the bold start, the rest) of what the row says under its name."""
     line = _UNTIL.sub("", row.line)
@@ -189,8 +238,12 @@ def _says(row: FrontRow, state: str) -> tuple[str, str]:
         said = f"Merged {', '.join(merged)}" if merged else ""
     if state in {WAIT, PARK}:
         # No ring or badge says which of these it is, so the words do; a date (#5766) says when.
-        label = line if line.startswith("Waiting until ") else row.status.headline
-        return label, said or ("" if line == label else line)
+        dated = line if line.startswith("Waiting until ") else ""
+        found = "" if dated and row.status.kind == PARKED_WAIT else _waits_for(row)
+        if found:  # beside it the row's own line would say it again, or be an old note
+            return _DAY.sub(r"until \1", found, count=1), said
+        label = _DAY.sub(r"until \1", dated, count=1) or row.status.headline
+        return label, said or ("" if line in {dated, label} else line)
     return "", said or line or row.status.headline
 
 

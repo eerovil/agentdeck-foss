@@ -1,0 +1,12 @@
+{% set work = work|default(none) %}
+{% set question_id = question_id|default(none) %}
+{% set compact = true %}
+{% set chat = "deck" if key == "deck" else request.app.state.app_state.chat_identity_key(key) %}
+{% set box_options = {"action":"deck"} if key == "deck" else {"work":work, "question":question_id} if work else {} %}
+{% set session = {"key":key} %}
+{# Digested: htmx keeps an element in place by "#" and its id, and a Work's own id has : / and #. #}
+{% set box_id = "write-" ~ ((chat ~ " " ~ (work or "") ~ " " ~ (question_id or ""))|digest) %}
+<div data-chat-compact data-chat="{{ chat }}" id="{{ box_id }}" hx-preserve="true">
+  <div data-chat-bubbles aria-live="polite"></div>
+  {% include "partials/chat_box.html" %}
+</div>

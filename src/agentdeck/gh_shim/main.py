@@ -205,6 +205,21 @@ def _report_failure(
         _note(f"{summary or 'gh failed'}; spoke as {words}{logged}")
 
 
+def _no_pull_request(kind: str, stderr: str) -> bool:
+    """A read of a branch whose pull request is not open yet: an ordinary answer (#6840)."""
+    return kind == "read" and "no pull requests found for branch" in stderr
+
+
+def _ordinary_code(decision: Invocation, code: int, stdout: str) -> bool:
+    """Whether a non-zero code is a real answer, worth keeping with that code.
+
+    ``gh pr checks`` lists the checks and exits 8 while some run, 1 when one failed. It is
+    precisely the read a worker is tempted to loop on, so keeping it makes the loop free.
+    """
+    checks = (decision.group, decision.verb) == ("pr", "checks")
+    return checks and code in (1, 8) and bool(stdout.strip())
+
+
 def _run_real(
     argv: list[str],
     environment: dict[str, str],
@@ -214,8 +229,8 @@ def _run_real(
     quiet: bool = False,
 ) -> tuple[int, str]:
     """Run the actual ``gh``, capturing stdout and leaving stderr to the user.
-    ``stderr_seen`` collects a copy of what was written to stderr, for the one caller
-    that has to tell a refusal apart from any other failure. ``kind`` names the call in
+    ``stderr_seen`` collects a copy of what was written to stderr, for the callers
+    that have to tell a refusal apart from any other failure. ``kind`` names the call in
     the failure log. ``quiet`` is for the shim's own quota probes (#3344): the caller
     never ran them, so their stderr is not shown and a failure is only logged.
     """
@@ -264,7 +279,7 @@ def _run_real(
     sys.stderr.write(clean_stderr)
     if stderr_seen is not None:
         stderr_seen.append(clean_stderr)
-    if done.returncode != 0:
+    if done.returncode != 0 and not _no_pull_request(kind, clean_stderr):
         _report_failure(argv, environment, done.stderr or "", done.returncode, kind)
     return (done.returncode, done.stdout or "")
 
@@ -681,23 +696,21 @@ def _read(
                 served["refused"] = refused
                 return NOT_FETCHED
         _record(cache, environment, "read")
-        code, stdout = _run_real(argv, environment, kind="read")
-        if code != 0 and not stdout.strip():
-            # A failure with nothing but stderr behind it is not an answer, so
-            # it is never pinned as one.  `gh` failing is very often the rate
-            # limit itself, which is why this takes the cache's failure backoff
-            # rather than being re-issued on the next call.
+        said: list[str] = []
+        code, stdout = _run_real(argv, environment, stderr_seen=said, kind="read")
+        if code != 0 and not _ordinary_code(decision, code, stdout):
+            # A failure is shown to the caller and never kept, output or not: a 404 or 502
+            # body is not the answer. `gh` failing is very often the rate limit itself,
+            # which is why this takes the cache's failure backoff rather than being
+            # re-issued on the next call.
             served["failed"] = {"code": code, "stdout": stdout}
-            return None
+            # "No pull request yet" is no failure, and the next look may well find one.
+            return NOT_FETCHED if _no_pull_request("read", "".join(said)) else None
         payload: object = None
         try:
             payload = json.loads(stdout or "null")
         except ValueError:
             payload = None
-        # A non-zero code carrying output *is* an answer: `gh pr checks` exits
-        # 8 with the pending checks listed, and that is precisely the read a
-        # worker is tempted to sit in a loop on. Caching it with its exit code
-        # keeps `_CHECKS_PENDING` intact while making the loop cost nothing.
         return GitHubMetadata(
             {"code": code, "stdout": stdout},
             terminal=code == 0 and is_terminal(decision.group, decision.verb, payload),
@@ -835,6 +848,8 @@ def _main(arguments: list[str], call: dict[str, str]) -> int:
         if reason.startswith("no target owner"):
             # `gh api` has no --repo flag (#6547).
             way = "" if arguments[:1] == ["api"] else " or pass --repo owner/name"
+            if arguments[:1] == ["search"]:
+                way += " or one --owner"
             reason = (
                 f"no target owner for gh {' '.join(arguments[:2])}: run it inside a "
                 f"GitHub checkout of the repository it is about{way}"

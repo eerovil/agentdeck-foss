@@ -1,6 +1,6 @@
 {#- A Needs you row opened in place (#5341, `routes_works.work_inbox_panel`, `inbox_rows.js`):
     fetched when the row opens, so the page carries no forms. Every send goes the existing way:
-    a box to `/sessions/<key>/interaction`, a reply to `/works/<id>/message`, bound to the chat
+    a box to `/sessions/<key>/interaction`, a reply to `/sessions/<key>/messages`, bound to the chat
     and question shown here so a changed question refuses rather than taking the answer. -#}
 {%- set card = detail.card -%}
 <div class="fr-panel-body" data-fr-panel-body>
@@ -13,28 +13,13 @@
   {%- for box in boxes %}
   <div class="fr-panel-box-wrap" data-fr-box>
   {%- with session_key = box.session_key, interaction = box.interaction, advice = box.advice, scoped = true %}
-  {% include "partials/pending_interaction.html" %}
+  {% include "partials/chat_questions.html" if request is defined and request.app.state.chat_pages.door else "partials/pending_interaction.html" %}
   {%- endwith %}
   </div>
   {%- endfor %}
   {%- if reply %}
   <p class="fr-panel-question" data-fr-question>{{ question }}</p>
-  <form class="fr-reply" hx-post="{{ card.href }}/message" hx-target="#fr-reply-result"
-        hx-swap="innerHTML" hx-disabled-elt="find .fr-reply-send" data-work-message
-        data-agentdeck-action="send">
-    <input type="hidden" name="expect_chat" value="{{ reply.session_key }}">
-    <input type="hidden" name="expect_question" value="{{ reply.question_key }}">
-    <textarea name="message" rows="2" required aria-label="Answer the question" placeholder="Answer the question…"></textarea>
-    <div class="fr-reply-bar">
-      {%- for word in ("Yes", "No", "Do what you recommend") %}
-      <button type="button" class="fr-quick" data-fr-quick="{{ word }}">{{ word }}</button>
-      {%- endfor %}
-      <button type="submit" class="fr-reply-send" disabled>Send</button>
-    </div>
-    {#- An id, since a Retry resends by selector (`AgentDeckActionTiming.retryForm`); one row is
-        open at a time (`inbox_rows.js`), so it is unique on the page. #}
-    <div class="wd-message-result" id="fr-reply-result" data-work-message-result aria-live="polite"></div>
-  </form>
+  {% with key=reply.session_key, work=card.work_id, question_id=reply.question_key %}{% include "partials/chat_compact.html" %}{% endwith %}
   {%- elif unanswerable %}
   <p class="fr-panel-question" data-fr-question>{{ question }}</p>
   <p class="fr-panel-note">Answer it in the chat: this question cannot be matched to a reply here.</p>

@@ -21,6 +21,7 @@ from agentdeck.voice.mind import MindFailed, pieces
 from agentdeck.voice.parts import History, HistoryFailed, Reply
 from agentdeck.voice.places import DECK, KITCHEN
 from agentdeck.voice.requests import Requests
+from agentdeck.voice.talk import Facts
 from agentdeck.voice.timeline import read_file
 from agentdeck.voice_lines import talk_line
 from agentdeck.web import routes_voice
@@ -36,6 +37,8 @@ class DeckChat:
         self.replies, self.version, self.working, self.lost = [], 0, False, False
         self.steps = ()
         self.verdicts = []  # what the check answers next; else all is new
+        self.finnish = []  # how the English ones go in Finnish, in turn
+        self.put = []  # and those that were asked for
         self.written = []  # what reached it, by the count that its replies have too
         self.queue = None  # a list: what was sent waits there for its turn
         self.results = []  # how the next sends end; else they arrive
@@ -46,6 +49,7 @@ class DeckChat:
             self.follow,
             self.check,
         )
+        deck.finnish = self.in_finnish
         deck.chat = self
 
     def writes(self, text, final=True):
@@ -106,6 +110,16 @@ class DeckChat:
         if verdict is None:
             raise TimeoutError
         return verdict or "1 new 2 new 3 new"
+
+    async def in_finnish(self, text):
+        self.put.append(text)
+        found = self.finnish.pop(0)
+        if isinstance(found, asyncio.Event):
+            await found.wait()
+            found = self.finnish.pop(0)
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     @property
     def words(self):
@@ -346,20 +360,293 @@ async def test_a_process_killed_as_it_sends_tells_that_and_sends_no_more(phones,
     assert not back.deck.chat.sent and states(back) == ["lost"]
 
 
-async def test_a_line_lost_before_it_went_asks_when_it_is_back(phones, phone):  # noqa: F811
+async def test_a_line_lost_in_the_same_process_asks_when_it_is_back(phones, phone):  # noqa: F811
+    """#6958 A8: such a line is noticed late, so a "no" may have been lost."""
     await takes(phone)
     await phone.hang_up()
+    phone.got.clear()
+    await phone.call()
+    await phone.quiet(2)
+    assert phone.said == [asks.ASK_LOST.format(words="korjaa se zoomi")]
+    # An update now, with that question open, does not settle it.
+    back = await updated(phones, phone)
+    await back.quiet(3)
+    assert back.said == phone.said and not back.deck.chat.sent
+    await back.play()
+    await back.speak("joo")
+    await back.quiet(1)
+    assert back.deck.chat.words == ["korjaa se zoomi"]
+
+
+# --- cut off by an update of the deck (#6958)
+
+
+async def updated(phones, phone, after=2.0, answers=()):  # noqa: F811
+    """The page of ``phone`` is with a new process ``after`` seconds."""
+    if phone.talk.send is not None:
+        await phone.hang_up(update=True)
     kept = read_file(phone.talk.timeline.path)
-    for new in (False, True):  # the same process, and a new one
-        page = phones(kept=kept, parts=both) if new else phone
-        page.got.clear()
-        await page.call()
-        await page.quiet(2)
-        assert page.said == [asks.ASK_LOST.format(words="korjaa se zoomi")]
-        await page.play()
-        await page.speak("joo")
-        await page.quiet(1)
-        assert page.deck.chat.words == ["korjaa se zoomi"]
+    for entry in kept["entries"]:
+        if "sure" in entry["more"]:
+            entry["more"]["sure"] -= after
+    back = phones(kept=kept, parts=both)
+    back.mind.answers[:] = answers
+    return await back.call()
+
+
+@pytest.mark.parametrize("cut", ["its line", "the quiet", "ready"])
+async def test_an_update_does_not_ask_again_what_was_taken(phones, phone, cut):  # noqa: F811
+    """A1, A2, A9."""
+    await phone.ask("korjaa se zoomi", FIX)
+    if cut != "its line":
+        await phone.play()
+    if cut == "ready":
+        phone.talk.timeline.of("request")[0].state = "ready"
+    back = await updated(phones, phone)
+    await back.quiet(2)
+    assert back.said == [asks.GOES_ON] and not back.deck.chat.sent
+    await back.play()
+    await back.quiet(1)
+    assert not back.deck.chat.sent  # a moment for "no, hold on"
+    await back.quiet(3)
+    ((words, note, _),) = back.deck.chat.sent
+    assert words == "korjaa se zoomi" and asks.RESUMED in note
+    assert back.said == [asks.GOES_ON] and states(back) == ["sent"]
+    await takes(back)
+    await back.quiet(2)
+    assert len(back.deck.chat.sent) == 2 and asks.RESUMED not in back.deck.chat.sent[1][1]
+
+
+@pytest.mark.parametrize("after, goes", [(asks.UPDATE_S - 1, True), (asks.UPDATE_S, False)])
+async def test_only_a_short_break_goes_on_by_itself(phones, phone, after, goes):  # noqa: F811
+    """A3."""
+    await takes(phone)
+    back = await updated(phones, phone, after)
+    await back.quiet(2)
+    await back.play()
+    await back.quiet(3)
+    question = asks.ASK_LOST.format(words="korjaa se zoomi")
+    assert back.said[0] == (asks.GOES_ON if goes else question)
+    assert len(back.deck.chat.sent) == goes
+
+
+@pytest.mark.parametrize("heard", [False, True])  # that it goes on
+@pytest.mark.parametrize("verb", ["withdraw", "change"])
+async def test_what_they_say_after_an_update_counts(phones, phone, verb, heard):  # noqa: F811
+    """A4."""
+    await takes(phone)
+    n = phone.talk.timeline.of("request")[0].n
+    back = await updated(phones, phone)
+    if heard:
+        await back.quiet(2)
+        await back.play()
+    words = {"withdraw": "eiku älä", "change": "ja se lista"}[verb]
+    await back.ask(words, f"Selvä homma.\n>> {verb} {n}: the list too")
+    for _ in range(4):
+        await back.play()
+        await back.quiet(2)
+    assert back.deck.chat.words == ([] if verb == "withdraw" else [f"korjaa se zoomi {words}"])
+
+
+@pytest.mark.parametrize("doubt", ["speaking", "no words yet", "unanswered", "unsure", "bare"])
+async def test_an_update_in_doubt_still_asks(phones, phone, doubt):  # noqa: F811
+    """A5."""
+    words = {
+        "unsure": {"segments": [{"text": "korjaa se zoomi", "unsure": True}]},
+        "bare": "joo",
+    }.get(doubt, "korjaa se zoomi")
+    if doubt == "bare":
+        await phone.ask("entä se zoomi", "Korjataanko se?")
+        await phone.play()
+    await takes(phone, words)
+    assert states(phone) == ["settling"]
+    if doubt == "speaking":
+        await phone.sound(0.4, 0.9)
+    elif doubt == "no words yet":
+        phone.deck.gate.clear()
+        await phone.speak("eiku älä")
+    elif doubt == "unanswered":
+        await phone.ask("eiku älä", (asyncio.Event(), ""))
+    answers = ["Hetkinen."] if doubt == "unanswered" else []
+    back = await updated(phones, phone, answers=answers)
+    for _ in range(3):
+        await back.quiet(2)
+        await back.play()
+    assert asks.GOES_ON not in back.said and not back.deck.chat.sent
+    assert any("Hoidanko sen" in line for line in back.said)
+
+
+async def test_a_network_drop_just_before_an_update_asks(phones, phone):  # noqa: F811
+    """A8: with the page gone, an update that waited for a pause goes on at once."""
+    await takes(phone)
+    await phone.hang_up()
+    back = await updated(phones, phone)
+    await back.quiet(3)
+    assert back.said == [asks.ASK_LOST.format(words="korjaa se zoomi")]
+    assert not back.deck.chat.sent
+
+
+async def test_a_look_at_the_chat_that_ends_after_the_update_sends_nothing(phones, phone):  # noqa: F811
+    phone.deck.chat.writes("Suljetaanko se vanha työ?")
+    await phone.quiet(2)
+    await phone.play()
+    gate, look = asyncio.Event(), phone.deck.history
+
+    async def slow():
+        await gate.wait()
+        return await look()
+
+    await phone.ask("joo suljetaan se", "Selvä, suljetaan.\n>> Yes, close it")
+    await phone.play()
+    for part in phone.talk.parts:
+        part.ports.history = slow
+    await phone.quiet(2)
+    assert states(phone) == ["ready"] and phone.talk.parts[0].checking
+    await phone.hang_up(update=True)
+    gate.set()
+    await phone.settle()
+    assert states(phone) == ["ready"] and not phone.deck.chat.sent
+    back = await updated(phones, phone)
+    back.deck.chat.replies = phone.deck.chat.replies
+    for _ in range(3):
+        await back.quiet(2)
+        await back.play()
+    assert back.deck.chat.words == ["joo suljetaan se"]
+
+
+@pytest.mark.parametrize("late", ["the talk", "its request"])
+async def test_a_late_save_of_the_old_process_brings_nothing_back(phones, phone, late):  # noqa: F811
+    await takes(phone)
+    old = phone.talk.timeline.of("request")[0]
+    back = await updated(phones, phone)
+    await back.ask("eiku älä", f"Selvä, jätetään.\n>> withdraw {old.n}")
+    await back.play()
+    assert states(back) == ["withdrawn"]
+    if late == "the talk":
+        phone.talk.save()
+    else:  # it was about to send it
+        phone.talk.parts[0]._attempt(phone.talk.parts[0].all[0], None, "", lambda: False)
+        await phone.settle()
+    assert phone.talk.timeline.taken and not phone.deck.chat.sent
+    third = await updated(phones, back)
+    await third.quiet(3)
+    assert states(third) == ["withdrawn"] and not third.said and not third.deck.chat.sent
+
+
+async def test_a_yes_to_its_going_on_does_not_have_it_said_again(phones, phone):  # noqa: F811
+    """A4."""
+    await takes(phone)
+    back = await updated(phones, phone)
+    await back.quiet(2)
+    await back.play()
+    await back.speak("joo")
+    for _ in range(3):
+        await back.quiet(2)
+        await back.play()
+    assert back.said == [asks.GOES_ON] and back.deck.chat.words == ["korjaa se zoomi"]
+
+
+@pytest.mark.parametrize("first", ["doubtful", "clear"])
+async def test_a_doubtful_request_puts_no_clear_one_in_doubt(phones, phone, first):  # noqa: F811
+    """A13."""
+    unsure = {"segments": [{"text": "korjaa se zoomi", "unsure": True}]}
+    asked = [(unsure, FIX), ("ja se lista", "Joo, listakin.\n>> Fix the list")]
+    for words, answer in asked if first == "doubtful" else asked[::-1]:
+        open_now = "".join(f"\n>> keep {r.n}" for r in phone.talk.parts[0].open())
+        await phone.ask(words, answer + open_now)
+    back = await updated(phones, phone, answers=["Korjataanko se zoomi?"])
+    for _ in range(3):
+        await back.quiet(2)
+        await back.play()
+    assert back.said == [asks.GOES_ON, "Korjataanko se zoomi?"]
+    clear = next(e for e in back.talk.timeline.of("request") if e.text == "ja se lista")
+    assert clear.state == ("ready" if first == "doubtful" else "sent")
+    await back.speak("joo")
+    await back.quiet(2)
+    assert sorted(back.deck.chat.words) == ["[unsure: korjaa se zoomi]", "ja se lista"]
+
+
+async def test_two_requests_go_on_with_one_word(phones, phone):  # noqa: F811
+    await takes(phone)
+    n = phone.talk.timeline.of("request")[0].n
+    await phone.ask("ja se lista", f"Joo, listakin.\n>> keep {n}\n>> Fix the list")
+    assert states(phone) == ["settling"] * 2
+    back = await updated(phones, phone)
+    for _ in range(3):
+        await back.quiet(2)
+        await back.play()
+    assert back.said == [asks.GOES_ON]
+    assert back.deck.chat.words == ["korjaa se zoomi", "ja se lista"]
+
+
+async def test_a_process_killed_before_it_noted_the_break_asks(phones, phone):  # noqa: F811
+    """A6; for one killed as it sends, see above."""
+    await takes(phone)
+    kept = read_file(phone.talk.timeline.path)
+    back = await phones(kept=kept, parts=both).call()
+    await back.quiet(3)
+    assert back.said == [asks.ASK_LOST.format(words="korjaa se zoomi")]
+    assert not back.deck.chat.sent
+
+
+async def test_a_second_update_sends_it_once(phones, phone):  # noqa: F811
+    """A7."""
+    await takes(phone)
+    first = await updated(phones, phone)
+    await first.quiet(2)
+    second = await updated(phones, first)
+    await second.quiet(2)
+    await second.play()
+    await second.quiet(3)
+    third = await updated(phones, second)
+    await third.quiet(3)
+    assert first.said == second.said == [asks.GOES_ON] and not third.said
+    sent = [len(page.deck.chat.sent) for page in (phone, first, second, third)]
+    assert sent == [0, 0, 1, 0]
+
+
+async def test_the_kitchen_goes_on_at_once_after_an_update(phones):  # noqa: F811
+    """A11."""
+
+    def parts(deck):
+        return both(deck, KITCHEN.pauses, KITCHEN.checked)
+
+    kitchen = await phones(place=KITCHEN, parts=parts).call()
+    kitchen.mind.answers.clear()
+    kitchen.talk.post("press")
+    await kitchen.ask("lisää maito", "Joo, maito listalle.\n>> Add milk")
+    assert states(kitchen) == ["settling"]
+    await kitchen.hang_up(update=True)
+    kept = read_file(kitchen.talk.timeline.path)
+    back = await phones(place=KITCHEN, kept=kept, parts=parts).call()
+    await back.quiet(1)
+    assert back.deck.chat.words == ["lisää maito"] and asks.GOES_ON not in back.said
+
+
+async def test_it_asks_in_a_question_of_its_own(phones, phone):  # noqa: F811
+    """A10."""
+    await takes(phone)
+    back = await updated(phones, phone, after=60, answers=["Yhteys pätki. Korjataanko se zoomi?"])
+    await back.quiet(2)
+    assert back.said == ["Korjataanko se zoomi?"]  # only the question
+    note = back.mind.asked[0].notes[-1]
+    assert '"korjaa se zoomi" (read as: Fix the zoom)' in note
+    await back.play()
+    await back.quiet(2)
+    assert len(back.said) == 1 and not back.deck.chat.sent
+    await back.speak("joo")
+    await back.quiet(1)
+    assert back.deck.chat.words == ["korjaa se zoomi"]
+
+
+async def test_its_own_question_cut_by_a_cough_is_asked_again(phones, phone):  # noqa: F811
+    await takes(phone)
+    answers = ["Korjataanko se zoomi?", "Korjataanko zoomi?"]
+    back = await updated(phones, phone, after=60, answers=answers)
+    await back.quiet(2)
+    await back.speak("", 1.0)
+    await back.quiet(3)
+    assert back.said == answers and not back.deck.chat.sent
 
 
 async def test_a_talk_that_nobody_holds_any_more_sends_nothing(phone):
@@ -570,6 +857,93 @@ async def test_a_yes_to_the_helpers_own_question_goes_with_that_question(phone):
     assert words == "joo" and heard is None and asks.ANSWERED.format(question=ITEM) in note
 
 
+ROWS = "Kannassa on 17 väärää siirtoa. Poistetaanko ne?"
+
+
+@pytest.mark.parametrize("words", ["poistetaan ne joo", "kyllä poista ne kaikki"])
+@pytest.mark.parametrize("way", ["heard", "spoken over", "deck chat"])
+async def test_a_yes_in_a_sentence_carries_the_question_and_the_second_ask(phone, way, words):
+    """#6951: as a bare yes does, to the helper and again to the deck chat."""
+    if way == "deck chat":
+        await reads(phone, f"🔊 {ROWS}")
+    else:
+        await phone.ask("seuraava", ROWS)
+    if way != "spoken over":
+        await phone.play()
+    await phone.ask(words, "Selvä, poistetaan.\n>> Yes, delete the rows")
+    (note,) = [n for n in phone.mind.asked[-1].notes if n.startswith("Before the words below")]
+    assert "Poistetaanko ne?" in note and "ask once more now" in note
+    await phone.play()
+    await phone.quiet(2)
+    ((sent, note, _),) = phone.deck.chat.sent
+    assert sent == words and "Poistetaanko ne?" in note
+    assert "ask them once more before you do it" in note
+
+
+@pytest.mark.parametrize("asker", ["helper", "deck chat"])
+@pytest.mark.parametrize(
+    "words, reply",
+    [
+        ("joo", "Sano vielä kokonaisella lauseella, mitä haluat."),
+        ("joo", "Selvä.\n>> Yes"),  # the talk itself then says WHOLE_ANSWER
+        ("mitä siirtoja", "Ne tulivat kahteen kertaan."),
+    ],
+)
+@pytest.mark.parametrize("second", [False, True])
+async def test_a_line_that_asks_nothing_does_not_hide_the_question(
+    phone, asker, words, reply, second
+):
+    """#6951: they are told to say it in a whole sentence, and do."""
+    if asker == "helper":
+        await phone.ask("seuraava", ROWS)
+    else:
+        await reads(phone, f"🔊 {ROWS}")
+    question = "Poistetaanko ne?"
+    if second:
+        question = "Varmistan vielä: häviävätkö ne?"
+        await phone.play()
+        await phone.ask("poistetaan ne joo", question)
+    await phone.ask(words, reply)  # over the question
+    await phone.play()
+    await phone.quiet(2)
+    if ">>" in reply:
+        assert phone.said[-1] == asks.WHOLE_ANSWER
+        await phone.play()
+    assert not phone.deck.chat.sent
+    await phone.ask("joo poistetaan ne", "Selvä, poistetaan.\n>> Yes, delete the rows")
+    (note,) = [n for n in phone.mind.asked[-1].notes if n.startswith("Before the words below")]
+    assert question in note
+    await phone.play()
+    await phone.quiet(2)
+    ((_, note, _),) = phone.deck.chat.sent
+    assert "asked aloud" in note and question in note
+
+
+async def test_a_second_yes_goes_with_the_second_question(phone):
+    """#6951: the deck chat sees that they were asked twice, and need not ask a third time."""
+    await phone.ask("seuraava", ROWS)
+    await phone.play()
+    await phone.ask("poistetaan ne joo", "Varmistan vielä: 17 siirtoa häviää. Poistetaanko?")
+    await phone.play()
+    assert not phone.deck.chat.sent
+    await phone.ask("joo poistetaan", "Selvä, poistetaan.\n>> Yes, delete the rows")
+    await phone.play()
+    await phone.quiet(2)
+    ((_, note, _),) = phone.deck.chat.sent
+    assert "Varmistan vielä: 17 siirtoa häviää. Poistetaanko?" in note
+
+
+async def test_words_after_no_question_carry_no_second_ask(phone):
+    await phone.ask("mitä kuuluu", "Kaikki on hyvin.")
+    await phone.play()
+    await phone.ask("korjaa se zoomi", FIX)
+    assert "one yes" not in str(phone.mind.asked[-1].notes)
+    await phone.play()
+    await phone.quiet(2)
+    ((_, note, _),) = phone.deck.chat.sent
+    assert "asked aloud" not in note
+
+
 async def test_a_yes_to_the_next_question_does_not_lose_the_answer_before_it(phone):
     await takes(phone, "sulje se eka", f"Selvä. {ITEM}\n>> Close the first")
     n = phone.talk.timeline.of("request")[0].n
@@ -612,14 +986,15 @@ async def test_a_yes_to_no_question_adds_nothing_to_an_open_request(phone, wish,
     assert "Close it too" not in str(phone.deck.chat.sent)
 
 
-async def test_the_note_keeps_its_start_with_a_long_question_and_a_long_talk(phone):
+@pytest.mark.parametrize("yes", ["joo", "joo suljetaan se"])
+async def test_the_note_keeps_its_start_with_a_long_question_and_a_long_talk(phone, yes):
     long = "Vanha raporttityö on ollut auki jo pitkään ja uusi korvaa sen. " * 8
     for n in range(8):
         await phone.ask(f"kerro lisää {n}", "Se on se vanha raporttityö, jonka uusi korvaa.")
         await phone.play()
     await phone.ask("seuraava", f"{long}Suljetaanko se?")
     await phone.play()
-    await phone.ask("joo", f"Selvä, suljetaan.\n>> {'Yes, close the old Work. ' * 14}")
+    await phone.ask(yes, f"Selvä, suljetaan.\n>> {'Yes, close the old Work. ' * 14}")
     await phone.play()
     await phone.quiet(2)
     ((_, note, _),) = phone.deck.chat.sent
@@ -708,6 +1083,74 @@ async def test_which_part_of_a_reply_is_read(phone, text, final, said):
     phone.deck.chat.writes(text, final)
     await phone.quiet(2)
     assert phone.said == said
+
+
+NOTICE = "The Work that removes the old copy has started too. One thing is still untried."
+
+
+@pytest.mark.parametrize("text", [NOTICE, "🔊 Vanhan poisto alkoi. One thing is still untried."])
+async def test_an_english_reply_is_read_in_finnish(phone, text):
+    """#6947: also one with no mark, as the deck chat wrote after a Work's notice."""
+    phone.deck.chat.finnish = ["Vanhan poisto alkoi. Yksi asia on vielä kokeilematta."]
+    phone.deck.chat.writes(text)
+    await phone.quiet(2)
+    assert phone.said == ["Vanhan poisto alkoi.", "Yksi asia on vielä kokeilematta."]
+    await phone.play()
+    await phone.quiet(5)
+    assert len(phone.said) == 2 and phone.deck.chat.put == [text.removeprefix("🔊 ")]
+    assert "1. Vanhan poisto alkoi." in phone.deck.chat.checked[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Työ nimeltä Remove the old copy of the agent guide on nyt valmis ja odottaa sinua.",
+        "He tulevat huomenna.",
+        "Some on hiljaa tänään.",
+        "Into on kova.",
+        "PR:in tarkistus valmistui.",
+        "PR:it ovat valmiit.",
+    ],
+)
+async def test_a_finnish_reply_with_an_english_title_or_look_is_read_as_it_is(phone, text):
+    assert await reads(phone, f"🔊 {text}") == text
+    assert not phone.deck.chat.put
+
+
+async def test_they_speak_while_the_finnish_is_made(phone):
+    made = asyncio.Event()
+    phone.deck.chat.finnish = [made, "Vanhan poisto alkoi."]
+    phone.deck.chat.writes(NOTICE)
+    await phone.quiet(2)
+    assert not phone.said
+    await phone.ask("mitä kuuluu", "Hyvää.")
+    made.set()
+    await phone.play()
+    await phone.quiet(3)
+    assert phone.said == ["Hyvää.", "Vanhan poisto alkoi."] and len(phone.deck.chat.put) == 1
+
+
+@pytest.mark.parametrize("found", [TimeoutError(), NOTICE, ""])
+async def test_english_that_cannot_be_put_in_finnish_is_not_read(phone, found):
+    phone.deck.chat.finnish = [found]
+    phone.deck.chat.writes(NOTICE)
+    await phone.quiet(2)
+    assert phone.said == [chats.NOT_FINNISH]
+    await phone.play()
+    phone.deck.chat.writes("🔊 Lista on valmis.")
+    await phone.quiet(5)
+    assert phone.said == [chats.NOT_FINNISH, "Lista on valmis."] and len(phone.deck.chat.put) == 1
+
+
+async def test_a_yes_to_a_question_put_in_finnish_answers_nothing(phone):
+    """The words they heard were not the deck chat's."""
+    phone.deck.chat.finnish = ["Poistetaanko se vanha?"]
+    assert await reads(phone, "Shall we delete the old one?") == "Poistetaanko se vanha?"
+    await phone.play()
+    await phone.ask("joo", "Selvä.\n>> Yes")
+    await phone.play()
+    await phone.quiet(2)
+    assert not phone.deck.chat.sent
 
 
 async def test_the_next_reply_waits_for_the_answer_to_a_question(phone):
@@ -1084,12 +1527,132 @@ async def test_at_rest_it_wakes_to_say_so_only_for_a_request_left_open(phone, mo
     chat.working = False
     if before != "one answered aloud":
         chat.writes("🔊" if before == "a request" else "💡")
-    await phone.quiet(12)
+    await phone.quiet(14)  # the lines of the talk go only now
     assert endings(phone) == (before == "a request")
     if before != "a request":
         phone.talk.post("listen")  # nor when they wake it later
         await phone.quiet(6)
         assert not phone.talk.ear.resting and endings(phone) == 0
+
+
+def waits(phone, *asks):
+    """What the deck's facts say waits for the owner, from now on."""
+    phone.deck.known = Facts(("WAITING",), frozenset({"waiting"}), {("asks", a) for a in asks})
+    phone.talk.facts_at = 0.0
+
+
+def offers(phone):
+    """What the quick voice was asked to offer, each time."""
+    start = chats.OFFER.partition("{}")[0]
+    notes = [note for ask in phone.mind.asked for note in ask.notes if note.startswith(start)]
+    return [note[len(start) :].partition(" (End")[0] for note in notes]
+
+
+SEARCH, MAC = "acme/games#1: Otetaanko haku?", "acme/games#2: Onko Mac auki?"
+OFFERED = "Sua odottaa vielä se hidas hakusivu, käydäänkö se?"
+
+
+async def small_talk(phone, answer=OFFERED):
+    """They say something, nothing comes of it, and it is quiet until what waits is offered."""
+    chat = phone.deck.chat
+    await phone.ask("onpa kiva ilma", "No niin on.")
+    await phone.play()
+    await phone.quiet(4.5)
+    phone.mind.answers = [answer]
+    chat.writes("💡")
+    await phone.quiet(3)
+
+
+async def test_what_waits_is_offered_once_in_a_quiet_spell(phones, phone):  # noqa: F811
+    """#6959, G1 and G2."""
+    waits(phone, SEARCH)
+    await small_talk(phone)
+    assert phone.said[-1] == OFFERED and offers(phone) == [SEARCH]
+    await phone.play()
+    await phone.quiet(20)
+    assert offers(phone) == [SEARCH] and endings(phone) == 0
+    # The next quiet: the same is not offered again, but what came since is.
+    phone.talk.post("listen")
+    await small_talk(phone, "Ei mulla tästä muuta nyt.")
+    await phone.play()
+    assert offers(phone) == [SEARCH] and endings(phone) == 1
+    waits(phone, SEARCH, MAC)
+    await small_talk(phone)
+    assert offers(phone) == [SEARCH, MAC]
+    await phone.play()
+    # Nor after a restart.
+    await phone.hang_up()
+    again = phones(kept=read_file(phone.talk.timeline.path), parts=both)
+    again.deck.chat.replies = phone.deck.chat.replies
+    await again.call()
+    waits(again, SEARCH, MAC)
+    await small_talk(again, "Ei mulla tästä muuta nyt.")
+    assert offers(again) == [] and endings(again) == 1
+    phone.talk.post("page", send=phone.send)
+
+
+@pytest.mark.parametrize("how", ["cut by them", "never begun", "three dots"])
+async def test_an_offer_counts_once_they_have_heard_some_of_it(phone, how):
+    """#6959, G3: the failure case. What they never heard is offered in the next quiet."""
+    waits(phone, SEARCH)
+    if how == "never begun":
+        await small_talk(phone, (gate := asyncio.Event(), OFFERED))
+        phone.deck.chat.writes("🔊 Zoomi on korjattu.")
+        await phone.quiet(1.5)
+        gate.set()
+    else:
+        await small_talk(phone, "..." if how == "three dots" else OFFERED)
+    if how == "cut by them":
+        await phone.sound(1.0, 0.9)
+        phone.deck.words.append("odota")
+        await phone.sound(0.45)
+    await phone.quiet(1)
+    await phone.play()
+    await small_talk(phone)
+    assert offers(phone) == [SEARCH] * (1 if how == "cut by them" else 2)
+
+
+@pytest.mark.parametrize(
+    "written, said",
+    [
+        (OFFERED, True),
+        ("Ei mulla tästä muuta nyt.", True),  # they had talked of all that waits
+        ("...", False),
+        ("The owner said goodbye, so the answer is three dots.", False),
+        ("Haluatko, että teen siitä työn?", False),
+    ],
+)
+async def test_only_an_offer_or_that_nothing_comes_is_said(phone, written, said):
+    """#6959, G4."""
+    waits(phone, SEARCH)
+    await small_talk(phone, written)
+    assert offers(phone) == [SEARCH] and phone.said[-1] == (written if said else "No niin on.")
+
+
+@pytest.mark.parametrize("waiting", [(), (SEARCH,)])
+@pytest.mark.parametrize("after, told", [(0.25, True), (1.0, True), (6.0, False)])
+async def test_a_check_that_ends_as_it_falls_asleep_is_not_met_with_silence(
+    phone, waiting, after, told
+):
+    """#6959, G5: the talk of 30 December, 18:39."""
+    waits(phone, *waiting)
+    chat = phone.deck.chat
+    await phone.ask("onpa kiva ilma", "No niin on.")
+    await phone.play()
+    while not chat.followed:
+        await phone.quiet(0.25)
+    chat.working = True
+    while not phone.talk.ear.resting:
+        await phone.quiet(0.25)
+    await phone.quiet(after)
+    phone.mind.answers = [OFFERED if waiting else "Ei mulla tästä muuta nyt."]
+    chat.working = False
+    chat.writes("💡")
+    await phone.quiet(12)
+    assert endings(phone) + len(offers(phone)) == told
+    assert phone.said[-1] == (
+        "No niin on." if not told else OFFERED if waiting else "Ei mulla tästä muuta nyt."
+    )
 
 
 async def test_work_begun_while_it_is_said_does_not_have_it_said_again(phone):
@@ -1263,6 +1826,308 @@ async def kitchen(phones):  # noqa: F811
     phone.talk.post("press")
     await phone.quiet(0.5)
     return phone
+
+
+def remarks(phone):
+    """How many times the quick voice was asked to tell what is being done."""
+    start = chats.DOING.partition("{}")[0]
+    return sum(any(note.startswith(start) for note in ask.notes) for ask in phone.mind.asked)
+
+
+async def kitchen_waits(phone, words="imuroi olohuone", answer=None):
+    """They ask for something, hear it named, and the kitchen chat is at work on it."""
+    phone.deck.chat.working, phone.deck.chat.steps = True, ("Vacuum: living room",)
+    await phone.ask(words, answer or "Joo, imuroidaan olohuone.\n>> Vacuum the living room")
+    await phone.play()
+
+
+async def test_the_kitchen_names_the_matter_and_passes_it_on_once(kitchen):
+    """#6915, T1."""
+    await kitchen_waits(kitchen)
+    await kitchen.quiet(1)
+    assert kitchen.said == ["Joo, imuroidaan olohuone."]
+    assert kitchen.deck.chat.words == ["imuroi olohuone"]
+
+
+async def test_the_kitchen_tells_once_what_is_done_in_a_long_wait(kitchen):
+    """#6915, T2 and T4."""
+    await kitchen_waits(kitchen)
+    await kitchen.quiet(2.5)
+    assert not remarks(kitchen)
+    kitchen.mind.answers = ["Käynnistän just imuria."]
+    await kitchen.quiet(1.5)
+    assert kitchen.said[1:] == ["Käynnistän just imuria."]
+    await kitchen.play()
+    await kitchen.quiet(30)
+    assert remarks(kitchen) == 1
+    kitchen.talk.post("press")
+    await kitchen_waits(kitchen, "ja keittiö", "Selvä, keittiökin.\n>> The kitchen too")
+    kitchen.mind.answers = ["Lisään siihen keittiötä."]
+    await kitchen.quiet(4)
+    await kitchen.play()
+    await kitchen.quiet(30)
+    assert remarks(kitchen) == 2 and kitchen.said[-1] == "Lisään siihen keittiötä."
+
+
+async def test_the_kitchen_waits_longer_when_nothing_has_been_done_yet(kitchen):
+    """#6915, T2."""
+    await kitchen_waits(kitchen)
+    kitchen.deck.chat.steps = ()
+    await kitchen.quiet(6.5)
+    assert not remarks(kitchen)
+    await kitchen.quiet(1.5)
+    assert remarks(kitchen) == 1
+
+
+async def test_a_wait_the_kitchen_said_nothing_in_is_told_of_later(kitchen):
+    """#6915, T2: the quick model had nothing to say yet, and then they talked over it."""
+    await kitchen_waits(kitchen)
+    kitchen.mind.answers = ["...", (asyncio.Event(), "Ei tätä."), "...", "...", "Etsin imuria."]
+    await kitchen.quiet(7)
+    assert remarks(kitchen) == 2 and len(kitchen.said) == 1
+    await kitchen.speak("missä mun sukat on")
+    await kitchen.quiet(12)
+    assert kitchen.said[1:] == ["Etsin imuria."]
+
+
+@pytest.mark.parametrize("when", ["before", "written", "begun"])
+async def test_the_answer_goes_before_the_word_on_the_work(kitchen, when):
+    """#6915, T3."""
+    await kitchen_waits(kitchen)
+    gate = asyncio.Event()
+    kitchen.mind.answers = [(gate, "Käynnistän just imuria.")]
+    await kitchen.quiet(2.5 if when == "before" else 4)
+    assert remarks(kitchen) == (when != "before")
+    if when == "begun":
+        gate.set()
+        await kitchen.settle()
+    kitchen.deck.chat.writes("🔊 Imuri lähti.")
+    kitchen.deck.chat.working = False
+    await kitchen.quiet(1)
+    gate.set()
+    for _ in range(8):
+        await kitchen.play()
+        await kitchen.quiet(1.5)
+    told = ["Käynnistän just imuria."] if when == "begun" else []
+    assert kitchen.said[1:] == [*told, "Imuri lähti."]
+    assert remarks(kitchen) == (when != "before")
+
+
+@pytest.mark.parametrize("what", ["followed", "refused", "answered", "lost"])
+async def test_the_kitchen_tells_of_no_work_that_they_do_not_wait_for(kitchen, what):
+    """#6915, T5."""
+    chat = kitchen.deck.chat
+    if what == "followed":
+        chat.steps = ("Search: something",)
+        await kitchen.ask("onpa kiva ilma", "No niin on.")
+        await kitchen.play()
+        await kitchen.quiet(4.5)
+        assert chat.followed
+        chat.working = True
+    else:
+        chat.results = [("refused", "")] if what == "refused" else []
+        await kitchen_waits(kitchen)
+        chat.lost = what == "lost"
+        if what == "answered":
+            await kitchen.quiet(1)
+            chat.writes("🔊 Imuri lähti.")
+    for _ in range(8):
+        await kitchen.quiet(2)
+        await kitchen.play()
+    assert not remarks(kitchen)
+
+
+async def test_the_kitchen_waits_for_quiet_to_tell_of_its_work(kitchen):
+    """#6915, T6."""
+    await kitchen_waits(kitchen)
+    for _ in range(3):
+        await kitchen.quiet(1.5)
+        kitchen.mind.answers = ["..."]
+        await kitchen.speak("missä mun sukat on")
+    assert not remarks(kitchen)
+    kitchen.mind.answers = ["...", "Etsin imuria."]
+    await kitchen.quiet(8)
+    assert remarks(kitchen) == 1 and kitchen.said[-1] == "Etsin imuria."
+
+
+# --- an answer they asked for, while people talk in the room (#6940)
+
+
+async def talk_goes_on(phone, seconds, chance=0.9):
+    """The room, with the ticks that come in it."""
+    for _ in range(round(seconds / 0.25)):
+        await phone.sound(0.25, chance)
+        phone.talk.post("tick")
+        await phone.settle()
+
+
+async def answered(phone, text="🔊 Imuri lähti."):
+    """They have asked for something, and its answer is there; the room says nothing to it."""
+    await kitchen_waits(phone)
+    await phone.quiet(0.5)
+    phone.deck.words = [f"huoneen puhetta {n}" for n in range(40)]
+    phone.mind.answers = ["..."] * 40
+    phone.deck.chat.writes(text)
+    phone.deck.chat.working = False
+
+
+def readings(phone):
+    return phone.said.count("Imuri lähti.")
+
+
+async def test_an_answer_goes_over_talk_that_does_not_stop(kitchen):
+    """T1, T4: and what the room said is neither lost nor taken for a request."""
+    await answered(kitchen)
+    await talk_goes_on(kitchen, 11.5)
+    assert not readings(kitchen)
+    await talk_goes_on(kitchen, 1.5)  # its last half second was on its way as the reading began
+    assert readings(kitchen) == 1 and not kitchen.of("stop")
+    asked = len(kitchen.mind.asked)
+    await kitchen.quiet(1)  # the page sends silence while the voice speaks
+    assert len(kitchen.mind.asked) == asked and not kitchen.of("stop")
+    await kitchen.play()
+    await kitchen.quiet(0.5)
+    assert [ask.words for ask in kitchen.mind.asked[asked:]] == ["huoneen puhetta 0"]
+    await talk_goes_on(kitchen, 15)
+    await kitchen.quiet(15)
+    assert readings(kitchen) == 1 and kitchen.deck.chat.words == ["imuroi olohuone"]
+    assert not kitchen.talk.mouth.over
+
+
+async def test_an_english_answer_goes_over_talk_in_finnish(kitchen):
+    """#6947"""
+    kitchen.deck.chat.finnish = ["Imuri lähti."]
+    await answered(kitchen, "The vacuum has started and it is in the living room.")
+    await talk_goes_on(kitchen, 15)
+    assert readings(kitchen) == 1 and not any("vacuum" in line for line in kitchen.said)
+    assert len(kitchen.deck.chat.put) == 1
+
+
+async def test_an_answer_goes_in_the_first_gap_after_ten_seconds(kitchen):
+    """T2."""
+    await answered(kitchen)
+    for _ in range(3):
+        await talk_goes_on(kitchen, 2.5)
+        await kitchen.quiet(0.75)
+    assert not readings(kitchen)
+    await talk_goes_on(kitchen, 1)
+    assert not readings(kitchen)
+    await kitchen.quiet(0.75)
+    assert readings(kitchen) == 1
+    await kitchen.play()
+    await kitchen.quiet(15)
+    assert readings(kitchen) == 1
+
+
+async def test_an_answer_in_a_quiet_room_is_read_as_before(kitchen):
+    """T3."""
+    await answered(kitchen)
+    await talk_goes_on(kitchen, 3)
+    await kitchen.quiet(5)  # it waits a moment for them to go on
+    assert readings(kitchen) == 1 and not kitchen.talk.mouth.over
+    await kitchen.play()
+    await talk_goes_on(kitchen, 15)
+    assert readings(kitchen) == 1
+
+
+@pytest.mark.parametrize("mark", ["🔊", "💡"])
+async def test_a_reading_held_back_as_it_began_is_let_out(kitchen, monkeypatch, mark):
+    """T5: the talk goes on before the sound of it is made."""
+    await answered(kitchen, f"{mark} Imuri lähti.")
+    if mark == "💡":
+        kitchen.mind.answers.insert(0, "Imuri lähti.")
+    made, say = asyncio.Event(), kitchen.deck.say
+
+    async def slowly(text):
+        await made.wait()
+        return await say(text)
+
+    monkeypatch.setattr(kitchen.deck, "say", slowly)
+    await kitchen.quiet(1.5)
+    assert kitchen.talk.mouth.busy
+    await talk_goes_on(kitchen, 1)
+    made.set()
+    await talk_goes_on(kitchen, 8)
+    assert not readings(kitchen)
+    await talk_goes_on(kitchen, 3)
+    assert readings(kitchen) == 1
+    await kitchen.play()
+    await kitchen.quiet(15)
+    assert readings(kitchen) == 1
+
+
+async def test_a_thought_on_the_talk_does_not_hold_or_cut_the_reading(kitchen):
+    """T6."""
+    await answered(kitchen)
+    gate = asyncio.Event()
+    kitchen.mind.answers = [(gate, "..."), *["..."] * 40]
+    await talk_goes_on(kitchen, 9)
+    await kitchen.quiet(1.5)
+    assert readings(kitchen) == 1 and kitchen.talk.answer is not None
+    gate.set()
+    await kitchen.quiet(0.5)
+    assert not kitchen.of("stop")
+    await kitchen.play()
+    await kitchen.quiet(15)
+    assert readings(kitchen) == 1
+
+
+@pytest.mark.parametrize("how", ["tap", "line"])
+async def test_a_reading_over_talk_that_is_stopped(phones, kitchen, how):  # noqa: F811
+    """T7, T8: a tap ends it for good, and one the line cut is read again."""
+    await answered(kitchen)
+    await talk_goes_on(kitchen, 12.5)
+    assert readings(kitchen) == 1
+    if how == "tap":
+        kitchen.talk.post("press")
+    else:
+        await kitchen.hang_up()
+        await kitchen.call()
+        await talk_goes_on(kitchen, 1)
+        await kitchen.play()
+    await talk_goes_on(kitchen, 15)
+    await kitchen.quiet(15)
+    assert readings(kitchen) == (1 if how == "tap" else 2)
+
+
+async def test_what_nobody_asked_for_waits_for_quiet(kitchen):
+    """T9: the kitchen chat's word on talk that it only follows."""
+    kitchen.mind.answers = ["No niin on."]
+    await kitchen.speak("onpa kiva ilma")
+    await kitchen.play()
+    await kitchen.quiet(4.5)
+    assert kitchen.deck.chat.followed
+    kitchen.deck.words, kitchen.mind.answers = ["puhetta"] * 9, ["..."] * 9
+    kitchen.deck.chat.writes("💡 Huomenna sataa.")
+    await talk_goes_on(kitchen, 25)
+    assert kitchen.said == ["No niin on."]
+    kitchen.mind.answers = ["...", "...", "Huomenna sataa."]
+    await kitchen.quiet(6)
+    assert kitchen.said[1:] == ["Huomenna sataa."]
+
+
+async def test_the_deck_chat_never_talks_over_them(phone):
+    """T10."""
+    await takes(phone)
+    await phone.quiet(5)
+    phone.deck.words, phone.mind.answers = ["puhetta"] * 9, ["..."] * 9
+    phone.deck.chat.writes("🔊 Zoomi on korjattu.")
+    await talk_goes_on(phone, 25)
+    assert "Zoomi on korjattu." not in phone.said
+
+
+async def test_the_kitchen_is_told_the_time(kitchen):
+    """#6915, T7."""
+    await kitchen.ask("paljonko kello on", "Kello on yksi.")
+    note = next(n for n in kitchen.mind.asked[-1].notes if n.startswith("The clock: "))
+    told = datetime.strptime(note, "The clock: %A %d %B %Y, %H:%M")
+    assert abs((datetime.now() - told).total_seconds()) < 120
+
+
+async def test_the_deck_is_not_told_the_time(phone):
+    """#6915, T7."""
+    await phone.ask("paljonko kello on", "En tiedä.")
+    assert not any(n.startswith("The clock") for n in phone.mind.asked[-1].notes)
 
 
 # --- an answer that ends early loses nothing it may carry

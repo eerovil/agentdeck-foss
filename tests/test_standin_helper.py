@@ -152,7 +152,7 @@ async def test_a_question_left_shows_why_and_stays_open(tmp_path, monkeypatch):
             "/api/standin/leave", json={"id": box["id"], "why": "It costs money. Check the price."}
         )
         assert left.json() == {"left": True} and await listed(client) == []
-        page = (await client.get(f"/partials/sessions/{LEG}/interaction")).text
+        page = (await client.get(f"/sessions/{LEG}")).text
         assert page.count("The stand-in left this to you.</strong> It costs money.") == 2
         # A question asked later beside them is its own, and says what else is open.
         boxes[0] = replace(

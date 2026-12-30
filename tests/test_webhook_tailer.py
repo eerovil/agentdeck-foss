@@ -331,7 +331,6 @@ def test_last_delivery_seen_reports_what_was_read(root, log):
 
     assert tailer.last_delivery_seen(AGENTDECK).isoformat() == "2026-09-06T12:05:00+00:00"
     assert tailer.last_delivery_seen("eerovil/trailhead").isoformat() == "2026-09-06T11:00:00+00:00"
-    assert set(tailer.last_deliveries_seen()) == {AGENTDECK.slug, TRAILHEAD.slug}
 
     # And it survives a restart, so a consumer can show the horizon straight away.
     assert tailer_for(root).last_delivery_seen(AGENTDECK) is not None

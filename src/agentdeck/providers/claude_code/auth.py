@@ -40,6 +40,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -236,22 +237,28 @@ class LoginFlow:
         """Read the CLI's opening output up to the authorize URL.
 
         Line-by-line rather than ``communicate()``: the process stays alive waiting
-        for the code, so reading to EOF would deadlock the request.
+        for the code, so reading to EOF would deadlock the request. A read cannot be given
+        a time limit, so it runs in a thread of its own, which ends once the caller has
+        stopped a CLI that printed nothing in time (#6894).
         """
         process = self._process
         if process is None or process.stdout is None:
             return ""
-        deadline = URL_TIMEOUT_S
-        for _ in range(40):  # bounded lines, so junk output cannot spin forever
-            line = process.stdout.readline()
-            if not line:
-                return ""
-            match = _URL_RE.search(line)
-            if match:
-                return match.group(0)
-            if deadline <= 0:
-                return ""
-        return ""
+        found: list[str] = []
+
+        def read() -> None:
+            for _ in range(40):  # bounded lines, so junk output cannot spin forever
+                line = process.stdout.readline()
+                match = _URL_RE.search(line)
+                if match:
+                    found.append(match.group(0))
+                if match or not line:
+                    return
+
+        reader = threading.Thread(target=read, name="claude-login-url", daemon=True)
+        reader.start()
+        reader.join(URL_TIMEOUT_S)
+        return found[0] if found else ""
 
     def submit_code(self, code: str) -> None:
         """Hand the browser's code to the waiting CLI and confirm the result."""

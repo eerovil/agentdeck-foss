@@ -540,7 +540,7 @@ def workspace_app(tmp_path):
 
 @pytest.mark.asyncio
 async def test_the_deck_builds_the_model_and_knows_an_unknown_work(tmp_path):
-    from agentdeck.work_workspace_claims import read_claims
+    from agentdeck.work_workspace_claims import read_claims_of
 
     app = workspace_app(tmp_path)
 
@@ -550,7 +550,7 @@ async def test_the_deck_builds_the_model_and_knows_an_unknown_work(tmp_path):
             work,
             board=app.state.issues.read_board(),
             git_contexts=app.state.assistant.contexts,
-            claims=read_claims(app.state.config.history.db_path, work.work_id),
+            claims=read_claims_of(app.state.config.history.db_path, [work.work_id])[work.work_id],
         )
 
     assert not facts(WorkRef("eerovil/agentdeck", 9999)).known
@@ -736,7 +736,7 @@ def test_the_unknown_bucket_is_only_a_problem_for_a_real_one(tmp_path, git):
         WORK, sessions=[_leg("k:a:1", tmp_path / "gone")], probe=WorkspaceProbe(git)
     )
     assert _kinds(vanished) == [WorkspaceIssueKind.MISSING_CWD]
-    assert not vanished.unresolved_problem
+    assert vanished.problems == ()
 
     # A claimed worktree that is missing belongs to its repository, and is a problem there.
     missing = build_work_workspace(

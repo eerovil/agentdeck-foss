@@ -76,6 +76,8 @@ def _rows(line: dict, spoken: str | None) -> tuple[str, list[tuple[str, str]]]:
     if "left_out" in line:  # a reply of the chat, and what of it they knew already
         left = " ".join(line["left_out"])
         return "", [("Chat", line.get("reply")), *([("Not read", left)] if left else [])]
+    if "finnish" in line:  # an English one, as it was read
+        return "", [("In Finnish", line["finnish"] or "could not be made, so not read")]
     if "heard" in line and "outcome" not in line:
         return "", [("Heard", line["heard"]), ("Said", line.get("reply") or "nothing")]
     # The old voice mode's: the line it proposed was often never said.

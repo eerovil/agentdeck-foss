@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from ..providers.instructions import SESSION_ROLES
+from ..providers.session_roles import SESSION_ROLES
 from ..rule_shelf import CURRENT, HELPER_ROLE, fingerprint, key
 from .composer import ONLY_ON, PROGRAMS, STORED, Composer
 from .pages import host_facts

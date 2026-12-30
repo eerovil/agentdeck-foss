@@ -2,29 +2,26 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import json
 import logging
 import re
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from contextvars import Context
 from dataclasses import replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, ValidationError, model_validator
 from starlette.datastructures import FormData
 
-from .. import issue_post as issue_posts
-from .. import live_chats, meta_chat, shutdown, step_questions
+from .. import live_chats, meta_chat, step_questions
 from ..attachments import ATTACHMENT_HEADER, ATTACHMENT_MARKER, display_message
 from ..chat_cwd import cannot_resume, continued_chat_cwd, cwd_exists
 from ..chat_owners import continued_role
@@ -34,14 +31,11 @@ from ..composer_phrases import (
     normalize_composer_phrases,
 )
 from ..config import owned_session_base_url
-from ..db import ISSUE_POST_ACTION, SessionRunBinding
+from ..db import SessionRunBinding
 from ..images import media_type_for_suffix, sniff_suffix, suffix_for_media_type
-from ..inject import InjectionStatus, unsent_messages
 from ..models import (
     OPEN_QUESTIONS_PREFIX,
     Capability,
-    ForkFrom,
-    InjectResult,
     open_questions_id,
 )
 from ..providers import PROVIDERS
@@ -63,12 +57,12 @@ from ..titles import MAX_TITLE_CHARS, normalize_agent_title, title_evidence_sign
 from . import start_spares
 from .account_settings import (
     account_settings_context,
-    choice_label,
     saved_new_session_defaults,
 )
 from .action_timing import action_timing, bind_action, supplied_action_id, timing_span
-from .chat_successor import LOST_RECHECKS, continuation_note
+from .chat_successor import LOST_RECHECKS
 from .chat_successor import reserve_chat_successor as _reserve_chat_successor
+from .core_page import PageStatus
 from .deps import (
     get_accounts,
     get_config,
@@ -83,13 +77,8 @@ from .deps import (
 )
 from .model_switch import move_open_work_chats, switch_model
 from .render import (
-    SESSION_FRAGMENTS_BY_NAME,
-    SessionView,
-    humanize_refusal,
     start_failure_message,
 )
-from .side_chat import composer_target as side_chat_composer_target
-from .side_chat import new_work_brief
 from .uploads import (
     MAX_MULTIPART_OVERHEAD_BYTES,
     SavedUploads,
@@ -112,6 +101,7 @@ _CLIENT_ACTION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 router = APIRouter(dependencies=[Depends(require_access)])
 
+
 def _require_same_origin(request: Request) -> None:
     if request.headers.get("sec-fetch-site") == "cross-site":
         raise HTTPException(status_code=403, detail="cross-site action refused")
@@ -123,49 +113,12 @@ def _require_same_origin(request: Request) -> None:
         raise HTTPException(status_code=403, detail="origin mismatch")
 
 
-def _render_status(
-    request: Request,
-    session_key: str,
-    status,
-    queued_item=None,
-    issue_post=None,
-    replace_items=None,
-) -> HTMLResponse:
-    templates = get_templates(request)
-    failure_message, failure_resets_at = _inject_failure(request, session_key, status)
-    if replace_items is None:
-        replace_items = unsent_messages(status)
-    return templates.TemplateResponse(
-        request,
-        "partials/inject_status.html",
-        {
-            "session_key": session_key,
-            "inject_status": status,
-            "queued_item": queued_item,
-            "replace_items": replace_items,
-            # A ticked send's post outcome (#2416), swapped into the notice above the composer.
-            "issue_post": issue_post,
-            "session_busy": request.app.state.injector.session_busy(session_key),
-            "inject_failure_message": failure_message,
-            "inject_failure_resets_at": failure_resets_at,
-        },
-    )
-
-
 def _held_chat_id(request: Request, session_key: str) -> str:
     return get_state(request).chat_identity_key(session_key)
 
 
 def _held_rows(request: Request, session_key: str):
     return request.app.state.scheduled_messages.visible(_held_chat_id(request, session_key))
-
-
-def _render_held_messages(request: Request, session_key: str) -> HTMLResponse:
-    return get_templates(request).TemplateResponse(
-        request,
-        "partials/held_messages.html",
-        {"session_key": session_key, "held_messages": _held_rows(request, session_key)},
-    )
 
 
 async def _hold_for_runtime(
@@ -176,7 +129,6 @@ async def _hold_for_runtime(
     message: str,
     uploads: SavedUploads,
     secret_command,
-    post_target,
     client_action_id: str | None,
 ) -> HTMLResponse:
     """Keep a send for a chat whose runtime is restarting, and send it once it is back (#2847).
@@ -240,42 +192,19 @@ async def _hold_for_runtime(
     # land on the very file the held row keeps; only the replay's other copies go.
     kept = {item.path for item in held.attachments}
     cleanup_uploaded_files([path for path in uploads.paths if path not in kept])
-    posted = None
-    if post_target is not None:
-        # GitHub does not need the runtime, so the post goes now, as for any send.
-        posted = await _post_to_issue(
-            request,
-            session.key,
-            post_target,
-            display_message(message),
-            len(uploads.paths),
-            client_action_id,
-        )
-        request.state.issue_post_outcome = posted
-    response = get_templates(request).TemplateResponse(
-        request,
-        "partials/held_message_receipt.html",
-        {
-            "session_key": session.key,
-            "held_messages": _held_rows(request, session.key),
-            "issue_post": posted,
-        },
+    return _taken("held")
+
+
+def _taken(state: str) -> HTMLResponse:
+    """The answer to a taken message; its callers read the status and the state alone.
+
+    The empty slot is for a tab the chat page of before #6948 is still open in.
+    """
+    return HTMLResponse(
+        '<div id="inject-result" class="inject-result"></div>',
+        status_code=202,
+        headers={"X-AgentDeck-Action-State": state},
     )
-    response.status_code = 202
-    response.headers["X-AgentDeck-Action-State"] = "held"
-    if posted is not None:
-        response.headers["X-AgentDeck-Issue-Post"] = posted.code
-    return response
-
-
-def _inject_failure(
-    request: Request, session_key: str, status
-) -> tuple[str | None, datetime | None]:
-    del request, session_key
-    reason = status.reason if status is not None and status.state == "failed" else None
-    if not reason:
-        return None, None
-    return humanize_refusal(reason), None
 
 
 def _account_provider(request: Request, account_key: str):
@@ -299,8 +228,6 @@ def _selected_effort(form: FormData, provider) -> str | None:
 # second chat.
 _START_RESULT_IDS = {
     "new-session-result": "new-session-result",
-    "continue-session-result": "continue-session-result",
-    "poller-build-result": "poller-build-result",
     # The deck chat's fresh start, watched in its composer's own slot (#3403).
     "inject-result": "inject-result",
 }
@@ -403,91 +330,6 @@ def _public_chat_url(request: Request, session_key: str) -> str:
     chat_path = get_state(request).chat_path_for_session(session_key)
     origin = deck_public_origin()
     return f"{origin}{chat_path}" if origin and chat_path else ""
-
-
-def _issue_post_refusal(uploads, status_code: int, detail: str) -> HTTPException:
-    cleanup_uploaded_files(uploads.paths)
-    return HTTPException(status_code=status_code, detail=detail)
-
-
-def _issue_post_target(request: Request, session, form, message: str, secret_command, uploads):
-    """The Work a ticked "Also post to issue" posts to, or None when the box was not ticked.
-
-    Every refusal comes before anything is sent. The box names the issue the page showed; the
-    server's own target must still be that issue, so a page left open while the chat's Works
-    changed can never post somewhere the person did not see (#2416).
-    """
-    shown = str(form.get("post_to_issue") or "").strip()
-    if not shown:
-        return None
-    untick = "Untick “Also post to issue” to"
-    if secret_command is not None:
-        raise _issue_post_refusal(
-            uploads, 422, f"A secret is never posted to an issue. {untick} send it."
-        )
-    if supplied_action_id(request) is None:
-        raise _issue_post_refusal(
-            uploads, 422, "Posting to the issue needs the page's action id; reload and send again."
-        )
-    # The person's own words: an attachment-only stand-in is not something to post.
-    if not _typed_text(form) or not display_message(message).strip():
-        raise _issue_post_refusal(uploads, 422, "Nothing to post: the message has no text.")
-    state = get_state(request)
-    expected = getattr(request.state, "issue_post_work", None)
-    if expected is not None:
-        # The Work page posts to its own issue, whichever of its chats takes the message.
-        works = state.work_projection().works_for_chat(state.chat_identity_key(session.key))
-        actual = expected if expected in works else None
-    else:
-        actual = issue_posts.issue_post_target(state, session.key)
-    if actual is None or issue_posts.shown_target(shown) != actual:
-        raise _issue_post_refusal(
-            uploads, 409, "This chat's issue changed. Reload the page before posting to the issue."
-        )
-    return actual
-
-
-async def _post_to_issue(
-    request: Request,
-    session_key: str,
-    target,
-    text: str,
-    attachments: int,
-    action_id: str,
-):
-    """Post one accepted, ticked message to its Work's issue, at most once (#2416).
-
-    The ledger is read first, so a retried send reports what its first attempt did and never
-    posts again.
-    """
-    db = get_control_db(request)
-    pressed = db.work_action(action_id)
-    if pressed is not None:
-        if pressed.action != ISSUE_POST_ACTION:
-            # The id is already some other press's; it can never also stand for this post.
-            return issue_posts.Outcome(issue_posts.UNRECORDED, target, action_id=action_id)
-        return issue_posts.from_press(pressed, target)
-    if shutdown.is_shutting_down():
-        return issue_posts.Outcome(issue_posts.RESTARTING, target, action_id=action_id)
-    reserved = db.reserve_work_action(action_id, target.work_id, ISSUE_POST_ACTION)
-    if reserved is None:
-        return issue_posts.Outcome(issue_posts.UNRECORDED, target, action_id=action_id)
-    if reserved is False:
-        # Reserved by a concurrent attempt since the read above: report what it recorded.
-        pressed = db.work_action(action_id)
-        if pressed is None or pressed.action != ISSUE_POST_ACTION:
-            return issue_posts.Outcome(issue_posts.UNRECORDED, target, action_id=action_id)
-        return issue_posts.from_press(pressed, target)
-    comment = issue_posts.body(
-        text,
-        action_id=action_id,
-        chat_url=_public_chat_url(request, session_key),
-        attachments=attachments,
-    )
-    return await shutdown.protect(
-        f"issue-post:{action_id}",
-        issue_posts.post(db, action_id=action_id, target=target, comment=comment),
-    )
 
 
 def _interaction_answer_text(interaction, answers: dict[str, list[str]]) -> str:
@@ -886,78 +728,6 @@ async def switch_session_model(
     )
 
 
-def session_model_preference_context(
-    request: Request,
-    session,
-    provider,
-    *,
-    error: str | None = None,
-    saved: str | None = None,
-    open_editor: bool = False,
-) -> dict:
-    """What the ⚙ Model control needs, on the page and on its own re-render.
-
-    The preference belongs to the logical chat, not to the leg being looked at, so
-    that it outlives the boundary it exists to cross (#1665).
-    """
-    stored = get_db(request).chat_model_preference(
-        get_state(request).chat_identity_key(session.key)
-    )
-    return {
-        "session": session,
-        "model_preference": stored,
-        "model_preference_label": choice_label(stored, provider.selectable_models),
-        "model_preference_choices": provider.selectable_models,
-        "model_preference_error": error,
-        "model_preference_saved": saved,
-        "model_preference_open": open_editor,
-    }
-
-
-@router.post("/sessions/{session_key}/model-preference", response_class=HTMLResponse)
-async def set_session_model_preference(
-    request: Request, session_key: str
-) -> HTMLResponse:
-    _require_same_origin(request)
-    account, session, provider = resolve_current_leg(request, session_key)
-    if not provider.selectable_models:
-        raise HTTPException(status_code=403, detail="model preference unavailable")
-    form = await request.form()
-    raw_model = form.get("model")
-    model = raw_model.strip() if isinstance(raw_model, str) else ""
-    if model and not provider.is_valid_model(model):
-        return get_templates(request).TemplateResponse(
-            request,
-            "partials/session_model_preference.html",
-            session_model_preference_context(
-                request,
-                session,
-                provider,
-                error=f"{account.label} does not offer the model “{model}”.",
-                open_editor=True,
-            ),
-        )
-    get_db(request).record_chat_model_preference(
-        get_state(request).chat_identity_key(session.key), model or None
-    )
-    return get_templates(request).TemplateResponse(
-        request,
-        "partials/session_model_preference.html",
-        session_model_preference_context(
-            request,
-            session,
-            provider,
-            saved=(
-                f"Saved · next leg starts on "
-                f"{choice_label(model, provider.selectable_models)}."
-                if model
-                else "Saved · no preference; this chat follows its account."
-            ),
-            open_editor=True,
-        ),
-    )
-
-
 def session_title_context(
     request: Request,
     session,
@@ -1089,7 +859,6 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     images = list(uploads.images)
     files = [upload.path for upload in uploads.files]
     secret_command = _secret_command_or_422(message, uploads.paths)
-    post_target = _issue_post_target(request, session, form, message, secret_command, uploads)
     issued = None
     if not correction:
         claim_page_send(request, session.key, uploads)
@@ -1102,7 +871,6 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
             message,
             uploads,
             secret_command,
-            post_target,
             client_action_id,
         )
     if secret_command is not None:
@@ -1129,7 +897,7 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     if nowhere_to_run is not None:
         cleanup_uploaded_files(uploads.paths)
         raise nowhere_to_run
-    if not correction and secret_command is None and post_target is None:
+    if not correction and secret_command is None:
         fresh = await _deck_chat_fresh_leg(
             request, account, session, provider, message, images, files, effort,
             client_action_id,
@@ -1163,31 +931,9 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
         raise HTTPException(status_code=403, detail=result.reason)
     _note_boss_turn(request, session.key, form, message)
     _person_words_accepted(request, session.key, message)
-    status = injector.status(session.key)
-    queued_item = status.items[-1] if status and status.items else None
-    posted = None
-    if post_target is not None:
-        # Before the render, so the receipt can say what became of the post; ``status`` is
-        # still the one captured when the send was accepted. Never a secret: refused above.
-        with timing_span(request, "issue_post"):
-            posted = await _post_to_issue(
-                request,
-                session.key,
-                post_target,
-                display_message(message),
-                len(uploads.paths),
-                client_action_id,
-            )
-        request.state.issue_post_outcome = posted
-    with timing_span(request, "render"):
-        response = _render_status(request, session.key, status, queued_item, posted)
-    response.status_code = 202
-    response.headers["X-AgentDeck-Action-State"] = (
-        "queued" if queued_behind_turn else "accepted"
-    )
-    if posted is not None:
-        # An ASCII code only: header values are latin-1, and the words live in the receipt.
-        response.headers["X-AgentDeck-Issue-Post"] = posted.code
+    if isinstance(injector.status(session.key), PageStatus):
+        queued_behind_turn = False  # a working chat gets it at once
+    response = _taken("queued" if queued_behind_turn else "accepted")
     if secret_command is not None:
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -1220,6 +966,7 @@ async def _deck_chat_fresh_leg(
     minutes = config.idle_reset_minutes
     if not meta_chat.needs_fresh_leg(
         session,
+        request.app.state.chat_door.of(session),
         busy=get_injector(request).session_busy(session.key),
         now=datetime.now(UTC),
         minutes=minutes,
@@ -1246,10 +993,10 @@ async def _deck_chat_fresh_leg(
     )
     token = spare[0] if spare is not None else uuid.uuid4().hex
     worker_key = {"worker_key": spare[1]} if spare is not None else {}
-    reservation = _reserve_chat_successor(
+    reservation = await _reserve_chat_successor(
         request, state.chat_newest_leg_key(session.key), token
     )
-    if reservation in (None, "conflict", "superseded"):
+    if reservation != "new":
         _settle_start_spare(request, start_spares.DECK_CHAT, spare, account, accepted=False)
         return None
     transcript_url = str(request.url_for("session_transcript", session_key=session.key))
@@ -1278,258 +1025,12 @@ async def _deck_chat_fresh_leg(
         request, start_spares.DECK_CHAT, spare, account, accepted=result.accepted
     )
     if not result.accepted:
-        state.release_chat_successor(token)
+        await state.let_go_start(token)
         cleanup_uploaded_files([*images, *files])
         raise HTTPException(status_code=403, detail=start_failure_message(result.reason))
     _note_boss_turn(request, session.key, {}, message)
     _person_words_accepted(request, session.key, message)
     return await _render_start_accepted(request, token, result_id="inject-result")
-
-
-@router.post(
-    "/sessions/{session_key}/held/{message_id}/cancel",
-    response_class=HTMLResponse,
-)
-async def cancel_held_message(
-    request: Request, session_key: str, message_id: str
-) -> HTMLResponse:
-    _require_same_origin(request)
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    get_state(request).withdraw_person_words(session.key)
-    chat_id = _held_chat_id(request, session.key)
-    if not request.app.state.scheduled_messages.cancel(message_id, chat_id):
-        raise HTTPException(status_code=409, detail="This message is already sending.")
-    return _render_held_messages(request, session.key)
-
-
-@router.post(
-    "/sessions/{session_key}/pending/{item_id}/dismiss",
-    response_class=HTMLResponse,
-)
-async def dismiss_pending_message(
-    request: Request, session_key: str, item_id: int
-) -> HTMLResponse:
-    """Remove one sent-but-never-acknowledged row from the chat (#2027).
-
-    The answer is always what that row should look like now: nothing when the
-    dismissal took, and the row re-rendered when it did not. A refusal therefore
-    explains itself in the caption — the chat started a turn, or the agent
-    finally wrote the message down — instead of leaving a press that did nothing.
-    A row that is simply gone answers as removed, because that is the truth.
-
-    Resolved with `resolve_session`, not `resolve_current_leg`, so it acts on the
-    leg the row was rendered from. The page names a leg in the URL and draws its
-    pending rows from that leg's queue; `resolve_current_leg` hops to whichever
-    leg the chat has since moved its work to. In a chat that has rolled over those
-    are different keys, so the dismissal found nothing, fell into the "already
-    gone" branch below, and answered "removed" for a row it had never touched —
-    which is how a removed message came back on the next render (#2031). Nothing
-    durable moves here, so there is no live worker to need in the first place.
-    """
-    _require_same_origin(request)
-    _account, session, _provider = resolve_session(request, session_key)
-    get_state(request).withdraw_person_words(session.key)
-    injector = get_injector(request)
-    if injector.discard(session.key, item_id):
-        return HTMLResponse("")
-    status = injector.status(session.key)
-    item = next(
-        (queued for queued in status.items if queued.id == item_id and queued.is_pending),
-        None,
-    ) if status else None
-    if item is None:
-        return HTMLResponse("")
-    response = get_templates(request).TemplateResponse(
-        request,
-        "partials/pending_message.html",
-        {
-            "item": item,
-            "session_key": session.key,
-            "session_busy": injector.session_busy(session.key),
-        },
-    )
-    response.status_code = 409
-    return response
-
-
-async def _cross_leg_refusal(
-    injector, row_account, row_session, row_provider, session, item_id: int
-) -> InjectResult | None:
-    """Why a row from a retired leg must not be resent, or None when it may.
-
-    A failed send is normally a clean one, but a send whose connection broke
-    after the runtime began writing it fails here while the runtime holds a
-    receipt. On the same leg that receipt fences the resend; on the next leg it
-    is invisible, so ask the old leg's runtime first.
-    """
-    if row_session.key == session.key:
-        return None
-    status = injector.status(row_session.key)
-    item = next(
-        (queued for queued in status.items if queued.id == item_id), None
-    ) if status else None
-    spent = getattr(row_provider, "delivery_spent", None)
-    if item is None or not item.client_action_id or spent is None:
-        return None
-    if await spent(row_account, row_session, item.client_action_id):
-        return InjectResult(
-            False, "it may already have reached the earlier part of this chat"
-        )
-    return None
-
-
-@router.post(
-    "/sessions/{session_key}/pending/{item_id}/resend",
-    response_class=HTMLResponse,
-)
-async def resend_unsent_message(
-    request: Request, session_key: str, item_id: int
-) -> HTMLResponse:
-    """Send one "Not sent" message again, under its own action id (#2662).
-
-    Answers with the composer's status slot, as a send does, and redraws the row
-    in place: queued again, or still "Not sent" with the reason the resend was
-    refused. A refusal is the slot's own failure text rather than an error
-    status, so the press always shows what became of it.
-
-    The row is found on the leg the URL names, as a dismissal's is: that is the
-    queue the page drew it from, and after a rollover ``resolve_current_leg``
-    names a different one. It is delivered to the leg the chat works on now.
-    Moving legs moves the runtime fence too, so a message the old leg's runtime
-    holds any receipt for is refused rather than risked twice.
-    """
-    _require_same_origin(request)
-    row_account, row_session, row_provider = resolve_session(request, session_key)
-    account, session, provider = resolve_current_leg(request, session_key)
-    # An older message said again: it stands for nothing itself, and is newer than what stood.
-    get_state(request).withdraw_person_words(session.key)
-    injector = get_injector(request)
-    result = await _cross_leg_refusal(
-        injector, row_account, row_session, row_provider, session, item_id
-    )
-    if result is None:
-        result = await injector.resend(
-            account, session, provider, item_id, row_session_key=row_session.key
-        )
-    status = injector.status(session.key)
-    item = next(
-        (queued for queued in status.items if queued.id == item_id), None
-    ) if status else None
-    if not result.accepted:
-        status = InjectionStatus(
-            "failed", result.reason, status.items if status else (), session.key
-        )
-    return _render_status(
-        request, session.key, status, replace_items=[item] if item else []
-    )
-
-
-@router.get("/partials/sessions/{session_key}/inject-status", response_class=HTMLResponse)
-async def inject_status(request: Request, session_key: str) -> HTMLResponse:
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    session_key = session.key
-    status = get_injector(request).status(session_key)
-    return _render_status(request, session_key, status)
-
-
-@router.post("/sessions/{session_key}/steer", response_class=HTMLResponse)
-async def steer_turn(request: Request, session_key: str) -> HTMLResponse:
-    _require_same_origin(request)
-    account, session, provider = resolve_current_leg(request, session_key)
-    session_key = session.key
-    client_action_id = bind_action(
-        request, session_key=session.key, provider=account.provider_id
-    )
-    _person_message_arrived(request, session.key)
-    config = get_config(request).inject
-    if not config.enabled:
-        raise HTTPException(status_code=403, detail="active-turn steering unavailable")
-    message, uploads, form = await _turn_form(request, attachments_alone=True)
-    images = list(uploads.images)
-    files = [upload.path for upload in uploads.files]
-    _reject_reserved_secret_command(message, uploads)
-    undeliverable = provider.user_message_refusal(message)
-    if undeliverable is not None:
-        cleanup_uploaded_files(uploads.paths)
-        raise HTTPException(status_code=422, detail=undeliverable)
-    active_turn = Capability.STEER in session.capabilities
-    if not active_turn:
-        cleanup_uploaded_files(uploads.paths)
-        raise HTTPException(status_code=403, detail="active-turn steering unavailable")
-    claim_page_send(request, session.key, uploads)
-    injector = get_injector(request)
-    with timing_span(request, "runtime"):
-        receipt = await injector.deliver_now(
-            account,
-            session,
-            provider,
-            message,
-            images,
-            files=files,
-            client_action_id=client_action_id,
-            allow_over_budget=True,
-        )
-    if not receipt.result.accepted:
-        # One that may have been written is no refusal: the page keeps it as unknown (#6688).
-        raise HTTPException(
-            status_code=504 if receipt.result.write_uncertain else 409,
-            detail=receipt.result.reason,
-        )
-    _note_boss_turn(request, session.key, form, message)
-    _person_words_accepted(request, session.key, message)
-    return HTMLResponse(
-        '<div id="steer-result" class="inject-result complete">'
-        "Sent to active turn.</div>"
-    )
-
-
-@router.post("/sessions/{session_key}/interrupt", response_class=HTMLResponse)
-async def interrupt_turn(request: Request, session_key: str) -> HTMLResponse:
-    _require_same_origin(request)
-    account, session, provider = resolve_current_leg(request, session_key)
-    session_key = session.key
-    bind_action(request, session_key=session.key, provider=account.provider_id)
-    get_state(request).withdraw_person_words(session.key)
-    if Capability.INTERRUPT not in session.capabilities:
-        raise HTTPException(status_code=403, detail="turn interruption unavailable")
-    with timing_span(request, "runtime"):
-        result = await provider.interrupt(account, session)
-    if not result.accepted:
-        raise HTTPException(status_code=409, detail=result.reason)
-    return HTMLResponse(
-        '<div id="inject-result" class="inject-result running" aria-live="polite"'
-        ' aria-label="Stopping active turn"><span class="send-spinner"'
-        ' aria-hidden="true"></span></div>'
-    )
-
-
-@router.get("/partials/sessions/{session_key}/interaction", response_class=HTMLResponse)
-async def pending_interaction(
-    request: Request,
-    session_key: str,
-    known_interaction_id: str | None = None,
-) -> Response:
-    # The detail page renders this section server-side and keeps it live over SSE
-    # (the `interaction` event, pushed only when the pending interaction actually
-    # changes — see routes_sse). This endpoint is the on-demand render used by the
-    # answer POST's swap target.
-    account, session, provider = resolve_current_leg(request, session_key)
-    session_key = session.key
-    interaction = provider.pending_interaction(account, session)
-    interaction_id = interaction.id if interaction is not None else ""
-    if known_interaction_id is not None and known_interaction_id == interaction_id:
-        return Response(status_code=204, headers={"Cache-Control": "no-cache"})
-    view = SessionView(
-        current=session,
-        effective=session,
-        interaction=interaction,
-        **step_questions.view_parts(request.app, session, interaction),
-    )
-    response = HTMLResponse(
-        SESSION_FRAGMENTS_BY_NAME["interaction"].render(get_templates(request), view)
-    )
-    response.headers["Cache-Control"] = "no-cache"
-    return response
 
 
 @router.post("/sessions/{session_key}/interaction", response_class=HTMLResponse)
@@ -1565,35 +1066,21 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
         },
     )
     with timing_span(request, "render"):
-        view = SessionView(
-            current=session,
-            effective=session,
-            interaction=remaining,
-            **step_questions.view_parts(request.app, session, remaining),
-        )
         templates = get_templates(request)
         if epic and not remaining:
             return HTMLResponse(
                 '<p role="status">' + ("Queued" if held else "Answer sent") + "</p>"
             )
-        if epic or form.get("box_scope") == "row":
-            # An opened front-page row's box (#5341): the same answer, drawn back into it.
-            html = templates.get_template("partials/pending_interaction.html").render(
-                session_key=session.key,
-                interaction=remaining,
-                advice=dict(view.advice),
-                scoped=True,
-                epic_target=epic,
-                epic_keys=step_questions.question_keys(remaining) if epic else {},
-            )
-        else:
-            html = SESSION_FRAGMENTS_BY_NAME["interaction"].render(templates, view)
-        if held and not epic:
-            html += templates.get_template("partials/held_messages.html").render(
-                session_key=session.key,
-                held_messages=_held_rows(request, session.key),
-                held_oob=True,
-            )
+        # An opened front-page row's box (#5341) is drawn back into the row.
+        advice = step_questions.view_parts(request.app, session, remaining)["advice"]
+        html = templates.get_template("partials/pending_interaction.html").render(
+            session_key=session.key,
+            interaction=remaining,
+            advice=dict(advice),
+            scoped=bool(epic) or form.get("box_scope") == "row",
+            epic_target=epic,
+            epic_keys=step_questions.question_keys(remaining) if epic else {},
+        )
         return HTMLResponse(html)
 
 
@@ -2024,6 +1511,20 @@ async def _answer_interaction(
         "".join(value for values in answers.values() for value in values)
     ):
         raise HTTPException(status_code=422, detail="answers are too long")
+    if getattr(request.app.state.injector, "door", None) and any(
+        q.secret for q in interaction.questions
+    ):
+        # No claim, digest, held answer or transcript note, even for a mixed box.
+        if restarting or standin or board_id or interaction.dismissible:
+            raise HTTPException(409, "Answer this private question directly when connected.")
+        result = await provider.answer_interaction(
+            account, session, interaction.id, answers=answers, decision=decision
+        )
+        if result.write_uncertain:
+            raise HTTPException(504, DELIVERY_UNKNOWN)
+        if not result.accepted:
+            raise HTTPException(503 if result.runtime_unreachable else 409, result.reason)
+        return session, None, False
     answer_text = _interaction_answer_text(interaction, answers)
     # Never on a secret: the agent would get a wrong password.
     if (
@@ -2285,117 +1786,6 @@ async def new_session(request: Request) -> HTMLResponse:
         return await _render_start_accepted(request, session_token)
 
 
-@router.get("/sessions/{session_key}/composer-target")
-async def session_composer_target(request: Request, session_key: str) -> dict[str, str]:
-    """Where a side chat's Send to original puts its text, resolved at send time (#2485)."""
-    return side_chat_composer_target(request, session_key)
-
-
-@router.post("/sessions/{session_key}/fork", response_class=HTMLResponse)
-async def fork_session(request: Request, session_key: str) -> HTMLResponse:
-    """Start a side chat: a new chat holding this session's history up to one turn (#2485).
-
-    ``session_key`` is the leg the chosen reply belongs to, never "wherever the chat is
-    now": transcript lines are numbered per leg, so only that leg can be cut at ``seq``.
-    The side chat runs on the same account, folder, model and effort, because the
-    provider's cache only helps a request that starts the way the source's did. It has
-    the same permissions as any new chat (#2750): read-only left it unable to act.
-    """
-    _require_same_origin(request)
-    message, uploads, form = await _turn_form(request)
-    images = list(uploads.images)
-    files = [upload.path for upload in uploads.files]
-    _reject_reserved_secret_command(message, uploads)
-
-    def reject(text: str, *, status_code: int = 422) -> HTMLResponse:
-        cleanup_uploaded_files(uploads.paths)
-        return _render_start_refusal(
-            request, text, result_id="fork-session-result", status_code=status_code
-        )
-
-    try:
-        account, session, provider = resolve_session(request, session_key)
-    except BaseException:
-        cleanup_uploaded_files(uploads.paths)
-        raise
-    raw_seq = form.get("seq")
-    try:
-        seq = int(raw_seq) if isinstance(raw_seq, str) else 0
-    except ValueError:
-        seq = 0
-    if seq < 1:
-        return reject("Choose the reply the side chat should start after.")
-    refusal = provider.fork_refusal(account, session)
-    if refusal is not None:
-        return reject(refusal, status_code=409)
-    ref = await asyncio.to_thread(provider.fork_ref, account, session, seq)
-    if ref is None:
-        return reject(
-            "That reply does not end a finished turn, so a side chat cannot start there.",
-            status_code=409,
-        )
-    if "repository" in form:
-        # Start new work from this reply (#3171): the side chat files it and stops.
-        from .. import new_work
-        from .routes_works import _new_work_targets
-
-        target = new_work.target_for(_new_work_targets(request), form.get("repository"))
-        if target is None:
-            return reject("Choose a repository a Poller on this host manages.")
-        message = new_work_brief(
-            message,
-            target.repository,
-            target.ownership_label,
-            _public_chat_url(request, session.key),
-        )
-        if get_config(request).inject.too_long(message):
-            return reject("The work's description is too long. Shorten it and try again.")
-    undeliverable = provider.user_message_refusal(message)
-    if undeliverable is not None:
-        return reject(undeliverable)
-    model, effort = provider.fork_settings(account, session)
-    session_token = uuid.uuid4().hex
-    owner = get_state(request).reserve_chat_fork(
-        session_token, session.key, seq, supplied_action_id(request)
-    )
-    if owner is None:
-        return reject("The side chat could not be recorded. Try again.", status_code=503)
-    if owner != session_token:
-        # The same press arrived again: send it to the start the first one made.
-        cleanup_uploaded_files(uploads.paths)
-        return await _render_start_accepted(request, owner, result_id="fork-session-result")
-    try:
-        client_action_id = bind_action(request, provider=account.provider_id)
-        with timing_span(request, "queue"):
-            result = await get_injector(request).start_new(
-                account,
-                provider,
-                session.cwd,
-                message,
-                images,
-                files=files,
-                model=model,
-                effort=effort,
-                client_action_id=client_action_id,
-                session_token=session_token,
-                allow_over_budget=True,
-                origin="fork",
-                source_session_key=session.key,
-                fork_from=ForkFrom(session.session_id, ref),
-            )
-    except BaseException:
-        # Nothing started, so a resend of this press must be free to try again.
-        get_state(request).release_chat_fork(session_token)
-        cleanup_uploaded_files(uploads.paths)
-        raise
-    if not result.accepted:
-        get_state(request).release_chat_fork(session_token)
-        status_code = 409 if "already starting" in (result.reason or "") else 422
-        return reject(start_failure_message(result.reason), status_code=status_code)
-    with timing_span(request, "render"):
-        return await _render_start_accepted(request, session_token, result_id="fork-session-result")
-
-
 def _claim_start_spare(
     request: Request,
     name: str,
@@ -2555,22 +1945,6 @@ def _nowhere_to_run(session) -> HTTPException | None:
     )
 
 
-def session_can_write_handoff(session, provider_id: str) -> bool:
-    """Whether this source can both answer and call the loopback completion route.
-
-    Codex read-only delegations have an injectable runtime but no network at all,
-    including loopback. Kanban workers use workspace-write and remain eligible.
-    Claude does not apply Codex's filesystem/network sandbox.
-    """
-    if Capability.INJECT not in session.capabilities:
-        return False
-    return not (
-        provider_id == "codex"
-        and session.is_delegated
-        and session.worker_type != "kanban"
-    )
-
-
 def _deck_chat_cwd(config) -> Path | None:
     """``[meta_chat] cwd`` as a folder that exists, or ``None``."""
     try:
@@ -2607,15 +1981,52 @@ def _resolved_continue_cwd(request: Request, source_session) -> tuple[Path | Non
     return repository, ""
 
 
-@router.post("/sessions/{session_key}/continue", response_class=HTMLResponse)
+def relocation_note(source_session, cwd: Path) -> str:
+    """What the next chat is told when the old one's folder is gone, else nothing."""
+    # The deck chat moves to ``[meta_chat] cwd`` from a folder that is still there.
+    if cwd == source_session.cwd or recorded_continue_cwd_exists(source_session.cwd):
+        return ""
+    return (
+        f"\n\nThat chat ran in {source_session.cwd}, which no longer exists on "
+        f"this host; you are starting in {cwd} instead, so re-establish "
+        "anything the old directory held before acting on it."
+    )
+
+
+def handoff_prompt(request, source_session, account, model, effort, cwd, handoff_token):
+    private_origin = owned_session_base_url(get_config(request)).rstrip("/")
+    public_origin = str(request.base_url).rstrip("/")
+    completion_path = request.url_for(
+        "continue_session", session_key=source_session.key
+    ).path
+    handoff_file = f"/tmp/agentdeck-handoff-{handoff_token}.md"
+    destination_url = f"{public_origin}{starting_chat_path(handoff_token)}"
+    return (
+        "Write a concise self-contained handoff for a new chat and save the exact text "
+        f"to {handoff_file} without changing the repository. Include objective, "
+        "decisions, state, files/branch, tests, next steps and blockers; assume no "
+        "transcript access. Form-POST it exactly once (never retry an uncertain write) to "
+        f"{private_origin}{completion_path} with Origin {private_origin} and fields "
+        f"mode=handoff-complete, account_key={account.key!r}, model={model!r}, "
+        f"effort={(effort or '')!r}, cwd={str(cwd)!r}, and handoff loaded from "
+        f"{handoff_file}, plus session_token={handoff_token}. A non-2xx response means "
+        "failure: report it and give no link. On 2xx, reply with the same handoff ending "
+        f"[Continue in new chat]({destination_url}). Then stop."
+    )
+
+
+@router.post("/sessions/{session_key}/continue", response_class=PlainTextResponse)
 async def continue_session(request: Request, session_key: str) -> Response:
-    """Continue through the transcript, or ask this chat to hand work over."""
+    """Start the next leg of a chat from the handoff its agent wrote.
+
+    Called by that agent, from the address ``handoff_prompt`` gave it: the chat page asks
+    for the handoff, and starts every other new leg itself (``chat/starts.py``).
+    """
     _require_same_origin(request)
-    source_account, source_session, source_provider = resolve_current_leg(
+    _source_account, source_session, _source_provider = resolve_current_leg(
         request, session_key
     )
-    session_key = source_session.key
-    get_state(request).withdraw_person_words(session_key)
+    get_state(request).withdraw_person_words(source_session.key)
     if Capability.TRANSCRIPT not in source_session.capabilities:
         raise HTTPException(status_code=404, detail="transcript unavailable")
     content_type = request.headers.get("content-type", "").lower()
@@ -2624,52 +2035,20 @@ async def continue_session(request: Request, session_key: str) -> Response:
     ):
         raise HTTPException(status_code=415, detail="form content type required")
     form = await request.form()
-    # The cold-chat bar (#4169) watches its start in the composer's own slot.
-    result_id = _START_RESULT_IDS.get(
-        str(form.get("result_id") or ""), "continue-session-result"
-    )
-    if result_id not in ("continue-session-result", "inject-result"):
-        result_id = "continue-session-result"
-    return await _continue_chat(
-        request, source_account, source_session, source_provider, form, refusal_id=result_id
-    )
-
-
-async def _continue_chat(
-    request: Request,
-    source_account,
-    source_session,
-    source_provider,
-    form: Mapping[str, Any],
-    *,
-    refusal_id: str = "continue-session-result",
-) -> Response:
-    """Start the next leg of a chat, or refuse in ``refusal_id``'s slot."""
-    refuse = partial(_render_start_refusal, request, result_id=refusal_id)
-    mode = form.get("mode")
-    handoff = form.get("handoff")
-    handoff_token = form.get("session_token")
-    machine_callback = mode == "handoff-complete"
 
     def reject(message: str, *, status_code: int = 422) -> Response:
-        if machine_callback:
-            return Response(message, status_code=status_code, media_type="text/plain")
-        return refuse(message, status_code=status_code)
+        return PlainTextResponse(message, status_code=status_code)
 
-    if mode not in (None, "transcript", "handoff", "handoff-complete"):
-        return reject("Choose how the new chat should receive its context.")
-    if mode == "handoff" and not session_can_write_handoff(
-        source_session, source_account.provider_id
-    ):
-        return reject("This chat cannot write a handoff from this deck.")
-    if mode == "handoff-complete" and (
-        not isinstance(handoff, str) or not handoff.strip()
-    ):
+    if form.get("mode") != "handoff-complete":
+        return reject("Reload the chat page and continue from there. Nothing was started.")
+    handoff = form.get("handoff")
+    if not isinstance(handoff, str) or not handoff.strip():
         return reject("The old chat did not provide a handoff.")
-    if mode == "handoff-complete" and (
-        not isinstance(handoff_token, str)
-        or len(handoff_token) != 32
-        or any(char not in "0123456789abcdef" for char in handoff_token)
+    session_token = form.get("session_token")
+    if (
+        not isinstance(session_token, str)
+        or len(session_token) != 32
+        or any(char not in "0123456789abcdef" for char in session_token)
     ):
         return reject("The handoff has no valid destination token.")
     if source_session.cwd is None:
@@ -2708,108 +2087,13 @@ async def _continue_chat(
     # when it is picked again here (#5718).
     model = model or saved_defaults.model or ""
     effort = effort or saved_defaults.effort
-    relocation = (
-        ""
-        # The deck chat moves to ``[meta_chat] cwd`` from a folder that is still there.
-        if cwd == source_session.cwd or recorded_continue_cwd_exists(source_session.cwd)
-        else (
-            f"\n\nThat chat ran in {source_session.cwd}, which no longer exists on "
-            f"this host; you are starting in {cwd} instead, so re-establish "
-            "anything the old directory held before acting on it."
-        )
+    relocation = relocation_note(source_session, cwd)
+    message = (
+        "Continue the work from this handoff. Do not fetch the old chat transcript; "
+        "this handoff is the complete context:\n\n"
+        f"{handoff.strip()}{relocation}"
     )
-    if mode == "handoff":
-        private_origin = owned_session_base_url(get_config(request)).rstrip("/")
-        public_origin = str(request.base_url).rstrip("/")
-        completion_path = request.url_for(
-            "continue_session", session_key=source_session.key
-        ).path
-        handoff_token = uuid.uuid4().hex
-        handoff_file = f"/tmp/agentdeck-handoff-{handoff_token}.md"
-        destination_url = f"{public_origin}{starting_chat_path(handoff_token)}"
-        handoff_request = (
-            "Write a concise self-contained handoff for a new chat and save the exact text "
-            f"to {handoff_file} without changing the repository. Include objective, "
-            "decisions, state, files/branch, tests, next steps and blockers; assume no "
-            "transcript access. Form-POST it exactly once (never retry an uncertain write) to "
-            f"{private_origin}{completion_path} with Origin {private_origin} and fields "
-            f"mode=handoff-complete, account_key={account.key!r}, model={model!r}, "
-            f"effort={(effort or '')!r}, cwd={str(cwd)!r}, and handoff loaded from "
-            f"{handoff_file}, plus session_token={handoff_token}. A non-2xx response means "
-            "failure: report it and give no link. On 2xx, reply with the same handoff ending "
-            f"[Continue in new chat]({destination_url}). Then stop."
-        )
-        client_action_id = bind_action(
-            request,
-            session_key=source_session.key,
-            provider=source_account.provider_id,
-        )
-        with timing_span(request, "queue"):
-            result = await get_injector(request).start(
-                source_account,
-                source_session,
-                source_provider,
-                handoff_request,
-                client_action_id=client_action_id,
-                allow_over_budget=True,
-            )
-        if not result.accepted:
-            return reject(start_failure_message(result.reason))
-        response = get_templates(request).TemplateResponse(
-            request, "partials/handoff_status.html", {}
-        )
-        response.status_code = 202
-        return response
-    if mode == "handoff-complete":
-        message = (
-            "Continue the work from this handoff. Do not fetch the old chat transcript; "
-            "this handoff is the complete context:\n\n"
-            f"{handoff.strip()}{relocation}"
-        )
-    else:
-        # What the person asked the new chat, when the chat page's cold-chat bar
-        # started it (#4169): it goes first, and the note to read the old chat after.
-        raw_first = form.get("message")
-        first = raw_first.strip() if isinstance(raw_first, str) else ""
-        # A temporary secret is entered only in an existing chat's box: as the first
-        # message of a new chat it would reach the agent in plain text.
-        reserved_secret = _reserved_secret_refusal(first)
-        if reserved_secret is not None:
-            return reject(reserved_secret)
-        undeliverable = provider.user_message_refusal(first) if first else None
-        if undeliverable is not None:
-            return reject(undeliverable)
-        message = await continuation_note(
-            get_state(request),
-            get_accounts(request),
-            source_session,
-            provider=provider,
-            config=get_config(request).inject,
-            before=f"{first}\n\n" if first else "",
-            after=relocation,
-        )
-        if first and get_config(request).inject.too_long(message):
-            return reject("The message is too long. Shorten it and try again.")
     client_action_id = bind_action(request, provider=account.provider_id)
-    session_token = handoff_token if machine_callback else uuid.uuid4().hex
-    if machine_callback:
-        control_db = get_state(request).budget_db
-        reserved = control_db.reserve_continued_chat_start(
-            session_token, source_session.key
-        )
-        # This process still knows a reserved start it already queued. After a
-        # restart that in-memory record is absent: a merely-reserved attempt did
-        # not reach provider I/O and is safe to resume. Once dispatched, outcome
-        # is uncertain and the stable waiting URL is the only safe response.
-        if reserved == "dispatched" or (
-            reserved == "reserved"
-            and get_injector(request).started_chat(session_token) is not None
-        ):
-            return Response(
-                starting_chat_path(session_token), status_code=202, media_type="text/plain"
-            )
-        if reserved is None:
-            return reject("The handoff could not reserve its destination.", status_code=503)
     # A new leg belongs at the end of the chat's chain, and only there — the
     # chain is linear, so `reserve_chat_successor` refuses any other source.
     # Which leg is *working* is a different question, right for delivering a
@@ -2817,32 +2101,30 @@ async def _continue_chat(
     # it used before works on an earlier leg while its chain ends elsewhere
     # (#1501). Reserving from the working leg refused every such chat, forever,
     # and told the person to open a chat it gave them no way to reach (#1582).
-    chat_reservation = _reserve_chat_successor(
+    chat_reservation = await _reserve_chat_successor(
         request,
         get_state(request).chat_newest_leg_key(source_session.key),
         session_token,
         newest_run=(served_run.work_id, served_run.run_id) if served_run else None,
     )
+    # This process still knows a reserved start it already queued. After a restart that
+    # in-memory record is absent: a merely-reserved attempt did not reach provider I/O and is
+    # safe to resume. Once handed over, outcome is uncertain and the stable waiting URL is the
+    # only safe response.
+    if chat_reservation in ("dispatched", "linked") or (
+        chat_reservation == "reserved"
+        and get_injector(request).started_chat(session_token) is not None
+    ):
+        return Response(
+            starting_chat_path(session_token), status_code=202, media_type="text/plain"
+        )
     if chat_reservation == "superseded":
-        if machine_callback:
-            get_state(request).budget_db.release_continued_chat_start(session_token)
         return reject(_LATER_RUN_WORKING, status_code=409)
     if chat_reservation == "conflict":
-        conflict_message = "A new chat for this conversation is already starting."
-        if machine_callback:
-            get_state(request).budget_db.release_continued_chat_start(session_token)
-            return reject(conflict_message, status_code=409)
-        return _render_start_refusal(
-            request,
-            conflict_message,
-            result_id=refusal_id,
-            status_code=409,
-            link=get_state(request).chat_path_for_session(source_session.key),
-            link_label="Reload this chat",
+        return reject(
+            "A new chat for this conversation is already starting.", status_code=409
         )
     if chat_reservation is None:
-        if machine_callback:
-            get_state(request).budget_db.release_continued_chat_start(session_token)
         return reject("The chat link could not be reserved.", status_code=503)
     with timing_span(request, "queue"):
         result = await get_injector(request).start_new(
@@ -2867,60 +2149,12 @@ async def _continue_chat(
             else None,
         )
     if not result.accepted:
-        get_state(request).release_chat_successor(session_token)
-        if machine_callback:
-            get_state(request).budget_db.release_continued_chat_start(session_token)
+        await get_state(request).let_go_start(session_token)
         status_code = 409 if "already starting" in (result.reason or "") else 422
         return reject(start_failure_message(result.reason), status_code=status_code)
-    if mode == "handoff-complete":
-        return Response(
-            starting_chat_path(session_token), status_code=202, media_type="text/plain"
-        )
-    if mode != "handoff" and isinstance(form.get("message"), str) and form["message"].strip():
-        # The person's words start the chat's next leg, which is the same chat (#4562).
-        _note_person_message(request, source_session.key)
-    destination_url = (
-        f"{str(request.base_url).rstrip('/')}{starting_chat_path(session_token)}"
+    return Response(
+        starting_chat_path(session_token), status_code=202, media_type="text/plain"
     )
-    departure_message = (
-        "Source chat only: this work is continuing in a new chat: "
-        f"[Continue in new chat]({destination_url}). Do no more work in this "
-        "chat. Reply with the same link so it remains visible here, then stop."
-    )
-    # Only a chat with a turn running hears about the move: it has to stop, and it is awake
-    # anyway. An idle one is left asleep, because any message would pay for its whole
-    # context again (#4169); the chat page already shows the new part after it. A steer
-    # refused because the turn just ended leaves an idle chat, so it is not sent again.
-    injector = get_injector(request)
-    departure = None
-    if (
-        recorded_continue_cwd_exists(source_session.cwd)
-        and Capability.STEER in source_session.capabilities
-    ):
-        try:
-            departure = (
-                await injector.deliver_now(
-                    source_account,
-                    source_session,
-                    source_provider,
-                    departure_message,
-                    allow_over_budget=True,
-                )
-            ).result
-        except Exception:  # noqa: BLE001 -- destination already started; outcome uncertain
-            log.exception(
-                "continued chat %s started but steering source %s failed uncertainly",
-                session_token,
-                source_session.key,
-            )
-    if departure is not None and not departure.accepted:
-        log.warning(
-            "continued chat %s started but source %s could not record the link: %s",
-            session_token,
-            source_session.key,
-            departure.reason,
-        )
-    return await _render_start_accepted(request, session_token, result_id=refusal_id)
 
 
 def _render_account_defaults(
@@ -3087,15 +2321,12 @@ async def starting_chat_context(request: Request, token: str, checks: int = 0) -
     # whose record says "complete, no session" has already answered, and no
     # later poll will change it.
     keep_looking = state == "lost" and start is None and checks < _LOST_RECHECKS
-    # Once this page has settled on a dead end, the successor reservation it
-    # fenced is a corpse: leaving it there refuses every later Continue on the
-    # source chat with "a new chat is already starting" (#1620). Releasing only
-    # touches a reservation nothing has claimed.
+    # Once this page has settled on a dead end, the start it fenced is a corpse: leaving it
+    # there refuses every later Continue on the source chat with "a new chat is already
+    # starting" (#1620), and answers a resent press of a side chat with this dead start (#2485).
+    # One with a session stays. So does one that failed here because another program made it.
     if state == "failed" or (state == "lost" and not keep_looking):
-        get_state(request).release_chat_successor(token)
-        # The same corpse for a side chat: a resent press would be answered with
-        # this dead start instead of trying again (#2485).
-        get_state(request).release_chat_fork(token)
+        await get_state(request).let_go_start(token, handed_over=state == "lost")
     return {
         "token": token,
         "start": start,
@@ -3225,220 +2456,9 @@ async def poller_worker_accounts(instance: str, request: Request) -> HTMLRespons
     )
 
 
-@router.post("/pollers/build", response_class=HTMLResponse)
-async def build_poller_project(request: Request) -> HTMLResponse:
-    """Launch a Deck-owned Poller Builder session (#181).
-
-    The Builder is an ordinary session running a playbook, so this action does only the part that
-    is new: pick the first offered account with usage left, and open the conversation with a brief
-    that names the draft paths and the fallbacks. Ownership, resume across deploys, cancel and the
-    operator's answers all come from the session model that already exists (#111).
-
-    What it also does is *record the run* (#268). The launch plan — the drafts, the cwd, the
-    operator's order and who won it — used to live only in this request, which left the Builder
-    invisible the moment the 202 returned and left nothing for a later handover to advance.
-    """
-    _require_same_origin(request)
-    from .. import poller_builder
-
-    form = await request.form()
-    project = str(form.get("project") or "").strip()
-    manifest = str(form.get("manifest") or "").strip()
-    overlay = str(form.get("overlay") or "").strip()
-    order = [key for key in form.getlist("account_key") if isinstance(key, str) and key]
-    if not project or not manifest or not overlay or not order:
-        raise HTTPException(status_code=422, detail="a project, both draft paths and an account")
-    if not poller_builder.is_project_id(project):
-        # The id names the run's file under the poller root, so it may only be a plain name.
-        raise HTTPException(status_code=422, detail="a project id must be a plain name")
-
-    accounts = {account.key: account for account in get_accounts(request)}
-    state = get_state(request)
-    plan = poller_builder.plan_launch(
-        order,
-        {key: state.usage.get(key) for key in order},
-        labels={key: account.label for key, account in accounts.items()},
-    )
-    if not plan.ok:
-        # Every offered account is full: holding is the honest answer, not starting anyway.
-        raise HTTPException(status_code=409, detail=plan.detail)
-    account = accounts.get(plan.account_key)
-    if account is None:
-        raise HTTPException(status_code=422, detail="unknown account")
-    provider = PROVIDERS.get(account.provider_id)
-    if provider is None:
-        raise HTTPException(status_code=422, detail="unknown provider")
-
-    brief = poller_builder.BuilderBrief(
-        project=project,
-        repo_path=manifest,
-        overlay_path=overlay,
-        fallbacks=plan.fallbacks,
-    )
-    try:
-        cwd = Path(str(form.get("cwd") or Path(manifest).parent)).expanduser().resolve()
-    except (OSError, RuntimeError):
-        raise HTTPException(status_code=422, detail="invalid working directory") from None
-    client_action_id = bind_action(request, provider=account.provider_id)
-    session_token = uuid.uuid4().hex
-    result = await get_injector(request).start_new(
-        account,
-        provider,
-        cwd,
-        brief.render(),
-        [],
-        client_action_id=client_action_id,
-        session_token=session_token,
-    )
-    if not result.accepted:
-        raise HTTPException(status_code=422, detail=result.reason)
-    # Recorded only once the launch is accepted: a run pointing at a leg that never started would
-    # offer a handover from an account that never held anything. A root that cannot be written
-    # loses the record, not the interview — the session is already running either way.
-    try:
-        poller_builder.record_launch(
-            _poller_root(request),
-            project,
-            manifest=manifest,
-            overlay=overlay,
-            cwd=str(cwd),
-            order=order,
-            account_key=account.key,
-            session_token=session_token,
-        )
-    except OSError as exc:
-        log.warning("could not record the Builder run for %s: %s", project, exc)
-    return await _render_start_accepted(
-        request, session_token, result_id="poller-build-result"
-    )
-
-
 def _poller_root(request: Request) -> str:
     settings = getattr(get_config(request), "poller", None)
     return getattr(settings, "root", "~/.local/share/agentdeck/poller")
-
-
-@router.post("/pollers/builder/{project}/handover", response_class=HTMLResponse)
-async def poller_builder_handover(project: str, request: Request) -> HTMLResponse:
-    """Hand a Builder run to the next account the operator listed (#268).
-
-    Handover is a deliberate act, and it is always *a new session with a continuation brief* —
-    never a resume, because the operator's order may cross providers. Three things make it safe to
-    press: the claim is durable before the successor is started, so an uncertain press reads as
-    done rather than as a second leg; a leg still working is refused, because the deck lets a live
-    worker be steered even over budget and preempting a turn would lose it; and when nobody is
-    left the run holds visibly instead of quietly looking finished.
-    """
-    _require_same_origin(request)
-    from .. import poller_builder
-    from .render import poller_context
-
-    root = _poller_root(request)
-    run = poller_builder.read_run(root, project)
-    if run is None:
-        raise HTTPException(status_code=404, detail="no Builder run for this project")
-
-    form = await request.form()
-    intent_id = str(form.get("intent") or "")
-    state = get_state(request)
-    leg = run.leg
-    token = leg.session_token if leg else ""
-    session_key = state.session_key_for_token(token) if token else None
-    session = state.sessions.get(session_key) if session_key else None
-    if session is not None and session.thinking:
-        raise HTTPException(
-            status_code=409, detail="the current leg is still working — let its turn finish"
-        )
-
-    # Deliberately fails closed: a claim that cannot be written durably must not be followed by a
-    # spawn, because then nothing on disk would stop the next press starting a second leg.
-    claimed = poller_builder.claim_handover(root, project, intent_id)
-    if claimed is None:
-        # The same press, not a second one. Re-render what the run actually says now.
-        return _poller_page(request, poller_context(request))
-
-    successor = claimed.next_account(
-        {key: state.usage.get(key) for key in claimed.order}
-    )
-    if not successor:
-        # Holding visibly, because a run that quietly looked finished is the worst outcome.
-        poller_builder.hold(
-            root,
-            project,
-            "no remaining account is configured — the run waits here, resumably",
-        )
-        return _poller_page(request, poller_context(request))
-
-    accounts = {account.key: account for account in get_accounts(request)}
-    account = accounts.get(successor)
-    provider = PROVIDERS.get(account.provider_id) if account else None
-    if account is None or provider is None:
-        poller_builder.note(root, project, f"{successor} is no longer a known account")
-        return _poller_page(request, poller_context(request))
-
-    transcript_url = (
-        str(request.url_for("session_transcript", session_key=session_key))
-        if session_key
-        else ""
-    )
-    brief = poller_builder.ContinuationBrief(
-        project=claimed.project,
-        repo_path=claimed.manifest,
-        overlay_path=claimed.overlay,
-        fallbacks=claimed.order[claimed.order.index(successor) + 1 :],
-        transcript_url=transcript_url,
-    )
-    try:
-        cwd = Path(claimed.cwd).expanduser()
-    except (OSError, RuntimeError):
-        cwd = Path(claimed.cwd)
-    session_token = uuid.uuid4().hex
-    # The handover is a switch, so the successor is the same chat's next leg, fenced before
-    # the spawn exactly as an operator's Continue is (#1267). A run whose current leg already
-    # has a successor keeps it: the handover still starts, on a chat of its own, because a
-    # refused fork must not also refuse the operator's deliberate press.
-    linked = bool(session_key) and state.reserve_chat_successor(
-        session_token, session_key
-    ) in {"new", "reserved"}
-    result = await get_injector(request).start_new(
-        account,
-        provider,
-        cwd,
-        brief.render(),
-        [],
-        client_action_id=bind_action(request, provider=account.provider_id),
-        session_token=session_token,
-    )
-    if not result.accepted and linked:
-        state.release_chat_successor(session_token)
-    try:
-        if not result.accepted:
-            # The claim stays spent, but the run's next intent id has moved on, so a deliberate
-            # second press can retry — the leg it would have conflicted with never started.
-            poller_builder.note(
-                root, project, f"handover to {successor} was refused: {result.reason}"
-            )
-        else:
-            poller_builder.add_leg(
-                root, project, account_key=successor, session_token=session_token
-            )
-    except OSError as exc:
-        # The successor is already running: losing its record is a fact to show, not a 500.
-        log.warning("could not record the handover of %s: %s", project, exc)
-    return _poller_page(request, poller_context(request))
-
-
-@router.post("/pollers/builder/{project}/forget", response_class=HTMLResponse)
-async def poller_builder_forget(project: str, request: Request) -> HTMLResponse:
-    """Drop a run the operator is finished with — the Builder stops at a draft, and only they
-    know when it has been taken up. Nothing on disk but the record itself is touched: the drafts
-    are the point of the whole exercise."""
-    _require_same_origin(request)
-    from .. import poller_builder
-    from .render import poller_context
-
-    poller_builder.forget_run(_poller_root(request), project)
-    return _poller_page(request, poller_context(request))
 
 
 def _poller_page(request: Request, context: dict) -> HTMLResponse:

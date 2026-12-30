@@ -80,14 +80,9 @@
 .ib-card .fr-panel-said { margin: 8px 0; padding-left: 10px; border-left: 3px solid var(--line); font-size: 14px; }
 .ib-card .fr-panel-summary summary { min-height: 40px; display: flex; align-items: center; color: var(--remote); }
 .ib-card .fr-panel-question { margin: 6px 0; font-size: 16.5px; line-height: 1.35; }
-.ib-card .fr-reply textarea { display: block; min-height: 92px; margin-top: 8px; padding: 12px; border: 1px solid var(--line);
-  border-radius: var(--radius); background: var(--panel); color: var(--fg); font-size: 16px; resize: vertical; }
 .ib-card .fr-reply-bar { gap: 8px; margin-top: 8px; }
 .ib-card .fr-quick { min-height: 40px; padding: 0 14px; border: 1px solid var(--line); border-radius: 999px;
   background: var(--panel2); color: var(--fg); font: inherit; }
-.ib-card .fr-reply-send { min-height: 44px; padding: 0 18px; border: 0; border-radius: 10px; background: var(--live);
-  color: var(--on-live); font: inherit; font-weight: 700; }
-.ib-card .fr-reply-send:disabled { opacity: .45; }
 .ib-card .fr-panel-links { gap: 4px 14px; margin: 8px 0 0; font-size: 14px; }
 .ib-card .fr-panel-links a { display: inline-flex; align-items: center; min-height: 44px; color: var(--remote); }
 .ib-card .fr-later-open { flex: 0 0 33%; min-height: 52px; border-radius: 12px; font-size: 16px; font-weight: 700; }

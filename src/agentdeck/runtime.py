@@ -24,6 +24,8 @@ from . import chat_scopes, containers, live_prototype, run_execution, runtime_fe
 from . import work_workspace_claims as work_claims
 from .command_artifacts import ArtifactError, ArtifactStore
 from .config import AppConfig, owned_session_base_url
+from .core.door import Door, Refused
+from .core.records import NOT_SENT, busy_in
 from .db import Db, open_db
 from .flaky_quarantine import FILENAME as QUARANTINE_FILENAME
 from .flaky_quarantine import Quarantine
@@ -63,8 +65,8 @@ from .providers.delivery import (
     SessionDeliveryFence,
     delivery_participated,
 )
-from .providers.instructions import SessionRole, stored_session_role
 from .providers.runtime_socket_client import SENDER_HEADER
+from .providers.session_roles import SessionRole, stored_session_role
 from .providers.usage import shared_cache_dir
 from .restart_nudge import (
     NUDGE_MESSAGE,
@@ -90,6 +92,7 @@ from .revival import (
     revival_paths,
 )
 from .rule_shelf import Shelf
+from .saving import SaveError
 from .session_secrets import SessionSecretStore
 from .slot_leases import LeaseError, SlotLeases
 from .stray_db import merge_stray_db
@@ -212,6 +215,7 @@ class ActionRequest(BaseModel):
 
 
 class SessionSecretRequest(ActionRequest):
+    one_shot: bool = False
     session_key: str
     name: str
     value: str = Field(repr=False)
@@ -246,7 +250,7 @@ class JobSubmitRequest(BaseModel):
     # than required, because a CLI older than the lane still submits without it.
     lane: str = JOB_LANE_LOCAL
     # True when the CLI picked the lane because the submitter named none, which
-    # is what lets a full dev cluster move the job to the Mac (#2170).
+    # is what lets the queue move the job to another lane (#2170).
     lane_defaulted: bool = False
     # The chat to tell when the job ends. Optional: a person at a terminal has
     # no chat, and `agentdeck job submit --wait` watches the job itself.
@@ -809,6 +813,7 @@ class CodexRuntime:
         }
         self._base_url = owned_session_base_url(config)
         self._artifact_root = config.keyed_workers.state_path / "command-artifacts"
+        self._usage_cache_dir = shared_cache_dir(config.usage.shared_cache_dir)
         self._backend_scope = str(runtime_socket_path().resolve())
         self._open_questions_root = config.keyed_workers.state_path / "codex-open-questions"
         self._shelf = Shelf(config.history.rules_path)
@@ -899,6 +904,7 @@ class CodexRuntime:
             for label, account in self.accounts.items():
                 client = CodexAppServer(
                     account,
+                    usage_cache_dir=self._usage_cache_dir,
                     base_url=self._base_url,
                     backend_scope=self._backend_scope,
                     persistent_backend=self._persistent_backend,
@@ -919,7 +925,7 @@ class CodexRuntime:
                         self._budget_db.web_only(f"{account.key}:{thread_id}")
                     ),
                     identity=lambda thread_id, account=account: (
-                        self._budget_db.token_of_session(f"{account.key}:{thread_id}"),
+                        self._budget_db.chats.token_of(f"{account.key}:{thread_id}"),
                         stored_session_role(
                             self._budget_db.session_role(
                                 f"{account.key}:{thread_id}", strict=True
@@ -1315,6 +1321,21 @@ class WorkerDeliveries:
             return await send()
 
 
+def _save_at_door(door: Door, session_key: str, message: str, delivery_id: str) -> DeliverResult:
+    """Leave a notice with the new core, which hands it over once. Asked again with the same id
+    it answers how the first one stands."""
+    try:
+        chat = door.chat_of_session(session_key)
+        if chat is None:
+            return DeliverResult(False, "rejected", reason="no chat works in this session")
+        fate = door.send(delivery_id, chat=chat, sender="deck", text=message)
+    except (Refused, SaveError) as exc:
+        return DeliverResult(False, "rejected", reason=str(exc))
+    if fate.state == NOT_SENT:
+        return DeliverResult(False, "rejected", reason=fate.reason)
+    return DeliverResult(True, "queued")
+
+
 class RestartNudges:
     """Wake every chat this runtime's boot owes a message to (#453, #1547).
 
@@ -1344,7 +1365,10 @@ class RestartNudges:
         workers: dict[str, Any],
         deliveries: WorkerDeliveries,
         budget_db: Any = None,
+        door: Door | None = None,
     ) -> None:
+        # With the new core (#6694) this process reaches no chat itself: a notice is saved there.
+        self._door = door
         self.registry = RestartNudgeRegistry(
             config.restart_nudge.path, ttl_s=config.restart_nudge.ttl_s
         )
@@ -1828,11 +1852,11 @@ class RestartNudges:
 
     def _owned_session_keys(self) -> set[str]:
         """Every chat the deck minted a session token for — its ownership record."""
-        load = getattr(self._budget_db, "load_session_tokens", None)
-        if load is None:
+        chats = getattr(self._budget_db, "chats", None)
+        if chats is None:
             return set()
         try:
-            return set(load().values())
+            return set(chats.tokens().values())
         except Exception:  # noqa: BLE001 -- boot must survive an unreadable database
             log.exception("revival: could not read the deck's session tokens")
             return set()
@@ -1960,11 +1984,11 @@ class RestartNudges:
 
     def _flag_revival_loop(self, survivor: Survivor) -> None:
         """Put the stopped chat on the deck, where a person will see it."""
-        record = getattr(self._budget_db, "record_session_attention_report", None)
-        if record is None:
+        saves, key = getattr(self._budget_db, "saves", None), survivor.session_key
+        if saves is None:
             return
         try:
-            record(survivor.session_key, "waiting", LOOP_ATTENTION_DETAIL)
+            saves.later((key,), lambda chats: chats.report(key, "waiting", LOOP_ATTENTION_DETAIL))
         except Exception:  # noqa: BLE001 -- boot must survive an unwritable database
             log.exception("revival: could not flag %s on the deck", survivor.session_key)
 
@@ -2067,6 +2091,10 @@ class RestartNudges:
         the job queue, which has exactly the same problem: it knows a session key
         and a sentence, and must not deliver it twice.
         """
+        if self._door is not None:
+            return await asyncio.to_thread(
+                _save_at_door, self._door, session_key, message, delivery_id
+            )
         parts = session_key_parts(session_key)
         if parts is None:
             return DeliverResult(False, "rejected", reason="malformed session key")
@@ -2303,12 +2331,12 @@ def _wire_change_feed(
             ),
         )
     )
-    # Tokens bound and cards registered by the runtime itself (#2144).
+    # Tokens bound by the runtime itself (#2144).
     feed.add_check(
         runtime_feed.ChangeCheck(
             runtime_feed.RELATIONS,
             lambda: ("stamp",),
-            lambda _key: budget_db.runtime_relation_stamp(),
+            lambda _key: budget_db.chats.ties(),
         )
     )
     if executions is not None:
@@ -2325,14 +2353,11 @@ def job_chat_leg(budget_db: Db, job: Job) -> str:
     a chat can be handed back to an earlier leg without a new one (#1501).
     """
     own = job.session_key or ""
-    chat = budget_db.chat_for_session(own) if own else None
-    if chat is None or not chat.legs or chat.newest_session_key == own:
+    chat = budget_db.chats.chat_of(own) if own else None
+    newest = chat.sessions[-1] if chat is not None else None
+    if newest is None or newest.key == own or newest.added_at.timestamp() <= job.submitted_at:
         return own
-    newest = chat.newest_session_key
-    added = budget_db.chat_leg_added_at(newest)
-    if added is None or added.timestamp() <= job.submitted_at:
-        return own
-    return newest
+    return newest.key
 
 
 def chat_waits_on_proof(store: WorkStore, job: Job) -> bool:
@@ -2347,7 +2372,8 @@ def chat_waits_on_proof(store: WorkStore, job: Job) -> bool:
     return not (head and store.handed_over(job.work_id, head))
 
 
-def create_runtime_app(config: AppConfig) -> FastAPI:
+def create_runtime_app(config: AppConfig, door: Door | None = None) -> FastAPI:
+    """``door`` is the new core's, when it owns the agents."""
     budget_db = open_db(
         config.history.db_path,
         config.history.usage_retention_days,
@@ -2367,6 +2393,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         workers=worker_runtimes,
         deliveries=deliveries,
         budget_db=budget_db,
+        door=door,
     )
     session_secrets = SessionSecretStore()
     artifact_store = ArtifactStore(config.keyed_workers.state_path / "command-artifacts")
@@ -2431,6 +2458,12 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             if claim is None:
                 # No active claim names a Work to ask, so nothing proves the path idle.
                 return None
+            if door is not None:
+                try:
+                    return busy_in(door.saver, path)
+                except SaveError:
+                    log.exception("who works in %s could not be read", path)
+                    return None
             if executions is None:
                 # A Work's workspace with no execution state to consult: unknown, and the
                 # release waits rather than trusting a snapshot of an idle-looking row.
@@ -3019,6 +3052,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             raise HTTPException(status_code=422, detail="client action id required")
         try:
             issued = session_secrets.register(
+                one_shot=body.one_shot,
                 session_key=body.session_key,
                 action_id=body.client_action_id,
                 name=body.name,

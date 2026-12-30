@@ -196,6 +196,14 @@ class RestartNudgeRegistry:
                 self._write(sessions)
         return existed
 
+    def discard(self, entry: NudgeEntry) -> None:
+        """Take out this very registration; one made after it stays (#6693)."""
+        with _exclusive(self.path):
+            sessions = self._load()
+            if sessions.get(entry.session_key) == entry.registered_at:
+                del sessions[entry.session_key]
+                self._write(sessions)
+
     def consume(self) -> list[NudgeEntry]:
         """Claim every entry and clear the registry, atomically.
 

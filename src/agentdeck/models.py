@@ -15,8 +15,12 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from time import monotonic, time
+from typing import TYPE_CHECKING
 
 from .chat_use import ChatUse
+
+if TYPE_CHECKING:
+    from .chat_state import State
 
 _ISSUE_URL_RE = re.compile(
     r"https://github\.com/[^/]+/([^/]+)/(?:issues|pull)/(\d+)"
@@ -663,6 +667,9 @@ class Session:
     # Deck-owned identity above this concrete provider/account leg. Providers do
     # not set it; AppState attaches it from the durable control-plane store.
     chat_id: str | None = None
+    # The chat table's answer, on copies for pages (#6721);
+    # ``chat_door.drawn`` sets the fields above from it.
+    told: State | None = None
     # Ordered, de-duplicated account keys for the resolved legs of this chat.
     # Empty on provider-owned records; the chat-list projection fills it on the
     # current leg so the existing account badge can show a compact chain.
@@ -677,6 +684,8 @@ class Session:
         may still keep no-process sessions in the dashboard.)"""
         if self.thinking:
             return "thinking"
+        if self.state_unknown:
+            return "not known"
         if self.turn_failed:
             # A failed turn must not read as a healthy resting chat: nothing is
             # running and nothing will move again, so this is the only signal
@@ -749,9 +758,27 @@ class Session:
 
         The provider sets INTERACT while a box or prompt is answerable, an owned Claude chat's
         open questions past the turn that asked them included (#3451); ``is_waiting`` is the
-        reply's own question. Both are what ``worker_idle`` already reads as waiting on a
-        person. The release's "review waits on you" reminder holds while it is set."""
+        reply's own question. The release's "review waits on you" reminder holds while it is set."""
         return self.is_waiting or Capability.INTERACT in self.capabilities
+
+    @property
+    def state_unknown(self) -> bool:
+        """Nobody can tell what it is doing, so it is not to be taken for resting."""
+        return self.told is not None and self.told.word == "not known"
+
+    @property
+    def at_work(self) -> bool:
+        """It or others work for it."""
+        return self.told is not None and self.told.word == "working"
+
+    @property
+    def only_command(self) -> bool:
+        """Its turn has ended, and nothing but a command it left running goes on (#683)."""
+        if self.told is None:
+            return False
+        if self.told.word == "working":
+            return not self.thinking and self.told.others is not None and self.told.others.command
+        return self.told.command and self.told.word == "resting"
 
     @property
     def is_waiting(self) -> bool:
@@ -1344,6 +1371,12 @@ class TranscriptEvent:  # normalized transcript line (parsed from v0.2)
     # finished), as one short line. It renders as a grey notice so the chat shows where
     # the person's turn ended and the automatic one began (#3377).
     notice: str | None = None
+    # The ids of the sent messages this line holds, where the provider keeps them (#6692).
+    message_ids: tuple[str, ...] = ()
+    # The line itself says that it was written in the agent's own program, not through a deck.
+    typed_outside: bool = False
+    # The agent's program wrote this line itself, in the place of a person's message.
+    by_program: bool = False
 
 
 @dataclass

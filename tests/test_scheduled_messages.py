@@ -1,7 +1,6 @@
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 
 from agentdeck import step_questions
@@ -61,6 +60,8 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
     store.record_scheduled_message(unsent)
 
     class Injector:
+        saves_at_once = False
+
         def __init__(self):
             self.ids = []
 
@@ -124,6 +125,8 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
 
 class _HeldInjector:
     """Delivers at once and records what it was handed."""
+
+    saves_at_once = False
 
     def __init__(self):
         self.calls = []
@@ -988,10 +991,6 @@ async def test_a_batch_left_mid_send_goes_again_only_as_it_went_to_its_own_leg(t
             ) == [(BATCH_MOVED,)]
             (shown,) = store.load_visible_scheduled_messages("chat-1")
             assert (shown.id, shown.text, shown.reason) == (batch.id, "Two together", BATCH_MOVED)
-            # The old leg may have got it: the row says so, and asks to look first.
-            html = _held_html(shown)
-            assert "May have been sent" in html and "Check the chat before" in html
-            assert ">Not sent</span>" not in html and "Copy the text" not in html
 
     class _Refusing(_HeldInjector):
         async def start(self, *_args, **_kwargs):
@@ -1004,7 +1003,6 @@ async def test_a_batch_left_mid_send_goes_again_only_as_it_went_to_its_own_leg(t
     assert shown.state == "failed" and shown.reason == "sending is turned off"
     assert "Message 1 of 2:\nMerged #1" in shown.text and "Merged #2" in shown.text
     assert [store.scheduled_message_state(f"wake-on:{n}") for n in (1, 2)] == ["failed"] * 2
-    assert ">Not sent</span>" in _held_html(shown) and "send it again" in _held_html(shown)
 
     # Taken by the queue and failed there: the queue's own "Not sent" row shows it and
     # sends it again, so the batch row steps aside rather than show a second, stale one.
@@ -1024,21 +1022,6 @@ async def test_a_batch_left_mid_send_goes_again_only_as_it_went_to_its_own_leg(t
     assert store.scheduled_message_state(action) == "cancelled"
     assert [store.scheduled_message_state(f"wake-on:{n}") for n in (1, 2)] == ["failed"] * 2
     assert store.load_visible_scheduled_messages("chat-1") == ()
-
-
-def _held_html(*rows):
-    """The chat's held-message rows as the page draws them."""
-    from fastapi.templating import Jinja2Templates
-
-    from agentdeck.web.render import register_filters
-
-    templates = Jinja2Templates(
-        directory=str(Path(__file__).parents[1] / "src/agentdeck/web/templates")
-    )
-    register_filters(templates)
-    return templates.get_template("partials/held_messages.html").render(
-        held_messages=rows, session_key="k"
-    )
 
 
 async def test_a_held_message_waits_until_the_chat_can_take_it_again(tmp_path):

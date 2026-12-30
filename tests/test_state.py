@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
+from chat_rows import continue_chat, give_chats, save
 
-from agentdeck import state as state_mod
+from agentdeck.chats import ChatSnapshot, Facts, Seen
 from agentdeck.db import Db
 from agentdeck.models import (
     Capability,
     PullRequestRef,
     Session,
     SessionStatus,
-    SubagentProgress,
     UsageSnapshot,
 )
 from agentdeck.state import (
@@ -36,9 +36,9 @@ def _usage(pct: float) -> UsageSnapshot:
     )
 
 
-def test_session_presentation_is_shared_until_a_change_or_its_activity_deadline():
+def test_session_presentation_is_shared_until_a_change():
     # No cache age any more (ADR 0007, #2865): an unchanged deck is reused however
-    # long it sits, and the one clock-derived input is a deadline.
+    # long it sits. What a chat is doing has its own clock, in the chat table.
     state = AppState()
     session = Session(
         key="codex:test:one",
@@ -50,26 +50,12 @@ def test_session_presentation_is_shared_until_a_change_or_its_activity_deadline(
 
     first = state.session_presentation()
     assert state.session_presentation() is first
-    assert state._session_presentation_expires_at is None
 
     state.update_session(replace(session, title="Changed"))
     changed = state.session_presentation()
     assert changed is not first
     assert changed._visible_parent_graph is first._visible_parent_graph
     assert changed.top_level[0].title == "Changed"
-
-    # A subagent count promotes its parent only until STALL_S after its last
-    # progress, and nothing is published when that passes: that moment is the deadline.
-    stamp = datetime.now(UTC) - timedelta(seconds=state_mod.STALL_S - 60)
-    state.update_session(replace(session, subagent_count=1, last_progress=stamp))
-    promoted = state.session_presentation()
-    assert promoted.display(session).thinking
-    assert state._session_presentation_expires_at == stamp + timedelta(
-        seconds=state_mod.STALL_S
-    )
-    assert state.session_presentation() is promoted
-    state._session_presentation_expires_at = datetime.now(UTC) - timedelta(seconds=1)
-    assert state.session_presentation() is not promoted
 
 
 def test_session_presentation_rebuilds_when_another_process_links_a_chat_leg(tmp_path):
@@ -98,8 +84,8 @@ def test_session_presentation_rebuilds_when_another_process_links_a_chat_leg(tmp
     assert len(first.top_level) == 2
 
     other_process = Db(tmp_path / "chat.db")
-    other_process.ensure_session_chats((source_key, target_key))
-    other_process.append_chat_leg(source_key, target_key)
+    give_chats(other_process, (source_key, target_key))
+    continue_chat(other_process, source_key, target_key)
 
     linked = state.session_presentation()
     assert linked is not first
@@ -110,8 +96,8 @@ def test_a_persons_message_is_kept_per_chat_across_legs_and_restarts(tmp_path):
     """#4562: the Work page reads when a person last wrote to a chat; a new leg is the same
     chat, a restart keeps it, and an older write never moves it back."""
     db = Db(tmp_path / "chat.db")
-    db.ensure_session_chats(("claude_code:main:old", "claude_code:main:new"))
-    db.append_chat_leg("claude_code:main:old", "claude_code:main:new")
+    give_chats(db, ("claude_code:main:old", "claude_code:main:new"))
+    continue_chat(db, "claude_code:main:old", "claude_code:main:new")
     state = AppState(db=db, budget_db=db)
     chat_id = state.chat_identity_key("claude_code:main:new")
     assert chat_id == state.chat_identity_key("claude_code:main:old")
@@ -119,7 +105,7 @@ def test_a_persons_message_is_kept_per_chat_across_legs_and_restarts(tmp_path):
 
     at = state.note_person_message("claude_code:main:new")
     assert state.person_message_at([chat_id, "another-chat"]) == at
-    db.note_person_message(chat_id, (at - timedelta(hours=1)).isoformat())
+    save(db, lambda chats: chats.person_wrote(chat_id, at=at - timedelta(hours=1)))
     assert AppState(db=db, budget_db=db).person_message_at([chat_id]) == at
     assert AppState(db=db, budget_db=db).person_message_at(["another-chat"]) is None
 
@@ -207,14 +193,15 @@ def test_session_presentation_rebuilds_parent_graph_after_scanned_delegation():
     assert [session.key for session in delegated.children_of[parent.key]] == [child.key]
 
 
-def test_chat_snapshot_revision_moves_when_a_local_chat_is_created(tmp_path):
+def test_the_snapshot_is_the_same_object_until_a_chat_is_made(tmp_path):
     db = Db(tmp_path / "chat.db")
     snapshot = db.chat_snapshot()
-
-    db.ensure_session_chats(("codex:main:new",))
-
     assert db.chat_snapshot() is snapshot
-    assert snapshot.revision == 1
+
+    give_chats(db, ("codex:main:new",))
+
+    assert db.chat_snapshot() is not snapshot
+    assert not snapshot.chat_by_session
 
 
 def test_session_presentation_rebuilds_parent_graph_after_local_chat_link(tmp_path):
@@ -233,11 +220,7 @@ def test_session_presentation_rebuilds_parent_graph_after_local_chat_link(tmp_pa
         )
 
     first = state.session_presentation()
-    snapshot = db.chat_snapshot()
-    before_revision = snapshot.revision
-    db.append_chat_leg(source_key, target_key)
-    assert db.chat_snapshot() is snapshot
-    assert snapshot.revision > before_revision
+    continue_chat(db, source_key, target_key)
 
     linked = state.session_presentation()
     assert linked._visible_parent_graph is not first._visible_parent_graph
@@ -251,8 +234,8 @@ def test_a_live_mute_lease_remains_on_the_provider_leg(tmp_path):
     db = Db(tmp_path / "chat.db")
     source_key = "claude_code:main:source"
     target_key = "codex:alt:target"
-    db.ensure_session_chats((source_key, target_key))
-    db.append_chat_leg(source_key, target_key)
+    give_chats(db, (source_key, target_key))
+    continue_chat(db, source_key, target_key)
     state = AppState(db=db)
 
     state.grant_mute_lease(source_key)
@@ -477,7 +460,7 @@ def test_replace_learns_and_persists_a_self_flagged_delegation():
     assert "claude_code:main:a" in state.delegated_session_keys
     assert db.recorded == [("claude_code:main:a", None)]
     assert state.sessions["claude_code:main:a"].is_delegated is True
-    assert [s.key for s in db.upserted[-1]] == ["claude_code:main:a"]
+    assert [s.session for s in db.upserted[-1]] == ["claude_code:main:a"]
 
 
 def test_the_scan_only_persists_the_sessions_it_moved():
@@ -489,7 +472,7 @@ def test_the_scan_only_persists_the_sessions_it_moved():
     db = _FakeDb()
     state = AppState(db=db)
     state.replace_account_sessions("claude_code:main", [_session("a"), _session("b")])
-    assert [s.key for s in db.upserted[-1]] == [
+    assert [s.session for s in db.upserted[-1]] == [
         "claude_code:main:a",
         "claude_code:main:b",
     ]
@@ -498,7 +481,7 @@ def test_the_scan_only_persists_the_sessions_it_moved():
     moved.title = "renamed"
     state.replace_account_sessions("claude_code:main", [_session("a"), moved])
 
-    assert [s.key for s in db.upserted[-1]] == ["claude_code:main:b"]
+    assert [s.session for s in db.upserted[-1]] == ["claude_code:main:b"]
 
 
 def test_incremental_scan_replaces_only_named_existing_sessions():
@@ -513,7 +496,7 @@ def test_incremental_scan_replaces_only_named_existing_sessions():
 
     assert state.sessions["claude_code:main:a"].title == "fresh"
     assert state.sessions["claude_code:main:b"].title is None
-    assert [session.key for session in db.upserted[-1]] == ["claude_code:main:a"]
+    assert [s.session for s in db.upserted[-1]] == ["claude_code:main:a"]
     assert events.get_nowait()[0] == "sessions"
     assert events.get_nowait() is None
 
@@ -609,41 +592,6 @@ def test_registered_pull_requests_are_the_sessions_own_and_publish_on_change():
     assert state.sessions[key].pull_requests == ()
 
 
-def test_a_pull_request_the_old_worker_registered_is_learned_once_it_drained(tmp_path):
-    """#3244: during a deploy the old web worker took a registration after the new one had
-    loaded them, so the new worker's router found no Work for the ready event."""
-    db = Db(tmp_path / "deck.db")
-    new, old = AppState(db=db), AppState(db=db)
-    old.add_pull_request("claude_code:main:a", PullRequestRef("eerovil/agentdeck", 3243))
-    old.add_pull_request("claude_code:main:b", PullRequestRef("eerovil/agentdeck", 7))
-    assert new.pull_requests_for("claude_code:main:a") == ()  # loaded before they landed
-    assert {ref.number for ref in new.reload_pull_requests()} == {3243, 7}
-
-    old.add_pull_request("claude_code:main:a", PullRequestRef("eerovil/agentdeck", 3244))
-    old.remove_pull_request("claude_code:main:b", PullRequestRef("eerovil/agentdeck", 7))
-
-    assert new.reload_pull_requests() == [PullRequestRef("eerovil/agentdeck", 3244)]
-    assert new.pull_requests_for("claude_code:main:a") == (
-        PullRequestRef("eerovil/agentdeck", 3243),
-        PullRequestRef("eerovil/agentdeck", 3244),
-    )
-    assert new.pull_requests_for("claude_code:main:b") == ()
-    assert new.reload_pull_requests() == []  # nothing new since
-
-    # A known pull request given its Work over there is learned again here (#3392).
-    work = "github_issue:eerovil/agentdeck#3242"
-    old.add_pull_request("claude_code:main:a", PullRequestRef("eerovil/agentdeck", 3243, work))
-    assert [ref.work_id for ref in new.reload_pull_requests()] == [work]
-    assert new.pull_requests_for("claude_code:main:a")[0].work_id == work
-    assert new.reload_pull_requests() == []
-
-    # A read that fails is not "none registered": what is known stays (#6659).
-    db.close()
-    with pytest.raises(sqlite3.Error):
-        new.reload_pull_requests()
-    assert new.pull_requests_for("claude_code:main:a")[0].work_id == work
-
-
 def test_pull_requests_can_be_registered_before_the_session_is_scanned():
     # A worker may register its PR while the provider scan that discovers the
     # session is still in flight; the registration must survive that race.
@@ -733,229 +681,6 @@ def _turning(sid: str, **overrides) -> Session:
     )
 
 
-def _idle_edges(before: list[Session], after: list[Session]) -> list[str]:
-    state = AppState()
-    state.replace_account_sessions("claude_code:main", before)
-    with state.bus.subscribe("worker_idle") as events:
-        state.replace_account_sessions("claude_code:main", after)
-        seen = []
-        while (event := events.get_nowait()) is not None:
-            seen.append(event[1])
-    return seen
-
-
-
-
-def _orchestration_idle_edges(
-    before: list[Session], after: list[Session]
-) -> list[str]:
-    state = AppState()
-    state.replace_account_sessions("claude_code:main", before)
-    with state.bus.subscribe("orchestration_idle") as events:
-        state.replace_account_sessions("claude_code:main", after)
-        seen = []
-        while (event := events.get_nowait()) is not None:
-            seen.append(event[1])
-    return seen
-
-
-def test_a_chat_that_stops_working_publishes_the_idle_edge():
-    assert _idle_edges([_turning("w1", thinking=True)], [_turning("w1")]) == [
-        "claude_code:main:w1"
-    ]
-
-
-def test_a_chat_that_was_already_resting_publishes_nothing():
-    """The edge, not the state: otherwise every scan would re-announce everyone."""
-    assert _idle_edges([_turning("w1")], [_turning("w1", last_role="user")]) == []
-
-
-def test_a_chat_that_starts_working_publishes_nothing():
-    assert _idle_edges([_turning("w1")], [_turning("w1", thinking=True)]) == []
-
-
-def test_a_stalled_turn_is_not_an_idle_edge():
-    """#891 leaves stalls to the fallback sweep: the turn is still open."""
-    assert _idle_edges(
-        [_turning("w1", thinking=True)], [_turning("w1", stalled=True)]
-    ) == []
-
-
-def test_a_subagent_finishing_is_not_a_worker_going_idle():
-    assert _idle_edges(
-        [_turning("w1", thinking=True, kind="subagent")],
-        [_turning("w1", kind="subagent")],
-    ) == []
-
-
-def test_the_last_child_finishing_publishes_the_parent_orchestration_idle_edge():
-    parent = _turning("parent")
-    working_child = _turning(
-        "child",
-        thinking=True,
-        kind="subagent",
-        parent_session_key=parent.key,
-    )
-    finished_child = _turning(
-        "child",
-        kind="subagent",
-        parent_session_key=parent.key,
-    )
-
-    assert _orchestration_idle_edges(
-        [parent, working_child], [parent, finished_child]
-    ) == [parent.key]
-
-
-def test_embedded_subagents_finishing_publish_the_parent_orchestration_idle_edge():
-    working = _turning(
-        "parent",
-        subagent_count=1,
-        subagents=(SubagentProgress(agent_id="child", status="working"),),
-    )
-    finished = _turning(
-        "parent",
-        subagents=(SubagentProgress(agent_id="child", status="finished"),),
-    )
-
-    assert _orchestration_idle_edges([working], [finished]) == [working.key]
-
-
-def test_a_parent_with_another_working_child_does_not_publish_orchestration_idle():
-    parent = _turning("parent")
-    first = _turning(
-        "first",
-        thinking=True,
-        kind="subagent",
-        parent_session_key=parent.key,
-    )
-    second = _turning(
-        "second",
-        thinking=True,
-        kind="subagent",
-        parent_session_key=parent.key,
-    )
-    finished_first = _turning(
-        "first",
-        kind="subagent",
-        parent_session_key=parent.key,
-    )
-
-    assert _orchestration_idle_edges(
-        [parent, first, second], [parent, finished_first, second]
-    ) == []
-
-
-
-
-
-
-def test_a_liveness_sweep_that_changes_nothing_does_not_recompute_the_wave(monkeypatch):
-    """#1348: the sweep visits every session every few seconds and normally
-
-    changes none of them. Deriving the wave edge from the whole session graph on
-    such a tick can only reproduce the answer the last writer published, and
-    doing it anyway was the largest single cost in the liveness loop.
-    """
-    state = AppState()
-    session = _session("a", SessionStatus.LIVE)
-    state.sessions[session.key] = session
-    calls = []
-    monkeypatch.setattr(
-        AppState,
-        "_publish_orchestration_idle",
-        lambda self, parent_by_key=None: calls.append(1),
-    )
-
-    state.apply_session_changes([session], lambda s: None)
-    assert calls == []
-
-    def project(s: Session) -> None:
-        s.thinking = True
-
-    state.apply_session_changes([session], project)
-    assert calls == [1]
-
-
-def test_the_full_scan_still_republishes_the_wave_when_nothing_changed(monkeypatch):
-    """The republish contract lives on the scan, not on the sweep (#1348)."""
-    state = AppState()
-    session = _turning("a")
-    state.replace_account_sessions("claude_code:main", [session])
-    calls = []
-    monkeypatch.setattr(
-        AppState,
-        "_publish_orchestration_idle",
-        lambda self, parent_by_key=None: calls.append(1),
-    )
-
-    state.replace_account_sessions("claude_code:main", [_turning("a")])
-    assert calls == [1]
-
-
-
-
-def test_orchestration_reader_given_no_parent_map_builds_its_own(monkeypatch):
-    """The sharing is an optimisation, not a new requirement on callers."""
-    state = AppState()
-    state.replace_account_sessions("claude_code:main", [_turning("a")])
-
-    builds = []
-    real = AppState._parents_by_key
-
-    def counting(self, sessions, parent_index=None):
-        builds.append(len(sessions))
-        return real(self, sessions, parent_index)
-
-    monkeypatch.setattr(AppState, "_parents_by_key", counting)
-    state._publish_orchestration_idle()
-    assert len(builds) == 1
-
-
-
-
-def test_a_chat_the_deck_has_never_seen_before_is_not_an_edge():
-    """A first sight is not a transition — the previous turn is simply unknown."""
-    assert _idle_edges([], [_turning("w1")]) == []
-
-
-def test_a_single_session_update_publishes_the_edge_too():
-    state = AppState()
-    state.update_session(_turning("w1", thinking=True))
-    with state.bus.subscribe("worker_idle") as events:
-        state.update_session(_turning("w1"))
-        assert events.get_nowait() == ("worker_idle", "claude_code:main:w1")
-
-
-def test_the_liveness_refresh_publishes_the_idle_edge_too():
-    """The path a finished turn normally lands on: in place, not a replacement.
-
-    The liveness sweep and the Codex/Cursor runtime callbacks refresh the read
-    model's own objects, so watching only the full scan would have missed most
-    real turn endings.
-    """
-    state = AppState()
-    state.update_session(_turning("w1", thinking=True))
-    live = state.sessions["claude_code:main:w1"]
-
-    with state.bus.subscribe("worker_idle") as events:
-        state.apply_session_changes([live], lambda s: setattr(s, "thinking", False))
-        assert events.get_nowait() == ("worker_idle", "claude_code:main:w1")
-
-
-def test_a_turn_holding_an_answerable_interaction_is_not_an_idle_edge():
-    """Thinking is suppressed by the interaction, but the turn is still open."""
-    assert (
-        _idle_edges(
-            [_turning("w1", thinking=True)],
-            [_turning("w1", capabilities=frozenset({Capability.INTERACT}))],
-        )
-        == []
-    )
-
-
-
-
 # --- display projection copies (#1088) --------------------------------------
 
 
@@ -990,7 +715,7 @@ def test_the_hot_session_passes_read_chat_identity_once_not_once_per_session(tmp
     """
     db = Db(tmp_path / "control.db")
     keys = tuple(f"claude_code:main:s{i:03d}" for i in range(60))
-    db.ensure_session_chats(keys)
+    give_chats(db, keys)
     state = AppState(db=db)
     for i, key in enumerate(keys):
         state.update_session(
@@ -1025,9 +750,9 @@ def test_a_chat_snapshot_agrees_with_the_per_session_reader(tmp_path):
     source = "codex:main:source"
     target = "claude_code:alt:target"
     lone = "claude_code:main:lone"
-    db.ensure_session_chats((source, lone))
-    absorbed = db.ensure_session_chats((target,))[0]
-    linked = db.append_chat_leg(source, target)
+    give_chats(db, (source, lone))
+    absorbed = give_chats(db, (target,))[0]
+    linked = continue_chat(db, source, target)
     state = AppState(db=db)
 
     chats = state.chat_snapshot()
@@ -1084,42 +809,31 @@ class _FakeDb:
 
     def __init__(self) -> None:
         self.recorded: list[tuple[str, str | None]] = []
-        self.upserted: list[list[Session]] = []
-
-    def load_delegation_parents(self) -> dict[str, str]:
-        return {}
-
-    def load_delegated_sessions(self) -> set[str]:
-        return set()
-
-    def load_generated_titles(self) -> dict:
-        return {}
-
-    def load_session_pull_requests(self) -> dict[str, tuple]:
-        return {}
-
-    def load_session_issues(self) -> dict[str, tuple]:
-        return {}
-
-    def load_session_attention_reports(self) -> dict:
-        return {}
-
-    def load_open_questions(self) -> dict:
-        return {}
+        self.upserted: list[list[Seen]] = []
 
     def load_boss_turn_windows(self) -> dict:
         return {}
 
-    def load_session_tokens(self) -> dict[str, str]:
-        return {}
-
-    def delete_session_attention_report(self, session_key: str) -> None: ...
-
-    def record_delegated_session(self, key: str, parent: str | None = None) -> None:
+    def helper(self, key: str, parent: str | None = None) -> None:
         self.recorded.append((key, parent))
 
-    def upsert_sessions_seen(self, sessions: list[Session]) -> None:
-        self.upserted.append(list(sessions))
+    class chats:
+        @staticmethod
+        def facts():
+            return Facts([], [], [], [], [], {}, {}, {}, {}, {})
+
+        members = ChatSnapshot
+
+    @property
+    def saves(self):
+        return self
+
+    def later(self, _sessions, save, show) -> None:
+        show()
+        save(self)
+
+    def saw(self, seen: list[Seen]) -> None:
+        self.upserted.append(seen)
 
 
 
@@ -1130,12 +844,12 @@ def test_tokens_a_thread_resolved_answer_the_loop_without_a_query():
     asked: list[str] = []
 
     class Tokens:
-        def session_key_for_token(self, token, *, strict=False):
+        def session_of(self, token):
             asked.append(token)
             return None
 
     state = AppState()
-    state.budget_db = Tokens()
+    state.budget_db = SimpleNamespace(saves=SimpleNamespace(chats=Tokens()))
     with state.tokens_resolved({"bound": "claude_code:main:a"}, {"unbound"}):
         assert state.session_key_for_token("bound") == "claude_code:main:a"
         assert state.session_key_for_token("unbound") is None

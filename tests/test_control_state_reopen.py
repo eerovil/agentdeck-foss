@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime
 
+from chat_rows import give_chats, reports, save
+
 from agentdeck.context_delivery import ContextDelivery
 from agentdeck.db import Db
 from agentdeck.models import IssueRef, PullRequestRef
@@ -15,9 +17,9 @@ def test_attention_report_survives_a_reopen(tmp_path):
     control = Db(path)
     try:
         routed = control
-        routed.record_session_attention_report(target, "waiting", detail)
+        save(routed, lambda chats: chats.report(target, "waiting", detail))
 
-        assert routed.load_session_attention_reports()[target].detail == detail
+        assert reports(routed)[target].detail == detail
     finally:
         control.close()
 
@@ -30,8 +32,8 @@ def test_attention_report_survives_a_reopen(tmp_path):
         assert report.state == "waiting"
         assert report.detail == detail
 
-        routed.delete_session_attention_report(target)
-        assert routed.load_session_attention_reports() == {}
+        save(routed, lambda chats: chats.clear_report(target))
+        assert reports(routed) == {}
     finally:
         reopened.close()
 
@@ -62,7 +64,7 @@ def test_rollover_reasons_read_the_store(tmp_path):
     source = "codex:test:source"
     target = "codex:test:target"
     try:
-        chat = control.ensure_session_chats((source,))[0]
+        chat = give_chats(control, (source,))[0]
         row = ContextDelivery(
             action_id="action-1",
             attempt=1,

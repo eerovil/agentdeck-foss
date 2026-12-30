@@ -75,10 +75,6 @@ RELEASE_PATH = "/work-workspaces/release"
 RELEASE_IDLE_PATH = "/work-workspaces/release-idle"
 CLAIMS_PATH = "/work-workspaces/claims"
 
-#: The folder-name prefix of a worktree made ahead of a deck-started Work (#3590): the agent
-#: starts in it before the issue exists, and the Work's claim adopts it once it does.
-SPARE_PREFIX = "work-spare-"
-
 PURPOSE_IMPLEMENTATION = "implementation"
 PURPOSE_REVIEW = "review"
 PURPOSE_ARTIFACT = "artifact"
@@ -505,18 +501,6 @@ class GitHost:
             return (made.stderr or made.stdout or "git worktree add failed").strip()[-300:]
         return ""
 
-    def create_spare(self, checkout: str, path: str, base_ref: str) -> str:
-        """Add a detached worktree at a fresh ``origin/<base_ref>`` (#3590); "" or why not."""
-        self._git("-C", checkout, "fetch", "--quiet", "origin", base_ref)
-        made = self._git(
-            "-C", checkout, "worktree", "add", "--quiet", "--detach", path, f"origin/{base_ref}"
-        )
-        if made is None:
-            return "git worktree add did not run"
-        if made.returncode != 0:
-            return (made.stderr or made.stdout or "git worktree add failed").strip()[-300:]
-        return ""
-
     def changed(self, path: str) -> bool:
         """Whether ``path`` has changed or untracked files; an unreadable status counts."""
         status = self._git("-C", path, "status", "--porcelain", timeout=15)
@@ -534,15 +518,6 @@ class GitHost:
                 if cwd == path or cwd.startswith(f"{path}/"):
                     return True
         return False
-
-    def branch_here(self, path: str, branch: str) -> str:
-        """Start ``branch`` at the worktree's own commit, no fetch (#3590); "" or why not."""
-        done = self._git("-C", path, "switch", "--quiet", "-c", branch, timeout=15)
-        if done is None:
-            return f"git switch to {branch} did not run"
-        if done.returncode != 0:
-            return (done.stderr or done.stdout or f"git switch to {branch} failed").strip()[-300:]
-        return ""
 
     def remove(self, path: str) -> tuple[bool, str]:
         """``(released, why_not)`` through the engine's own dirty-safe removal (#1718)."""
@@ -570,12 +545,6 @@ class EnsureRequest:
     # None means unread, which is never permission to adopt.
     legacy_paths: tuple[str, ...] | None = ()
     run_id: str = ""
-    # A spare worktree a deck-started Work's agent is already running in (#3590): adopted
-    # only when clean and detached, and put on ``branch`` where it stands, with no fetch.
-    spare: bool = False
-    # A symlink beside it naming the Work's usual folder (``.worktrees/issue-<n>``).
-    link: str = ""
-
     @classmethod
     def from_json(cls, data: dict) -> EnsureRequest:
         legacy = data.get("legacy_paths")
@@ -593,8 +562,6 @@ class EnsureRequest:
                 else None
             ),
             run_id=str(data.get("run_id") or ""),
-            spare=data.get("spare") is True,
-            link=str(data.get("link") or "").strip(),
         )
 
 
@@ -702,8 +669,6 @@ class WorkWorkspaceService:
             raise ClaimError(
                 f"{path} is already claimed by {held.work_id} ({held.repository}, {held.purpose})"
             )
-        if request.spare:
-            return self._adopt_spare(request, key, checkout, path)
         seen = self.host.inspect(path)
         adopt = False
         if seen.exists:
@@ -740,46 +705,6 @@ class WorkWorkspaceService:
                 claim, ADOPTED, "existing worktree adopted", takeover=path not in registered
             )
         return self._create(claim, checkout)
-
-    def _adopt_spare(
-        self, request: EnsureRequest, key: tuple[str, str, str], checkout: str, path: str
-    ) -> EnsureResult:
-        """Claim the spare worktree a Work's agent already runs in (#3590).
-
-        Fast on purpose, since the agent is working while this runs: no fetch, no pushed
-        check. A spare holds nothing of anyone's: it was made detached at the base for this
-        start, so clean and still detached proves nothing was done in it yet.
-        """
-        if not Path(path).name.startswith(SPARE_PREFIX):
-            return EnsureResult(FAILED, detail=f"{path} is not a spare worktree")
-        seen = self.host.inspect(path)
-        if (
-            not seen.registered
-            or path_identity.resolve(seen.checkout) != checkout
-            or seen.repository != request.repository
-        ):
-            return EnsureResult(FAILED, detail=f"{path} is not a {request.repository} worktree")
-        if self.host.current_branch(path):
-            return EnsureResult(FAILED, detail=f"{path} is already on a branch")
-        if self.host.changed(path):
-            return EnsureResult(FAILED, detail=f"{path} has changes")
-        claim = WorkspaceClaim(
-            *key,
-            path=path,
-            branch=request.branch,
-            base_ref=request.base_ref,
-            claimed_at=_now(),
-        )
-        claim, inserted = self.store.reserve(claim)
-        if not inserted:
-            return self._resume(claim, request)
-        error = self.host.branch_here(path, request.branch)
-        if error:
-            self.store.mark_released(claim, error=error)
-            return EnsureResult(FAILED, None, error)
-        self.store.confirm(claim)
-        _link(path, request.link)
-        return EnsureResult(ADOPTED, self.store.get(*key), "spare worktree adopted")
 
     def _legacy_ambiguity(self, request: EnsureRequest, path: str) -> str:
         """Why adopting ``path`` would guess, or "" when the legacy relation is exact.
@@ -1045,31 +970,6 @@ class WorkWorkspaceService:
         self.store.note_error(claim, why)
         return ReleaseOutcome(claim.path, False, why)
 
-    def claimed_paths(self) -> list[str]:
-        return [claim.path for claim in self.store.active()]
-
-
-def _link(path: str, link: str) -> None:
-    """Make ``link`` a symlink to ``path``, beside it in the same ``.worktrees`` (#3590).
-
-    Only a convenience for a person looking for the Work by its usual folder name, so a
-    failure (something already there) is logged, never an error.
-    """
-    if not link:
-        return
-    target = Path(link)
-    beside = path_identity.resolve(str(target.parent)) == path_identity.resolve(
-        str(Path(path).parent)
-    )
-    if not target.is_absolute() or not beside:
-        log.warning("work workspace: %s is not beside %s; no link made", link, path)
-        return
-    try:
-        os.symlink(path, target, target_is_directory=True)
-    except OSError as exc:
-        log.warning("work workspace: could not link %s to %s: %s", link, path, exc)
-
-
 def _unlink_links(path: str) -> None:
     """Remove every symlink beside ``path`` that names it: the released Work's links."""
     folder = Path(path).parent
@@ -1083,11 +983,6 @@ def _unlink_links(path: str) -> None:
                 entry.unlink()
         except OSError:
             log.warning("work workspace: could not remove the link %s", entry, exc_info=True)
-
-
-def read_claims(db_path: Path | str, work_id: str) -> list[WorkspaceClaim] | None:
-    """One Work's active claims (``read_claims_of``)."""
-    return read_claims_of(db_path, [work_id])[work_id]
 
 
 def read_claims_of(

@@ -39,13 +39,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import logging
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 
+from .chat_door import Doing
+from .chat_state import Word
 from .models import Session, SessionStatus
-from .providers.instructions import WORK_ROLES
+from .providers.session_roles import WORK_ROLES
+from .saving import NotRead
 from .scheduled_messages import MEMORY_WAKE_SOURCE_PREFIX, ScheduledMessage
 from .worker_limits import EXIT_MEMORY_CAP
+
+log = logging.getLogger(__name__)
 
 MEMORY_RETRY_ID_PREFIX = "memory-retry:"
 # Assumed (#5204): long enough for the host to settle, short enough that nobody notices.
@@ -171,8 +177,10 @@ class MemoryRetryService:
         exists: Callable[[str], bool],
         planned_since: Callable[[str, datetime], list[str]],
         *,
+        look: Callable[[], Doing],
         bus=None,
     ) -> None:
+        self._look = look
         self._sessions = sessions
         self._current_key = current_key
         self._work_of = work_of
@@ -186,8 +194,9 @@ class MemoryRetryService:
         """Store the wakes newly due; return how many rows were stored."""
         now = now or datetime.now(UTC)
         added = 0
+        doing = self._look()
         for session in self._sessions():
-            if not stopped_by_memory(session):
+            if not stopped_by_memory(session) or doing(session).word is Word.NOT_KNOWN:
                 continue
             stamp = death_at(session)
             if stamp is None or now - stamp > MAX_AGE:
@@ -232,7 +241,10 @@ class MemoryRetryService:
         sessions = self._bus.subscribe("sessions") if self._bus is not None else None
         try:
             while True:
-                self.reconcile()
+                try:
+                    self.reconcile()
+                except NotRead:  # which state counts: the next change tries again
+                    log.warning("no memory wake was planned", exc_info=True)
                 if sessions is None:
                     return
                 await sessions.get()

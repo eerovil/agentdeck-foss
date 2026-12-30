@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 import httpx
 import pytest
+from chat_rows import with_box
 from public_copy import shipped
 
 # How long a test waits on a thread it started. A passing run never waits this long; a
@@ -61,7 +62,7 @@ for (const name of ['SpeechRecognition', 'webkitSpeechRecognition']) {
 async def test_both_composers_and_the_settings_page_offer_dictation(tmp_path):
     from test_inject import _web_app
 
-    app = _web_app(tmp_path, max_message_chars=500)
+    app = with_box(_web_app(tmp_path, max_message_chars=500), "codex:test:sid")
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://deck") as client:
         chat = (await client.get("/sessions/codex:test:sid")).text
@@ -81,7 +82,7 @@ async def test_both_composers_and_the_settings_page_offer_dictation(tmp_path):
         r'<(details|dialog) class="new-chat new-work.*?</\1>', "", chat, flags=re.S
     )
     assert outside_new_work.count("data-speech-button") == 1
-    assert 'class="speech-control"' in chat.split('class="inject-form"', 1)[1]
+    assert 'class="speech-control"' in chat.split("data-chat-box", 1)[1]
     assert 'id="new-chat-message"' in front and "data-speech-button" in front
     assert "data-speech-lang-setting" in settings
     assert '<option value="fi-FI">Suomi</option>' in settings
@@ -1519,8 +1520,8 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
     from agentdeck import meta_chat
     from agentdeck.models import IssueRef
 
-    app = _web_app(tmp_path, max_message_chars=500)
-    # The issue chip and a price are what crowded the row on a real phone.
+    app = with_box(_web_app(tmp_path, max_message_chars=500), "codex:test:sid")
+    # A chat with an issue has no button for it in the row since #6840.
     app.state.app_state.set_issues("codex:test:sid", [IssueRef("eerovil/agentdeck", 2456)])
     async with _live_server(app) as base_url, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -1531,27 +1532,21 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
         page = await context.new_page()
         sent = []
 
-        async def fulfil(route):
-            sent.append(route.request.post_data or "")
-            await route.fulfill(
-                status=202, body='<div id="inject-result" class="inject-result"></div>',
-                content_type="text/html", headers={"X-AgentDeck-Action-State": "accepted"},
-            )
-
-        await page.route("**/sessions/codex:test:sid/inject", fulfil)
+        page.on("request", lambda r: sent.append(r.post_data or "")
+                if r.url.endswith("/messages") else None)
         await page.goto(f"{base_url}/sessions/codex:test:sid")
-        mic = page.locator("form.inject-form [data-speech-button]")
+        mic = page.locator("form.chat-writer [data-speech-button]")
         await mic.wait_for(state="visible")
 
         layout = await page.evaluate(
             """() => {
-              const form = document.querySelector('form.inject-form');
+              const form = document.querySelector('form.chat-writer');
               const control = form.querySelector('.speech-control');
               const withMic = form.getBoundingClientRect().height;
               control.style.display = 'none';
               const without = form.getBoundingClientRect().height;
               control.style.display = '';
-              const send = form.querySelector('#composer-controls button[type=submit]');
+              const send = form.querySelector('.chat-send');
               const box = control.getBoundingClientRect();
               const picker = form.querySelector('.image-picker').getBoundingClientRect();
               const chips = [...form.querySelectorAll(
@@ -1562,8 +1557,8 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
                 pickerSize: [Math.round(picker.width), Math.round(picker.height)],
                 // ＋ sits inside the message box, above the 🎤 row (#4313).
                 pickerClear: picker.bottom <= box.top,
-                // 🎤, ⚡ and the issue chip; 🎧 needs the speech service (#3470).
-                chipsWhole: chips.length === 3 && chips.every(c => c.width >= 29
+                // 🎤 and ⚡; 🎧 needs the speech service (#3470).
+                chipsWhole: chips.length === 2 && chips.every(c => c.width >= 29
                   && c.right <= edge),
                 addedHeight: Math.round(withMic - without),
                 micSize: [Math.round(box.width), Math.round(box.height)],
@@ -1585,9 +1580,9 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
             """() => ({ lang: __speech.last().lang, calls: __speech.last().calls,
                        continuous: __speech.last().continuous,
                        interim: __speech.last().interimResults,
-                       pressed: document.querySelector('form.inject-form [data-speech-button]')
+                       pressed: document.querySelector('form.chat-writer [data-speech-button]')
                          .getAttribute('aria-pressed'),
-                       status: document.querySelector('form.inject-form .speech-status')
+                       status: document.querySelector('form.chat-writer .speech-status')
                          .textContent,
                        focused: document.activeElement.id })"""
         )
@@ -1609,14 +1604,14 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
         await mic.click()
         stopped = await page.evaluate(
             """() => ({ calls: __speech.last().calls,
-                       pressed: document.querySelector('form.inject-form [data-speech-button]')
+                       pressed: document.querySelector('form.chat-writer [data-speech-button]')
                          .getAttribute('aria-pressed') })"""
         )
 
         # A send while listening aborts, and a late result cannot refill the box.
         await mic.click()
         await page.evaluate("__speech.emit([[' now', false]])")
-        async with page.expect_response("**/inject"):
+        async with page.expect_response("**/messages"):
             await box.press("Enter")
         await wait_until(page, "the composer cleared after the send",
                          "() => document.getElementById('inject-message').value === ''")
@@ -1628,8 +1623,8 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
         await mic.click()
         await page.evaluate("__speech.fail('not-allowed'); __speech.last().onend()")
         error = await page.evaluate(
-            """() => { const s = document.querySelector('form.inject-form .speech-status');
-                       const b = document.querySelector('form.inject-form [data-speech-button]');
+            """() => { const s = document.querySelector('form.chat-writer .speech-status');
+                       const b = document.querySelector('form.chat-writer [data-speech-button]');
                        return { text: s.textContent, shown: !s.hidden,
                                 pressed: b.getAttribute('aria-pressed') }; }"""
         )
@@ -1644,13 +1639,13 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
         android = await box.input_value()
 
         # Tapping the bubble switches to English, keeping what was heard, and listens on.
-        await page.locator("form.inject-form [data-speech-lang-cycle]").click()
+        await page.locator("form.chat-writer [data-speech-lang-cycle]").click()
         switched = await page.evaluate(
             """() => ({ recognizers: __speech.made.length, previous: __speech.made.at(-2).calls,
                        lang: __speech.last().lang, calls: __speech.last().calls,
-                       pressed: document.querySelector('form.inject-form [data-speech-button]')
+                       pressed: document.querySelector('form.chat-writer [data-speech-button]')
                          .getAttribute('aria-pressed'),
-                       status: document.querySelector('form.inject-form .speech-status')
+                       status: document.querySelector('form.chat-writer .speech-status')
                          .textContent })"""
         )
         await page.evaluate("__speech.emit([['change the language', true]])")
@@ -1673,9 +1668,9 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
         await bare.add_init_script(_NO_RECOGNITION)
         bare_page = await bare.new_page()
         await bare_page.goto(f"{base_url}/sessions/codex:test:sid")
-        await bare_page.wait_for_selector("form.inject-form #inject-message")
+        await bare_page.wait_for_selector("form.chat-writer #inject-message")
         bare_visible = await bare_page.locator(
-            "form.inject-form [data-speech-button]").is_visible()
+            "form.chat-writer [data-speech-button]").is_visible()
 
         # In the deck chat 🎧 joins the row, and the crowded row still fits.
         app.state.db.record_deck_chat_start("first", meta_chat.FIRST)
@@ -1687,16 +1682,16 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
         await hosted.add_init_script(_FAKE_MICROPHONE)
         hosted_page = await hosted.new_page()
         await hosted_page.goto(f"{base_url}/sessions/codex:test:sid")
-        await hosted_page.locator("form.inject-form [data-voice-start]").wait_for(
+        await hosted_page.locator("form.chat-writer [data-voice-start]").wait_for(
             state="visible")
         crowded = await hosted_page.evaluate(
             """() => {
-              const form = document.querySelector('form.inject-form');
+              const form = document.querySelector('form.chat-writer');
               const edge = form.getBoundingClientRect().right;
               const chips = [...form.querySelectorAll(
                 '.composer-actions > .speech-control, .composer-actions > details')]
                 .map(el => el.getBoundingClientRect());
-              const send = form.querySelector('#composer-controls button[type=submit]');
+              const send = form.querySelector('.chat-send');
               return {
                 chips: chips.filter(c => c.width >= 29 && c.right <= edge).length,
                 sendOnScreen: send.getBoundingClientRect().right <= window.innerWidth,
@@ -1708,7 +1703,7 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
         # The microphone's border says what the talk is doing, with the marks
         # voice.js sets: idle none, on, then waiting for its name (#6121).
         borders = await hosted_page.evaluate("""() => {
-            const mic = document.querySelector('.inject-form [data-voice-mic]');
+            const mic = document.querySelector('.chat-writer [data-voice-mic]');
             mic.style.transition = 'none';
             const seen = [getComputedStyle(mic).borderColor];
             mic.setAttribute('data-voice-hears', '');
@@ -1744,7 +1739,7 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
     assert chosen == "fi-FI"
     assert remembered == "fi-FI"
     assert bare_visible is False
-    assert crowded == {"chips": 4, "sendOnScreen": True, "overflow": False}
+    assert crowded == {"chips": 3, "sendOnScreen": True, "overflow": False}
 
 
 def test_both_new_work_forms_offer_dictation(tmp_path, monkeypatch):
@@ -1841,7 +1836,7 @@ async def test_speech_keeps_listening_when_the_browser_ends_a_phrase(tmp_path):
     from conftest import async_playwright
     from test_inject import _live_server, _web_app
 
-    app = _web_app(tmp_path, max_message_chars=500)
+    app = with_box(_web_app(tmp_path, max_message_chars=500), "codex:test:sid")
     async with _live_server(app) as base_url, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         context = await browser.new_context(
@@ -1850,16 +1845,16 @@ async def test_speech_keeps_listening_when_the_browser_ends_a_phrase(tmp_path):
         await context.add_init_script(_FAKE_RECOGNITION)
         page = await context.new_page()
         await page.goto(f"{base_url}/sessions/codex:test:sid")
-        mic = page.locator("form.inject-form [data-speech-button]")
+        mic = page.locator("form.chat-writer [data-speech-button]")
         await mic.wait_for(state="visible")
         box = page.locator("#inject-message")
         state = """() => ({
           value: document.getElementById('inject-message').value,
           calls: __speech.last().calls.slice(), made: __speech.made.length,
-          pressed: document.querySelector('form.inject-form [data-speech-button]')
+          pressed: document.querySelector('form.chat-writer [data-speech-button]')
             .getAttribute('aria-pressed'),
-          status: document.querySelector('form.inject-form .speech-status').hidden
-            ? '' : document.querySelector('form.inject-form .speech-status').textContent })"""
+          status: document.querySelector('form.chat-writer .speech-status').hidden
+            ? '' : document.querySelector('form.chat-writer .speech-status').textContent })"""
 
         await box.fill("Fix")
         await mic.click()
@@ -1894,7 +1889,7 @@ async def test_speech_lands_a_sentence_once_however_the_browser_re_reports_it(tm
     from conftest import async_playwright
     from test_inject import _live_server, _web_app
 
-    app = _web_app(tmp_path, max_message_chars=500)
+    app = with_box(_web_app(tmp_path, max_message_chars=500), "codex:test:sid")
     cases = {
         "punctuation": ("[['okay', true], ['okay it', true], ['Okay, it works.', true]]",
                         "Okay, it works."),
@@ -1928,7 +1923,7 @@ async def test_speech_lands_a_sentence_once_however_the_browser_re_reports_it(tm
         await context.add_init_script(_FAKE_RECOGNITION)
         page = await context.new_page()
         await page.goto(f"{base_url}/sessions/codex:test:sid")
-        mic = page.locator("form.inject-form [data-speech-button]")
+        mic = page.locator("form.chat-writer [data-speech-button]")
         await mic.wait_for(state="visible")
         box = page.locator("#inject-message")
         for name, (results, _want) in cases.items():
@@ -1962,7 +1957,7 @@ async def test_speech_ends_each_phrase_with_a_full_stop(tmp_path):
     from conftest import async_playwright
     from test_inject import _live_server, _web_app
 
-    app = _web_app(tmp_path, max_message_chars=500)
+    app = with_box(_web_app(tmp_path, max_message_chars=500), "codex:test:sid")
     async with _live_server(app) as base_url, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         context = await browser.new_context(
@@ -1971,7 +1966,7 @@ async def test_speech_ends_each_phrase_with_a_full_stop(tmp_path):
         await context.add_init_script(_FAKE_RECOGNITION)
         page = await context.new_page()
         await page.goto(f"{base_url}/sessions/codex:test:sid")
-        mic = page.locator("form.inject-form [data-speech-button]")
+        mic = page.locator("form.chat-writer [data-speech-button]")
         await mic.wait_for(state="visible")
         box = page.locator("#inject-message")
         got = {}
@@ -2041,7 +2036,7 @@ async def test_speech_ends_a_phrase_after_a_short_silence_on_desktop(tmp_path):
     from conftest import async_playwright
     from test_inject import _live_server, _web_app
 
-    app = _web_app(tmp_path, max_message_chars=500)
+    app = with_box(_web_app(tmp_path, max_message_chars=500), "codex:test:sid")
     async with _live_server(app) as base_url, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         context = await browser.new_context(
@@ -2051,7 +2046,7 @@ async def test_speech_ends_a_phrase_after_a_short_silence_on_desktop(tmp_path):
         page = await context.new_page()
         await page.clock.install()
         await page.goto(f"{base_url}/sessions/codex:test:sid")
-        mic = page.locator("form.inject-form [data-speech-button]")
+        mic = page.locator("form.chat-writer [data-speech-button]")
         await mic.wait_for(state="visible")
         box = page.locator("#inject-message")
         await page.clock.pause_at(await page.evaluate("Date.now()") + 1000)
@@ -2083,7 +2078,7 @@ async def test_speech_ends_a_phrase_after_a_short_silence_on_desktop(tmp_path):
         await box.fill("")
         await mic.click()
         await page.evaluate("__speech.emit([['ship it', true]])")
-        await page.evaluate("document.querySelector('form.inject-form').requestSubmit()")
+        await page.evaluate("document.querySelector('form.chat-writer').requestSubmit()")
         await box.fill("")
         await page.clock.run_for(1000)
         got["after-send"] = await box.input_value()
@@ -2184,7 +2179,7 @@ async def _voice_page(playwright, base_url, *, phone=True, scripts=(), agent_suf
 def _host_voice_app(tmp_path, **kwargs):
     from test_inject import _web_app
 
-    app = _web_app(tmp_path, **kwargs)
+    app = with_box(_web_app(tmp_path, **kwargs), "codex:test:sid")
     app.state.templates.env.globals["host_speech"] = True
     return app
 
@@ -2305,17 +2300,13 @@ async def test_dictation_listens_through_the_host_and_falls_back_to_the_browser(
     from conftest import async_playwright, wait_until
     from test_inject import _live_server, _web_app
 
-    app = _web_app(tmp_path, max_message_chars=1000)
+    app = with_box(_web_app(tmp_path, max_message_chars=1000), "codex:test:sid")
     app.state.templates.env.globals["host_speech"] = True
     async with _live_server(app) as base_url, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         sent, phrases, queries = [], [], []
         heard = ["Fix the login bug.", "and add a test"]
         host = {"up": True}
-
-        async def inject(route):
-            sent.append(route.request.post_data or "")
-            await route.fulfill(status=202, body="", content_type="text/html")
 
         async def transcribe(route):
             phrases.append(route.request.post_data_buffer[:4])
@@ -2344,16 +2335,17 @@ async def test_dictation_listens_through_the_host_and_falls_back_to_the_browser(
             await page.wait_for_timeout(ms)
             await page.evaluate("__mic.level(0)")
 
-        draft = "() => document.querySelector('form.inject-form textarea').value"
-        bubble = "form.inject-form .speech-control:not(.voice-control) .speech-status"
+        draft = "() => document.querySelector('form.chat-writer textarea').value"
+        bubble = "form.chat-writer .speech-control:not(.voice-control) .speech-status"
         context = await browser.new_context(service_workers="block")
         await context.add_init_script(_NO_RECOGNITION)
         await context.add_init_script(_FAKE_MICROPHONE)
         page = await context.new_page()
-        await page.route("**/sessions/codex:test:sid/inject", inject)
+        page.on("request", lambda r: sent.append(r.post_data or "")
+                if r.url.endswith("/messages") else None)
         await page.route("**/api/speech/transcribe*", transcribe)
         await page.goto(f"{base_url}/sessions/codex:test:sid")
-        mic = page.locator("form.inject-form [data-speech-button]")
+        mic = page.locator("form.chat-writer [data-speech-button]")
         # Bluetooth earbuds, whose name shows only once the microphone is allowed: it
         # opens plain, then swaps in a stream opened for them (#3842).
         await page.evaluate("""() => { let first = true;
@@ -2446,8 +2438,8 @@ async def test_dictation_listens_through_the_host_and_falls_back_to_the_browser(
             if len(phrases) == 9:
                 break
             await page.wait_for_timeout(100)
-        async with page.expect_response("**/inject"):
-            await page.locator("form.inject-form textarea").press("Enter")
+        async with page.expect_response("**/messages"):
+            await page.locator("form.chat-writer textarea").press("Enter")
         kept = await page.locator(bubble).text_content()
         host["hold"].set()
         await page.wait_for_timeout(500)
@@ -2462,7 +2454,7 @@ async def test_dictation_listens_through_the_host_and_falls_back_to_the_browser(
         page = await context.new_page()
         await page.route("**/api/speech/transcribe*", transcribe)
         await page.goto(f"{base_url}/sessions/codex:test:sid")
-        await page.locator("form.inject-form [data-speech-button]").click()
+        await page.locator("form.chat-writer [data-speech-button]").click()
         await wait_until(page, "the microphone is recording", "() => !!window.__mic")
         await speak()
         await wait_until(page, "the browser's recognizer took over",
@@ -2508,7 +2500,7 @@ async def test_the_deck_chat_loads_and_listens_with_the_browsers_own_speech_api(
 
     from agentdeck import meta_chat
 
-    app = _web_app(tmp_path)
+    app = with_box(_web_app(tmp_path), "codex:test:sid")
     app.state.db.record_deck_chat_start("first", meta_chat.FIRST)
     app.state.app_state.budget_db.record_session_token("first", "codex:test:sid")
     async with _live_server(app) as base_url, async_playwright() as playwright:
@@ -2517,7 +2509,7 @@ async def test_the_deck_chat_loads_and_listens_with_the_browsers_own_speech_api(
         page = await context.new_page()
         await page.goto(f"{base_url}/sessions/codex:test:sid")
         await page.wait_for_timeout(500)
-        await page.locator("form.inject-form [data-speech-button]").click(timeout=5000)
+        await page.locator("form.chat-writer [data-speech-button]").click(timeout=5000)
         await page.wait_for_timeout(500)
         alive = await page.evaluate("1 + 1")
         await browser.close()

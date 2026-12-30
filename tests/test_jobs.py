@@ -25,11 +25,9 @@ from agentdeck import jobs as jobs_module
 from agentdeck.config import AppConfig, HistoryConfig, JobsConfig
 from agentdeck.host_slots import (
     DEFAULT_KUBE_SLOTS,
-    DEFAULT_MAC_SLOTS,
     HEAVY_SLOT_ENV,
     HEAVY_SLOT_HELD_ENV,
     KUBE_SLOT_ENV,
-    MAC_SLOT_ENV,
     SLOT_DIR_ENV,
     MemoryGate,
     default_heavy_slots,
@@ -40,8 +38,6 @@ from agentdeck.host_slots import (
     kube_slot_count,
     kube_slot_paths,
     local_suite_workers,
-    mac_slot_count,
-    mac_slot_paths,
     slot_paths,
     try_take_slot,
 )
@@ -57,7 +53,6 @@ from agentdeck.jobs import (
     KUBE_NO_ROOM_EXIT,
     KUBE_PROFILE_ENV,
     LOCAL,
-    MAC,
     NOTIFY_GIVE_UP_S,
     NOTIFY_HOST_BUSY_GIVE_UP_S,
     QUEUED,
@@ -81,12 +76,10 @@ from agentdeck.jobs import (
     spilled_note,
 )
 from agentdeck.models import InjectResult
-from agentdeck.poller_engine import baseline, flaky
+from agentdeck.poller_engine import flaky
 from agentdeck.providers.delivery import DeliverResult, SessionDeliveryFence
 from agentdeck.runtime import create_runtime_app
 from agentdeck.slot_leases import SlotLeases
-from agentdeck.verification_baselines import DEFAULT_FILENAME as BASELINE_FILENAME
-from agentdeck.verification_baselines import BaselineLedger
 
 SLOW = "import time; time.sleep(30)"
 
@@ -96,7 +89,6 @@ def _queue(
     *,
     slots: int = 2,
     kube_slots: int = 2,
-    mac_slots: int = 2,
     desktop_slots: int = 1,
     notify=None,
     give_up_s: float = NOTIFY_GIVE_UP_S,
@@ -110,8 +102,6 @@ def _queue(
     pool.mkdir(exist_ok=True)
     kube_pool = tmp_path / "kube-slots"
     kube_pool.mkdir(exist_ok=True)
-    mac_pool = tmp_path / "mac-slots"
-    mac_pool.mkdir(exist_ok=True)
     desktop_pool = tmp_path / "desktop-slots"
     desktop_pool.mkdir(exist_ok=True)
     return JobQueue(
@@ -119,7 +109,6 @@ def _queue(
         notify=notify,
         slot_paths=[pool / f"slot-{index}" for index in range(slots)],
         kube_slot_paths=[kube_pool / f"slot-{index}" for index in range(kube_slots)],
-        mac_slot_paths=[mac_pool / f"slot-{index}" for index in range(mac_slots)],
         desktop_slot_paths=[desktop_pool / f"slot-{index}" for index in range(desktop_slots)],
         poll_s=0.02,
         notify_retry_s=0.02,
@@ -181,9 +170,6 @@ async def test_a_finished_job_tells_the_chat_that_submitted_it(tmp_path):
     assert final.exit_code == 0
     assert "hello from the job" in Path(final.log_path).read_text()
     assert final.result_class == "success"
-    assert final.result_id and final.output_sha256
-    assert final.output_bytes == len(b"hello from the job\n")
-    assert final.diagnostic_excerpt == "hello from the job"
     # The message carries the outcome and enough output to act on without
     # opening the log file.
     _, message = told[0]
@@ -588,6 +574,10 @@ async def test_a_removed_command_is_refused_and_an_old_queued_one_fails_without_
     row = kept.to_dict() | {
         "command": [str(program), "pre-review-helpers"],
         "helper_binding": {"session": "s", "issue": "o/r#1", "pull": "o/r#2"},
+        # Kept by rows from before #6859; nothing reads them now.
+        "result_id": "r1",
+        "output_bytes": 12,
+        "environment": "mac:abc",
     }
     queue._jobs[kept.id] = jobs_module.Job.from_dict(row)
     queue._save()
@@ -610,15 +600,6 @@ def test_a_removed_command_names_itself_and_never_starts_the_web_server(name, mo
         cli.main()
     assert stopped.value.code == 2
     assert f"unknown command {name}" in capsys.readouterr().err
-
-
-def test_a_runtime_from_before_the_removal_still_takes_ordinary_jobs():
-    """#6096: it first imports this file at a submission, which may come after the deploy."""
-    from agentdeck.helper_binding import admission
-
-    assert admission(None, None, SimpleNamespace(command=["true"])) is None
-    with pytest.raises(ValueError, match="was removed"):
-        admission(None, None, SimpleNamespace(command=["/x/agentdeck", "pre-review-helpers"]))
 
 
 async def test_a_slot_held_outside_the_queue_still_holds_the_queue_back(tmp_path):
@@ -738,7 +719,7 @@ def test_a_lock_survives_a_restart_and_keeps_the_job_on_this_host(tmp_path):
     with pytest.raises(JobError, match="full path"):
         queue.submit(command=["true"], cwd=str(tmp_path), lock="live.lock")
     with pytest.raises(JobError, match="cannot use --lock"):
-        queue.submit(command=["true"], cwd=str(tmp_path), lane=MAC, lock=lock)
+        queue.submit(command=["true"], cwd=str(tmp_path), lane=DESKTOP, lock=lock)
 
 
 # ---- the workspace's own interpreter (#1635) --------------------------------
@@ -979,16 +960,16 @@ def test_the_lanes_down_file_lapses_on_its_last_day(tmp_path):
     marked.write_text(
         "# away for a few days\n"
         "desktop 2026-10-15  # back at the weekend\n"
-        "MAC\n"
+        "KUBE\n"
         "local\n"
         "mars 2099-01-01\n"
-        "kube someday\n",
+        "local someday\n",
         encoding="utf-8",
     )
 
     # This host may be marked down too since #3614; an unknown lane is still ignored.
-    assert lanes_down(marked, today="2026-10-15") == {DESKTOP, MAC, LOCAL, KUBE}
-    assert lanes_down(marked, today="2026-10-16") == {MAC, LOCAL, KUBE}
+    assert lanes_down(marked, today="2026-10-15") == {DESKTOP, LOCAL, KUBE}
+    assert lanes_down(marked, today="2026-10-16") == {LOCAL, KUBE}
     assert lanes_down(tmp_path / "absent", today="2026-10-15") == frozenset()
     # The conftest points the default at a file that is not there.
     assert lanes_down() == frozenset()
@@ -1002,7 +983,7 @@ def test_a_host_without_lane_settings_runs_everything_here(tmp_path, monkeypatch
     worktree = _fake_worktree(tmp_path)
     monkeypatch.setenv(jobs_module.LANES_FILE_ENV, str(tmp_path / "absent.toml"))
 
-    assert lanes_down(tmp_path / "absent") == {KUBE, MAC, DESKTOP}
+    assert lanes_down(tmp_path / "absent") == {KUBE, DESKTOP}
     assert default_lane(str(worktree), ["pytest", "-q"]) == LOCAL
     with pytest.raises(JobError, match="the kube lane is not set up on this host"):
         _queue(tmp_path).submit(command=["pytest"], cwd=str(worktree), lane=KUBE)
@@ -1067,57 +1048,11 @@ def test_an_trailhead_job_from_the_root_says_which_suite_it_needs(tmp_path):
         _queue(tmp_path).submit(command=["pytest"], cwd=str(trailhead), lane=KUBE)
 
 
-# ---- the Mac's own cluster (#1597) -----------------------------------------
-
-
-async def test_a_mac_job_asks_the_runner_for_the_mac_cluster(tmp_path):
-    """One runner, two clusters, and the lane is what says which.
-
-    The script defaults to trailhead's cluster, so a mac job that failed to name
-    its profile would run on the dev cluster while counting against the mac
-    pool — right answer, wrong machine, and nothing in the log to show it.
-    """
-    worktree = _fake_worktree(tmp_path)
-    runner = worktree / "scripts" / "kube_pytest.sh"
-    runner.write_text(
-        f'#!/bin/bash\necho "profile=${{{KUBE_PROFILE_ENV}:-unset}} args=$*"\n', encoding="utf-8"
-    )
-    runner.chmod(0o755)
-    queue = _queue(tmp_path)
-    await queue.start()
-
-    on_mac = await _settle(
-        queue, queue.submit(command=["pytest", "-q"], cwd=str(worktree), lane=MAC).id
-    )
-    on_trailhead = await _settle(
-        queue, queue.submit(command=["pytest", "-q"], cwd=str(worktree), lane=KUBE).id
-    )
-    await queue.stop()
-
-    assert Path(on_mac.log_path).read_text().strip() == "profile=mac args=-q"
-    assert Path(on_trailhead.log_path).read_text().strip() == "profile=kube args=-q"
-    assert "Mac's Kubernetes" in job_message(on_mac)
-
-
-def test_the_mac_lane_runs_the_agentdeck_checkout_only(tmp_path):
-    """Trailhead's runner is wired to trailhead's own cluster.
-
-    Sent to the mac lane it would not run on the Mac at all: it would run on the
-    dev cluster while holding a mac slot, so the refusal has to be explicit.
-    """
-    trailhead = _fake_trailhead(tmp_path)
-    queue = _queue(tmp_path)
-
-    with pytest.raises(JobError, match="mac lane does not run the trailhead checkout"):
-        queue.submit(command=["pytest"], cwd=str(trailhead / "web"), lane=MAC)
-
-    # ...and the agentdeck checkout is accepted on both remote lanes.
-    worktree = _fake_worktree(tmp_path)
-    assert queue.submit(command=["pytest"], cwd=str(worktree), lane=MAC).lane == MAC
+# ---- the second cluster (#1597) ---------------------------------------------
 
 
 async def test_the_two_clusters_do_not_share_a_queue(tmp_path):
-    """A full dev cluster must not leave the Mac idle, which is why the pools
+    """A full dev cluster must not leave the desktop idle, which is why the pools
     are separate rather than one remote pool of six."""
     worktree = _fake_worktree(tmp_path)
     (worktree / "scripts" / "kube_pytest.sh").write_text(
@@ -1128,10 +1063,10 @@ async def test_the_two_clusters_do_not_share_a_queue(tmp_path):
     busy = queue.submit(command=["pytest"], cwd=str(worktree), lane=KUBE)
     await _wait_for(lambda: queue.get(busy.id).state == RUNNING, what="the kube pod to start")
     behind = queue.submit(command=["pytest"], cwd=str(worktree), lane=KUBE)
-    elsewhere = queue.submit(command=["pytest"], cwd=str(worktree), lane=MAC)
+    elsewhere = queue.submit(command=["pytest"], cwd=str(worktree), lane=DESKTOP)
 
     await _wait_for(
-        lambda: queue.get(elsewhere.id).state == RUNNING, what="the mac pod to start"
+        lambda: queue.get(elsewhere.id).state == RUNNING, what="the desktop pod to start"
     )
     assert queue.get(behind.id).state == QUEUED
 
@@ -1143,34 +1078,8 @@ async def test_the_two_clusters_do_not_share_a_queue(tmp_path):
 # ---- a full dev cluster (#2170) --------------------------------------------
 
 
-async def test_a_full_dev_cluster_never_sends_a_job_to_the_mac(tmp_path):
-    """#2170 moved a chosen kube job to the Mac when the dev cluster was full.
-    The Mac is now used only when named (#2297), so the job fails with the
-    "nothing ran" exit instead of running there."""
-    worktree = _fake_worktree(tmp_path)
-    _profile_runner(
-        worktree,
-        f'if [ "${KUBE_PROFILE_ENV}" = kube ]; then\n'
-        f'  echo "no room"; exit {KUBE_NO_ROOM_EXIT}\n'
-        "fi\n",
-    )
-    queue = _queue(tmp_path)
-    await queue.start()
-
-    final = await _settle(
-        queue,
-        queue.submit(
-            command=["pytest", "-q"], cwd=str(worktree), lane=KUBE, lane_defaulted=True
-        ).id,
-    )
-    await queue.stop()
-
-    assert (final.state, final.lane, final.exit_code) == (FAILED, KUBE, KUBE_NO_ROOM_EXIT)
-    assert Path(final.log_path).read_text().splitlines() == ["no room"]
-
-
-async def test_a_full_cluster_fails_what_the_mac_cannot_take(tmp_path):
-    """Trailhead's suites and a job already on the Mac have nowhere else to go, so
+async def test_a_full_cluster_fails_what_has_nowhere_else_to_go(tmp_path):
+    """Trailhead's suites and a job sent to the desktop by name have nowhere else to go, so
     they fail as before rather than bouncing between lanes — and an explicit
     `--where kube` is obeyed, refusal and all, rather than rerouted."""
     worktree = _fake_worktree(tmp_path)
@@ -1183,8 +1092,8 @@ async def test_a_full_cluster_fails_what_the_mac_cannot_take(tmp_path):
     queue = _queue(tmp_path)
     await queue.start()
 
-    on_mac = await _settle(
-        queue, queue.submit(command=["pytest"], cwd=str(worktree), lane=MAC).id
+    on_desktop = await _settle(
+        queue, queue.submit(command=["pytest"], cwd=str(worktree), lane=DESKTOP).id
     )
     store = await _settle(
         queue,
@@ -1197,7 +1106,7 @@ async def test_a_full_cluster_fails_what_the_mac_cannot_take(tmp_path):
     )
     await queue.stop()
 
-    assert (on_mac.state, on_mac.lane, on_mac.note) == (FAILED, MAC, "")
+    assert (on_desktop.state, on_desktop.lane, on_desktop.note) == (FAILED, DESKTOP, "")
     assert (store.state, store.lane, store.note) == (FAILED, KUBE, "")
     assert (explicit.state, explicit.lane, explicit.note) == (FAILED, KUBE, "")
     assert explicit.exit_code == KUBE_NO_ROOM_EXIT
@@ -1626,7 +1535,7 @@ async def test_desktop_without_room_or_switched_off_moves_the_job_to_the_dev_clu
 async def test_a_busy_desktop_sends_the_next_chosen_job_to_the_dev_cluster(tmp_path):
     """desktop has one slot; the second suite runs on the dev cluster now rather
     than waiting a whole suite for it. A job that named desktop waits its turn,
-    and nothing lands on the Mac even with its slots free."""
+    and nothing else is asked."""
     worktree = _fake_worktree(tmp_path)
     _profile_runner(worktree, f'[ "${KUBE_PROFILE_ENV}" = desktop ] && sleep 30\n')
     queue = _queue(tmp_path, desktop_slots=1)
@@ -2006,14 +1915,11 @@ def test_follow_ups_never_keep_a_python_from_inside_the_repository(tmp_path):
         assert launcher("", command=command) == uv
 
 
-async def test_a_follow_up_of_a_queue_placed_verification_can_leave_this_host(
-    tmp_path, monkeypatch
-):
-    """#3043: a verification the queue placed here by fallback has its failing tests rerun
-    on a pod while this host's one slot is held, not queued behind it. One whose submitter
-    named this host, or that also tested another checkout, keeps its follow-ups here."""
+async def test_a_rerun_or_base_check_stays_on_the_verifications_lane(tmp_path, monkeypatch):
+    """#6835: a verification that spilled to a pod gets its failing tests rerun in a pod, though
+    this host is free, and one that ran here waits for this host, though a pod is free. Once a
+    lane the queue chose is marked down, nothing runs and the verification says why."""
     worktree = _fake_worktree(tmp_path)
-    other = _fake_worktree(tmp_path / "other")
     # The pod skips the test as it skips one that needs git (#4864).
     _profile_runner(
         worktree,
@@ -2028,53 +1934,40 @@ async def test_a_follow_up_of_a_queue_placed_verification_can_leave_this_host(
     hold.touch()
     queue = _queue(tmp_path, slots=1)
 
-    def verification(**placed) -> Job:
+    def verification(lane: str, **placed) -> Job:
         return queue.submit(
             command=["uv", "run", "pytest"],
             cwd=str(worktree),
-            lane=LOCAL,
+            lane=lane,
             purpose="verification",
             work_id="github_issue:eerovil/agentdeck#3043",
             **placed,
         )
 
-    chosen = verification(lane_defaulted=True)
-    named = verification()
-    both = verification(lane_defaulted=True, workspaces=[str(other)])
-    for job in (chosen, named, both):
+    here = verification(LOCAL, lane_defaulted=True)
+    pod = verification(KUBE, lane_defaulted=True)
+    named = verification(KUBE)
+    for job in (here, pod, named):
         await queue.cancel(job.id)  # finished before the queue starts, as if they had run
     await queue.start()
-    busy = queue.submit(
-        command=["bash", "-c", f"while [ -e {hold} ]; do sleep 0.05; done"],
-        cwd=str(worktree),
-    )
-    await _wait_for(lambda: queue.get(busy.id).state == RUNNING, what="the local slot to fill")
 
-    def follow_of(job: Job) -> Job:
-        [follow] = [row for row in queue.list() if row.follows == job.id]
-        return follow
-
-    for job in (chosen, named, both):
+    async def follow(job: Job, kind: str) -> Job:
+        before = {row.id for row in queue.list()}
         await queue._submit_follow_up(
-            queue.get(job.id), flaky.FollowUp(flaky.RERUN, job.id, ("tests/test_a.py::t",))
+            queue.get(job.id), flaky.FollowUp(kind, job.id, ("tests/test_a.py::t",))
         )
-    rerun = await _settle(queue, follow_of(chosen).id)
-    await asyncio.sleep(0.3)
-    kept = [queue.get(follow_of(job).id) for job in (named, both)]
-    assert [(job.state, job.lane) for job in kept] == [(QUEUED, LOCAL), (QUEUED, LOCAL)]
+        [new] = [row for row in queue.list() if row.id not in before]
+        return new
 
-    # #4864: the pod's run listed no pass (the pod skips a test that needs git), so it says it
-    # checked nothing, and the next follow-up waits for this host instead of the pod again.
+    for kind in (flaky.RERUN, flaky.BASE):
+        rerun = await _settle(queue, (await follow(pod, kind)).id)
+        assert (rerun.state, rerun.lane, rerun.lane_defaulted) == (DONE, KUBE, False)
+    assert Path(rerun.log_path).read_text().strip().endswith(
+        "ran on kube: -rA -q tests/test_a.py::t"
+    )
+    # #4864: the pod's run listed no pass, so it says it checked nothing.
     assert flaky.not_run(rerun.to_dict()) == ("tests/test_a.py::t",)
     assert "did not run on" in rerun.note and "counts neither way" in rerun.note
-    await queue._submit_follow_up(
-        queue.get(chosen.id), flaky.FollowUp(flaky.BASE, chosen.id, ("tests/test_a.py::t",))
-    )
-    [again] = [row for row in queue.list() if row.follows == chosen.id and row.id != rerun.id]
-    await asyncio.sleep(0.3)
-    again = queue.get(again.id)
-    assert (again.state, again.lane, again.lane_defaulted) == (QUEUED, LOCAL, False)
-    assert "earlier run elsewhere skipped them" in queue.get(chosen.id).note
     # A log cut before its summary lists no pass at all: that is not read as a skip.
     cut = tmp_path / "cut.log"
     cut.write_text("PASSED tests/test_a.py::t\n", encoding="utf-8")
@@ -2087,28 +1980,28 @@ async def test_a_follow_up_of_a_queue_placed_verification_can_leave_this_host(
             encoding="utf-8",
         )
         assert jobs_module._not_run(replace(rerun, log_path=str(ran))) == ()
-    # The verification's own lane marked down: not pinned there, as a pinned job would wait.
-    marked.write_text("desktop\nlocal\n", encoding="utf-8")
-    await queue._submit_follow_up(
-        queue.get(chosen.id), flaky.FollowUp(flaky.BASE, chosen.id, ("tests/test_a.py::t",))
-    )
-    [unpinned] = [
-        row
-        for row in queue.list()
-        if row.follows == chosen.id and row.id not in {rerun.id, again.id}
-    ]
-    assert unpinned.lane_defaulted is True and unpinned.lane != LOCAL
-    await _settle(queue, unpinned.id)
 
-    for job in (*kept, again, busy):
+    busy = queue.submit(
+        command=["bash", "-c", f"while [ -e {hold} ]; do sleep 0.05; done"],
+        cwd=str(worktree),
+    )
+    await _wait_for(lambda: queue.get(busy.id).state == RUNNING, what="the local slot to fill")
+    waiting = [await follow(here, kind) for kind in (flaky.RERUN, flaky.BASE)]
+    await asyncio.sleep(0.1)
+    for job in waiting:
+        assert (queue.get(job.id).state, queue.get(job.id).lane) == (QUEUED, LOCAL)
+
+    marked.write_text("desktop\nkube\n", encoding="utf-8")
+    with pytest.raises(JobError, match="is marked down"):
+        await follow(pod, flaky.RERUN)
+    # A lane the submitter named is obeyed though marked down, as the submission was.
+    asked = await _settle(queue, (await follow(named, flaky.RERUN)).id)
+    assert asked.lane == KUBE
+
+    for job in (*waiting, busy):
         await queue.cancel(job.id)
     hold.unlink()
     await queue.stop()
-
-    assert (rerun.state, rerun.lane, rerun.lane_defaulted) == (DONE, KUBE, True)
-    assert Path(rerun.log_path).read_text().strip().endswith(
-        "ran on kube: -rA -q tests/test_a.py::t"
-    )
 
 
 async def test_a_rerun_or_base_check_starts_ahead_of_a_suite_queued_before_it(tmp_path):
@@ -2251,7 +2144,7 @@ async def test_a_zero_exit_whose_log_reports_failures_is_a_failed_run(tmp_path, 
     hid them. An all-pass zero exit stays a success."""
     repo = tmp_path / "repo"
     _baseline_repo(repo)
-    monkeypatch.setattr(jobs_module, "_failures_present_on_base", lambda job: ())
+    monkeypatch.setattr(jobs_module, "_failures_present_on_base", lambda job, code: ())
     queue = _queue(tmp_path, slots=1)
     await queue.start()
 
@@ -2304,7 +2197,6 @@ async def test_a_finished_run_records_what_it_failed(tmp_path):
 
     assert final.failures == ("tests/test_a.py::test_one",)
     assert final.failures_complete is True
-    assert final.environment.startswith(f"{LOCAL}:")
 
 
 def test_a_failure_list_reads_a_parametrized_id_whole_from_the_per_test_record(tmp_path):
@@ -2331,30 +2223,10 @@ def test_a_failure_list_reads_a_parametrized_id_whole_from_the_per_test_record(t
     assert jobs_module._read_failures(job) == ((), False)
 
 
-async def test_a_clean_run_becomes_the_baseline_a_later_branch_run_finds(tmp_path):
-    repo = tmp_path / "repo"
-    base = _baseline_repo(repo)
-    queue = _queue(tmp_path, slots=1)
-    await queue.start()
-
-    job = queue.submit(command=_summary_command("tests/test_a.py::test_one"), cwd=str(repo))
-    final = await _settle(queue, job.id)
-    await queue.stop()
-
-    # On master the merge base is HEAD itself, so this job's own lookup key is the key its
-    # result was stored under -- which is exactly how a branch off it will find it.
-    ledger = BaselineLedger(tmp_path / "jobs" / BASELINE_FILENAME)
-    stored = ledger.lookup(baseline.lookup_key(final.to_dict()))
-    assert stored is not None
-    assert stored["head"] == base
-    assert stored["failures"] == ["tests/test_a.py::test_one"]
-
-
-async def test_an_all_pass_run_becomes_a_green_baseline(tmp_path):
+async def test_an_all_pass_run_is_a_whole_and_empty_failure_list(tmp_path):
     """The case a real pytest run exercises and a printed header would have hidden: an
-    all-pass suite emits no summary section at all, and must still be recorded as a base
-    result with nothing failing -- otherwise the feature has no green baseline to compare
-    against, which is the ordinary case."""
+    all-pass suite emits no summary section at all, and must still be recorded as a whole
+    list with nothing in it."""
     repo = tmp_path / "repo"
     _baseline_repo(repo)
     queue = _queue(tmp_path, slots=1)
@@ -2367,43 +2239,7 @@ async def test_an_all_pass_run_becomes_a_green_baseline(tmp_path):
     assert final.state == DONE
     assert "short test summary info" not in Path(final.log_path).read_text()
     assert final.failures_complete is True
-    stored = BaselineLedger(tmp_path / "jobs" / BASELINE_FILENAME).lookup(
-        baseline.lookup_key(final.to_dict())
-    )
-    assert stored is not None
-    assert stored["failures"] == []
-
-
-async def test_a_run_over_an_edited_tree_is_not_kept_as_a_baseline(tmp_path):
-    repo = tmp_path / "repo"
-    _baseline_repo(repo)
-    (repo / "uv.lock").write_text("edited\n")
-    queue = _queue(tmp_path, slots=1)
-    await queue.start()
-
-    job = queue.submit(command=_summary_command(), cwd=str(repo))
-    await _settle(queue, job.id)
-    await queue.stop()
-
-    assert not (tmp_path / "jobs" / BASELINE_FILENAME).exists()
-
-
-async def test_a_baseline_that_cannot_be_written_never_costs_the_job_its_result(tmp_path):
-    repo = tmp_path / "repo"
-    _baseline_repo(repo)
-    blocker = tmp_path / "blocker"
-    blocker.write_text("not a directory")
-    ledger = BaselineLedger(blocker / "baselines.json")
-    queue = _queue(tmp_path, slots=1)
-    queue._baselines = ledger
-    await queue.start()
-
-    job = queue.submit(command=_summary_command(), cwd=str(repo))
-    final = await _settle(queue, job.id)
-    await queue.stop()
-
-    assert final.state == DONE
-    assert final.result_class == "success"
+    assert final.failures == ()
 
 
 # ---- cancelling ------------------------------------------------------------
@@ -3963,29 +3799,10 @@ def test_the_kube_pool_is_wider_than_the_local_one_and_separate_from_it(monkeypa
     assert kube_slot_count() == DEFAULT_KUBE_SLOTS
 
 
-def test_the_mac_pool_is_sized_for_one_node_and_counted_apart(monkeypatch):
-    """Its own pool, because it is its own cluster (#1597).
-
-    Narrower than the dev cluster's: eight cores and 24 GB on one node against
-    a pod asking for three cores and 6 GB each.
-    """
-    monkeypatch.delenv(MAC_SLOT_ENV, raising=False)
-    monkeypatch.delenv(KUBE_SLOT_ENV, raising=False)
-    assert mac_slot_count() == DEFAULT_MAC_SLOTS
-    assert DEFAULT_MAC_SLOTS < DEFAULT_KUBE_SLOTS
-
-    monkeypatch.setenv(MAC_SLOT_ENV, "1")
-    assert mac_slot_count() == 1
-    assert kube_slot_count() == DEFAULT_KUBE_SLOTS
-
-    monkeypatch.setenv(MAC_SLOT_ENV, "nonsense")
-    assert mac_slot_count() == DEFAULT_MAC_SLOTS
-
-
 def test_the_two_remote_pools_are_different_files(tmp_path, monkeypatch):
     """Sharing a slot file would make one cluster's queue block the other."""
     monkeypatch.setenv(SLOT_DIR_ENV, str(tmp_path))
-    assert set(mac_slot_paths()).isdisjoint(kube_slot_paths())
+    assert set(desktop_slot_paths()).isdisjoint(kube_slot_paths())
 
 
 def test_a_pool_hands_out_exactly_its_slots(tmp_path):

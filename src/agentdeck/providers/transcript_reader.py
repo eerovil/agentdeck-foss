@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -41,6 +41,21 @@ BACKWARD_SCAN_LIMIT = 4 * 1024 * 1024
 FORWARD_SCAN_LIMIT = 1024 * 1024
 
 
+@dataclass(frozen=True)
+class IdsBefore:
+    """The ids that one line gives to the message on the line just before it (#6813)."""
+
+    seq: int  # the message's line
+    ids: tuple[str, ...]
+    text: str | None
+
+    def give(self, event: TranscriptEvent) -> TranscriptEvent:
+        """The event with its ids; as it was when it is not surely that message."""
+        if (event.seq, event.role, event.text) != (self.seq, "user", self.text):
+            return event
+        return replace(event, message_ids=self.ids)
+
+
 @dataclass
 class TranscriptRead:
     events: list[TranscriptEvent]
@@ -49,6 +64,8 @@ class TranscriptRead:
     skipped: int  # malformed lines skipped this read
     # The last model a line of its own named in this read (``model_from_line``).
     model: str | None = None
+    # For a message that an earlier read has given: this read began between its two lines.
+    ids_before: IdsBefore | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +131,10 @@ class LineParser:
 
     def model_from_line(self, obj: dict) -> str | None:
         """The model a line of its own names for the assistant lines after it (#5721)."""
+        return None
+
+    def ids_before(self, seq: int, obj: dict) -> IdsBefore | None:
+        """The ids this line gives to the message on the line before it."""
         return None
 
     def is_turn_boundary(self, obj: dict) -> bool:
@@ -532,6 +553,7 @@ class TranscriptReader:
         events: list[TranscriptEvent] = []
         skipped = 0
         model: str | None = None
+        ids_before: IdsBefore | None = None
         try:
             size = path.stat().st_size
             if byte_offset > size:
@@ -562,10 +584,16 @@ class TranscriptReader:
             try:
                 model = self._parser.model_from_line(obj) or model
                 event = self._parser.event_from_line(seq, obj)
+                given = self._parser.ids_before(seq, obj)
             except Exception:  # a bad line must skip/count, never crash the scan
                 log.warning("%s: transcript line parser raised; skipping line", path.name)
                 skipped += 1
                 continue
+            if given is not None:
+                if events:
+                    events[-1] = given.give(events[-1])
+                else:
+                    ids_before = given
             if event is not None:
                 if event.role == "assistant" and event.model is None:
                     event.model = model
@@ -573,7 +601,7 @@ class TranscriptReader:
         if skipped:
             log.debug("%s: skipped %d malformed transcript lines", path.name, skipped)
         return TranscriptRead(
-            _dedupe_queued(events), byte_offset + len(complete), seq, skipped, model
+            _dedupe_queued(events), byte_offset + len(complete), seq, skipped, model, ids_before
         )
 
     def last_event(self, path: Path, *, tail: int = 65536) -> TranscriptEvent | None:

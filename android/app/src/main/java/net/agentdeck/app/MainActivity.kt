@@ -217,9 +217,19 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 val view = web
-                // Back past the first page leaves the app open in the background,
-                // so coming back shows the same page with no reload.
-                if (view != null && view.canGoBack()) view.goBack() else moveTaskToBack(true)
+                if (view == null) {
+                    moveTaskToBack(true)
+                    return
+                }
+                // The new chat page (#6735) answers itself: `goBack` skips a page that nobody
+                // has touched, such as the list put beneath a notification's chat.
+                view.evaluateJavascript("window.agentDeckBack ? agentDeckBack() : false") { took ->
+                    // Back past the first page leaves the app open in the background,
+                    // so coming back shows the same page with no reload.
+                    if (took != "true") {
+                        if (view.canGoBack()) view.goBack() else moveTaskToBack(true)
+                    }
+                }
             }
         })
         // Started by the "Deck chat 🎙" shortcut or tile (#4978): straight to the deck

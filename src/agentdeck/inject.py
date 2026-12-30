@@ -24,7 +24,7 @@ from .deployment import is_deploy_checkout
 from .images import media_type_for_suffix
 from .models import Account, Capability, ForkFrom, InjectResult, Session, TranscriptEvent
 from .pending_events import PendingEvents, carries_notes, refused_before_write, with_notes
-from .providers.base import HeldStartText, SessionProvider
+from .providers.base import SessionProvider
 from .rule_teller import RuleTeller
 
 log = logging.getLogger(__name__)
@@ -198,6 +198,7 @@ CONFIRM_BYTES_PER_CALL = 32 * 1024 * 1024
 #: its durable transcript; delivery safety lives in providers/delivery.py.
 OBSERVED_CORRELATION_TTL_S = 24 * 3600.0
 MAX_OBSERVED_CORRELATIONS = 4096
+HANDED_OVER_ELSEWHERE = "this start could not be recorded, or it was already made"
 
 
 def _observed_event_fingerprint(
@@ -238,6 +239,8 @@ class InjectionStatus:
     reason: str | None = None
     items: tuple[QueuedMessage, ...] = ()
     session_key: str | None = None
+    # A failed start that is known to have given the agent nothing (#6838).
+    unsent: bool = False
 
 
 @dataclass
@@ -437,6 +440,10 @@ class StartedChat:
     status: InjectionStatus = InjectionStatus("running")
 
 
+async def _may_start(_token: str) -> bool:
+    return True
+
+
 class InjectionService:
     _MAX_STATUSES = 200
     _MAX_STARTS = 50
@@ -476,11 +483,11 @@ class InjectionService:
         # Marks a pre-reserved Continue-handoff token immediately before the
         # provider call. Tokens for ordinary starts have no reservation, so the
         # callback is intentionally a harmless no-op for them.
-        on_new_session_dispatch: Callable[[str], None] | None = None,
+        on_new_session_dispatch: Callable[[str], Awaitable[bool]] | None = None,
         # A provider answered definitively without allocating a session. Providers
         # must return the allocated session id even when its first turn is rejected;
         # only an id-less rejection is safe to release for another Continue attempt.
-        on_new_session_refused: Callable[[str], None] | None = None,
+        on_new_session_refused: Callable[[str], Awaitable[None]] | None = None,
         # Whether a turn is running in this session right now. Consulted before
         # an unacknowledged message is sent again: a CLI that is slow to start
         # has written nothing yet either, and resending into it is exactly the
@@ -504,8 +511,7 @@ class InjectionService:
         # Notes the deck keeps for a chat without waking it (#4303): every send below
         # carries the waiting ones in front of its message.
         pending_events: PendingEvents | None = None,
-        # Tells a chat the rules it lacks in front of its next message (#6674). None keeps
-        # the older way, a note about the whole start text (#6669).
+        # Tells a chat the rules it lacks in front of its next message (#6674).
         rule_teller: RuleTeller | None = None,
     ):
         self.config = config
@@ -518,8 +524,8 @@ class InjectionService:
         self._on_session_token = on_session_token or (
             lambda _token, _session_key: None
         )
-        self._on_new_session_dispatch = on_new_session_dispatch or (lambda _token: None)
-        self._on_new_session_refused = on_new_session_refused or (lambda _token: None)
+        self._on_new_session_dispatch = on_new_session_dispatch or _may_start
+        self._on_new_session_refused = on_new_session_refused or _may_start
         self._delegation_ready = delegation_ready or (lambda: True)
         self._on_delegation_started = on_delegation_started or (
             lambda _session_key, _parent_session_id: None
@@ -744,6 +750,17 @@ class InjectionService:
             None,
         )
 
+    # Whether an accepted message is on the disk and never sent twice (the new core, #6694).
+    saves_at_once = False
+
+    def unread_sessions(self) -> tuple[str, ...]:
+        """The resting chats whose agent has not read what it was sent. Only the new core knows."""
+        return ()
+
+    def turn_on_record(self, session_key: str) -> bool:
+        """Whether the core's own record says that a turn runs. Only the new core has one."""
+        return False
+
     def session_busy(self, session_key: str) -> bool:
         """Whether a turn is running in this chat right now.
 
@@ -779,6 +796,10 @@ class InjectionService:
                 taken.append((item, item.effort))
                 item.effort = None
         return taken
+
+    async def dismiss(self, session_key: str, item_id: int) -> bool:
+        """``discard`` as a route asks for it: the new core waits for the disk (#6692)."""
+        return self.discard(session_key, item_id)
 
     def discard(self, session_key: str, item_id: int) -> bool:
         """Forget one optimistic row the agent took and never wrote down.
@@ -1054,7 +1075,6 @@ class InjectionService:
         files: Iterable[Path],
         *,
         retry_only: bool = False,
-        held: Callable[[], tuple[str | None, HeldStartText | None]] | None = None,
     ) -> list[str]:
         """The pending notes this send to ``session_key`` carries, kept under ``key`` (#4303).
 
@@ -1072,7 +1092,6 @@ class InjectionService:
                     _submitted_message(with_notes(notes, message), files)
                 ),
                 retry_only=retry_only,
-                held=held,
             )
         except Exception:  # noqa: BLE001 - a note never stops the message it rides on
             log.warning("pending notes not read for %s", session_key, exc_info=True)
@@ -1115,14 +1134,7 @@ class InjectionService:
         if self._rule_teller is not None and key:
             self._rule_teller.refused(key)
 
-    def held_by(self, provider: SessionProvider, account: Account, session: Session):
-        """``claim_notes``'s ``held``: the chat's role and the start text it holds (#6669).
-        Nothing with a teller: a note left waiting by the older way is then dropped."""
-        if self._rule_teller is not None:
-            return lambda: (None, None)
-        return lambda: (session.owned_role, provider.held_start_text(account, session))
-
-    def _with_notes(self, session_key: str, item: QueuedMessage, held=None) -> str:
+    def _with_notes(self, session_key: str, item: QueuedMessage) -> str:
         """``item``'s text with its pending notes in front (#4303), set on the item so its
         optimistic row matches the transcript line the provider writes. A second attempt of
         the same item takes the same notes back under the same key."""
@@ -1131,7 +1143,7 @@ class InjectionService:
         if item.notes_key is None:
             item.notes_key = item.client_action_id or f"inject:{uuid.uuid4().hex}"
         notes = self.claim_notes(
-            session_key, item.notes_key, item.base_text, item.files, held=held
+            session_key, item.notes_key, item.base_text, item.files
         )
         if item.dispatch:
             item.dispatch.notes = notes
@@ -1280,8 +1292,7 @@ class InjectionService:
         notes: list[str] = []
         try:
             _, after_seq = await provider.transcript_cursor(account, session)
-            held = self.held_by(provider, account, session)
-            notes = self.claim_notes(session.key, notes_key, message, files, held=held)
+            notes = self.claim_notes(session.key, notes_key, message, files)
             message = with_notes(notes, message)
             item = self._begin_delivery(
                 session.key,
@@ -1562,8 +1573,7 @@ class InjectionService:
                         if item.client_action_id
                         else nullcontext()
                     )
-                    held = self.held_by(provider, account, session)
-                    text = item.text if item.dispatch else self._with_notes(session.key, item, held)
+                    text = item.text if item.dispatch else self._with_notes(session.key, item)
                     if not item.dispatch:
                         text = await self._with_rules(
                             provider, account, session, item.notes_key, text
@@ -1800,10 +1810,10 @@ class InjectionService:
     ) -> InjectResult:
         """Start a session, optionally under a token the caller minted.
 
-        A caller that must find this session again once it exists — the Poller Builder records
-        which session is holding a run (#268) — cannot use the returned key, because there is none
-        until the provider answers. Supplying the token instead gives it an exact handle: the same
-        binding the injector already makes turns it into the session key as soon as one exists.
+        A caller that must find this session again once it exists cannot use the returned key,
+        because there is none until the provider answers. Supplying the token instead gives it an
+        exact handle: the same binding the injector already makes turns it into the session key as
+        soon as one exists.
 
         A supplied token also gets a ``StartedChat`` record, which is what the browser can be sent
         to while the spawn runs (#765). ``origin``/``source_session_key`` say which composer asked,
@@ -1965,8 +1975,14 @@ class InjectionService:
             session_token = session_token or uuid.uuid4().hex
             # The durable reservation distinguishes a web restart before this
             # point (safe to resume) from one after it (provider outcome
-            # uncertain, so replay must stay spent rather than duplicate).
-            self._on_new_session_dispatch(session_token)
+            # uncertain, so replay must stay spent rather than duplicate). Of two
+            # programs only the one that marks it may ask the provider (#6721).
+            if not await self._on_new_session_dispatch(session_token):
+                result = InjectResult(False, HANDED_OVER_ELSEWHERE)
+                self._settle_new(
+                    account.key, session_token, InjectionStatus("failed", result.reason)
+                )
+                return result
             cleanup_files_now = not bool(files)
             handed_over = True
             result = await provider.start_session(
@@ -1983,7 +1999,7 @@ class InjectionService:
                     session_token, f"{account.key}:{result.session_id}"
                 )
             elif not result.accepted and not result.session_id:
-                self._on_new_session_refused(session_token)
+                await self._on_new_session_refused(session_token)
             if refused_before_write(result):
                 self.release_notes(notes_key)
             if images and result.accepted and result.session_id:
@@ -2005,17 +2021,22 @@ class InjectionService:
                         if result.session_id
                         else None
                     ),
+                    unsent=refused_before_write(result),
                 ),
             )
         except asyncio.CancelledError:
             self._settle_new(
-                account.key, session_token, InjectionStatus("failed", "session cancelled")
+                account.key,
+                session_token,
+                InjectionStatus("failed", "session cancelled", unsent=not handed_over),
             )
             raise
         except Exception as exc:  # noqa: BLE001 -- background actions must report failure
             log.exception("new session failed for %s", account.key)
             self._settle_new(
-                account.key, session_token, InjectionStatus("failed", str(exc))
+                account.key,
+                session_token,
+                InjectionStatus("failed", str(exc), unsent=not handed_over),
             )
         finally:
             if not handed_over:

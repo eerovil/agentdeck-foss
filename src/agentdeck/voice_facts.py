@@ -100,11 +100,11 @@ async def read(
     for work, details in zip(
         told, await asyncio.gather(*(_details(get, work["ref"]) for work in told)), strict=True
     ):
-        asks = work.get("question") or work.get("waits_for")  # such as "Ready for merge"
-        lines.append(f"- {work['ref']} {work['title']}: {clip(asks, 250)}")
+        lines.append(f"- {work['ref']} {work['title']}: {clip(_asks(work), 250)}")
         lines.extend(f"- {work['ref']} {line}" for line in details)
     lines.extend(f"- {work['ref']} {clip(work['title'], 100)}" for work in waiting[MAX_WAITING:])
     rows = {("waiting", line) for line in lines if line.startswith("- ")}
+    rows.update(("asks", f"{w['ref']}: {clip(_asks(w), 250)}") for w in waiting)
 
     running = [w for w in (people or {}).get("works") or [] if w["section"] in RUNNING]
     head("running", "RUNNING", bool(people and people.get("ready") and whole), len(running))
@@ -136,6 +136,10 @@ async def read(
     rows.update(("merged", f"{row['ref']} {row['title']}") for row in merged)
     rows.update(("waiting", f"older {n}") for n in range(older))
     return Facts(tuple(lines), frozenset(known), frozenset(rows))
+
+
+def _asks(work: dict) -> str:
+    return work.get("question") or work.get("waits_for") or ""  # such as "Ready for merge"
 
 
 async def _details(get: Callable[..., Awaitable[dict | None]], ref: str) -> list[str]:

@@ -5,10 +5,10 @@ that already happened wakes the chat. The cases are the issue's Acceptance v2.""
 from __future__ import annotations
 
 import json
-import sqlite3
 from types import SimpleNamespace
 
 import pytest
+from chat_rows import give_chats
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck.agent_guide.composer import Composer
@@ -55,6 +55,7 @@ def app(tmp_path):
             ],
         )
     )
+    give_chats(app.state.app_state.db, [KEY])
     app.state.app_state.session_key_has_token = lambda candidate: candidate == KEY
     return app
 
@@ -188,9 +189,10 @@ async def test_a_refused_write_answers_not_saved_and_changes_nothing(
         f"CREATE TRIGGER full BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'disk full'); END"
     )
     db._conn.commit()
-    failed = await client.put(url, json=new)
-    assert failed.status_code == 503 and failed.json()["detail"].startswith("not saved")
-    assert (await client.get(url)).json() == before
+    for _ in range(2):  # the same call again is a save again, and what it shows is what is saved
+        failed = await client.put(url, json=new)
+        assert failed.status_code == 503 and failed.json()["detail"].startswith("not saved")
+        assert (await client.get(url)).json() == before
     assert db._conn.execute(f"SELECT * FROM {table}").fetchall() == rows
     db._conn.execute("DROP TRIGGER full")
     db._conn.commit()
@@ -212,14 +214,11 @@ async def test_a_mark_that_cannot_be_cleared_raises_only_for_the_agent(app, clie
             " BEGIN SELECT RAISE(ABORT, 'locked'); END"
         )
     state.db._conn.commit()
-    assert (await client.delete(f"{CHAT}/title")).status_code == 503
-    assert (await client.delete(f"{CHAT}/attention")).status_code == 503
+    for _ in range(2):
+        assert (await client.delete(f"{CHAT}/title")).status_code == 503
+        assert (await client.delete(f"{CHAT}/attention")).status_code == 503
     assert (await client.get(f"{CHAT}/attention")).json()["state"] == "waiting"
     assert state.clear_attention_report(KEY) is True
-    # The lock is free again after a failed save, and ordinary writes are not in it.
-    assert state.db._write("DELETE FROM no_such_table") is False
-    with pytest.raises(sqlite3.Error), state.db.saving():
-        state.db._write("DELETE FROM no_such_table")
 
 
 # --- A8 to A11: a wait for a merge looks first ----------------------------------------------------

@@ -120,6 +120,9 @@ def slot_name(pull: str, target: str) -> str:
 UPDATE_GRACE_S = 600.0
 #: How long the code review waits for a design reviewer that does not answer (#5943).
 DESIGN_WAIT_S = 2700.0
+#: How long a sent review may have no chat before the core is asked whether its start was lost
+#: (#6917): longer than the web's call (90 s) and the core's limit for a waiting start (180 s).
+LOST_START_S = 300.0
 #: GitHub's compare of the target with the head: up to date, or missing target commits.
 UP_TO_DATE = frozenset({"identical", "ahead"})
 OUT_OF_DATE = frozenset({"behind", "diverged"})
@@ -242,6 +245,8 @@ class Ready:
     #: ``pull -> (head, target)`` as verified when the Ready was stored.
     pulls: Mapping[str, tuple[str, str]]
     membership_seq: int
+    #: The review answers its agent could know of: findings sent to its chat, and every pass
+    #: stored before it (#6887).
     considered: frozenset[str]
     bases: Mapping[str, str] = field(default_factory=dict)
     #: When it was stored, on the pass's clock (#6332).
@@ -251,7 +256,8 @@ class Ready:
 @dataclass(frozen=True)
 class ReviewResult:
     """A reviewer's verdict, kept on its review's own row (#5842). A review with no verdict
-    is asked for again by the agent (its brief says when); nothing in code watches it."""
+    is asked for again by the agent (its brief says when); code looks only for a start that
+    was lost before any chat existed (``_take_back_lost``)."""
 
     attempt_id: str
     pull: str
@@ -408,6 +414,13 @@ class RequestReview:
 
 
 @dataclass(frozen=True)
+class TakeBackLost:
+    """Send a review's start again if it was lost on the way to the agents (#6917)."""
+
+    attempt_id: str
+
+
+@dataclass(frozen=True)
 class StartDesignReview:
     """Start the design reviewer of one ask (#5943): Astra on Codex when the deck says so."""
 
@@ -509,6 +522,9 @@ class Decision:
     early_merge: bool = False
     #: The merge needs the owner's press and has none yet, whatever else it waits for (#6438).
     press_left: bool = False
+    #: When a wait this decision rests on runs out, the earliest of them, always ahead of the
+    #: snapshot's ``now`` (#6887). The runner's loop passes over the Work again then.
+    again_at: float | None = None
 
 
 # --- deciding ----------------------------------------------------------------------------
@@ -520,6 +536,16 @@ class _Answer:
     blockers: list[Blocker] = field(default_factory=list)
     early_merge: bool = False
     press_left: bool = False
+    now: float = 0.0
+    again_at: float | None = None
+
+    def passed(self, at: float) -> bool:
+        """[Help] Whether ``at`` is here. Every wait asks this way, so one that is not over
+        is looked at again when it is, not at the next scan (#6887)."""
+        if self.now >= at:
+            return True
+        self.again_at = at if self.again_at is None else min(self.again_at, at)
+        return False
 
     def block(self, cause: str, subject: str, party: str, next_step: str) -> None:
         self.blockers.append(Blocker(cause, subject, party, next_step))
@@ -545,7 +571,7 @@ def decide(s: Snapshot) -> Decision:
 def _progress(s: Snapshot) -> Decision:
     if s.repo is None:
         return Decision("not managed")
-    answer = _Answer()
+    answer = _Answer(now=s.now)
     why = unsupported(s.repo)
     if why:
         answer.block("unsupported policy", s.repo.repository, "owner", why)
@@ -556,8 +582,9 @@ def _progress(s: Snapshot) -> Decision:
         _slots(s, answer, None)
         return _completed(s, answer)
     if s.state == "new":
-        _start(s, answer)
-        return _done(answer, "starting" if answer.actions else "waiting to start")
+        trying = _start(s, answer)
+        made = _done(answer, "waiting to start")
+        return replace(made, status="starting") if trying else made
     _deliveries(s, answer)
     _comments(s, answer)
     _warn_merged_outside(s, answer)
@@ -577,6 +604,7 @@ def _done(answer: _Answer, status: str) -> Decision:
         tuple(answer.blockers),
         answer.early_merge,
         answer.press_left,
+        answer.again_at,
     )
 
 
@@ -633,13 +661,19 @@ def eligibility(s: Snapshot) -> list[Blocker]:
     return out
 
 
-def _start(s: Snapshot, answer: _Answer) -> None:
+#: The start was refused, and surely no agent runs: the owner may have it tried again (#6887).
+START_FAILED = "start failed"
+
+
+def _start(s: Snapshot, answer: _Answer) -> bool:
+    """Whether the start goes on: now, or once its wait after a refusal is over."""
     intent = start_intent(s.work_id)
     found = s.attempts.get(intent)
     bound = s.bound.get(intent)
     if bound:
         answer.actions.append(RecordStarted(intent, bound))
-    elif found is None or (found.outcome is None and found.phase == "new"):
+        return True
+    if found is None or (found.outcome is None and found.phase == "new"):
         # Nothing was sent, so sending is safe; one refused before the send says why.
         blockers = eligibility(s)
         answer.blockers.extend(blockers)
@@ -648,12 +682,17 @@ def _start(s: Snapshot, answer: _Answer) -> None:
             answer.block("no account has room", s.work_id, "deck", str(found.result["waits"]))
         elif found is not None and found.reason:
             party = str(found.result.get("party") or "owner")
-            answer.block("start refused", s.work_id, party, f"{found.reason}; tried each pass")
-        if not blockers:
+            why = f"{found.reason}; the deck tries it again"
+            answer.block("start refused", s.work_id, party, why)
+        if not blockers and _due(found, answer):
             answer.actions.append(StartAgent(intent))
-    elif found.outcome == "failed":
-        why = f"{found.reason or 'the runtime refused it'}; start the agent by hand"
-        answer.block("start refused", s.work_id, "owner", why)
+        return not blockers
+    if found.outcome == "failed":
+        why = (
+            f"{found.reason or 'the runtime refused it'}. Try the start again, or start a chat"
+            f" yourself and have it name {s.issue} as `work_id` when it opens its pull request"
+        )
+        answer.block(START_FAILED, s.work_id, "owner", why)
     else:
         # Sent and not bound: the runtime may have it. Never sent again; a person checks.
         answer.block(
@@ -662,6 +701,12 @@ def _start(s: Snapshot, answer: _Answer) -> None:
             "owner",
             "the agent may be starting; if no chat appears, check the runtime by hand",
         )
+    return False
+
+
+def _due(found: Attempt | None, answer: _Answer) -> bool:
+    """Whether an unsent attempt may be tried now: one refused for now waits (#6368)."""
+    return answer.passed(float((found.result.get("retry_at") if found else 0) or 0))
 
 
 def _outstanding(s: Snapshot) -> list[Link]:
@@ -723,15 +768,59 @@ def _review_intents(s: Snapshot) -> list[tuple[str, str]]:
     return out
 
 
+def _older_passes(s: Snapshot, unknown: set[str]) -> list[Blocker]:
+    """Stops wrong code (#6887): a pass that came after the Ready, for another commit than the
+    Ready names, let unreviewed code merge (4 of 1,097 merges). A Ready given after the pass
+    counts on the agent's word. The deck's own updates of the reviewed commit are the same code."""
+    out = []
+    for intent, pull in _review_intents(s):
+        found = s.attempts.get(intent)
+        if pull in unknown or found is None or found.result.get("verdict") != "pass":
+            continue
+        read, named = str(found.result.get("head") or ""), s.ready.pulls[pull][0]
+        if intent in s.ready.considered or named in _with_updates(s, pull, read):
+            continue
+        why = (
+            f"the review passed {read[:12]}, but your Ready came before it and names"
+            f" {named[:12]}. If only a small fix came after {read[:12]}, report Ready again and"
+            " say why it needs no new review; otherwise ask for one with review-request"
+        )
+        out.append(Blocker("pass is for an older commit", pull, "agent", why))
+    return out
+
+
+def _with_updates(s: Snapshot, pull: str, head: str) -> set[str]:
+    """``head`` and every head the deck's own proven updates made from it."""
+    made = {
+        i.split(":")[-2]: str(a.result["carried_to"])
+        for i, a in s.attempts.items()
+        if i.startswith(f"wc-update:{s.work_id}:{pull}:") and a.result.get("carried_to")
+    }
+    heads = {head}
+    while (head := made.get(head, "")) and head not in heads:
+        heads.add(head)
+    return heads
+
+
+def _take_back_lost(s: Snapshot, answer: _Answer, found: Attempt) -> None:
+    """[Help] A review sent a while ago that no chat holds: its start may have been lost with a
+    closing web worker, and then its Work waited forever (#6917). The store has the proof."""
+    if found.outcome is None and found.phase == "sent" and found.action_id not in s.bound:
+        if answer.passed(float(found.result.get("sent_at") or 0) + LOST_START_S):
+            answer.actions.append(TakeBackLost(found.action_id))
+
+
 def _reviews(s: Snapshot, answer: _Answer) -> None:
     """Start each review not sent yet, on the head it reads now (#5842)."""
     for intent, pull in _review_intents(s):
         found = s.attempts.get(intent)
         if found is not None and (found.outcome is not None or found.phase == "sent"):
+            _take_back_lost(s, answer, found)
             continue  # a verdict, a refusal or a running review
         fact = s.pulls.get(pull)
         # A draft waits without starting a review.
-        if fact is not None and fact.state == "OPEN" and not fact.draft and fact.head:
+        ready = fact is not None and fact.state == "OPEN" and not fact.draft and fact.head
+        if ready and _due(found, answer):
             note = str(found.result.get("note") or "") if found else ""
             answer.actions.append(RequestReview(intent, pull, fact.head, note))
 
@@ -765,10 +854,10 @@ def _design(s: Snapshot, answer: _Answer) -> bool:
             " Go on with your own design.",
         )
         return False
-    if newest.outcome is None and newest.phase == "new":
+    if newest.outcome is None and newest.phase == "new" and _due(newest, answer):
         answer.actions.append(StartDesignReview(newest.action_id, str(newest.result["comment"])))
     asked = newest.result.get("asked_at")
-    if asked is not None and s.now - float(asked) >= DESIGN_WAIT_S:
+    if asked is not None and answer.passed(float(asked) + DESIGN_WAIT_S):
         # Helps the agent: a reviewer that never answers holds no Work, and the agent need
         # not keep time to ask again. A revised design that comes later still reaches it.
         _send(
@@ -780,6 +869,7 @@ def _design(s: Snapshot, answer: _Answer) -> bool:
             " no longer waits for it.",
         )
         return False
+    _take_back_lost(s, answer, newest)
     answer.block(
         "design review pending",
         newest.action_id,
@@ -818,17 +908,37 @@ def _cutover(s: Snapshot, answer: _Answer) -> None:
         # Helps the agent: with every pull merged there is no Ready to give, and the
         # live-check request says what is left; an unread pull waits for the next pass.
         return
+    pulls = ", ".join(link.pull for link in s.links) or "none yet"
+    _send(s, answer, intent, CUTOVER_TEXT.format(issue=s.issue, pulls=pulls, brief=_brief(s)))
+
+
+JOINED_TEXT = (
+    "This chat is now the main chat of {issue}: its own start was refused, and you named it."
+    " The deck sends its messages here. The calls a Work agent uses (your session key is the"
+    " `session_key` that `~/agentdeck/.venv/bin/agentdeck bookkeep` prints):\n\n{brief}"
+)
+
+
+def _joined(s: Snapshot, answer: _Answer) -> None:
+    """[Help] A chat started by hand that joined its Work gets the agent's brief once (#6887)."""
+    started = next((e for e in s.lifecycle if e.event == "started"), None)
+    if started is None or not started.detail.get("joined"):
+        return
+    text = JOINED_TEXT.format(issue=s.issue, brief=_brief(s))
+    _send(s, answer, delivery_intent(s.work_id, "joined", "brief"), text)
+
+
+def _brief(s: Snapshot) -> str:
+    """The first message without its first-start paragraph."""
     from .first_message import first_message
 
-    # The message without its first-start paragraph, keeping where the session key comes from.
-    brief = first_message(s.issue, s.repo).partition("\n\n")[2]
-    pulls = ", ".join(link.pull for link in s.links) or "none yet"
-    _send(s, answer, intent, CUTOVER_TEXT.format(issue=s.issue, pulls=pulls, brief=brief))
+    return first_message(s.issue, s.repo).partition("\n\n")[2]
 
 
 def _deliveries(s: Snapshot, answer: _Answer) -> None:
     """Findings the agent needs; blockers reach it through ``_tell_agent``."""
     _cutover(s, answer)
+    _joined(s, answer)
     start = s.attempts.get(start_intent(s.work_id))
     if start is not None and start.result.get("new_work"):
         # New work's agent started before its issue existed (#5868): told the issue once.
@@ -1065,6 +1175,8 @@ def _release(s: Snapshot, answer: _Answer) -> str:
     if not ok and outstanding:
         # Helps the agent: asked only on a real mismatch, never for a fact not read yet.
         gate.append(Blocker("needs Ready", s.work_id, "agent", why))
+    elif outstanding:
+        gate.extend(_older_passes(s, unknown))
     pending_review = False
     for intent, pull in _review_intents(s):
         found = s.attempts.get(intent)
@@ -1099,7 +1211,7 @@ def _release(s: Snapshot, answer: _Answer) -> str:
             continue
         for name in repo.required_checks:
             conclusion = checks.get(name)
-            if conclusion is None and _never_started(s, link.pull, fact.head):
+            if conclusion is None and _never_started(s, answer, link.pull, fact.head):
                 # Helps the agent: its CI lost the commit, and only a new push or run brings it.
                 why = (
                     "it never started on this commit. If the pull request conflicts with its"
@@ -1155,7 +1267,7 @@ def _release(s: Snapshot, answer: _Answer) -> str:
             # turning pending checks into an owner blocker (#6008).
             open_pulls = {link.pull for link, _ in outstanding}
             answer.early_merge = (
-                not replies
+                all(a.outcome and a.result["ready_floor"] < ready_seq for a in replies)
                 and not unknown
                 and len(outstanding) == len(_outstanding(s))
                 and all(s.repo_of(link.pull) for link, _ in outstanding)
@@ -1187,7 +1299,7 @@ def _release(s: Snapshot, answer: _Answer) -> str:
             # Stops a wrong release: the head is retested with the target before it merges.
             intent = update_intent(s.work_id, link.pull, fact.head, ready_seq)
             found = s.attempts.get(intent)
-            if _update_out(s, link.pull, fact.head, intent):
+            if _update_out(s, answer, link.pull, fact.head, intent):
                 return "updating"  # an earlier Ready's update of this head may still land
             if found is None or (found.outcome is None and found.phase == "new"):
                 answer.actions.append(
@@ -1264,7 +1376,7 @@ def _slots(s: Snapshot, answer: _Answer, selected: str | None, take: bool = Fals
     return False
 
 
-def _update_out(s: Snapshot, pull: str, head: str, intent: str) -> bool:
+def _update_out(s: Snapshot, answer: _Answer, pull: str, head: str, intent: str) -> bool:
     """Whether another update of ``head`` was sent and may still land within its grace."""
     prefix = f"wc-update:{s.work_id}:{pull}:{head}:"
     return any(
@@ -1272,7 +1384,7 @@ def _update_out(s: Snapshot, pull: str, head: str, intent: str) -> bool:
         and i != intent
         and a.phase == "sent"
         and a.outcome != "failed"
-        and s.now - float(a.result.get("sent_at") or 0) < UPDATE_GRACE_S
+        and not answer.passed(float(a.result.get("sent_at") or 0) + UPDATE_GRACE_S)
         for i, a in s.attempts.items()
     )
 
@@ -1318,7 +1430,7 @@ def _update(s: Snapshot, answer: _Answer, gate: list[Blocker], link: Link, fact:
             gate.append(Blocker("base update conflict", link.pull, "agent", why))
         return False
     sent = float(found.result.get("sent_at") or 0)
-    if s.now - sent < UPDATE_GRACE_S:
+    if not answer.passed(sent + UPDATE_GRACE_S):
         gate.append(Blocker("updating branch", link.pull, "deck", "wait for GitHub's update"))
         return True
     why = (
@@ -1399,11 +1511,11 @@ def _tests(
             gate.append(Blocker("tests not started", subject, "deck", "start after the next Ready"))
 
 
-def _never_started(s: Snapshot, pull: str, head: str) -> bool:
+def _never_started(s: Snapshot, answer: _Answer, pull: str, head: str) -> bool:
     """A check with no report on ``head`` is lost, not slow: the Ready naming that very head
     is ``CHECK_START_S`` old. A head pushed after the Ready has no clock yet (#6332)."""
     named = s.ready.pulls.get(pull) if s.ready is not None else None
-    return named is not None and named[0] == head and s.now - s.ready.at >= CHECK_START_S
+    return named is not None and named[0] == head and answer.passed(s.ready.at + CHECK_START_S)
 
 
 def _needs_press(s: Snapshot, outstanding: list[tuple[Link, PullFact]]) -> bool:
@@ -1488,8 +1600,8 @@ CONVERSATIONS_TEXT = (
     " Conversations of this Work: {places}. Your first step once the change is deployed, not"
     " earlier, and before you try it: read each whole as `GET $AGENTDECK_URL/api/guide/messages`"
     " says. If a person there reported or asked for this and still waits to hear, leave one draft"
-    " there, a sentence or two as the owner would write it: the change is in use, and please try"
-    " it where that helps. Say that it works only once you have seen it. The check waits for no"
+    " there, one short sentence as the owner would write it: the change is in use. Normally do not"
+    " ask them to try it. Say that it works only once you have seen it. The check waits for no"
     " answer and no Send: where only they can try it, record `verified` with a note that nobody has"
     " tried it yet, not `waiting` or `needs_action`. When the check passes or fails while the draft"
     " is still unsent, replace the draft with what is true then. If it fails after the message was"

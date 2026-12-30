@@ -1,0 +1,48 @@
+{#- The agent's questions (#6737, #6799). Each
+    `data-answer-key` part is one request with its own draft; the open ones share a Submit. -#}
+{% for box in answer_boxes(session_key, interaction) %}
+{% set shared, first = not box[0].private and box[0].box.dismissible, box[0].box %}
+<section class="pending-interaction chat-question{% if scoped|default(false) %} fr-panel-box{% endif %}">
+<form data-answers data-give-url="/sessions/{{ session_key }}/answers" autocomplete="off" onsubmit="return false" method="post">
+  {% for step in epic_target|default(()) %}<input type="hidden" name="step" value="{{ step }}">{% endfor %}
+  <h2>{{ first.title }}</h2>
+  {% if first.message %}<p>{{ first.message }}</p>{% endif %}
+  {% if first.command %}<pre><code>{{ first.command }}</code></pre>{% endif %}
+  {% if first.cwd %}<div class="interaction-cwd">{{ first.cwd }}</div>{% endif %}
+  {% if first.url and first.url.startswith(('https://','http://')) %}<p><a href="{{ first.url }}" target="_blank" rel="noopener">Continue in browser ↗</a></p>{% endif %}
+  {% for item in box %}
+  <div data-answer-key="{{ item.key }}" data-for-chat="{{ item.chat }}" data-answer-session="{{ session_key }}"
+       {%- if item.private %} data-private-answer{% endif %}>
+  {% for q in item.box.questions %}
+  <fieldset {% if epic_target|default(()) %}data-print="{{ epic_keys[q.id] }}" {% endif %}data-question="{{ q.id }}" data-asked="{{ q.prompt }}">
+    <legend><span>{{ q.header }}</span>
+      {%- if item.box.dismissible %}
+      <button class="interaction-dismiss" type="button" data-give="dismiss:{{ q.id }}"{% if item.outcome %} disabled{% endif %}>Dismiss</button>
+      {%- endif %}</legend>
+    {% set asked, context = q.parts %}
+    <div class="interaction-prompt">{{ asked }}</div>
+    {% if context %}<div class="interaction-prompt interaction-context">{{ context }}</div>{% endif %}
+    {% set pick = (advice or {}).get(q.id) %}
+    <div data-suggestion{% if pick %} class="question-advice"{% endif %}>{% if pick %}<strong>{% if pick.work_id == 'standin-left' %}The stand-in left this to you.</strong> {{ pick.why }}{% else %}{% if pick.work_id == 'standin' %}<a href="/standin">Stand-in suggests</a>{% else %}The epic recommends:{% endif %} {{ pick.option }}.</strong> {{ pick.why }}{% endif %}{% endif %}</div>
+    {% for opt in q.options %}
+    <label class="interaction-option"><input type="{{ 'checkbox' if q.multiselect else 'radio' }}" name="pick:{{ q.id }}" value="{{ opt.value or opt.label }}">
+      <span><strong>{{ opt.label }} <em data-suggestion{% if pick and pick.option == opt.label %} class="question-advice-mark">{{ 'stand-in' if pick.work_id == 'standin' else "epic's pick" }}{% else %}>{% endif %}</em></strong>{% if opt.description %}<small>{{ opt.description }}</small>{% endif %}</span></label>
+    {% endfor %}
+    {% if q.allow_other or not q.options %}
+    <input class="interaction-other" type="{{ 'password' if q.secret else 'text' }}" name="text:{{ q.id }}" autocomplete="{{ 'new-password' if q.secret else 'off' }}" placeholder="Type your answer…" aria-label="{{ q.header }}">
+    {% endif %}
+  </fieldset>
+  {% endfor %}
+  {% if not shared %}
+  <div class="interaction-actions">{% for value, label in item.buttons.items() if not value.startswith('dismiss:') %}
+    <button type="submit" data-give="{{ value }}"{% if value != 'accept' %} class="{{ 'danger' if value == 'cancel' else 'secondary' }}"{% endif %}{% if item.outcome %} disabled{% endif %}>{{ label }}</button>
+  {% endfor %}</div>
+  {% endif %}
+  <div class="interaction-submitting" data-winner>{{ item.outcome }}</div>
+  <div class="interaction-submitting" data-outcome role="status"></div>
+  </div>
+  {% endfor %}
+  {% if shared %}<button type="submit" data-give-all>Submit answer</button>{% endif %}
+</form>
+</section>
+{% endfor %}

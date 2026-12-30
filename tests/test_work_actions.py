@@ -22,6 +22,7 @@ from test_work_attention import _work as _work_of
 
 from agentdeck import gh_cli
 from agentdeck.config import WorkControllerConfig
+from agentdeck.db import Db
 from agentdeck.work_actions import (
     RECENT_ACTION_S,
     RETIRED_ACTIONS,
@@ -85,7 +86,7 @@ def test_merge_is_a_confirmed_form():
 
 
 def test_the_writes():
-    assert WRITES == {"close", "merge", "start"}
+    assert WRITES == {"close", "merge", "start", "start_again"}
 
 
 @pytest.mark.parametrize(
@@ -284,6 +285,39 @@ def test_merge_on_a_controller_work_is_the_owners_press_to_the_controller(
     again = _post(_client(app), "merge", confirmed="")
     assert again.status_code == status and calls == (sent if ready else [])
     assert len(app.state.control_db.load_work_actions(WORK.work_id)) == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "text", "outcome"),
+    [
+        ({"again": True}, 200, "trying the start again", "done"),
+        (409, 409, "not a refused one", "failed"),
+        (504, 202, "is-uncertain", None),
+    ],
+)
+def test_6887_try_the_start_again_goes_to_the_controller_once(
+    tmp_path, monkeypatch, answer, status, text, outcome
+):
+    from fastapi import HTTPException
+
+    from agentdeck.web import routes_controller
+
+    app, gh, _ = _route_app(tmp_path, monkeypatch, _ready)
+    calls = []
+
+    async def call(_request, method, **kwargs):
+        calls.append((method, kwargs))
+        if isinstance(answer, int):
+            raise HTTPException(status_code=answer, detail="its start is not a refused one")
+        return answer
+
+    monkeypatch.setattr(routes_controller, "controller_call", call)
+    for _ in range(2):  # a replay of the press asks nothing again
+        response = _post(_client(app), "start_again")
+        assert response.status_code == status and text in response.text
+    assert calls == [("start_again", {"work_id": WORK.work_id})] and gh.calls == []
+    (press,) = app.state.control_db.load_work_actions(WORK.work_id)
+    assert press.outcome == outcome
 
 
 @pytest.mark.parametrize("action", ["agent_review", "chatgpt_review"])
@@ -639,9 +673,9 @@ def _held_app(tmp_path, monkeypatch):
 
 def _chats_come_without_their_work(monkeypatch):
     """A phone's chat shows its own Work buttons only when no Work sits above it (#6187)."""
-    from agentdeck.web import routes_pages
+    from agentdeck.web import routes_works
 
-    monkeypatch.setattr(routes_pages, "chat_page_work_path", lambda app, work_id: "")
+    monkeypatch.setattr(routes_works, "chat_page_work_path", lambda app, work_id: "")
 
 
 async def _no_overflow(page, width: int, scope: str = "main") -> None:
@@ -897,3 +931,18 @@ def test_a_merge_press_reads_as_done_once_the_work_merged():
 
     assert open_.last_action_followed == ""
     assert merged.last_action_followed == "Merge asked; merged"
+
+
+def test_the_decks_own_writes_never_stand_for_a_press_on_the_work(tmp_path):
+    """A7 of #6840, #5995: old issue posts and the deck's own writes are no press."""
+    db = Db(tmp_path / "control.sqlite3")
+    db.reserve_work_action("press-merge-01", WORK.work_id, "merge")
+    for action in (
+        "post_to_issue",
+        "question-mirror",
+        "board-answer",
+        "helper-receipt",
+        "reviewer_comment",
+    ):
+        db.reserve_work_action(f"deck-{action}", WORK.work_id, action)
+    assert [p.action for p in db.load_work_actions(WORK.work_id, limit=1)] == ["merge"]

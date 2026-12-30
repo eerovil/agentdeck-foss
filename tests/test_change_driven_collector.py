@@ -36,6 +36,9 @@ class _Provider:
         self.deadline: float | None = None
         self.swept = asyncio.Event()
 
+    async def prepare_sweep(self, account):
+        pass
+
     def sweep_liveness(self, account, sessions, state):
         self.sweeps += 1
         self.swept.set()

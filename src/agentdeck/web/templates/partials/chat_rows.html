@@ -50,7 +50,7 @@
       <span class="ch-under"><span class="ch-says">{{ last_known(item.old_since) }}
         {%- if item.state == "run" %}<b class="ch-typing">working<i></i><i></i><i></i></b>{% endif %}
         {%- if item.label %}<b class="ch-label">{{ item.label }}</b>{% endif %}
-        {%- if item.line %} {{ item.line }}{% endif %}</span>
+        {%- if item.line %} {% if item.label and item.state in ("wait", "park") %}<span class="ch-last">{{ item.line }}</span>{% else %}{{ item.line }}{% endif %}{% endif %}</span>
         {%- if item.unread %}<span class="ch-dot" role="img" aria-label="unread"></span>{% endif %}</span>
       {%- if item.foot or open %}
       <span class="ch-foot">{% if epic %}{{ bar(item) }}{% endif %}{{ item.foot }}{% if open %}{{ " · " if item.foot }}<span data-older-open>issue open</span>{% endif %}</span>

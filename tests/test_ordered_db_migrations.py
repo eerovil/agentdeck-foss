@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from threading import Barrier
 
 import pytest
+from chat_rows import reports
 
 from agentdeck import db as db_module
 from agentdeck.db import Db, _declared_columns, open_db
@@ -167,7 +168,7 @@ def test_the_oldest_database_on_the_host_gains_the_columns_once_inferred(tmp_pat
                 )
             )
             assert {c[0]: c[1:] for c in actual} == {c[0]: c[1:] for c in declared[table]}
-        assert db.load_session_attention_reports()["codex:test:a"].detail == ""
+        assert reports(db)["codex:test:a"].detail == ""
         assert 10 in applied_versions(db._conn)
     finally:
         db.close()

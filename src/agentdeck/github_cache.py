@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
@@ -95,6 +96,46 @@ class GitHubMetadata:
     terminal: bool = False
 
 
+def _after(prefix: str) -> str:
+    """The first key past every key that starts with ``prefix``."""
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
+def parse_time(value: object) -> datetime | None:
+    """One of GitHub's own timestamps, or None when there is none to compare."""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+    except (AttributeError, ValueError):
+        return None
+
+
+def newest(held: Any, answer: Any) -> Any:
+    """Which of two readings of one issue or pull request stands: ``held`` or ``answer``.
+
+    By GitHub's own ``updatedAt``, never by which arrived last (#1625), and the same for a
+    notice and for an answer (#6840): an answer asked for before a change can come after its
+    notice. A merge is final, so nothing takes it back. With no time to compare, or the same
+    one, ``answer`` stands. Of two lists each item is compared with itself, by its
+    address, and ``answer`` says which items there are.
+    """
+    if isinstance(held, list) and isinstance(answer, list):
+        rows = {row["url"]: row for row in held if isinstance(row, dict) and row.get("url")}
+        return [
+            newest(rows.get(row.get("url")), row) if isinstance(row, dict) else row
+            for row in answer
+        ]
+    if not isinstance(held, dict) or not isinstance(answer, dict):
+        return answer
+    if _merged(held) and not _merged(answer):
+        return held
+    held_at, answer_at = parse_time(held.get("updatedAt")), parse_time(answer.get("updatedAt"))
+    return held if held_at and answer_at and answer_at < held_at else answer
+
+
+def _merged(row: dict) -> bool:
+    return bool(row.get("mergedAt") or row.get("merged"))
+
+
 @dataclass(frozen=True)
 class GitHubLookup:
     """Resolved metadata.
@@ -155,6 +196,8 @@ class GitHubMetadataCache:
     # A lease release's own wait, outside a `gh` shim call's allowance (#5198).
     RELEASE_WAIT_S = 0.5
     THREAD_WAIT_S = 30.0
+    PURGE_BATCH = 100
+    PURGE_PAUSE_S = 0.05
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or Path(
@@ -509,36 +552,13 @@ class GitHubMetadataCache:
             return {}
         return found
 
-    def peek_prefix(
-        self, prefix: str, *, holding: Iterable[str], wait_s: float | None = None
-    ) -> dict[str, Any]:
-        """The last shared value of each key that starts with ``prefix`` and whose stored JSON
-        holds one of the texts ``holding``, in one indexed read (#5594). A failed read raises."""
-        texts = tuple(holding)
-        if not texts:
-            return {}
-        end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
-        try:
-            with self._connect(wait_s) as connection:
-                rows = connection.execute(
-                    "SELECT key, payload FROM github_metadata_v1"
-                    " WHERE key >= ? AND key < ? AND fetched_at > 0"
-                    f" AND ({' OR '.join(['instr(payload, ?) > 0'] * len(texts))})",
-                    (prefix, end, *texts),
-                ).fetchall()
-        except sqlite3.Error:
-            self._discard_connection()
-            raise
-        return {str(key): self._decode(payload) for key, payload in rows}
-
     def offer(self, key: str, metadata: GitHubMetadata) -> bool:
         """Store a value produced without a fetch, as if it had just been fetched.
 
         The webhook write-through path (#1627): a delivery's payload already holds the
         row a fetch would produce, so it lands with a fresh ``fetched_at`` and restarts
         the ordinary TTL. Any lease in flight is released — the offer supersedes the
-        fetch it raced, and if the fetch still lands afterwards, the newer of the two
-        wins on the caller's own ``updatedAt`` guard at the next event.
+        fetch it raced, whose late answer is then dropped (``newest``).
         """
         try:
             payload = json.dumps(metadata.value, separators=(",", ":"), sort_keys=True)
@@ -589,12 +609,18 @@ class GitHubMetadataCache:
         the row would leave its readers with nothing meanwhile. A terminal row too, whose day
         long TTL would otherwise hold the old value. A key with no row is left absent.
 
-        ``strict`` is ``peek``'s: a write that did not land raises rather than reads as
-        "no row"."""
+        A fetch under way is let go of, on a row already stale too: it
+        asked before the change, so its answer is dropped. ``strict`` is ``peek``'s: a write
+        that did not land raises rather than reads as "no row"."""
         try:
             with self._writer(strict, durable=True) as connection:
                 cursor = connection.execute(
                     "UPDATE github_metadata_v1 SET fetched_at = 1 WHERE key = ? AND fetched_at > 1",
+                    (key,),
+                )
+                connection.execute(
+                    "UPDATE github_metadata_v1 SET lease_until = 0, lease_token = NULL"
+                    " WHERE key = ? AND lease_until > 0",
                     (key,),
                 )
             return cursor.rowcount == 1
@@ -655,8 +681,8 @@ class GitHubMetadataCache:
         other writer runs until this commits. ``decide`` gets the held value (None when no
         row has one) and must be quick and pure: the lock is held while it runs. It returns
         an ``Offer`` (stored as ``offer`` stores), a ``Revise`` (as ``revise``: a key with
-        no value stays absent), a ``Drop`` (the row deleted) or None for no write, and this
-        returns that answer.
+        no value stays absent, but a fetch under way is let go of), a ``Drop`` (the row
+        deleted) or None for no write, and this returns that answer.
 
         Worker threads only: it waits ``THREAD_WAIT_S``, and a read or write that fails
         raises, so a caller that must not lose the write can try again.
@@ -689,8 +715,8 @@ class GitHubMetadataCache:
                     )
                 elif isinstance(write, Revise):
                     connection.execute(
-                        "UPDATE github_metadata_v1 SET payload = ?"
-                        " WHERE key = ? AND fetched_at > 0",
+                        "UPDATE github_metadata_v1 SET payload = ?, lease_until = 0,"
+                        " lease_token = NULL WHERE key = ? AND fetched_at > 0",
                         (json.dumps(write.value, separators=(",", ":"), sort_keys=True), key),
                     )
                 elif isinstance(write, Drop):
@@ -791,24 +817,85 @@ class GitHubMetadataCache:
             return None
         return self._fresh_lookup(row, force=force, fresh_after=fresh_after, now=now)
 
-    def _store(self, key: str, metadata: GitHubMetadata, now: float, token: str) -> bool:
+    def _store(self, key: str, metadata: GitHubMetadata, now: float, token: str) -> Any:
+        """Store a fetch's answer under its lease and return what now stands: the answer, or
+        the held value when that is newer (``newest``), which keeps its own age.
+        ``_UNREAD`` when the lease is gone or the write failed, and nothing was stored."""
         try:
-            payload = json.dumps(metadata.value, separators=(",", ":"), sort_keys=True)
             with self._thread_writer() as connection:
-                cursor = connection.execute(
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT payload, fetched_at FROM github_metadata_v1"
+                    " WHERE key = ? AND lease_token = ?",
+                    (key, token),
+                ).fetchone()
+                if row is None:
+                    return _UNREAD
+                held = self._decode(row[0]) if row[1] else None
+                value = newest(held, metadata.value)
+                if held is not None and value is held:
+                    connection.execute(
+                        "UPDATE github_metadata_v1 SET lease_until = 0, lease_token = NULL"
+                        " WHERE key = ?",
+                        (key,),
+                    )
+                    return value
+                payload = json.dumps(value, separators=(",", ":"), sort_keys=True)
+                connection.execute(
                     """
                     UPDATE github_metadata_v1 SET
                         payload = ?, terminal = ?, fetched_at = ?,
                         lease_until = 0, lease_token = NULL
-                    WHERE key = ? AND lease_token = ?
+                    WHERE key = ?
                     """,
-                    (payload, int(metadata.terminal), now, key, token),
+                    (payload, int(metadata.terminal), now, key),
                 )
-            return cursor.rowcount == 1
+            return value
         except (TypeError, sqlite3.Error) as exc:
             self._discard_connection()
             log.debug("GitHub metadata cache save failed: %s", exc)
-            return False
+            return _UNREAD
+
+    def overdue(self, prefix: str, older_than_s: float) -> list[str]:
+        """Held keys under ``prefix`` that may still change and were last read at least
+        ``older_than_s`` ago, longest unread first. Worker threads only."""
+        with self._connect(self.THREAD_WAIT_S) as connection:
+            rows = connection.execute(
+                "SELECT key FROM github_metadata_v1 WHERE key >= ? AND key < ? AND terminal = 0"
+                " AND fetched_at > 0 AND fetched_at <= ? AND payload LIKE '{%'"
+                " ORDER BY fetched_at, key",
+                (prefix, _after(prefix), time.time() - older_than_s),
+            ).fetchall()
+        return [str(key) for (key,) in rows]
+
+    def purge(self, prefix: str, older_than_s: float, *, keep: str = "") -> int:
+        """Delete the rows under ``prefix`` last read over ``older_than_s`` ago, except those
+        under ``keep`` and any being fetched right now; how many went (#6840).
+
+        A few at a time, so another process's write waits for one short batch and never for
+        the whole clean-up. Stopped half way, the next one goes on. Worker threads only."""
+        now = time.time()
+        old = "fetched_at < ? AND lease_until < ?"
+        limits = (now - older_than_s, now)
+        with self._connect(self.THREAD_WAIT_S) as connection:
+            keys = [
+                (key, *limits)
+                for (key,) in connection.execute(
+                    f"SELECT key FROM github_metadata_v1 WHERE key >= ? AND key < ? AND {old}",
+                    (prefix, _after(prefix), *limits),
+                )
+                if not (keep and key.startswith(keep))
+            ]
+        gone = 0
+        for start in range(0, len(keys), self.PURGE_BATCH):
+            with self._thread_writer() as connection:
+                cursor = connection.executemany(
+                    f"DELETE FROM github_metadata_v1 WHERE key = ? AND {old}",
+                    keys[start : start + self.PURGE_BATCH],
+                )
+            gone += cursor.rowcount
+            time.sleep(self.PURGE_PAUSE_S)
+        return gone
 
     def _row_version(self, key: str) -> tuple[str | None, float] | None | object:
         """``key``'s row as ``(payload, fetched_at)``, None when there is no row, or
@@ -840,7 +927,11 @@ class GitHubMetadataCache:
         fetch, or the next ordinary claim, settles the row instead.
         """
         try:
-            payload = json.dumps(metadata.value, separators=(",", ":"), sort_keys=True)
+            held = self._decode(seen[0]) if seen is not None and seen[1] else None
+            value = newest(held, metadata.value)
+            if held is not None and value is held:
+                return False
+            payload = json.dumps(value, separators=(",", ":"), sort_keys=True)
             with self._thread_writer() as connection:
                 if seen is None:
                     cursor = connection.execute(
@@ -1020,15 +1111,17 @@ class GitHubMetadataCache:
                 if seen is not _UNREAD:
                     await asyncio.to_thread(self._store_unleased, key, metadata, checked_at, seen)
                 return (key, GitHubLookup(metadata.value, True, True, age_s=0.0))
-            if not await asyncio.to_thread(self._store, key, metadata, checked_at, token):
-                # Our lease ran out mid-fetch. A result a later fetch already stored wins;
-                # otherwise the answer we got is still GitHub's newest answer, and handing
-                # back the row (empty, or older than ours) turned it into "GitHub did not
-                # answer" or a stale value (#3344, #3347 review).
+            stands = await asyncio.to_thread(self._store, key, metadata, checked_at, token)
+            if stands is _UNREAD:
+                # Our lease ran out mid-fetch, or a notice took it. A result stored later
+                # wins; otherwise the newer of the row and our answer, since handing back an
+                # empty or older row turned an answer into "GitHub did not answer" or a stale
+                # value (#3344, #3347 review).
+                current = await asyncio.to_thread(self.peek, key)
                 if await asyncio.to_thread(self._fetched_at, key) > checked_at:
-                    return (key, await asyncio.to_thread(self.peek, key))
-                return (key, GitHubLookup(metadata.value, True, True, age_s=0.0))
-            return (key, GitHubLookup(metadata.value, True, True, age_s=0.0))
+                    return (key, current)
+                stands = newest(current.value, metadata.value)
+            return (key, GitHubLookup(stands, True, True, age_s=0.0))
 
         if claimed:
             refreshed = await asyncio.gather(

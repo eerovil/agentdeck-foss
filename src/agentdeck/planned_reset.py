@@ -6,7 +6,7 @@ spend it to the full, not to the usual target. A plan is one time per account in
 database (``planned_resets``), which the web process and the runtime both open; each account
 chooser reads it and hands the plan to the usage reader. A plan whose time has passed is
 ignored. It once lived in a file in the shared usage cache folder, but that folder is the
-runtime service's ``RuntimeDirectory``, which systemd deletes on every runtime restart.
+runtime service's ``RuntimeDirectory``, which systemd then deleted on every runtime restart.
 """
 
 from __future__ import annotations

@@ -7,11 +7,12 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from chat_rows import continue_chat, give_chats, save
 from review_rows import add_review_event
 
-from agentdeck.chat_identity import ChatLinkConflict
+from agentdeck.chats import By
 from agentdeck.context_delivery import ContextDelivery
-from agentdeck.db import Db, NotSaved, _declared_columns, open_db
+from agentdeck.db import Db, _declared_columns, open_db
 from agentdeck.db_migrations import applied_versions
 from agentdeck.models import (
     IssueRef,
@@ -442,6 +443,20 @@ def test_usage_history_roundtrip(tmp_path):
             db.record_usage(snap)
         assert db.week_usage_zeroed("codex:z", at[0]) == [at[3], at[6]]
         assert db.week_usage_zeroed("codex:z", at[4]) == [at[6]]
+        # #6894: with reset times kept, a reset that moved starts a week where it says so, at
+        # any figure; one that wobbles by a minute does not, and an early zero still does.
+        due = at[2] - timedelta(minutes=20)
+        minute = timedelta(minutes=1)
+        for when, pct, resets in (
+            (at[0], 40.0, due),
+            (at[1], 41.0, due + minute),
+            (at[2], 4.0, due + timedelta(days=7)),
+            (at[3], 30.0, due + timedelta(days=7)),
+            (at[4], 0.0, due + timedelta(days=7)),
+        ):
+            snap = replace(_snap(1.0), account_key="codex:m", seven_day_pct=pct, fetched_at=when)
+            db.record_usage(replace(snap, seven_day_resets_at=resets))
+        assert db.week_usage_zeroed("codex:m", at[0]) == [due, at[4]]
     finally:
         db.close()
 
@@ -454,8 +469,18 @@ def test_latest_usage_returns_most_recent_snapshot(tmp_path):
         latest = db.latest_usage("claude_code:main")
         assert latest is not None
         assert latest.five_hour_pct == 30.0
-        # Reset times aren't persisted in history.
-        assert latest.five_hour_resets_at is None
+        assert latest.five_hour_resets_at is None  # a reading without one has none
+        # #6894: a reading's reset times come back with it.
+        now = datetime.now(UTC) + timedelta(minutes=1)
+        kept = replace(
+            _snap(40.0),
+            fetched_at=now,
+            five_hour_resets_at=now + timedelta(hours=1),
+            seven_day_resets_at=now + timedelta(days=2),
+            month_resets_at=now + timedelta(days=20),
+        )
+        db.record_usage(kept)
+        assert db.latest_usage("claude_code:main") == kept
     finally:
         db.close()
 
@@ -466,278 +491,6 @@ def test_latest_usage_none_when_empty(tmp_path):
         assert db.latest_usage("claude_code:main") is None
     finally:
         db.close()
-
-
-def test_sessions_seen_upsert(tmp_path):
-    db = open_db(str(tmp_path / "h.db"), 30)
-    try:
-        s = Session(
-            key="claude_code:main:sid",
-            account_key="claude_code:main",
-            session_id="sid",
-            status=SessionStatus.IDLE,
-            title="T",
-        )
-        db.upsert_sessions_seen([s])
-        db.upsert_sessions_seen([s])  # second time updates, no duplicate row / no error
-    finally:
-        db.close()
-
-
-def test_existing_sessions_are_backfilled_into_stable_single_leg_chats(tmp_path):
-    path = tmp_path / "history.db"
-    connection = sqlite3.connect(path)
-    connection.execute(
-        "CREATE TABLE sessions_seen (session_key TEXT PRIMARY KEY, account_key TEXT,"
-        " title TEXT, cwd TEXT, first_seen TEXT, last_seen TEXT)"
-    )
-    connection.executemany(
-        "INSERT INTO sessions_seen VALUES (?, ?, NULL, NULL, ?, ?)",
-        [
-            ("codex:main:first", "codex:main", "2026-08-01", "2026-08-01"),
-            ("claude_code:alt:second", "claude_code:alt", "2026-08-02", "2026-08-02"),
-        ],
-    )
-    connection.commit()
-    connection.close()
-
-    db = Db(path)
-    first = db.chat_for_session("codex:main:first")
-    second = db.chat_for_session("claude_code:alt:second")
-    assert first is not None and first.legs == ("codex:main:first",)
-    assert second is not None and second.legs == ("claude_code:alt:second",)
-    assert first.chat_id != second.chat_id
-    db.close()
-
-    reopened = Db(path)
-    assert reopened.chat_for_session("codex:main:first") == first
-    assert reopened.chat_for_session("claude_code:alt:second") == second
-    reopened.close()
-
-
-def test_chat_successor_binding_is_linear_idempotent_and_restart_safe(tmp_path):
-    path = tmp_path / "control.db"
-    db = Db(path)
-    source = "codex:main:source"
-    target = "claude_code:alt:target"
-    token = "a" * 32
-
-    # A scan may seed the target before the provider callback binds its token;
-    # linking must absorb that singleton rather than reject the real successor.
-    target_singleton = db.ensure_session_chats((target,))[0]
-    assert db.reserve_chat_successor(token, source) == "new"
-    runtime_db = Db(path)
-    linked = runtime_db.record_session_token(token, target)
-    assert linked is not None and linked.legs == (source, target)
-    assert linked.chat_id != target_singleton.chat_id
-    assert db.chat_by_id(linked.chat_id) == linked
-    assert db.chat_by_id(target_singleton.chat_id) == linked
-    assert db.reserve_chat_successor(token, source) == "linked"
-    assert runtime_db.record_session_token(token, target) == linked
-
-    # A second successor from the same leg would fork V1 and is refused before
-    # provider I/O. The current tail may still continue linearly.
-    assert db.reserve_chat_successor("b" * 32, source) == "conflict"
-    assert db.reserve_chat_successor("c" * 32, target) == "new"
-    with pytest.raises(ChatLinkConflict, match="already has a successor"):
-        db.append_chat_leg(source, "codex:main:fork")
-    runtime_db.close()
-    db.close()
-
-    reopened = Db(path)
-    assert reopened.chat_by_id(linked.chat_id) == linked
-    assert reopened.reserve_chat_successor("b" * 32, source) == "conflict"
-    reopened.close()
-
-
-def test_chat_identity_reads_do_not_query_the_chat_tables_per_lookup(tmp_path):
-    """Chat identity is read once per session per pass by three hot callers.
-
-    Two indexed SELECTs each, thousands of sessions, several times a second was
-    about half the web worker's event-loop thread (#1291). The lookups must be
-    served from memory, so the only chat-table reads a sweep pays for are the
-    ones that load the mirror.
-    """
-    path = tmp_path / "control.db"
-    db = Db(path)
-    keys = tuple(f"claude_code:main:s{i:04d}" for i in range(200))
-    db.ensure_session_chats(keys)
-
-    statements: list[str] = []
-    db._conn.set_trace_callback(statements.append)
-    identities = [db.chat_for_session(key) for key in keys]
-    identities += [db.chat_by_id(chat.chat_id) for chat in identities if chat]
-    db._conn.set_trace_callback(None)
-
-    assert all(chat is not None for chat in identities)
-    assert [chat.legs for chat in identities[:200]] == [(key,) for key in keys]
-    chat_table_reads = [s for s in statements if "chat_legs" in s or "chat_aliases" in s]
-    assert chat_table_reads == [], chat_table_reads
-
-    db.close()
-
-
-def test_another_process_linking_a_leg_is_visible_without_a_restart(tmp_path):
-    """The runtime writes chat legs on its own connection to the same file.
-
-    A cache only its own writers invalidated would keep serving a continued
-    chat's pre-link identity until the web process restarted (#1291).
-    """
-    path = tmp_path / "control.db"
-    db = Db(path)
-    source = "codex:main:source"
-    target = "claude_code:alt:target"
-    before = db.chat_for_session(source)
-    assert before is None
-    db.ensure_session_chats((source,))
-    assert db.chat_for_session(source).legs == (source,)
-
-    runtime_db = Db(path)
-    linked = runtime_db.append_chat_leg(source, target)
-
-    assert db.chat_for_session(source) == linked
-    assert db.chat_for_session(target) == linked
-    assert db.chat_by_id(linked.chat_id) == linked
-    runtime_db.close()
-    db.close()
-
-
-def test_another_process_committing_elsewhere_keeps_the_chat_index(tmp_path):
-    """The runtime commits to other tables about once a second. Each of those used to
-    reload every chat leg and drop every view keyed on the snapshot, which kept the web
-    worker busy on an idle deck (#2665); only a chat-table write may reload it."""
-    path = tmp_path / "control.db"
-    db = Db(path)
-    source = "codex:main:source"
-    db.ensure_session_chats((source,))
-    runtime_db = Db(path)
-    # This connection's own chat write is caught up by one reload at the next foreign commit.
-    runtime_db.record_session_opened("codex:main:other", datetime(2026, 10, 6, tzinfo=UTC))
-    snapshot = db.chat_snapshot()
-
-    runtime_db.record_session_opened("codex:main:other", datetime(2026, 10, 7, tzinfo=UTC))
-    statements: list[str] = []
-    db._conn.set_trace_callback(statements.append)
-    assert db.chat_snapshot() is snapshot
-    assert db.chat_snapshot() is snapshot
-    db._conn.set_trace_callback(None)
-    assert [s for s in statements if "chat_legs" in s or "chat_aliases" in s] == []
-    assert sum("chat_index_stamp" in s for s in statements) == 1
-
-    linked = runtime_db.append_chat_leg(source, "claude_code:alt:target")
-    fresh = db.chat_snapshot()
-    assert fresh is not snapshot
-    assert fresh.chat_for_session("claude_code:alt:target") == linked
-    runtime_db.close()
-    db.close()
-
-
-def test_legs_added_elsewhere_are_taken_in_without_reading_the_rest(tmp_path):
-    """#6358: each new chat reloaded every leg the deck ever had. Rows only added are taken
-    in alone; a merge of two chats still reloads, and every way ends at what the file says."""
-    db, runtime_db = Db(tmp_path / "control.db"), Db(tmp_path / "control.db")
-    db.ensure_session_chats(f"codex:main:s{n}" for n in range(5))
-    db.chat_snapshot()
-    loads: list[int] = []
-    load = db._load_chat_index_conn
-    db._load_chat_index_conn = lambda: loads.append(1) or load()
-
-    def matches_the_file():
-        held, read = db.chat_snapshot(), Db(tmp_path / "control.db")
-        fresh = read.chat_snapshot()
-        read.close()
-        assert held.legs_by_chat == fresh.legs_by_chat
-        assert held.chat_by_session == fresh.chat_by_session
-        assert held.aliases == fresh.aliases
-        return held
-
-    # The first chat of a source, its next leg, and another chat, all from the runtime.
-    before = db.chat_snapshot()
-    linked = runtime_db.append_chat_leg("codex:main:s1", "claude_code:alt:next")
-    runtime_db.ensure_session_chats(("codex:main:new",))
-    after = matches_the_file()
-    assert after is not before and after.chat_for_session("claude_code:alt:next") == linked
-    assert before.chat_for_session("claude_code:alt:next") is None  # the old view stands
-    # This process's own chat is held already: the same object after a foreign commit.
-    db.ensure_session_chats(("codex:main:own",))
-    runtime_db.record_session_opened("codex:main:s1", datetime(2026, 12, 26, tzinfo=UTC))
-    assert matches_the_file() is after
-    assert loads == []
-
-    # A merge: the newest leg is deleted and written again, on the same rowid.
-    alone = runtime_db.ensure_session_chats(("codex:main:last",))[0].chat_id
-    merged = runtime_db.append_chat_leg("codex:main:new", "codex:main:last")
-    assert matches_the_file().chat_by_id(alone) == merged
-    assert loads == [1]
-    # And one whose lone chat this process had already seen.
-    alone = runtime_db.ensure_session_chats(("codex:main:seen",))[0].chat_id
-    matches_the_file()
-    merged = runtime_db.append_chat_leg("codex:main:last", "codex:main:seen")
-    assert matches_the_file().chat_by_id(alone) == merged
-    assert loads == [1, 1]
-    runtime_db.close()
-    db.close()
-
-
-def test_a_refused_chat_link_leaves_no_phantom_leg_behind(tmp_path):
-    """A conflict rolls the transaction back, so the mirror must go with it."""
-    path = tmp_path / "control.db"
-    db = Db(path)
-    source = "codex:main:source"
-    db.ensure_session_chats((source,))
-    db.append_chat_leg(source, "claude_code:alt:target")
-
-    with pytest.raises(ChatLinkConflict):
-        db.append_chat_leg(source, "codex:main:fork")
-
-    assert db.chat_for_session("codex:main:fork") is None
-    assert db.chat_for_session(source).legs == (source, "claude_code:alt:target")
-    reopened = Db(path)
-    assert reopened.chat_for_session("codex:main:fork") is None
-    reopened.close()
-    db.close()
-
-
-def test_concurrent_successor_reservations_have_one_deterministic_winner(tmp_path):
-    path = tmp_path / "control.db"
-    first = Db(path)
-    second = Db(path)
-    source = "codex:main:source"
-    barrier = threading.Barrier(2)
-
-    def reserve(db, token):
-        barrier.wait()
-        return db.reserve_chat_successor(token, source)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = (
-            pool.submit(reserve, first, "a" * 32),
-            pool.submit(reserve, second, "b" * 32),
-        )
-        outcomes = {future.result() for future in futures}
-
-    assert outcomes == {"new", "conflict"}
-    first.close()
-    second.close()
-
-
-def test_session_last_opened_round_trip_and_replace(tmp_path):
-    path = tmp_path / "h.db"
-    first = datetime(2026, 8, 23, 9, 0, tzinfo=UTC)
-    second = datetime(2026, 8, 23, 10, 0, tzinfo=UTC)
-
-    db = Db(path)
-    assert db.load_session_last_opened() == {}
-    assert db.record_session_opened("codex:test:sid", first) == first
-    assert db.record_session_opened("codex:test:sid", second) == second
-    db.close()
-
-    reopened = Db(path)
-    try:
-        assert reopened.load_session_last_opened() == {"codex:test:sid": second}
-        assert AppState(db=reopened).session_last_opened == {"codex:test:sid": second}
-    finally:
-        reopened.close()
 
 
 def test_a_database_with_the_removed_spend_tables_still_opens(tmp_path):
@@ -761,8 +514,8 @@ def test_a_database_with_the_removed_spend_tables_still_opens(tmp_path):
 
     reopened = Db(path)
     try:
-        reopened.record_generated_title("codex:test:sid", "Still works", "sig-1")
-        assert "codex:test:sid" in reopened.load_generated_titles()
+        save(reopened, lambda chats: chats.name("codex:test:sid", "Still works", By.PERSON))
+        assert [title.text for title in reopened.chats.facts().titles] == ["Still works"]
     finally:
         reopened.close()
     raw = sqlite3.connect(path)
@@ -771,23 +524,6 @@ def test_a_database_with_the_removed_spend_tables_still_opens(tmp_path):
         assert raw.execute("SELECT count(*) FROM capacity_history").fetchone() == (1,)
     finally:
         raw.close()
-
-
-def test_generated_title_round_trip_survives_reopen(tmp_path):
-    path = tmp_path / "h.db"
-    db = Db(path)
-    record = db.record_generated_title("codex:test:sid", "Fix refund errors", "sig-1")
-    assert db.load_generated_titles() == {"codex:test:sid": record}
-    db.close()
-
-    reopened = Db(path)
-    try:
-        loaded = reopened.load_generated_titles()["codex:test:sid"]
-        assert loaded.title == "Fix refund errors"
-        assert loaded.evidence_signature == "sig-1"
-        assert loaded.updated_at == record.updated_at
-    finally:
-        reopened.close()
 
 
 def test_generated_titles_migration_adds_source_to_an_existing_db(tmp_path):
@@ -807,89 +543,12 @@ def test_generated_titles_migration_adds_source_to_an_existing_db(tmp_path):
     db = Db(path)
     try:
         # Titles that predate agent authorship are Deckhand's own.
-        assert db.load_generated_titles()["codex:test:old"].source == "deckhand"
-        db.record_generated_title("codex:test:new", "Name chosen by the chat", "sig-2", "agent")
-        assert db.load_generated_titles()["codex:test:new"].source == "agent"
-        db.delete_generated_title("codex:test:new")
-        assert "codex:test:new" not in db.load_generated_titles()
+        [title] = db.chats.facts().titles
+        assert (title.text, title.by) == ("Fix refund errors", By.MADE_UP)
+        save(db, lambda chats: chats.name("codex:test:old", "Name chosen by the chat", By.AGENT))
+        assert [title.by for title in db.chats.facts().titles] == [By.AGENT]
     finally:
         db.close()
-
-
-def test_session_pull_requests_round_trip_survives_reopen(tmp_path):
-    path = tmp_path / "h.db"
-    first = PullRequestRef("eerovil/agentdeck", 230)
-    second = PullRequestRef("acmecorp/bazaar", 7, "github_issue:acmecorp/bazaar#3")
-
-    db = Db(path)
-    db.record_session_pull_request("codex:test:sid", first)
-    db.record_session_pull_request("codex:test:sid", second)
-    db.record_session_pull_request("codex:test:sid", first)  # idempotent
-    db.close()
-
-    reopened = Db(path)
-    # Registration order is preserved; re-registering is not a duplicate.
-    assert reopened.load_session_pull_requests() == {"codex:test:sid": (first, second)}
-    # The Work it was registered for survives too (#3392).
-    assert [ref.work_id for ref in reopened.load_session_pull_requests()["codex:test:sid"]] == [
-        "",
-        "github_issue:acmecorp/bazaar#3",
-    ]
-    reopened.delete_session_pull_request("codex:test:sid", first)
-    assert reopened.load_session_pull_requests() == {"codex:test:sid": (second,)}
-    reopened.delete_session_pull_requests("codex:test:sid")
-    reopened.close()
-
-    final = Db(path)
-    try:
-        assert final.load_session_pull_requests() == {}
-    finally:
-        final.close()
-
-
-def test_session_issues_round_trip_survives_reopen(tmp_path):
-    path = tmp_path / "h.db"
-    first = IssueRef("eerovil/agentdeck", 961)
-    second = IssueRef("acmecorp/bazaar", 7)
-
-    db = Db(path)
-    db.record_session_issue("codex:test:sid", first)
-    db.record_session_issue("codex:test:sid", second)
-    db.record_session_issue("codex:test:sid", first)
-    db.close()
-
-    reopened = Db(path)
-    assert reopened.load_session_issues() == {"codex:test:sid": (first, second)}
-    reopened.delete_session_issue("codex:test:sid", first)
-    assert reopened.load_session_issues() == {"codex:test:sid": (second,)}
-    reopened.delete_session_issues("codex:test:sid")
-    reopened.close()
-
-    final = Db(path)
-    try:
-        assert final.load_session_issues() == {}
-    finally:
-        final.close()
-
-
-def test_session_attention_report_round_trip_and_replace(tmp_path):
-    path = tmp_path / "h.db"
-    db = Db(path)
-    first = db.record_session_attention_report("codex:test:sid", "waiting")
-    assert db.load_session_attention_reports() == {"codex:test:sid": first}
-
-    replacement = db.record_session_attention_report("codex:test:sid", "finished")
-    db.close()
-
-    reopened = Db(path)
-    try:
-        assert reopened.load_session_attention_reports() == {
-            "codex:test:sid": replacement
-        }
-        reopened.delete_session_attention_report("codex:test:sid")
-        assert reopened.load_session_attention_reports() == {}
-    finally:
-        reopened.close()
 
 
 def test_registered_pull_requests_reattach_to_a_rescanned_session(tmp_path):
@@ -986,21 +645,20 @@ def test_chat_model_preference_round_trips_and_outlives_the_leg(tmp_path):
     db = Db(path)
     # The preference is keyed by chat because a leg is exactly what it has to
     # outlive: the boundary that spends it also retires the session key (#1665).
-    chat = db.ensure_session_chats(["claude_code:main:sid-one"])[0].chat_id
+    chat = give_chats(db, ["claude_code:main:sid-one"])[0].chat_id
     assert db.chat_model_preference(chat) == ""
-    db.record_chat_model_preference(chat, "opus")
+    # Nothing writes these any more (#6948), and the kept rows are still read.
+    db._write("INSERT INTO chat_model_preferences VALUES (?, 'opus', '')", (chat,))
     db.close()
 
     reopened = Db(path)
     try:
         assert reopened.chat_model_preference(chat) == "opus"
         # A second leg of the same chat reads the same preference.
-        reopened.append_chat_leg("claude_code:main:sid-one", "claude_code:alt:sid-two")
+        continue_chat(reopened, "claude_code:main:sid-one", "claude_code:alt:sid-two")
         successor = reopened.chat_for_session("claude_code:alt:sid-two")
         assert successor is not None and successor.chat_id == chat
         assert reopened.chat_model_preference(successor.chat_id) == "opus"
-        reopened.record_chat_model_preference(chat, None)
-        assert reopened.chat_model_preference(chat) == ""
     finally:
         reopened.close()
 
@@ -1037,7 +695,7 @@ def test_delegation_parent_survives_reopen_and_nests(tmp_path):
     reopened = Db(path)
     try:
         # The raw parent session_id is persisted, not a resolved key.
-        assert reopened.load_delegation_parents() == {"codex:test:child": "p"}
+        assert reopened.chats.facts().helpers == {"codex:test:child": "p"}
         restored = AppState(db=reopened)
         assert restored.recorded_delegation_parents == {"codex:test:child": "p"}
         for s in (
@@ -1077,11 +735,10 @@ def test_delegated_sessions_migration_adds_parent_column_to_existing_db(tmp_path
     db = Db(path)
     try:
         # Old row survives the ALTER, with a NULL (thus unlisted) parent.
-        assert db.load_delegated_sessions() == {"codex:test:old"}
-        assert db.load_delegation_parents() == {}
+        assert db.chats.facts().helpers == {"codex:test:old": None}
         # The new column is usable: a parent can now be recorded and read back.
-        db.record_delegated_session("codex:test:new", "parent-uuid")
-        assert db.load_delegation_parents() == {"codex:test:new": "parent-uuid"}
+        save(db, lambda chats: chats.helper("codex:test:new", "parent-uuid"))
+        assert db.chats.facts().helpers["codex:test:new"] == "parent-uuid"
     finally:
         db.close()
 
@@ -1312,31 +969,6 @@ def test_session_token_binding_survives_reopen(tmp_path):
         reopened.close()
 
 
-def test_continued_chat_start_reservation_is_durable_and_releasable(tmp_path):
-    path = tmp_path / "h.db"
-    db = Db(path)
-    assert db.reserve_continued_chat_start("a" * 32, "codex:test:source") == "new"
-    assert db.reserve_continued_chat_start("a" * 32, "codex:test:source") == "reserved"
-    assert db.mark_continued_chat_dispatched("a" * 32) is True
-    # Only the move from ``reserved`` counts: a caller can tell it holds the fence.
-    assert db.mark_continued_chat_dispatched("a" * 32) is False
-    db.close()
-
-    reopened = Db(path)
-    try:
-        assert (
-            reopened.reserve_continued_chat_start("a" * 32, "codex:test:source")
-            == "dispatched"
-        )
-        reopened.release_continued_chat_start("a" * 32)
-        assert (
-            reopened.reserve_continued_chat_start("a" * 32, "codex:test:source")
-            == "new"
-        )
-    finally:
-        reopened.close()
-
-
 def test_live_state_finds_a_token_written_by_the_runtime_connection(tmp_path):
     path = tmp_path / "control.db"
     web_db = Db(path)
@@ -1453,8 +1085,6 @@ def test_a_save_dropped_for_a_locked_database_is_a_warning_naming_the_table(tmp_
             assert db.note_work_opened(["s1"], now) is False
             assert db.set_work_title("s1", "Title") is False
             db.start_work_stops(now)
-            with pytest.raises(NotSaved), db.saving():
-                db._write("DELETE FROM session_budgets WHERE session_key = ?", ("s1",))
     finally:
         other.close()
         db.close()
@@ -1466,7 +1096,6 @@ def test_a_save_dropped_for_a_locked_database_is_a_warning_naming_the_table(tmp_
         "db work_opened write",
         "db work_metadata write",
         "db work_stops_started write",
-        "db grouped write",
     ], "each names its table and never a value"
 
 

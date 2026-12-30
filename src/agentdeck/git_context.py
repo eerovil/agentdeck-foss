@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import code_lines, gh_cli, merge_checks
+from . import code_lines, gh_cli
 from .github_cache import GitHubMetadata, GitHubMetadataCache
 from .models import Session
 
@@ -34,15 +34,13 @@ log = logging.getLogger(__name__)
 # row shows as ``+a/−d · N files`` (#2236); the same query, so no extra call either.
 # ``files`` is the per-file list the size is summed from, so tests and docs can be left out
 # of it (#2331); ``gh`` stops it at 100 files, and a longer pull request shows no size.
-# ``autoMergeRequest`` says GitHub merges it by itself once its required checks pass, which is
-# what makes a Work worth asking ``merge_checks`` about (#2275); the same query again.
 # ``body`` is the pull request's own description, which a Work page row shows under its title
 # (#4137); the same query once more. ``baseRefOid`` is the base commit the size's code lines
 # are counted against in a local checkout, comments left out (#4812); the same query again.
 _PR_FIELDS = (
     "number,title,url,state,isDraft,mergedAt,headRefName,baseRefName,baseRefOid,headRefOid,"
     "updatedAt,"
-    "additions,deletions,changedFiles,files,autoMergeRequest,body"
+    "additions,deletions,changedFiles,files,body"
 )
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
@@ -283,6 +281,10 @@ class GitContexts:
     def get(self, key: str) -> GitContext | None:
         return self._contexts.get(key)
 
+    def show(self, contexts: Mapping[str, GitContext]) -> None:
+        """What the background program resolved, for the page program (#6911)."""
+        self._contexts = dict(contexts)
+
     def update(self, resolved: Mapping[str, GitContext]) -> bool:
         """Merge freshly resolved contexts. Returns whether anything changed."""
         changed = False
@@ -310,9 +312,6 @@ class GitContexts:
     def has_merged_pr(self, key: str) -> bool:
         context = self._contexts.get(key)
         return context is not None and context.has_merged_pr
-
-    def shipped_keys(self) -> tuple[str, ...]:
-        return tuple(key for key, context in self._contexts.items() if context.is_shipped)
 
     def as_json(self) -> dict[str, dict]:
         """Checkpoint payload — complete contexts only."""
@@ -734,58 +733,6 @@ class GitContextResolver:
             *(self._pull_for_ref(repository, number, force=True) for repository, number in wanted)
         )
         return sum(1 for pull, _ in found if pull is not None)
-
-    async def refresh_merge_checks(self, refs: Iterable[tuple[str, int]], *, limit: int) -> int:
-        """Read at most ``limit`` armed pull requests' required-check rows (#2275); how many
-        rows are now held.
-
-        Not forced: the shared cache's open-row TTL is the bound, so an armed pull request
-        costs one GraphQL request per TTL however often the Work overview asks.
-        """
-        wanted = list(refs)[: max(limit, 0)]
-        if not wanted or self._gh is None:
-            return 0
-        found = await asyncio.gather(
-            *(self._merge_checks_for(repository, number) for repository, number in wanted)
-        )
-        return sum(1 for row in found if row is not None)
-
-    async def _merge_checks_for(self, repository: str, number: int) -> dict | None:
-        owner, _, name = repository.partition("/")
-        if not owner or not name:
-            return None
-
-        async def fetch() -> GitHubMetadata | None:
-            assert self._gh is not None
-            code, output = await self._run(
-                self._gh,
-                "api",
-                "graphql",
-                "-f",
-                f"query={merge_checks.QUERY}",
-                "-f",
-                f"owner={owner}",
-                "-f",
-                f"name={name}",
-                "-F",
-                f"number={number}",
-                owner=owner,
-            )
-            # Read even when gh failed: GitHub answers the rest when it refuses one field, and an
-            # App installation is always refused ``branchProtectionRule`` (FORBIDDEN, #3199).
-            # ``parse`` reads a refused field's null as unknown, never as an answer.
-            try:
-                value = json.loads(output) if output.strip() else None
-            except (TypeError, ValueError):
-                value = None
-            row = merge_checks.parse(value, checked_at=datetime.now(UTC))
-            if row is None:
-                log.debug("Merge checks unavailable for %s#%s", repository, number)
-                return None
-            return GitHubMetadata(row, terminal=False)
-
-        lookup = await self._metadata.resolve(merge_checks.cache_key(repository, number), fetch)
-        return lookup.value if isinstance(lookup.value, dict) else None
 
     async def _pull_for_ref(
         self,

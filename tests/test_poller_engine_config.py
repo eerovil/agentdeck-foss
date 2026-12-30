@@ -113,7 +113,7 @@ def test_one_repo_entry_states_every_role_it_plays(tmp_path):
     assert manifest.issue_repos() == ("store", "issues")
     assert manifest.repo("issues").workspace == "store"
     assert manifest.code_repos() == ("store",)
-    assert manifest.auto_deploy_repos() == frozenset({"store"})
+    assert manifest.repo("store").auto_deploys and not manifest.repo("issues").auto_deploys
     assert manifest.repo("issues").holds_code is False
 
 
@@ -654,7 +654,7 @@ def test_an_older_contract_refuses_and_points_at_the_migration(tmp_path):
     ))
     problem = next(p for p in draft.report.problems if p.location == "manifest.contract")
     assert "older than" in problem.what
-    assert "Builder migration" in problem.fix
+    assert "this engine's contract" in problem.fix
 
 
 def test_a_newer_contract_is_also_refused_never_interpreted(tmp_path):
@@ -804,10 +804,9 @@ def test_a_code_repo_without_a_checkout_is_caught(tmp_path):
 def test_an_issue_only_repo_uses_its_declared_code_workspace(tmp_path):
     draft = _inspect(tmp_path)
     assert "overlay.checkouts.issues" not in _locations(draft)
-    assert config.worker_checkouts(draft.manifest, draft.overlay) == {
-        "store": "/var/home/me/trailhead/web",
-        "issues": "/var/home/me/trailhead/web",
-    }
+    assert config.workspace_checkout(draft.manifest, draft.overlay, "issues") == (
+        "/var/home/me/trailhead/web"
+    )
     assert config.borrowed_workspaces(draft.manifest) == {"issues": "store"}
 
 
@@ -892,7 +891,7 @@ def test_a_repo_may_hold_code_without_holding_issues(tmp_path):
     assert draft.manifest.code_repos() == ("store", "fork")
     # It plays no other role: no card is ever filed there, and nothing deploys it.
     assert draft.manifest.issue_repos() == ("store", "issues")
-    assert draft.manifest.auto_deploy_repos() == frozenset({"store"})
+    assert not draft.manifest.repo("fork").auto_deploys
 
 
 def test_review_only_fits_a_tracker_but_never_a_repository_that_deploys(tmp_path):
@@ -1040,20 +1039,6 @@ def test_light_review_takes_a_path_on_a_code_repo_and_a_positive_limit(tmp_path,
         assert any(p.location.endswith(f".{bad}") for p in draft.report.problems)
 
 
-def test_a_code_only_repo_is_named_to_the_worker_but_never_worked_in(tmp_path):
-    """#1578: the brief has to say the fork exists; no card may be dispatched into it."""
-    manifest, overlay = _with_fork()
-    draft = _inspect(tmp_path, manifest=manifest, overlay=overlay)
-    assert config.code_checkouts(draft.manifest, draft.overlay) == {
-        "store": "/var/home/me/trailhead/web",
-        "fork": "/var/home/me/trailhead/fork",
-    }
-    assert config.worker_checkouts(draft.manifest, draft.overlay) == {
-        "store": "/var/home/me/trailhead/web",
-        "issues": "/var/home/me/trailhead/web",
-    }
-
-
 def test_a_code_only_repo_still_needs_a_checkout_on_this_host(tmp_path):
     manifest, _ = _with_fork()
     draft = _inspect(tmp_path, manifest=manifest)
@@ -1078,30 +1063,10 @@ def test_a_repo_may_exist_only_to_hold_screenshot_evidence(tmp_path):
     manifest, overlay = _with_evidence_repo()
     draft = _inspect(tmp_path, manifest=manifest, overlay=overlay)
     assert draft.ok, draft.report.render()
-    assert draft.manifest.artifact_repo() == "shots"
+    assert draft.manifest.repo("shots").holds_artifacts
     # It plays no other role: no card is filed there, no code is worked there, nothing deploys.
     assert draft.manifest.issue_repos() == ("store", "issues")
     assert draft.manifest.code_repos() == ("store",)
-    assert config.code_checkouts(draft.manifest, draft.overlay) == {
-        "store": "/var/home/me/trailhead/web",
-    }
-
-
-def test_the_evidence_repo_is_named_to_the_worker_with_its_owner_and_its_clone(tmp_path):
-    """The brief needs both: a name to embed from, and a directory to push from."""
-    manifest, overlay = _with_evidence_repo()
-    draft = _inspect(tmp_path, manifest=manifest, overlay=overlay)
-    assert config.artifact_evidence(draft.manifest, draft.overlay) == (
-        "Northwind/shots",
-        "/var/home/me/trailhead/shots",
-    )
-
-
-def test_a_project_that_named_no_evidence_repo_keeps_committing_screenshots_as_it_did(tmp_path):
-    draft = _inspect(tmp_path)
-    assert draft.ok, draft.report.render()
-    assert draft.manifest.artifact_repo() == ""
-    assert config.artifact_evidence(draft.manifest, draft.overlay) == ("", "")
 
 
 def test_an_evidence_repo_this_host_has_not_cloned_goes_dormant_rather_than_refusing(tmp_path):
@@ -1115,56 +1080,7 @@ def test_an_evidence_repo_this_host_has_not_cloned_goes_dormant_rather_than_refu
     manifest, _ = _with_evidence_repo()
     draft = _inspect(tmp_path, manifest=manifest)
     assert draft.ok, draft.report.render()
-    assert draft.manifest.artifact_repo() == "shots"
-    # Both halves or neither: a name this host cannot push to is not somewhere to file evidence.
-    assert config.artifact_evidence(draft.manifest, draft.overlay) == ("", "")
-
-
-def test_an_evidence_repo_never_borrows_the_checkout_its_cards_are_worked_in(tmp_path):
-    """A `workspace` says where this repo's cards are worked, never where its images go.
-
-    Trailhead's shape exactly: `issues` holds the cards *and* the evidence, and borrows `store`'s
-    checkout to work them in. Committing screenshots into that borrowed clone would push them
-    straight back into the code repository this whole role exists to keep them out of, so an
-    evidence repo with no clone of its own stays dormant even when it has a workspace.
-    """
-    manifest = _MANIFEST.replace(
-        '[[repos]]\nid = "issues"\nholds_issues = true\nworkspace = "store"',
-        '[[repos]]\nid = "issues"\nholds_issues = true\nholds_artifacts = true\n'
-        'workspace = "store"',
-        1,
-    )
-    draft = _inspect(tmp_path, manifest=manifest)
-    assert draft.ok, draft.report.render()
-    assert config.artifact_evidence(draft.manifest, draft.overlay) == ("", "")
-    assert config.worker_checkouts(draft.manifest, draft.overlay)["issues"] == (
-        "/var/home/me/trailhead/web"
-    )
-
-
-def test_an_issue_repo_may_also_hold_the_evidence(tmp_path):
-    """#1791: Trailhead's issues-only repository is where its screenshots should go."""
-    manifest = _MANIFEST.replace(
-        '[[repos]]\nid = "issues"\nholds_issues = true\nworkspace = "store"',
-        '[[repos]]\nid = "issues"\nholds_issues = true\nholds_artifacts = true\n'
-        'workspace = "store"',
-        1,
-    )
-    overlay = _OVERLAY.replace(
-        'store = "/var/home/me/trailhead/web"',
-        'store = "/var/home/me/trailhead/web"\nissues = "/var/home/me/trailhead/issues"',
-        1,
-    )
-    draft = _inspect(tmp_path, manifest=manifest, overlay=overlay)
-    assert draft.ok, draft.report.render()
-    # Its own clone is where evidence is pushed; its cards are still worked in store's.
-    assert config.artifact_evidence(draft.manifest, draft.overlay) == (
-        "Northwind/issues",
-        "/var/home/me/trailhead/issues",
-    )
-    assert config.worker_checkouts(draft.manifest, draft.overlay)["issues"] == (
-        "/var/home/me/trailhead/web"
-    )
+    assert draft.manifest.repo("shots").holds_artifacts
 
 
 def test_two_evidence_repos_are_refused_rather_than_one_being_picked(tmp_path):
@@ -1254,7 +1170,7 @@ def test_a_pass_loads_the_two_files_as_they_are_now(tmp_path):
     loaded = config.load(manifest_path, overlay_path)
     assert loaded.org == "Northwind"
     assert loaded.checkout("store") == "/var/home/me/trailhead/web"
-    assert loaded.manifest.auto_deploy_repos() == frozenset({"store"})
+    assert loaded.manifest.repo("store").auto_deploys
 
     manifest_path.write_text(_MANIFEST.replace("worker_cap = 4", "worker_cap = 5"))
     overlay_path.write_text(_OVERLAY.replace(".config/poller/token", ".config/new-token"))
@@ -1467,7 +1383,6 @@ def test_a_repo_can_declare_that_it_prohibits_closing_keywords(tmp_path):
     draft = _inspect(tmp_path, manifest=manifest)
 
     assert draft.ok, draft.report.render()
-    assert config.closing_keyword_policies(draft.manifest) == {"store": "prohibited"}
     assert draft.manifest.repo("store").prohibits_closing_keywords
 
 
@@ -1475,10 +1390,7 @@ def test_an_unstated_closing_keyword_policy_is_the_one_every_project_already_had
     draft = _inspect(tmp_path)
 
     assert draft.ok, draft.report.render()
-    assert config.closing_keyword_policies(draft.manifest) == {"store": "required"}
     assert not draft.manifest.repo("store").prohibits_closing_keywords
-    # Issue-only repositories are absent: no pull request is ever opened in one.
-    assert "issues" not in config.closing_keyword_policies(draft.manifest)
 
 
 def test_an_unreadable_closing_keyword_policy_fails_closed(tmp_path):
@@ -1523,5 +1435,3 @@ def test_a_manifest_that_still_names_a_testing_marker_loads(tmp_path):
     draft = _board(tmp_path, text)
     assert draft.ok, draft.report.render()
     assert not hasattr(draft.manifest, "testing")
-
-

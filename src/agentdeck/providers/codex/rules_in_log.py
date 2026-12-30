@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ...rule_text import MARK, entries, split_rules, started_as, told
-from ..instructions import GUIDE_OPENING
+from ..session_roles import GUIDE_OPENING
 from .guide_context import HEAD_LINES, holds_guide
 
 _WORDS = (MARK.decode(), GUIDE_OPENING)

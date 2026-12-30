@@ -1,9 +1,8 @@
-"""Which account, model and checkout a new chat starts on, and its spare worktrees.
+"""Which accounts, model and checkout a Work's or a project's new chat starts on.
 
-Platform helpers for starting an ordinary chat in a project's repository: the accounts a
-project lists (``work_accounts``), the one picked for a start and its saved model and
-effort, and the spare worktrees kept ready for the next start. Moved out of the old Work
-start (#5829) when the deck stopped starting Works itself.
+Platform helpers for a start in a project's repository: the accounts its Works may run on
+(``work_accounts``), its model and effort, and what New work picked for it. Moved out of the
+old Work start (#5829).
 """
 
 from __future__ import annotations
@@ -11,10 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import subprocess
-import time
 import tomllib
-import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,157 +18,66 @@ from typing import Any
 
 from .work_facts import work_finished_at
 from .work_workspace import local_repository_checkout, parse_work_id
-from .work_workspace_claims import SPARE_PREFIX, GitHost
 
 log = logging.getLogger(__name__)
 
 
-#: A spare worktree no start took and nothing changed in this long is swept away.
-SPARE_SWEEP_AGE_S = 3600.0
-
-
-#: Whose accounts a person may pick for a Work's agent in New work (#4181). The deck's own
-#: choice defaults to Claude (``AUTO_PROVIDERS``): a Codex pool is far smaller.
-PICK_PROVIDERS = ("claude_code", "codex")
-
-
+#: Whose models New work's form offers for Auto: a model or effort picked without an account
+#: keeps the Work on Claude (``accounts.candidates``).
 AUTO_PROVIDERS = ("claude_code",)
 
 
-def codex_policy(app: Any, repository: str) -> bool | None:
-    from .poller_ops import codex_work
+def listed_accounts(app: Any, repository: str = "", choice: Any = None) -> list[Any]:
+    """The accounts this repository's Work may run on, preferred first: the Work
+    Controller's own list (``work_controller.accounts.candidates``), kept to what ``choice``
+    picked."""
+    from .work_controller.accounts import candidates
 
-    poller = getattr(getattr(app.state, "config", None), "poller", None)
-    if not poller or not repository:
-        return False
-    return codex_work(poller.root, repository)
+    managed = getattr(getattr(app.state.config, "work_controller", None), "repositories", ())
+    repo = next((r for r in managed if r.repository.lower() == repository.lower()), None)
+    by_key = {account.key: account for account in app.state.accounts}
+    return [by_key[key] for key in candidates(repo, list(by_key), choice) if key in by_key]
 
 
-def work_accounts(
-    app: Any, repository: str = "", *, providers: tuple[str, ...] | None = None
-) -> list[Any] | None:
-    """The accounts this repository's Work may run on, in the project's order.
-
-    The project's own choice: its overlay's ``[worker] account`` and fallbacks, in order,
-    keeping only accounts of ``providers`` that may start a chat now. A project that names
-    accounts runs only on them, as its Poller would. A readable overlay that names none takes
-    every such account the new-chat form would offer. An unreadable overlay fails closed
-    (``None``). Automatic selection includes listed Codex accounts only on opt-in.
-    New Work picks, Work starts and the usage move (#3362) all choose from
-    this list.
-    """
-    from .poller_ops import project_accounts
+def work_accounts(app: Any, repository: str = "", choice: Any = None) -> list[Any]:
+    """``listed_accounts`` that may start a chat now. New work's start and the usage move
+    (#3362) choose from it."""
     from .providers import PROVIDERS
 
-    inject = getattr(app.state.config, "inject", None)
-    if inject is None or not inject.enabled:
-        return None
-    mixed = False
-    preferred: tuple[str, ...] = ()
-    poller = getattr(app.state.config, "poller", None)
-    if repository and poller is not None:
-        try:
-            configured, mixed = project_accounts(poller.root, repository)
-        except Exception:  # noqa: BLE001 - no configured answer must fail closed
-            log.warning("work start: could not read the account choice", exc_info=True)
-            return None
-        if configured is None:
-            log.warning("work start: the account choice for %s is unreadable", repository)
-            return None
-        preferred = configured
-    if providers is None:
-        providers = PICK_PROVIDERS if preferred and mixed else AUTO_PROVIDERS
-    eligible = [account for account in app.state.accounts if account.provider_id in providers]
-    if preferred:
-        by_key = {account.key: account for account in eligible}
-        eligible = [by_key[key] for key in preferred if key in by_key]
-    return [
-        account for account in eligible if PROVIDERS[account.provider_id].can_start_session(account)
-    ]
+    if not getattr(getattr(app.state.config, "inject", None), "enabled", False):
+        return []
+    listed = listed_accounts(app, repository, choice)
+    return [a for a in listed if PROVIDERS[a.provider_id].can_start_session(a)]
 
 
-def start_account(app: Any, repository: str = "", *, choice: Any = None) -> Any:
-    """The account to start this repository's Work on, or ``None``.
-
-    Of the project's own accounts (``work_accounts``), usage balances the choice as it does
-    a Poller's new card (#3304).
-    """
-    from .delivery_scheduling import choose_account
-    from .providers.usage import shared_cache_dir
-
-    # Auto's explicit model and effort are chosen from the Claude menu, even
-    # when the spelling of an effort is also valid on Codex.
-    restricted = choice and (choice.model or choice.effort)
-    accounts = work_accounts(app, repository, providers=AUTO_PROVIDERS if restricted else None)
-    if not accounts:
-        return None
-    startable = {account.key: account for account in accounts}
-    usage = getattr(app.state.config, "usage", None)
-    notes: list[str] = []
-    cache = shared_cache_dir(usage.shared_cache_dir) if usage is not None else None
-    chosen = choose_account(
-        list(startable),
-        cache,
-        notes,
-        cold=True,
-        planned_resets=app.state.db.planned_resets(),
-    )
-    for note in notes:
-        log.info("work start: %s", note)
-    if chosen and codex_policy(app, repository):
-        from .poller_engine.github import account_refusal_detail
-
-        if account_refusal_detail(cache, chosen)[0]:
-            return None
-    return startable.get(chosen)
-
-
-def chosen_account(app: Any, repository: str, choice: Any = None) -> Any:
-    """The account this Work's start runs on: the one picked in New work (#4181), else
-    ``start_account``'s. A picked account that may not start this repository's chat now is
-    ``None``: the start waits for it rather than running elsewhere."""
-    if choice is None or not choice.account_key:
-        return start_account(app, repository, choice=choice)
-    for account in work_accounts(app, repository, providers=PICK_PROVIDERS) or ():
-        if account.key == choice.account_key:
-            return account
-    log.warning("work start: the picked account %s may not start a chat now", choice.account_key)
-    return None
-
-
-def with_project_model(app: Any, repository: str, choice: Any = None) -> Any:
+def with_project_model(app: Any, repository: str, choice: Any) -> Any:
     """``choice`` with the project's own default model where the press picked none (#4723).
 
     The same ``choice`` back when it names a model already, the project sets none
-    (``poller_ops.work_models``), or the provider the Work starts on (the picked account's,
-    else the deck's own) does not offer it: a mistyped model says so in the log and is
-    never saved, and a Codex pick is left alone. Only the Work's own agent starts through a
-    choice, so a reviewer or helper never gets the project's model.
+    (``poller_ops.work_models``), or the account it starts on does not offer it: a mistyped
+    model says so in the log and is never saved, and a Codex account is left alone. Only the
+    Work's own agent starts through a choice, so a reviewer or helper never gets it.
     """
-    from .db import StartChoice
     from .poller_ops import work_models
     from .providers import PROVIDERS
 
-    if choice is not None and choice.model:
-        return choice
     poller = getattr(app.state.config, "poller", None)
-    if poller is None:
+    if choice.model or poller is None:
         return choice
     try:
         model = work_models(poller.root).get(repository.lower(), "")
     except Exception:  # noqa: BLE001 - an unreadable setting is the account's default
         log.warning("work start: could not read the project model", exc_info=True)
         return choice
-    if not model:
-        return choice
-    picked = choice.account_key if choice is not None else ""
-    provider_id = picked.split(":", 1)[0] if picked else AUTO_PROVIDERS[0]
+    provider_id = choice.account_key.partition(":")[0]
     provider = PROVIDERS.get(provider_id)
-    if provider is None or not provider.is_valid_model(model):
+    if not model or provider is None:
+        return choice
+    if not provider.is_valid_model(model):
         if provider_id == AUTO_PROVIDERS[0]:
             log.warning("work start: %s's project model “%s” is not offered", repository, model)
         return choice
-    return (choice or StartChoice())._replace(model=model)
+    return choice._replace(model=model)
 
 
 def chosen_options(app: Any, account: Any, choice: Any = None) -> dict[str, str | None]:
@@ -201,29 +106,14 @@ def session_start_choice(app: Any, session_key: str) -> Any:
 
     A usage move reads it: a picked account is never left. Only the Work's own agent chat, on
     any leg, is bound by it: a reviewer or helper chat joined to the Work chooses for itself.
-    The agent chat may later join other Works too (a v2 asked of the same chat); the pick is
-    still its own Work's."""
-    state = app.state.app_state
-    db = app.state.control_db
-    try:
-        chat = state.chat_identity_key(session_key)
-        owned = [
-            ref.work_id
-            for ref in state.work_projection().works_chat_joined(chat)
-            if (own := db.work_agent_chat(ref.work_id)) and state.chat_identity_key(own) == chat
-        ]
-    except Exception:  # noqa: BLE001 - an unreadable Work is the deck's own choice
-        log.exception("work start: could not read the Work of %s", session_key)
-        return None
+    A failed read raises, so the move waits rather than leave an account someone picked."""
+    from .web.routes_controller import store_of
+
+    chat = app.state.app_state.chat_for_session(session_key)
+    store = store_of(app)
+    owned = store.works_of_session(session_key, chat.chat_id if chat is not None else "")
     # The agent of two Works (two started in one chat) has no one pick to follow.
-    return db.work_start_choice(owned[0]) if len(owned) == 1 else None
-
-
-def _resolved(path: str) -> str:
-    try:
-        return str(Path(path).expanduser().resolve()) if path else ""
-    except (OSError, RuntimeError):
-        return path
+    return store.start_choice(owned[0]) if len(owned) == 1 else None
 
 
 def _overlay_checkouts(poller_root: str | Path) -> list[str]:
@@ -237,44 +127,6 @@ def _overlay_checkouts(poller_root: str | Path) -> list[str]:
         if isinstance(checkouts, dict):
             found.extend(value for value in checkouts.values() if isinstance(value, str))
     return found
-
-
-def default_branch(main: str) -> str:
-    """The main checkout's ``origin/HEAD`` branch (``master``), or "" when it cannot be read."""
-    try:
-        done = subprocess.run(
-            ["git", "-C", main, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    ref = done.stdout.strip() if done.returncode == 0 else ""
-    return ref.removeprefix("origin/") if ref.startswith("origin/") else ""
-
-
-def exclude_worktrees(main: str) -> None:
-    """Keep ``.worktrees/`` out of the main checkout's status, locally (``info/exclude``)."""
-    info = Path(main) / ".git" / "info"
-    exclude = info / "exclude"
-    try:
-        if not (Path(main) / ".git").is_dir():
-            return
-        lines = exclude.read_text().splitlines() if exclude.exists() else []
-        if any(
-            line.strip() in {".worktrees", ".worktrees/", "/.worktrees", "/.worktrees/"}
-            for line in lines
-        ):
-            return
-        info.mkdir(exist_ok=True)
-        with exclude.open("a") as handle:
-            if lines and lines[-1].strip():
-                handle.write("\n")
-            handle.write(".worktrees/\n")
-    except OSError:
-        log.warning("work start: could not exclude .worktrees in %s", main, exc_info=True)
 
 
 def checkout_candidates(app: Any) -> list[str]:
@@ -313,58 +165,6 @@ async def pull_request_clones(app: Any, pulls: Iterable[Any], covered: Iterable[
     return clones
 
 
-def make_spare_worktree(main: str) -> str:
-    """A new ``.worktrees/work-spare-<hex>`` of ``main``, detached at a fresh base; or "".
-
-    Runs Git, so callers keep it off the event loop. Sweeps the checkout's old untaken spares
-    first, so one a restart or a refused filing left behind does not stay forever.
-    """
-    base = default_branch(main)
-    if not base:
-        log.warning("work spare: the default branch of %s could not be read", main)
-        return ""
-    exclude_worktrees(main)
-    sweep_spare_worktrees(main)
-    path = str(Path(main) / ".worktrees" / f"{SPARE_PREFIX}{uuid.uuid4().hex[:8]}")
-    error = GitHost().create_spare(main, path, base)
-    if error:
-        log.warning("work spare: could not make %s: %s", path, error)
-        return ""
-    return path
-
-
-def remove_spare_worktree(path: str) -> None:
-    """Remove a spare worktree no start took: only clean and still detached (#3590)."""
-    host = GitHost()
-    if not Path(path).exists():
-        return
-    if host.current_branch(path) or host.changed(path):
-        log.info("work spare: %s is in use now; kept", path)
-        return
-    removed, why = host.remove(path)
-    if not removed:
-        log.warning("work spare: could not remove %s: %s", path, why)
-
-
-def sweep_spare_worktrees(main: str, *, now: float | None = None) -> None:
-    """Remove ``main``'s spare worktrees untouched for ``SPARE_SWEEP_AGE_S``, never one in use.
-
-    An adopted spare is on its Work's branch, and one an agent changed is dirty: both stay.
-    """
-    now = time.time() if now is None else now
-    try:
-        spares = sorted((Path(main) / ".worktrees").glob(f"{SPARE_PREFIX}*"))
-    except OSError:
-        return
-    for path in spares:
-        try:
-            old = now - path.stat().st_mtime > SPARE_SWEEP_AGE_S
-        except OSError:
-            continue
-        if old and not path.is_symlink():
-            remove_spare_worktree(str(path))
-
-
 #: A closed issue's Work keeps its worktrees this long, for a follow-up in its chat (#4148).
 RELEASE_CLOSED_AFTER = timedelta(days=3)
 #: Removing a worktree can take a while on a busy disk.
@@ -378,10 +178,6 @@ CLAIMS_PATH = "/work-workspaces/claims"
 def start_action_id(work_id: str) -> str:
     """The one action id, and session token, a Work's deck start may ever use."""
     return "work-start-" + hashlib.sha256(work_id.encode()).hexdigest()[:20]
-
-
-#: Whose accounts a person may pick for a Work's agent in New work (#4181). The deck's own
-#: choice defaults to Claude (``AUTO_PROVIDERS``): a Codex pool is far smaller.
 
 
 async def release_work_worktrees(app: Any, work_id: str) -> None:

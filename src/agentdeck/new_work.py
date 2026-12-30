@@ -288,7 +288,7 @@ def marker(press: str) -> str:
 
 
 #: The line in an issue's text that makes its Work draft-only (#6035). The agent follows it
-#: (``agent_brief``); the deck only shows it as the Work page's tick.
+#: (``agent_guide/rules/first-message.txt``); the deck only shows it as the Work page's tick.
 DRAFT_ONLY = (
     "Draft-only Work: open its pull requests as drafts, do not report Ready, and ask the owner"
     " before letting it go ahead."

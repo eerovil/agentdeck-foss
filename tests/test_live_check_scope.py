@@ -3,27 +3,13 @@
 from __future__ import annotations
 
 import ast
-import asyncio
-import os
 import re
-import subprocess
-import time
 from pathlib import Path
 
 import pytest
 from public_copy import shipped
 
-from agentdeck import live_check_scope
-from agentdeck.live_check_scope import (
-    POLLER_CHECK,
-    RUNTIME,
-    SERVICES,
-    SKILLS_INSTALL,
-    WEB,
-    docs_only,
-    loading_processes,
-    touches_skills,
-)
+from agentdeck.live_check_scope import POLLER_CHECK, SKILLS_INSTALL, docs_only
 from agentdeck.work_controller.policy import NOTHING_LIVE_TEXT
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +24,6 @@ DECK = "eerovil/agentdeck"
         (DECK, ["AGENTS.md", "CLAUDE.md", "docs/adr/0001.md"], True),
         ("EeroVil/AgentDeck", ["docs/x.md"], True),
         # The running deck reads it, so a Markdown file is not docs by its suffix.
-        (DECK, ["poller/builder/PLAYBOOK.md"], False),
         (DECK, ["src/agentdeck/foo.md"], False),
         # The deploy installs these into every agent.
         (DECK, ["skills/dream/SKILL.md"], False),
@@ -72,14 +57,6 @@ def test_the_merge_message_names_the_same_paths():
         for path in paths:
             file = path.replace("*", "x.py") + ("x.md" if path.endswith("/") else "")
             assert docs_only(DECK, [file]) is expected, path
-
-
-def test_touches_skills_and_the_deploy():
-    assert touches_skills(["src/a.py", "docs/agents/lessons.md"])
-    assert not touches_skills(["docs/agents/domain.md"])
-    for path in ("scripts/deploy-live.sh", "systemd/agentdeck.service", "poller/manifests/x"):
-        assert live_check_scope.touches_deploy([path]), path
-    assert not live_check_scope.touches_deploy(["src/agentdeck/app.py", "scripts/deploy.py"])
 
 
 def _deploy_pattern(function: str) -> str:
@@ -120,8 +97,6 @@ ALLOWED = {
         "docs/",
         "tests/",
     },
-    # The guide in a starting Work's own worktree, measured at each start (#4724).
-    "src/agentdeck/guide_size.py": {"AGENTS.md", "CLAUDE.md"},
     # The guide in a locked chat's own folder, never this repository's.
     "src/agentdeck/providers/claude_code/locked.py": {"CLAUDE.md"},
     # The owner's global guide in the home and account folders, never this repository's.
@@ -192,112 +167,3 @@ def test_the_deck_reads_no_docs_only_path_at_runtime(shard):
     mine = parts[shard]
     named = {name: found for name, source in mine.items() if (found := _named_paths(source))}
     assert named == {name: paths for name, paths in ALLOWED.items() if name in mine}
-
-
-# --- the processes that load a merge ---
-
-
-def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
-    ).stdout.strip()
-
-
-#: Stands in for the deploy's import walk: prints the tree's own lists, so a merge that
-#: changes a list is seen only when the walk runs on the merge commit's tree.
-WALKER = """\
-import sys, time
-from pathlib import Path
-args = sys.argv[1:]
-services = args[:1] == ["--services"]
-tree = Path(args[-1])
-if (tree / "slow").exists():
-    time.sleep(30)
-print((tree / ("services.txt" if services else "runtime.txt")).read_text())
-"""
-
-
-@pytest.fixture
-def repo(tmp_path):
-    """A checkout whose origin has a commit the checkout has not fetched."""
-    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
-    _git(tmp_path, "init", "-q", "-b", "master", str(origin))
-    (origin / "scripts").mkdir()
-    (origin / "scripts" / "runtime_paths.py").write_text(WALKER)
-    (origin / "runtime.txt").write_text("src/agentdeck/runtime.py\n")
-    (origin / "services.txt").write_text("src/agentdeck/work_release.py\n")
-    for config in (("user.email", "t@example.com"), ("user.name", "t")):
-        _git(origin, "config", *config)
-    _git(origin, "add", ".")
-    _git(origin, "commit", "-qm", "base")
-    _git(tmp_path, "clone", "-q", str(origin), str(checkout))
-    # The merge makes ``jobs.py`` runtime-loaded; the checkout has not fetched it.
-    (origin / "runtime.txt").write_text("src/agentdeck/runtime.py\nsrc/agentdeck/jobs.py\n")
-    _git(origin, "commit", "-qam", "merge")
-    return checkout, _git(origin, "rev-parse", "HEAD"), tmp_path / "cache"
-
-
-def _load(repo, files, **kwargs):
-    checkout, sha, cache = repo
-    kwargs.setdefault("environment", dict(os.environ))
-    return asyncio.run(loading_processes(checkout, [(sha, files)], cache=cache, **kwargs))
-
-
-def test_the_walk_runs_on_the_merge_commits_own_tree(repo):
-    assert _load(repo, {"src/agentdeck/jobs.py"}) == {WEB, RUNTIME}
-    assert _load(repo, {"src/agentdeck/work_release.py"}) == {WEB, SERVICES}
-    assert _load(repo, {"src/agentdeck/app.py"}) == {WEB}
-    assert list(repo[2].iterdir()) == [], "every scratch tree is removed"
-
-
-def test_an_unread_walk_names_no_process(repo):
-    checkout, _sha, cache = repo
-    assert asyncio.run(loading_processes(checkout, [("", {"a"})], cache=cache)) is None
-    assert asyncio.run(loading_processes(checkout, [], cache=cache)) is None
-    unknown = [("f" * 40, {"a"})]
-    run = loading_processes(checkout, unknown, cache=cache, environment=dict(os.environ))
-    assert asyncio.run(run) is None
-    assert list(cache.iterdir()) == [], "a failed walk leaves no scratch tree"
-
-
-def test_a_walk_over_its_limit_is_killed_and_names_no_process(repo):
-    checkout, _sha, cache = repo
-    origin = checkout.parent / "origin"
-    (origin / "slow").write_text("")
-    _git(origin, "add", "slow")
-    _git(origin, "commit", "-qm", "slow")
-    sha = _git(origin, "rev-parse", "HEAD")
-    started = time.monotonic()
-    run = loading_processes(
-        checkout, [(sha, {"a"})], cache=cache, limit=0.3, environment=dict(os.environ)
-    )
-    assert asyncio.run(run) is None
-    assert time.monotonic() - started < 2
-    assert list(cache.iterdir()) == []
-
-
-def test_the_default_environment_is_the_hosts_github_one(repo, monkeypatch):
-    from agentdeck import github_identity
-
-    calls = []
-
-    def environment():
-        calls.append(1)
-        return dict(os.environ)
-
-    monkeypatch.setattr(github_identity, "github_git_environment", environment)
-    checkout, sha, cache = repo
-    assert asyncio.run(loading_processes(checkout, [(sha, {"x"})], cache=cache)) == {WEB}
-    assert calls == [1]
-
-
-def test_a_scratch_tree_left_by_a_killed_run_is_swept(tmp_path):
-    old, new = tmp_path / "old", tmp_path / "new"
-    old.mkdir()
-    new.mkdir()
-    (old / "f").write_text("")
-    stale = time.time() - live_check_scope.STALE_S - 60
-    os.utime(old, (stale, stale))
-    live_check_scope._sweep(tmp_path, time.time())
-    assert [child.name for child in tmp_path.iterdir()] == ["new"]
-    live_check_scope._sweep(tmp_path / "missing", time.time())

@@ -14,7 +14,28 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="stylesheet" href="/static/app.css?v={{ asset_ver }}">
+  <link rel="stylesheet" href="/static/chat/page.css?v={{ asset_ver }}">
   <script>
+  // Before the Box mounts keep one intention on the form, never a copy of the words.
+  document.addEventListener('submit', function (event) {
+    var form = event.target;
+    if (!form.matches('[data-chat-box]') || form.chatMounted) return;
+    event.preventDefault();
+    if (form.chatEarly) return;
+    form.chatEarly = {at: Date.now(), changed: false, target: JSON.stringify(form.dataset)};
+    form.addEventListener('change', function () { form.chatEarly.changed = true; }, {once: true});
+    form.addEventListener('input', function () { form.chatEarly.changed = true; }, {once: true});
+    var button = form.querySelector('[type=submit]');
+    button.setAttribute('aria-busy', 'true');
+    button.textContent = '…';
+  }, true);
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.defaultPrevented) return;
+    if (event.target.matches('[data-chat-box] textarea')) {
+      event.preventDefault();
+      event.target.form.requestSubmit();
+    }
+  });
   // Register the service worker (installable PWA / standalone display). Served
   // from the site root so its scope covers the whole app; failures are non-fatal
   // (e.g. plain-HTTP remote origin, which is not a secure context).
@@ -98,19 +119,13 @@
     var controlled = navigator.serviceWorker.controller !== null;
 
     function composingMessage() {
+      if (document.querySelector('[data-chat-files] button, [data-chat-bubbles] [data-send-id]') ||
+          Array.from(document.querySelectorAll('[data-chat-box] textarea')).some(function (box) { return box.value; })) return true;
       var drafts = document.querySelectorAll(
         'form[data-clear-on-send] textarea[name="message"]'
       );
       for (var i = 0; i < drafts.length; i++) {
         if (drafts[i].value) return true;
-        // The box empties the moment a message leaves (#2843). Until the send
-        // succeeds or its text is put back, that text lives only in the request
-        // a reload would abort — including an automatic retry still waiting.
-        var form = drafts[i].form;
-        if (form && (form.hasAttribute('data-sending') || form._agentdeckAutoRetryRecord ||
-                     form._agentdeckUncertain)) {
-          return true;
-        }
       }
       return false;
     }
@@ -119,12 +134,11 @@
       if (!active) return false;
       if (active.isContentEditable) return true;
       if (!active.matches || !active.matches('input, textarea, select')) return false;
-      // clearComposer(..., keepFocus) re-focuses the emptied message box after
-      // every send, so an *empty* composer caret would hold a pending reload
+      // The emptied message box keeps the focus after every send, so an *empty* composer caret would hold a pending reload
       // off for the page's whole life. Empty means there is nothing to lose —
       // a draft is composingMessage()'s job, and the sessionStorage restore
       // puts one back after a reload anyway.
-      if (active.matches('form[data-clear-on-send] textarea[name="message"]') &&
+      if (active.matches('form[data-clear-on-send] textarea[name="message"], [data-chat-box] textarea') &&
           !active.value) {
         return false;
       }
@@ -288,7 +302,6 @@
   <script src="/static/work_dock.js?v={{ asset_ver }}" defer></script>
   <script src="/static/work_stop_sound.js?v={{ asset_ver }}" defer></script>
   <script src="/static/sse.js?v={{ asset_ver }}" defer></script>
-  <script src="/static/cold_chat.js?v={{ asset_ver }}" defer></script>
   <script src="/static/action_timing.js?v={{ asset_ver }}" defer></script>
   <script src="/static/mobile_session_stack.js?v={{ asset_ver }}" defer></script>
   <script src="/static/swipe_up.js?v={{ asset_ver }}" defer></script>
@@ -301,9 +314,6 @@
   <script src="/static/chat_notes.js?v={{ asset_ver }}" defer></script>
   <script src="/static/asked_once.js?v={{ asset_ver }}" defer></script>
   <script src="/static/message_collapse.js?v={{ asset_ver }}" defer></script>
-  <script src="/static/side_chat.js?v={{ asset_ver }}" defer></script>
-  <script src="/static/side_chat_panel.js?v={{ asset_ver }}" defer></script>
-  <script src="/static/rollback.js?v={{ asset_ver }}" defer></script>
   <script src="/static/work_shots.js?v={{ asset_ver }}" defer></script>
   <script src="/static/message_pictures.js?v={{ asset_ver }}" defer></script>
   <script src="/static/message_words.js?v={{ asset_ver }}" defer></script>
@@ -314,7 +324,6 @@
   <script src="/static/inbox_rows.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_panels.js?v={{ asset_ver }}" defer></script>
   <script src="/static/activity_elapsed.js?v={{ asset_ver }}" defer></script>
-  <script src="/static/shown_lines.js?v={{ asset_ver }}" defer></script>
   <script src="/static/message_age.js?v={{ asset_ver }}" defer></script>
   <script src="/static/interaction_feedback.js?v={{ asset_ver }}" defer></script>
   <script src="/static/question_drafts.js?v={{ asset_ver }}" defer></script>
@@ -337,7 +346,6 @@
   <script src="/static/pocket_mode.js?v={{ asset_ver }}" defer></script>
   <script src="/static/chat_jump.js?v={{ asset_ver }}" defer></script>
   <script src="/static/deck_voice_hold.js?v={{ asset_ver }}" defer></script>
-  <script src="/static/issue_post.js?v={{ asset_ver }}" defer></script>
   <script src="/static/code_copy.js?v={{ asset_ver }}" defer></script>
   <script src="/static/message_quote.js?v={{ asset_ver }}" defer></script>
   <script src="/static/page_refresh.js?v={{ asset_ver }}" defer></script>
@@ -347,6 +355,13 @@
       parsed, so a reload never paints them and then hides them (#3108). On every page, not
       only the front page's: a desktop Work or chat page mounts the front page beside itself
       after it loads (session_navigation.js), and its folds and filter must work there too (#3114). #}
+  <script src="/static/chat/shelf.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/chat/outbox.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/chat/box.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/chat/reader.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/chat/phone.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/chat/questions.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/chat/page.js?v={{ asset_ver }}" defer></script>
   <script src="/static/front_filters.js?v={{ asset_ver }}"></script>
   <script src="/static/needs_you_menu.js?v={{ asset_ver }}" defer></script>
 </head>
@@ -725,10 +740,6 @@
     document.body.addEventListener('htmx:sseOpen', function (e) {
       if (e.detail && e.detail.source) sources.add(e.detail.source);
       lastMsgAt = Date.now();
-      // The stream treats whatever interaction exists when it connects as
-      // already on screen, so one asked between this page's render and now —
-      // a slow first connect, or any reconnect — would never be pushed (#2611).
-      refreshPendingInteraction();
     });
     document.body.addEventListener('htmx:sseMessage', function () {
       lastMsgAt = Date.now();
@@ -868,26 +879,10 @@
     // fragments (~1.5s cadence) to a hidden client, holding the radio awake — the
     // main background drain. So close the stream when hidden and re-open it when
     // shown. We reconnect via htmx.reconnectSSE (NOT location.reload) so unsent
-    // composer text, scroll, and the in-JS feed survive. The stream deliberately
-    // does not re-push an unchanged pending interaction, so reconcile that one
-    // slot separately by interaction ID: a question created while hidden appears,
-    // while an unchanged form keeps its selected/typed answer.
+    // composer text, scroll, and the in-JS feed survive.
     // Also pause continuous CSS animations so a hidden PWA stops driving the
     // compositor.
     function applyBgPause() { document.body.classList.toggle('bg-paused', document.hidden); }
-    function refreshPendingInteraction() {
-      var slot = document.getElementById('pending-interaction-slot');
-      if (!slot || !slot.dataset.refreshUrl) return;
-      var current = slot.querySelector('input[name="interaction_id"]');
-      var url = new URL(slot.dataset.refreshUrl, document.baseURI);
-      url.searchParams.set('known_interaction_id', current ? current.value : '');
-      try {
-        htmx.ajax('GET', url.pathname + url.search, {
-          target: '#pending-interaction-slot',
-          swap: 'innerHTML'
-        });
-      } catch (_) {}
-    }
     applyBgPause();
     // Voice mode (voice.js, #3408) goes on reading replies with the page hidden,
     // so the stream stays open while it is on and closes once it turns off. Turned on
@@ -916,7 +911,6 @@
       // Only a reopened stream owes a prompt first message. One kept open for
       // voice mode may be quiet for up to 30 s; the watchdog below covers it.
       reopenStreams();
-      refreshPendingInteraction();
       setTimeout(recover, 2000);
     });
     // Some mobile standalone restores regain window focus without delivering a
@@ -1182,6 +1176,13 @@
       setTimeout(function () { note.remove(); }, 2500);
     }
     document.addEventListener('click', function (event) {
+      var shotButton = event.target.closest('[data-chat-shot]');
+      if (shotButton && appShot) {
+        try { localStorage.setItem(USED_SHOT, String(appShot.id)); } catch (e) {}
+        shotButton.form.dispatchEvent(new CustomEvent('chat:file', {detail: appShot.file}));
+        dropAppShot();
+        return;
+      }
       var button = event.target.closest('[data-clipboard-image]');
       var input = button && imageInput(button.form);
       if (!input) return;
@@ -1223,9 +1224,6 @@
   // account (#6688). Any other form's draft goes by where the form posts.
   (function () {
     var DRAFT_PREFIX = 'agentdeck:message-draft:';
-    function messageInput(form) {
-      return form && form.querySelector('textarea[name="message"]');
-    }
     function draftKey(input) {
       // A box that sends somewhere else for now names its own draft (the side chat, #4313).
       if (input.dataset.draftKey) return DRAFT_PREFIX + input.dataset.draftKey;
@@ -1274,149 +1272,6 @@
       if (!input || !input.form) return;
       event.preventDefault();
       input.form.requestSubmit();
-    });
-    // Keep the mobile keyboard up when tapping the composer's Send/Stop buttons.
-    // A plain <button> takes focus off the message textarea on press, so mobile
-    // dismisses the keyboard and the afterRequest refocus below then re-shows it
-    // — a visible jump (issue #17). Enter never blurs, so it stays smooth; match
-    // that by not letting the button steal focus. preventDefault on mousedown
-    // keeps focus on the textarea while the click still fires and submits.
-    document.addEventListener('mousedown', function (event) {
-      if (event.target.closest('form.inject-form button[type="submit"]')) {
-        event.preventDefault();
-      }
-    });
-    // The chat composer has no `required` box, because a follow-up may be only an
-    // image or a file (#3790). Nothing typed and nothing attached sends nothing.
-    document.addEventListener('submit', function (event) {
-      var form = event.target;
-      if (!form.matches || !form.matches('form.inject-form')) return;
-      var input = messageInput(form);
-      var files = form.querySelector('input[type="file"][name="images"]');
-      if (input && !input.value.trim() && !(files && files.files && files.files.length)) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }
-    }, true);
-    // One send at a time per composer. The emptied box would otherwise take a
-    // second Enter while the first send is in flight, and htmx would queue it
-    // under the first send's action ID and optimistic row (#2843).
-    document.addEventListener('submit', function (event) {
-      var form = event.target;
-      if (form.matches && form.matches('form[data-clear-on-send][data-sending]')) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }
-    }, true);
-    // Each send keeps one record, `form._agentdeckSend`, tied to its own
-    // request (`xhr`). Only that request's own events move it on, so another
-    // request finishing inside the form — the in-form status poll's completion
-    // is re-homed here after its node is swapped out — never settles a send that
-    // is still on its way (#2843).
-    document.body.addEventListener('htmx:beforeRequest', function (event) {
-      var form = event.detail && event.detail.elt;
-      if (!form || !form.matches('form[data-clear-on-send]')) return;
-      if (form._agentdeckSend && form._agentdeckSend.active) return;
-      var input = messageInput(form);
-      var replay = Object.prototype.hasOwnProperty.call(form, '_agentdeckRetrySubmittedMessage');
-      var images = form.querySelector('input[type="file"][name="images"]');
-      form._agentdeckSend = {
-        xhr: event.detail.xhr,
-        message: replay ? form._agentdeckRetrySubmittedMessage : (input ? input.value : ''),
-        images: Object.prototype.hasOwnProperty.call(form, '_agentdeckRetrySubmittedImages')
-          ? form._agentdeckRetrySubmittedImages : Array.from((images && images.files) || []),
-        // Only the person's own send owns the box's contents. An automatic
-        // replay carries its saved text; whatever the box holds is a newer draft.
-        ownsBox: !replay,
-        active: false
-      };
-      delete form._agentdeckRetrySubmittedMessage;
-      delete form._agentdeckRetrySubmittedImages;
-    });
-    // The box empties the moment a message goes out, not when the server
-    // answers (#2843). `beforeSend` comes after every listener that could still
-    // cancel the request, and htmx has already copied the text into it. A send
-    // that fails for good puts the text back below. Starting a chat keeps its
-    // draft until a chat exists (`data-async-outcome`, #559).
-    document.body.addEventListener('htmx:beforeSend', function (event) {
-      var form = event.detail && event.detail.elt;
-      if (!form || !form.matches || !form.matches('form[data-clear-on-send]') ||
-          form.hasAttribute('data-async-outcome')) return;
-      var send = form._agentdeckSend;
-      if (!send || send.active || send.xhr !== event.detail.xhr) return;
-      send.active = true;
-      form.setAttribute('data-sending', '');
-      var input = messageInput(form);
-      // htmx fires beforeRequest and beforeSend in one synchronous pass, so the
-      // box still holds exactly the text this request carries.
-      if (send.ownsBox && input && input.value) {
-        input.value = '';
-        persist(input);
-      }
-    });
-    function restoreUnsent(form, submitted) {
-      var input = messageInput(form);
-      // A secret is never kept anywhere after it leaves (see interaction_feedback.js).
-      if (!input || !submitted || /^\s*\/secret(?:\s|$)/.test(submitted)) return;
-      // Only into an empty box: a newer draft — a /secret among them — is never
-      // rewritten. The failed row in the transcript still shows the text.
-      if (input.value) return;
-      input.value = submitted;
-      persist(input);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    function clearComposer(form, submittedImages, keepFocus) {
-      var input = messageInput(form);
-      // The sent text already left the box in `htmx:beforeSend`; whatever is
-      // there now is a new draft, even one that repeats the sent words.
-      if (input) {
-        persist(input);
-        // Focus belongs to the turn the person is in. Only their own send moves
-        // it; a background status poll landing seconds later must not pull the
-        // caret (and the mobile keyboard) back to a composer they left.
-        // While a talk is on, moving the caret into the box would open the
-        // phone keyboard over the page (#4354). A caret the person put there themselves stays, since
-        // emptying the box does not blur it.
-        if (keepFocus && !document.documentElement.classList.contains('voice-on')) input.focus();
-      }
-      var images = form.querySelector('input[type="file"][name="images"]');
-      var currentImages = Array.from((images && images.files) || []);
-      var sameImages = currentImages.length === submittedImages.length &&
-        currentImages.every(function (file, index) { return file === submittedImages[index]; });
-      if (images && sameImages) {
-        images.value = '';
-        images.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-    }
-
-    document.body.addEventListener('htmx:afterRequest', function (event) {
-      var form = event.detail && event.detail.elt;
-      if (!form || !form.matches('form[data-clear-on-send]')) return;
-      var send = form._agentdeckSend;
-      if (!send || send.xhr !== event.detail.xhr) return;
-      delete form._agentdeckSend;
-      var submitted = send.message;
-      var submittedImages = send.images;
-      if (!send.active) return;
-      if (!event.detail.successful) {
-        // Wait for interaction_feedback.js to decide on an automatic retry of a
-        // 502; while one is pending the replay still carries this text, and the
-        // reload guard above still counts it as unsent work.
-        setTimeout(function () {
-          // Nor while it may have landed (#5362): its row keeps the text and a Retry.
-          var record = form._agentdeckActionTiming;
-          if (!form._agentdeckAutoRetryRecord && !form._agentdeckUncertain &&
-              !(record && record.confirmed)) restoreUnsent(form, submitted);
-          form.removeAttribute('data-sending');
-        }, 0);
-        return;
-      }
-      form.removeAttribute('data-sending');
-      // Starting a chat (`data-async-outcome`) never got here: its send stays
-      // inactive, because the response only *accepts* the start (#1799) and the
-      // refusal that matters reaches the status strip seconds later. The draft
-      // is left alone until `static/starting_chat.js` sees a chat exist (#559).
-      clearComposer(form, submittedImages, true);
     });
   })();
   </script>

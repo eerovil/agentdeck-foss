@@ -248,6 +248,15 @@ async def models(answers, path):
 WHO = {"owner": "You play", "deck": "(Deck chat", "helper": "You talk with", "check": "A spoken"}
 
 
+async def test_a_case_tells_what_waits_as_the_deck_does(tmp_path):
+    """#6959: else no test talk is ever offered anything."""
+    case = json.loads((SCRIPTS / "voice_bench_cases/question-waits.json").read_text())
+    async with models({}, tmp_path / "door"):
+        found = await inside.Stage(case, str(tmp_path / "door")).facts()
+    asks = "demo/shop#12 Search page speed: May the smaller pictures go to all visitors?"
+    assert found.rows == {("asks", asks)}
+
+
 async def test_a_talk_goes_through_both_speakers(quick, tmp_path):
     answers = {
         "owner": ["Korjaa lista.", "END"],

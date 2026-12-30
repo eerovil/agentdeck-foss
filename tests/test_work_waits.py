@@ -74,6 +74,24 @@ def test_a_wait_nobody_gave_words_or_an_actor_is_waiting_for_something():
     assert status.summary == f"{SOMETHING}." and row.section == IN_PROGRESS
 
 
+def test_a_chat_nobody_can_tell_of_is_said_so_and_never_read_as_stopped():
+    status, row = shown(work_waits.not_told())
+    assert status.summary == "What its chat is doing is not known."
+    assert status.headline == "Not known if its chat is working"
+    assert row.section == IN_PROGRESS and row.waits
+    assert shown(work_waits.not_told(), JOB)[0] == shown(JOB)[0]
+    # The new core says beside it why it cannot tell, as ``work_view.core_waits`` passes it on.
+    message = Wait("deck", "message", "a message to reach the agent")
+    for why in ("the deck has no contact with this chat", "the deck's records cannot be read"):
+        silent = Wait("", "not known", why)
+        for order in permutations((silent, work_waits.not_told())):
+            assert shown(*order) == (status, replace(row, card=shown(*order)[1].card))
+        for order in permutations((silent, work_waits.not_told(), JOB)):
+            assert shown(*order)[0] == shown(JOB)[0]
+        for order in permutations((silent, work_waits.not_told(), message)):
+            assert shown(*order)[0] == shown(message)[0]
+
+
 def test_an_idle_agent_with_no_wait_has_stopped():
     status, row = shown()
     assert (status.headline, row.section) == (AGENT_STOPPED, NEEDS_YOU)
@@ -116,12 +134,13 @@ def test_a_command_counts_until_its_limit_and_not_at_it(age, going, monkeypatch)
         parent_session_key=None,
         is_delegated=False,
         initial_prompt="",
-        thinking=False,
-        activity=None,
+        state_unknown=False,
+        only_command=False,
         account_key="c:a",
         last_activity=now,
     )
-    snapshot = SimpleNamespace(legs={}, state=SimpleNamespace(sessions={"c:a:s": session}))
+    state = SimpleNamespace(sessions={"c:a:s": session})
+    snapshot = SimpleNamespace(legs={}, presentation=None, state=state)
     work = SimpleNamespace(memberships=[SimpleNamespace(chat_id="c:a:s", direct=True)])
     waits = work_view.background_waits(None, snapshot, work, now, {"c:a:s": started})
     assert [wait.kind for wait in waits] == [work_waits.MAC_COMMAND] * going
@@ -170,7 +189,11 @@ def test_every_place_counts_an_epics_parts_the_same():
         for part in parts
     )
     assert [line.kind for line in lines] == kinds
-    assert work_tree.EpicLine(None, lines, None).asks == "1 needs you"  # its Work page
+    line = work_tree.EpicLine(None, lines, None)
+    assert line.asks == "1 needs you"  # its Work page
+    # Its list there (#6881): needs you, then working and waiting as GitHub has them, then done.
+    a, h, c, w, j, d = lines
+    assert work_tree.EpicLine(None, (c, h, w, d, j, a), None).listed == (a, h, w, j, c, d)
     # The epic's own ask is counted once beside its part's.
     both = replace(row, own=replace(own, section=NEEDS_YOU))
     assert len(work_story.asking(both)) == 2

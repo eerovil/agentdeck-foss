@@ -5,6 +5,7 @@ import logging
 import os
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -29,14 +30,12 @@ from agentdeck.models import (
 )
 from agentdeck.providers import PROVIDERS
 from agentdeck.providers import _filecache as filecache_mod
+from agentdeck.providers._tailcache import TranscriptTailCache
 from agentdeck.providers.codex import provider as provider_mod
 from agentdeck.providers.codex import transcripts
 from agentdeck.providers.codex.provider import CodexProvider
 from agentdeck.providers.codex.usage import limit_reset_at
-from agentdeck.providers.instructions import (
-    agentdeck_session_instructions,
-    wrap_session_guide,
-)
+from agentdeck.providers.session_roles import GUIDE_OPENING, wrap_session_guide
 from agentdeck.providers.transcript_reader import FORWARD_SCAN_LIMIT
 from agentdeck.state import AppState
 
@@ -1139,6 +1138,60 @@ async def test_codex_transcript_parsing_and_token_totals(tmp_path):
     offset, seq = transcripts.transcript_cursor(path)
     assert offset == path.stat().st_size
     assert seq == 11
+
+
+def test_a_message_gets_the_id_from_the_line_after_it_and_no_other_does(tmp_path):
+    """As Codex 0.177.3 to 0.180.0 write it (#6813)."""
+
+    def done(text, given, *more):
+        content = [{"type": "text", "text": text}, *more]
+        item = {"type": "UserMessage", "id": "i", "content": content}
+        if given:
+            item["client_id"] = given
+        return {"type": "event_msg", "payload": {"type": "item_completed", "item": item}}
+
+    pictured = _message("user", "look")
+    pictured["payload"]["content"] += [
+        {"type": "input_text", "text": '<image name=[Image #1] path="/tmp/a.png">'},
+        {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+        {"type": "input_text", "text": "</image>"},
+    ]
+    reply = _message("assistant", "same")
+    lines = [
+        _message("user", "one"), done("one", "g-1"),
+        pictured, done("look", "g-2", {"type": "local_image", "path": "/tmp/a.png"}),
+        _message("user", "none"), done("none", None),
+        _message("user", "far"), reply, done("far", "g-3"),
+        _message("user", "other words"), done("words", "g-4"),
+        reply, done("same", "g-5"),
+        _message("user", "# AGENTS.md instructions\n\n<INSTRUCTIONS>x"), done("same", "g-6"),
+        _message("user", "last"), done("last", "g-7"),
+    ]  # fmt: skip
+    expected = {
+        "one": ("g-1",), "look": ("g-2",), "none": (), "far": (), "other words": (),
+        "last": ("g-7",),
+    }  # fmt: skip
+
+    def ids(events):
+        return {event.text: event.message_ids for event in events if event.role == "user"}
+
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    assert ids(transcripts.read_events(path).events) == expected
+
+    # Read as it grows, a line at a time: every message is given once without its id first.
+    growing = tmp_path / "growing.jsonl"
+    growing.touch()
+    tail = TranscriptTailCache(transcripts.read_events, window_size=50)
+    for line in lines:
+        before = tail.read_tail(growing).events
+        kept = [replace(event) for event in before]
+        with growing.open("a") as file:
+            file.write(json.dumps(line) + "\n")
+        after = tail.read_tail(growing).events
+        assert before == kept, "what was given out stays as it was"
+        assert len(after) >= len(before)
+    assert ids(after) == expected
 
 
 def test_codex_partial_and_malformed_lines_resume(tmp_path):
@@ -2539,7 +2592,7 @@ def test_codex_guide_refresh_prefix_is_not_shown_as_the_user_turn(tmp_path):
     """A refreshed turn reaches Codex as guide + message, and the rollout is the
     only record of it. Every reader — transcript, title, last prompt — must see
     the operator's own words, not 13k characters of instructions."""
-    guide = agentdeck_session_instructions(provider="codex", role="work")
+    guide = f"{GUIDE_OPENING}\nCommunicate concisely by default."
     path = tmp_path / "rollout.jsonl"
     lines = [
         _message("user", wrap_session_guide(guide, "rebase onto master")),
@@ -3043,7 +3096,7 @@ async def test_restart_full_scan_reads_same_mtime_append_without_watcher_refresh
 
 @pytest.mark.parametrize(
     ("edited", "rebuilds"),
-    [("instructions.py", False), ("session_guide_markers.py", True)],
+    [("session_roles.py", False), ("session_guide_markers.py", True)],
 )
 def test_only_code_that_reads_history_starts_new_history_caches(
     tmp_path, monkeypatch, edited, rebuilds

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -1400,6 +1401,36 @@ async def test_a_question_asked_while_voice_mode_is_on_is_turned_down(monkeypatc
     fake.asked = {"sid-1": "req-later", "sid-2": "req-quiet"}
     await settle()
     assert not [call for call in fake.calls if call[0] == "answer"]
+
+
+def test_a_copied_chat_keeps_its_process_when_the_runtime_changes(tmp_path):
+    """#6909: the page program of a pair never reads again which processes run, so a chat
+    that started after it did must not read as ended there."""
+    provider = ClaudeCodeProvider()
+    fake = _FakeWorkerClient()  # owns sid-1
+    account = replace(_account(), root=tmp_path)
+    provider._workers[account.key] = fake
+    fake.available = False
+    state = AppState()
+    state.chats_copied = True
+    sent = {"pid": 7, "deep_link": "https://claude.ai/code/x", "kind": "interactive"}
+    for sid in ("sid-1", "terminal"):
+        state.sessions[f"{account.key}:{sid}"] = Session(
+            f"{account.key}:{sid}",
+            account.key,
+            sid,
+            SessionStatus.LIVE,
+            capabilities=frozenset({Capability.TRANSCRIPT, Capability.INJECT}),
+            **sent,
+        )
+    owned, terminal = state.sessions.values()
+    before = replace(terminal)
+
+    provider._runtime_changed(account, state)
+
+    assert terminal == before
+    assert owned.capabilities == {Capability.TRANSCRIPT}, "the runtime's own chat is up to date"
+    assert {name: getattr(owned, name) for name in sent} == sent
 
 
 def test_runtime_availability_change_reprojects_cached_capabilities():

@@ -6,7 +6,6 @@ import base64
 import json
 import re
 
-from .issue_post import quote_lines
 from .models import PendingInteraction
 from .poller_engine.github_authority import deck_person
 from .question_board import BOARD
@@ -32,6 +31,12 @@ def publishable(box: PendingInteraction | None) -> bool:
             for q in box.questions
         )
     )
+
+
+def quote_lines(text: str) -> str:
+    """Quote every line, so no typed line can read as a command or forge a marker."""
+    lines = text.replace("<!--", "&lt;!--").splitlines()
+    return "\n".join(f"> {line}" if line.strip() else ">" for line in lines)
 
 
 def marker(box_id: str) -> str:

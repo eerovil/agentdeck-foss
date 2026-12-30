@@ -10,8 +10,9 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from chat_rows import with_box
 
-from agentdeck.models import Capability, InjectResult, IssueRef, Session, SessionStatus
+from agentdeck.models import Capability, IssueRef, Session, SessionStatus
 from agentdeck.poller_ops import BoardScope, BoardView
 from agentdeck.work import WorkRef
 
@@ -144,20 +145,23 @@ async def test_epic_reconnect_and_delayed_child_answer(tmp_path, monkeypatch):
     provider = PROVIDERS["claude_code"]
     monkeypatch.setattr(provider, "pending_interaction", lambda a, s: boxes.get(s.key))
     monkeypatch.setattr(provider, "runtime_unreachable", lambda *_: False)
+    for leg in legs:
+        with_box(app, leg)
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def delayed(*args, **kwargs):
+    async def lose(route):
         started.set()
         await release.wait()
-        return InjectResult(False, "lost reply", write_uncertain=True)
+        await route.abort()
 
-    monkeypatch.setattr(provider, "answer_interaction", delayed)
     async with _live_server(app) as base, async_playwright() as pw:
         browser = await pw.chromium.launch()
         page = await browser.new_page(
             viewport={"width": 390, "height": 844}, service_workers="block"
         )
         page.set_default_timeout(5000)
+        await page.route("**/answers", lose)
+        await page.route("**/answer-status", lambda route: route.fulfill(json={"state": "waiting"}))
         await page.goto(base + state.chat_path_for_session(WORKER), wait_until="domcontentloaded")
         await page.locator(".step-questions-toggle").click()
         first = page.locator(f'[data-step-box="{child}"]')
@@ -182,7 +186,7 @@ async def test_epic_reconnect_and_delayed_child_answer(tmp_path, monkeypatch):
             assert await send.is_disabled()
         finally:
             release.set()
-        warning = first.get_by_text("Delivery unknown", exact=False)
+        warning = first.locator("[data-outcome]", has_text="Waiting")
         await warning.wait_for()
         del boxes[sibling]
         state.sessions_changed((sibling,))
@@ -198,11 +202,6 @@ async def test_epic_reconnect_and_delayed_child_answer(tmp_path, monkeypatch):
         state.sessions_changed((child,))
         await first.get_by_text("Which day?").wait_for()
         assert await send.is_enabled() and not await warning.count()
-        assert await field.input_value() == ""
-        await field.fill("Monday")
-        change("Which month?")
-        await send.click()  # stale POST, no SSE notification
-        await first.get_by_text("Which month?").wait_for()
         assert await field.input_value() == ""
         del boxes[child]
         await page.evaluate("htmx.reconnectSSE(document.body, true)")

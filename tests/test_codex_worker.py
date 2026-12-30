@@ -12,7 +12,6 @@ from agentdeck.models import (
     InjectResult,
 )
 from agentdeck.providers.codex.worker import _ACTIVITY_SAVE_S, CodexWorkerHost
-from agentdeck.providers.session_guide_markers import SESSION_GUIDE_OPEN, strip_session_guide
 
 
 async def test_keyed_codex_worker_persists_lineage_and_queues_followups(tmp_path):
@@ -564,138 +563,33 @@ async def test_a_usage_cache_does_not_block_codex(tmp_path):
     assert followed_up.accepted and followed_up.action == "queued"
 
 
-async def test_codex_thread_started_before_a_guide_edit_is_refreshed_once(tmp_path):
-    """A running Codex conversation reads new instructions only after a compaction.
-
-    Until then it would keep the guide it was born with. One prefixed turn tells
-    it at once — and it has to be exactly one, because the text stays in the thread's
-    history and costs input tokens on every later turn.
-    """
+async def test_a_record_with_the_guide_mark_saved_until_6791_still_loads(tmp_path):
     client = _client()
     host = CodexWorkerHost(_account(tmp_path), client, state_dir=tmp_path / "state")
-    await host.deliver(
-        "owner/repo#12",
-        "first",
-        cwd="/work",
-        delivery_id="delivery-1",
-        delegated=True,
-        role="delegated",
-        session_token="token-1",
-    )
-
-    # Age the persisted record the way a real one is aged: written by a build
-    # that predates the field, so it cannot say which guide the thread holds.
+    task = {"cwd": "/work", "delegated": True}
+    await host.deliver("owner/repo#12", "first", delivery_id="one", **task)
     state = json.loads(host._state_path.read_text())
     for worker in state["workers"]:
-        worker.pop("guide_fingerprint", None)
+        assert "guide_fingerprint" not in worker
+        worker["guide_fingerprint"] = "0123456789abcdef"
     host._state_path.write_text(json.dumps(state))
-
     client.owns.return_value = True
     revived = CodexWorkerHost(_account(tmp_path), client, state_dir=tmp_path / "state")
-    await revived.deliver(
-        "owner/repo#12",
-        "follow up",
-        cwd="/work",
-        delivery_id="delivery-2",
-        delegated=True,
-        role="delegated",
-    )
 
-    refreshed = client.queue_turn.await_args.args[1]
-    assert refreshed.startswith(SESSION_GUIDE_OPEN)
-    # The operator's own turn survives the prefix intact.
-    assert strip_session_guide(refreshed) == "follow up"
-    # And it is this thread's own guide, not the generic one: role is part of it.
-    assert "Session role: delegated worker" in refreshed
+    followed_up = await revived.deliver("owner/repo#12", "second", delivery_id="two", **task)
 
-    await revived.deliver(
-        "owner/repo#12",
-        "third",
-        cwd="/work",
-        delivery_id="delivery-3",
-        delegated=True,
-        role="delegated",
-    )
-    assert client.queue_turn.await_args.args[1] == "third"
+    assert followed_up.accepted and followed_up.action == "queued", "the same thread goes on"
+    assert client.queue_turn.await_args.args[1] == "second"
 
 
-async def test_guide_refresh_does_not_change_a_delivery_receipt(tmp_path):
-    """The prefix is transport, not content.
-
-    Delivery is at-most-once by fingerprint. If wrapping changed the
-    fingerprint, the retry of a delivery that had already landed would read as a
-    new one and run the same instruction twice.
-    """
+async def test_steer_and_compaction_carry_only_their_own_text(tmp_path):
+    """A steer interrupts work already running, and compaction is the deck talking to
+    itself: rules in either would stand where the reader expects a nudge."""
     client = _client()
     host = CodexWorkerHost(_account(tmp_path), client, state_dir=tmp_path / "state")
     await host.deliver(
         "owner/repo#12", "first", cwd="/work", delivery_id="one", delegated=True
     )
-    state = json.loads(host._state_path.read_text())
-    for worker in state["workers"]:
-        worker.pop("guide_fingerprint", None)
-    host._state_path.write_text(json.dumps(state))
-    client.owns.return_value = True
-    revived = CodexWorkerHost(_account(tmp_path), client, state_dir=tmp_path / "state")
-
-    wrapped = await revived.deliver(
-        "owner/repo#12", "work", cwd="/work", delivery_id="two", delegated=True
-    )
-    assert client.queue_turn.await_args.args[1].startswith(SESSION_GUIDE_OPEN)
-    client.queue_turn.reset_mock()
-
-    replay = await revived.deliver(
-        "owner/repo#12", "work", cwd="/work", delivery_id="two", delegated=True
-    )
-
-    assert replay.accepted and replay.action == wrapped.action
-    client.queue_turn.assert_not_awaited()
-
-
-async def test_refused_turn_leaves_the_thread_still_owed_its_guide(tmp_path):
-    client = _client()
-    host = CodexWorkerHost(_account(tmp_path), client, state_dir=tmp_path / "state")
-    await host.deliver(
-        "owner/repo#12", "first", cwd="/work", delivery_id="one", delegated=True
-    )
-    state = json.loads(host._state_path.read_text())
-    for worker in state["workers"]:
-        worker.pop("guide_fingerprint", None)
-    host._state_path.write_text(json.dumps(state))
-    client.owns.return_value = True
-    revived = CodexWorkerHost(_account(tmp_path), client, state_dir=tmp_path / "state")
-
-    client.queue_turn.return_value = InjectResult(False, "codex is busy")
-    refused = await revived.deliver(
-        "owner/repo#12", "work", cwd="/work", delivery_id="two", delegated=True
-    )
-    assert not refused.accepted
-
-    client.queue_turn.return_value = InjectResult(True)
-    await revived.deliver(
-        "owner/repo#12", "work again", cwd="/work", delivery_id="three", delegated=True
-    )
-
-    # The refused turn carried the guide nowhere, so the next one still owes it.
-    assert client.queue_turn.await_args.args[1].startswith(SESSION_GUIDE_OPEN)
-
-
-async def test_steer_and_compaction_never_carry_a_guide_refresh(tmp_path):
-    """Neither is a turn the operator chose to spend.
-
-    A steer interrupts work already running, and compaction is the deck talking
-    to itself; prefixing either would put 13k characters where the reader
-    expects a nudge.
-    """
-    client = _client()
-    host = CodexWorkerHost(_account(tmp_path), client, state_dir=tmp_path / "state")
-    await host.deliver(
-        "owner/repo#12", "first", cwd="/work", delivery_id="one", delegated=True
-    )
-    state = json.loads(host._state_path.read_text())
-    for worker in state["workers"]:
-        worker.pop("guide_fingerprint", None)
-    host._state_path.write_text(json.dumps(state))
     client.owns.return_value = True
     revived = CodexWorkerHost(_account(tmp_path), client, state_dir=tmp_path / "state")
 

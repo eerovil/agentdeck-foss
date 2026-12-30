@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import conftest
 import pytest
+from told_texts import SHELF, start_text, told
 from worker_harness import FakeProcess, FakeStdin, FakeStdout, leave_command_running  # noqa: F401
 from worker_harness import claude_host as _host
 from worker_harness import settle as _settle
@@ -42,11 +43,10 @@ from agentdeck.providers.claude_code.worker import (
     WorkerRecord,
 )
 from agentdeck.providers.delivery import ReceiptSweep
-from agentdeck.providers.instructions import (
-    AGENTDECK_SESSION_INSTRUCTIONS,
-    agentdeck_session_instructions,
+from agentdeck.providers.session_roles import (
     relocation_notice,
 )
+from agentdeck.rule_shelf import MOVED_ENV
 from agentdeck.worker_cuts import Cut
 
 
@@ -739,9 +739,7 @@ async def test_deliver_after_exit_revives_with_resume(tmp_path):
     assert "--resume" in spawned[1]["args"]
     assert spawned[1]["args"][spawned[1]["args"].index("--resume") + 1] == "sid-abc"
     assert spawned[1]["args"][spawned[1]["args"].index("--append-system-prompt") + 1] == (
-        agentdeck_session_instructions(provider="claude_code",
-            role="delegated", session_token=host._records["issue-1"].session_token
-        )
+        told("delegated", "claude_code", host._records["issue-1"].session_token)
     )
     await host.stop()
 
@@ -784,9 +782,8 @@ async def test_a_chat_whose_worktree_is_gone_resumes_in_its_repository(tmp_path)
     args = spawned[1]["args"]
     assert args[args.index("--resume") + 1] == "sid-abc"
     assert spawned[1]["kwargs"]["cwd"] == str(repository)
-    assert relocation_notice(str(worktree), str(repository)) in args[
-        args.index("--append-system-prompt") + 1
-    ]
+    moved = relocation_notice(str(worktree), str(repository))
+    assert spawned[1]["kwargs"]["env"][MOVED_ENV] == moved, "its start hook tells it"
     record = host._records["issue-1"]
     assert record.cwd == str(repository)
     assert record.relocated_from is None
@@ -806,9 +803,8 @@ async def test_a_chat_whose_worktree_is_gone_resumes_in_its_repository(tmp_path)
     proc.stdout.queue.put_nowait(b"")
     await _settle()
     await host.deliver("issue-1", "and another", delegated=False)
-    later = spawned[2]["args"]
     assert spawned[2]["kwargs"]["cwd"] == str(repository)
-    assert "no longer exists" not in later[later.index("--append-system-prompt") + 1]
+    assert MOVED_ENV not in spawned[2]["kwargs"]["env"]
     await host.stop()
 
 
@@ -839,22 +835,17 @@ async def test_an_idle_process_left_in_a_deleted_worktree_is_restarted_there(tmp
 async def test_an_idle_process_with_an_older_guide_is_resumed_with_todays(
     tmp_path, monkeypatch
 ):
-    """#3850: a held process keeps its start-time guide; the next idle message renews it."""
-    from agentdeck.providers.claude_code import worker as worker_mod
-
+    """#3850: a held process started before the shelf keeps its guide; the next idle message
+    renews it."""
     host, spawned = _host(tmp_path)
     await _finished_turn(host, spawned, tmp_path, exit_process=False)
     record = host._records["issue-1"]
 
-    # Same guide: the running process takes the message.
+    # Started from the shelf: the running process takes the message.
     await host.deliver("issue-1", "same guide", delegated=False)
     assert len(spawned) == 1  # and that turn is still running below
 
-    def guide(**kwargs):
-        return "today's guide " + str(kwargs["session_token"])
-
-    monkeypatch.setattr(worker_mod, "agentdeck_session_instructions", guide)
-    old_fingerprint = record.guide_fingerprint
+    old_fingerprint = record.guide_fingerprint = "an-older-guide"
     first = spawned[0]["process"]
 
     async def kept(message: str, **kwargs) -> None:
@@ -895,8 +886,8 @@ async def test_an_idle_process_with_an_older_guide_is_resumed_with_todays(
     assert spawned[0]["process"].returncode is not None
     args = spawned[1]["args"]
     assert args[args.index("--resume") + 1] == "sid-abc"
-    assert args[args.index("--append-system-prompt") + 1] == guide(
-        session_token=record.session_token
+    assert args[args.index("--append-system-prompt") + 1] == told(
+        "primary", "claude_code", record.session_token
     )
     assert spawned[1]["process"].stdin.lines[-1]["message"]["content"][0]["text"] == (
         "new guide"
@@ -1040,6 +1031,7 @@ async def test_failed_resume_falls_back_to_fresh_spawn(tmp_path):
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
         process_factory=factory,
+        shelf=SHELF,
     )
     result = await host.deliver("issue-1", "recover", delegated=False)
 
@@ -1048,9 +1040,7 @@ async def test_failed_resume_falls_back_to_fresh_spawn(tmp_path):
     assert "--resume" in attempts[0]["args"]
     # The fallback spawn reuses the record, so both attempts carry the identity
     # minted when the key was first delivered to — including across the restart.
-    expected = agentdeck_session_instructions(provider="claude_code",
-        role="primary", session_token=host._records["issue-1"].session_token
-    )
+    expected = told("primary", "claude_code", host._records["issue-1"].session_token)
     assert attempts[0]["args"][attempts[0]["args"].index("--append-system-prompt") + 1] == (
         expected
     )
@@ -1098,6 +1088,7 @@ async def _host_with_resumable_chat(tmp_path, resume_fails):
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
         process_factory=factory,
+        shelf=SHELF,
     )
     return host, attempts
 
@@ -1211,7 +1202,7 @@ async def test_a_reviewer_starts_on_a_full_account_with_its_own_text_as_it_did(t
 
     assert review.accepted and review.action == "spawned"
     assert not nudge.accepted and nudge.reason == "at_capacity"
-    assert any("Session role: reviewer." in str(part) for part in spawned[1]["args"])
+    assert any("You are a reviewer chat" in str(part) for part in spawned[1]["args"])
     assert host._records["review-1"].role == "reviewer"
     assert "reviewer_role_v1" in host.snapshot()[SNAPSHOT_CAPABILITIES_KEY]
     await host.stop()
@@ -1765,11 +1756,7 @@ async def test_state_persists_across_host_restarts(tmp_path):
     assert "--resume" in args
     assert not any(arg.startswith("--mcp-config") for arg in args)
     assert args[args.index("--append-system-prompt") + 1].startswith(
-        agentdeck_session_instructions(
-            provider="claude_code",
-            role="primary",
-            session_token=reloaded._records["issue-1"].session_token,
-        )
+        told("primary", "claude_code", reloaded._records["issue-1"].session_token)
     )
     await reloaded.stop()
 
@@ -1872,11 +1859,8 @@ async def test_fresh_command_injects_agentdeck_session_guide(tmp_path):
     await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)
     args = spawned[0]["args"]
     assert args[args.index("--append-system-prompt") + 1] == (
-        agentdeck_session_instructions(provider="claude_code",
-            role="primary", session_token=host._records["issue-1"].session_token
-        )
+        told("primary", "claude_code", host._records["issue-1"].session_token)
     )
-    assert "Session role: primary user-facing coordinator" in AGENTDECK_SESSION_INSTRUCTIONS
     await host.stop()
 
 
@@ -2194,6 +2178,11 @@ async def test_a_keep_working_release_is_claimed_before_it_is_written(tmp_path, 
     assert live.pending_interaction is None
     lines = len(proc.stdin.lines)
     box = host.snapshot()["workers"]["issue-1"]["open_questions"]
+    # An answer whose own write broke half way is uncertain, never "not sent" (#6694).
+    kept, proc.stdin = proc.stdin, _DrainFails()
+    begun = await host.answer("issue-1", box["id"], answers={"unsure.0": ["b"]}, decision="accept")
+    assert (begun.accepted, begun.action) == (False, "uncertain")
+    proc.stdin = kept
     await host.answer("issue-1", box["id"], answers={"unsure.0": ["a"]}, decision="accept")
     assert [line["type"] for line in proc.stdin.lines[lines:]] == ["user"]
     # The reader lives on, and a log read again after a restart opens nothing twice.
@@ -2695,6 +2684,7 @@ async def test_reader_crash_reaps_child(tmp_path):
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
         process_factory=factory,
+        shelf=SHELF,
     )
     result = await host.deliver("issue-1", "go", cwd=str(tmp_path), delegated=False)
     assert result.accepted
@@ -2773,6 +2763,7 @@ async def test_reconcile_kills_orphan_at_startup(tmp_path, monkeypatch):
     host = ClaudeWorkerHost(
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=state_dir,
+        shelf=SHELF,
     )
     assert killed == [(4242, worker_mod.signal.SIGKILL)]
     # The record survives the reconcile so a later deliver can revive it.
@@ -2792,6 +2783,7 @@ async def test_reconcile_ignores_unowned_and_dead(tmp_path, monkeypatch):
     ClaudeWorkerHost(
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=state_dir,
+        shelf=SHELF,
     )
     assert killed == []  # sid-other not ours; sid-orphan pid is dead
 
@@ -2810,6 +2802,7 @@ async def test_reconcile_noop_without_sessions(tmp_path, monkeypatch):
     ClaudeWorkerHost(
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=state_dir,
+        shelf=SHELF,
     )
     assert called["read"] is False  # no owned session ids → registry never read
 
@@ -2843,6 +2836,7 @@ async def test_receipt_is_persisted_before_the_child_write(tmp_path):
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
         process_factory=factory,
+        shelf=SHELF,
     )
     holder["host"] = host
     result = await host.deliver(
@@ -3067,6 +3061,7 @@ async def test_write_then_init_timeout_is_uncertain_not_resent(tmp_path, monkeyp
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
         process_factory=factory,
+        shelf=SHELF,
     )
     result = await host.deliver(
         "chat-w", "go", cwd=str(tmp_path), fresh=True, delivery_id="w1", delegated=False
@@ -3156,7 +3151,7 @@ async def test_every_auto_chat_gets_the_skip_rules_and_block_hooks(tmp_path):
     assert "Bash(git status *)" in settings["permissions"]["allow"]
     programs = {rule.split("(")[1].split()[0] for rule in settings["permissions"]["allow"]}
     assert "gh" not in programs and "curl" not in programs
-    assert set(settings["hooks"]) == {"PermissionDenied", "PreToolUse"}
+    assert set(settings["hooks"]) == {"PermissionDenied", "PreToolUse", "SessionStart"}
     denied = settings["hooks"]["PermissionDenied"][0]["hooks"][0]
     assert denied["command"].endswith("scripts/claude_permission_hook.py")
     assert denied["timeout"] >= 7 * 24 * 3600
@@ -3172,7 +3167,7 @@ async def test_a_chat_outside_auto_mode_gets_the_block_hooks_but_no_skip_list(tm
     )
     settings = _settings(spawned[0]["args"])
     assert settings["permissions"]["allow"] == []
-    assert set(settings["hooks"]) == {"PermissionDenied", "PreToolUse"}
+    assert set(settings["hooks"]) == {"PermissionDenied", "PreToolUse", "SessionStart"}
     assert settings["skillListingMaxDescChars"] == 200  # every chat loads the list (#4080)
     assert settings["bashOutputMaxChars"] == 16_000  # about 4k tokens come back whole (#4725)
     await host.stop()
@@ -3226,7 +3221,7 @@ async def test_each_repository_gets_its_own_cut_of_tools_and_plugins(tmp_path):
         assert settings["enabledPlugins"] == off
         # The classifier skip list and hooks are still there beside the cut.
         assert "Bash(git status *)" in settings["permissions"]["allow"]
-        assert set(settings["hooks"]) == {"PermissionDenied", "PreToolUse"}
+        assert set(settings["hooks"]) == {"PermissionDenied", "PreToolUse", "SessionStart"}
     await host.stop()
 
 
@@ -3620,6 +3615,29 @@ async def test_hard_quota_result_opens_account_circuit(tmp_path):
     await _settle()
 
     assert account_health.open_circuit(cache, "claude_code:test") is not None
+    await host.stop()
+
+
+@pytest.mark.parametrize(
+    ("answer", "out"),
+    [
+        ("Failed to authenticate: OAuth session expired and could not be refreshed", True),
+        ("Failed to authenticate. API Error: 401 Invalid authentication credentials", True),
+        ("The log says: Failed to authenticate", False),
+        ("Failed to authenticate was the error I found.\nI fixed it.", False),
+        ("Done", False),
+    ],
+)
+async def test_a_sign_in_that_no_longer_works_is_kept_for_the_account(tmp_path, answer, out):
+    """#6894: nine chats were started on a signed-out account on 19 Dec 2026."""
+    cache = tmp_path / "usage"
+    host, spawned = _host(tmp_path, usage_cache_dir=cache)
+    await host.deliver("issue-1", "work", cwd=str(tmp_path), delegated=False)
+    spawned[0]["process"].stdout.emit(
+        {"type": "result", "subtype": "success", "is_error": True, "result": answer}
+    )
+    await _settle()
+    assert (account_health.signed_out(cache, "claude_code:test") is not None) is out
     await host.stop()
 
 
@@ -4168,6 +4186,7 @@ def _host_without_init(tmp_path: Path) -> tuple[ClaudeWorkerHost, list]:
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
         process_factory=factory,
+        shelf=SHELF,
     )
     return host, spawned
 
@@ -4527,6 +4546,7 @@ async def test_a_pre_write_rejection_after_a_stop_stays_cancelled(tmp_path):
                 Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
                 state_dir=tmp_path / "state",
                 process_factory=factory,
+                shelf=SHELF,
             ),
             spawned,
         )
@@ -4831,13 +4851,15 @@ def _held_host(tmp_path: Path, monkeypatch, spawned: list, hosts: list) -> Claud
         args = list(args)
         held = args[: args.index("--") + 1] + [sys.executable, str(script), str(tmp_path / "go")]
         spawned.append(held)
-        return await asyncio.create_subprocess_exec(*held, **kwargs)
+        host.started = await asyncio.create_subprocess_exec(*held, **kwargs)
+        return host.started
 
     host = ClaudeWorkerHost(
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
         process_factory=factory,
         hold_processes=True,
+        shelf=SHELF,
     )
     hosts.append(host)
     return host
@@ -4856,6 +4878,8 @@ async def test_a_held_worker_finishes_its_turn_and_question_across_a_restart(
     await _until(lambda: first._holders["issue-1"].written() == {"d-1"})
     await _until(lambda: first._live["issue-1"].pending_interaction)
     await first.stop()
+    # What a runtime's end does to the children it still has (#6694).
+    first.started._transport.close()
 
     second = _held_host(tmp_path, monkeypatch, spawned, held_sockets)
     assert await second.reattach() == ["issue-1"]
@@ -4908,6 +4932,7 @@ def test_a_reconnect_settles_the_writes_a_dead_runtime_left_uncertain(tmp_path):
     host = ClaudeWorkerHost(
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
+        shelf=SHELF,
     )
     now = time.time()
     info = HolderInfo(
@@ -5061,6 +5086,7 @@ async def test_the_log_a_holder_left_is_read_one_capped_line_at_a_time(tmp_path,
     host = ClaudeWorkerHost(
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
+        shelf=SHELF,
     )
     rec = WorkerRecord(key="k", cwd=str(tmp_path), session_id="sid", turn_open_at=1.0)
     host._records["k"] = rec
@@ -5166,6 +5192,7 @@ def _spare_host(tmp_path, **kwargs):
         state_dir=tmp_path / "state",
         process_factory=factory,
         **kwargs,
+        shelf=SHELF,
     )
     return host, spawned
 
@@ -5188,9 +5215,11 @@ async def test_a_spare_cli_takes_a_new_chats_first_message_without_a_spawn(tmp_p
     assert "--append-system-prompt" in spawned[0]["args"]
     # #6505: subagents never see that guide, so what slows the host is told to them apart.
     args = spawned[0]["args"]
-    told = args[args.index("--append-subagent-system-prompt") + 1]
-    assert "Never search the whole computer" in told
-    assert "Read the journal by exact unit" in told
+    helper = args[args.index("--append-subagent-system-prompt") + 1]
+    assert helper == told("claude-helper", "claude_code", "tok-1")
+    todays = start_text("claude-helper")
+    assert "Never search the whole computer" in todays
+    assert "Read the journal by exact unit" in todays
     assert spawned[0]["kwargs"]["env"]["AGENTDECK_SESSION_TOKEN"] == "tok-1"
 
     caplog.set_level("INFO", logger="agentdeck.providers.claude_code.worker")

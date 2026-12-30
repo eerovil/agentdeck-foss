@@ -83,11 +83,11 @@ class Holder:
         self.reading_child = True
         # Delivery ids already handed to the CLI. A second line under one of them is
         # dropped: a runtime that retries a delivery it was unsure of must not run it twice.
-        try:
-            with open(f"{exit_path}.writes") as ledger:
-                self.accepted = set(ledger.read().splitlines())
-        except FileNotFoundError:
-            self.accepted = set()
+        # The list exists before any id can be asked for, so a missing one later means lost,
+        # never empty (#6692).
+        with open(f"{exit_path}.writes", "a+") as ledger:
+            ledger.seek(0)
+            self.accepted = set(ledger.read().splitlines())
         self.selector.register(self.listener, selectors.EVENT_READ, "accept")
         self.selector.register(self.child_out, selectors.EVENT_READ, "child")
 
@@ -254,7 +254,10 @@ class Holder:
     def _record_write(self, delivery_id: str) -> None:
         # Recorded first: a holder that dies between the two leaves a delivery that reads
         # as possibly sent, never one that reads as unsent and goes out twice.
-        fd = os.open(f"{self.exit_path}.writes", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            fd = os.open(f"{self.exit_path}.writes", os.O_WRONLY | os.O_APPEND)
+        except FileNotFoundError:
+            return  # lost: a new list would deny the ids in the old one, no list denies nothing
         try:
             os.write(fd, delivery_id.encode() + b"\n")
             os.fsync(fd)

@@ -21,7 +21,7 @@ from agentdeck.voice import talk as talks
 from agentdeck.voice.ear import Ear, Phrase, is_echo
 from agentdeck.voice.mind import Ask, Mind, MindFailed, Sentence, Wish, pieces
 from agentdeck.voice.parts import Part
-from agentdeck.voice.places import CORRECT, DECK, GREET, KITCHEN, NUDGE
+from agentdeck.voice.places import CALLED, CORRECT, DECK, GREET, KITCHEN, NUDGE
 from agentdeck.voice.requests import left
 from agentdeck.voice.talk import Facts, SpeechFailed, Talk
 from agentdeck.voice.timeline import KEPT, Timeline, read_file
@@ -228,8 +228,8 @@ class Phone:
         self.talk.post("close", reason="stopped", by_them=True)
         await self.talk.over.wait()
 
-    async def hang_up(self):
-        self.talk.post("gone", send=self.send)
+    async def hang_up(self, update=False):
+        self.talk.post("gone", send=self.send, update=update)
         await self.settle()
 
     def of(self, kind):
@@ -457,6 +457,66 @@ async def test_a_short_answer_not_made_out_is_asked_for_again_once(phone):
     await phone.speak("")
     await phone.quiet(3)
     assert phone.said.count(DECK.again) == 1
+
+
+@pytest.mark.parametrize("when", ["before", "while they speak", "as it is made"])
+async def test_words_after_a_sound_without_words_are_not_asked_for_again(phone, when):
+    """It had sent the request, and then asked them to say it again (#6897)."""
+    await phone.ask("mitä tehdään", "Imuroidaanko olohuone?")
+    await phone.play()
+    say, made = phone.deck.say, asyncio.Event()
+
+    async def slow(text):
+        if text == DECK.again:
+            await made.wait()
+        return await say(text)
+
+    phone.deck.say = slow
+    if when == "while they speak":
+        phone.deck.gate.clear()
+    await phone.speak("")
+    if when == "as it is made":
+        await phone.quiet(1.5)
+        assert [line.text for line in phone.talk.mouth.lines if line.state == "making"]
+    phone.mind.answers.append("Selvä, imuroidaan.")
+    phone.deck.words.append("niin, imuroi olohuone")
+    await phone.sound(0.5, 0.9)
+    phone.deck.gate.set()
+    await phone.settle()
+    await phone.sound(0.5, 0.9)
+    await phone.sound(0.45)
+    made.set()
+    await phone.settle()
+    await phone.play()
+    await phone.quiet(4)
+    assert phone.said[-1] == "Selvä, imuroidaan." and DECK.again not in phone.said
+    assert DECK.again not in phone.talk.tell
+
+
+async def test_a_sound_after_the_words_that_answered_is_not_asked_about(phone):
+    await phone.ask("mitä tehdään", "Imuroidaanko olohuone?")
+    await phone.play()
+    gate = asyncio.Event()
+    await phone.ask("joo", (gate, "Selvä."))
+    await phone.speak("")
+    gate.set()
+    await phone.settle()
+    await phone.play()
+    await phone.quiet(3)
+    assert phone.said[-1] == "Selvä." and DECK.again not in phone.said
+
+
+async def test_what_was_lost_after_the_words_is_still_asked_for(phone):
+    phone.deck.gate.clear()
+    await phone.ask("laita musiikkia", "Laitan.")
+    await phone.sound(0.5, 0.9)
+    phone.talk.post("mic_off")  # in the middle of their next sentence
+    await phone.settle()
+    phone.deck.gate.set()
+    await phone.settle()
+    await phone.play()
+    await phone.quiet(2)
+    assert phone.said == ["Laitan.", DECK.again]
 
 
 @pytest.mark.parametrize("age, again", [(50, 1), (70, 0)])
@@ -1000,6 +1060,8 @@ for line in sys.stdin:
         continue
     text = told["message"]["content"]
     said = "Moikka!" if text.endswith("no question.]") else "Kuulin sen. Kerronko lisää?"
+    if "The facts changed after" in text:  # read late on a busy host: nothing to put right
+        said = "..."
     delta = {"type": "content_block_delta", "delta": {"text": said}}
     print(json.dumps({"type": "stream_event", "event": delta}), flush=True)
     print(json.dumps({"type": "result"}), flush=True)
@@ -1274,6 +1336,67 @@ async def test_the_kitchens_name_alone_wakes_and_a_short_word_after_it_counts(ph
     assert phone.talk.ear.resting and not phone.talk.timeline.of("heard", "open")
 
 
+def nudges(phone):
+    return [note for ask in phone.mind.asked for note in ask.notes if note in (NUDGE, CALLED)]
+
+
+@pytest.mark.parametrize("breath", ["one", "two"])
+async def test_the_first_words_after_the_kitchens_name_are_not_met_with_silence(phones, breath):
+    """A misheard request was, twice over, and they had to call again (#6897)."""
+    phone, _ = await resting_kitchen(phones)
+    phone.mind.answers = ["...", "Imuroidaanko jotain?", "...", "..."]
+    phone.deck.names.append((True, breath == "one"))
+    if breath == "two":
+        await phone.sound(0.8, 0.9)
+        await phone.sound(0.45)
+    await phone.speak("Alexa, vimuroidaan poltari" if breath == "one" else "vimuroidaan poltari")
+    await phone.quiet(5)
+    assert nudges(phone) == [CALLED] and phone.said == ["Imuroidaanko jotain?"]
+    await phone.play()
+    await phone.speak("mennään jo syömään")  # the room's own talk
+    await phone.quiet(5)
+    assert nudges(phone) == [CALLED, NUDGE] and len(phone.said) == 1
+
+
+async def test_room_talk_after_an_answered_call_may_be_met_with_silence(phones):
+    phone, _ = await resting_kitchen(phones)
+    phone.deck.names.append((True, True))
+    phone.mind.answers = ["Pariisi.", "...", "..."]
+    await phone.speak("Alexa, mikä on Ranskan pääkaupunki")
+    await phone.play()
+    await phone.speak("mennään jo syömään")
+    await phone.quiet(5)
+    assert nudges(phone) == [NUDGE] and phone.said == ["Pariisi."]
+
+
+@pytest.mark.parametrize("woken", ["tap", "just asleep", "tap after a call with no words"])
+async def test_what_is_said_without_its_name_may_be_met_with_silence(phones, woken):
+    if woken == "just asleep":
+        phone = await falls_asleep(phones, KITCHEN)
+    else:
+        phone, _ = await resting_kitchen(phones)
+        if "call" in woken:
+            phone.deck.names.append((True, False))
+            await phone.sound(0.8, 0.9)
+            await phone.quiet(9)
+            assert phone.talk.ear.resting
+        phone.talk.post("press")
+        await phone.settle()
+    phone.mind.answers = ["...", "..."]
+    await phone.speak("mennään jo syömään")
+    await phone.quiet(5)
+    assert nudges(phone) == [NUDGE] and not phone.said
+
+
+async def test_the_decks_name_changes_nothing_in_its_silence(phone):
+    await rests(phone)
+    phone.deck.names.append((True, True))
+    phone.mind.answers = ["...", "..."]
+    await phone.speak({"segments": [{"text": "Hei Charvis, hmm"}]})
+    await phone.quiet(5)
+    assert nudges(phone) == [NUDGE]
+
+
 @pytest.mark.parametrize("ends", ["fails", "tap", "gap"])
 async def test_an_early_look_for_the_name_that_comes_to_nothing(phones, ends):
     phone, asked = await resting_kitchen(phones)
@@ -1404,11 +1527,11 @@ async def test_the_kitchen_hears_from_across_the_room_and_anyone(monkeypatch, pl
 @pytest.mark.parametrize("place, chat", [(DECK, ""), (KITCHEN, "chat-1")])
 async def test_the_deck_knows_which_chat_a_talk_is_in(voice_deck, monkeypatch, place, chat):
     """Its own messages there ask for a spoken Finnish answer, and a question box is turned
-    down (`voice_mode_on`), from the talk's start to whatever end it has."""
+    down (`voice_mode_on`), from the talk's start to whatever end it has. No page needs to
+    listen to the chat's topic: the new chat page does not (#6947)."""
     from starlette.datastructures import QueryParams
 
     from agentdeck import voice_lines
-    from agentdeck.state import chat_topic
     from agentdeck.voice_lines import DECK_NEWS_LINE_FI, VOICE_LINE_FI, deck_line
     from agentdeck.web.work_view import voice_mode_on
 
@@ -1416,7 +1539,7 @@ async def test_the_deck_knows_which_chat_a_talk_is_in(voice_deck, monkeypatch, p
     state = app.state.app_state
     legs, woken = ["codex:test:sid"], []
     monkeypatch.setattr(state, "sessions", {legs[0]: state.sessions[legs[0]]})
-    monkeypatch.setattr(state, "chat_identity_key", lambda _key: "chat-1")
+    monkeypatch.setattr(state, "chat_identity_key", lambda _key, *_: "chat-1")
     monkeypatch.setattr(
         routes_voice.meta_chat, "deck_chat_session_key", lambda *_args: legs[-1] if legs else None
     )
@@ -1425,8 +1548,8 @@ async def test_the_deck_knows_which_chat_a_talk_is_in(voice_deck, monkeypatch, p
 
     def line():
         return deck_line(
-            "wake-on:7",
-            "AgentDeck wake-on: a/b#1 was merged.",
+            "work-notice-wake:7",
+            "AgentDeck: a Work sent you a notice.",
             voice_on=voice_mode_on(state, ("chat-1", legs[-1])),
             deck_chat=place is DECK,
             language="fi",
@@ -1434,39 +1557,38 @@ async def test_the_deck_knows_which_chat_a_talk_is_in(voice_deck, monkeypatch, p
         )
 
     wanted = DECK_NEWS_LINE_FI if place is DECK else VOICE_LINE_FI
-    with state.bus.subscribe(chat_topic("chat-1")):  # the chat's page is open
-        assert line() == ""
-        first = await routes_voice._talk(page, place, chat)
-        assert line() == wanted and woken == legs
-        assert first.save()
-        second = await routes_voice._talk(page, place, chat)  # another page takes it
-        assert first.over.is_set() and line() == wanted
-        # It knows since when nothing was read aloud (#6502), also after a web restart.
-        since = first.timeline.state["upto"][2]
-        assert since and second.ports.away[0] == since < second.ports.away[1]
-        assert list(second.ports.away) == read_file(second.timeline.path)["state"]["away"]
-        legs.append("codex:test:next")  # the chat goes on in another session
-        state.sessions = {legs[-1]: state.sessions[legs[0]]}
-        second.ports._chat_key()
-        assert list(voice_lines.voice_on) == [legs[-1]] and line() == wanted
-        assert woken == [legs[0], *legs]
-        await second.end("stopped")
-        assert line() == "" and not voice_lines.voice_on
-        second.ports._chat_key()  # what was still on its way
-        assert line() == ""
-        third = await routes_voice._talk(page, place, chat)
-        assert line() == wanted
-        third.post("fail", reason="error")
-        await asyncio.wait_for(third.over.wait(), 15)
-        assert line() == ""
-        kept, state.sessions = state.sessions, {}
-        found, legs[:] = list(legs), []
-        last = await routes_voice._talk(page, place, chat)  # the chat is not known yet
-        assert not voice_lines.voice_on
-        state.sessions, legs[:] = kept, found
-        last.ports._chat_key()
-        assert line() == wanted
-        await last.end("stopped")
+    assert line() == ""
+    first = await routes_voice._talk(page, place, chat)
+    assert line() == wanted and woken == legs
+    assert first.save()
+    second = await routes_voice._talk(page, place, chat)  # another page takes it
+    assert first.over.is_set() and line() == wanted
+    # It knows since when nothing was read aloud (#6502), also after a web restart.
+    since = first.timeline.state["upto"][2]
+    assert since and second.ports.away[0] == since < second.ports.away[1]
+    assert list(second.ports.away) == read_file(second.timeline.path)["state"]["away"]
+    legs.append("codex:test:next")  # the chat goes on in another session
+    state.sessions = {legs[-1]: state.sessions[legs[0]]}
+    second.ports._chat_key()
+    assert list(voice_lines.voice_on) == [legs[-1]] and line() == wanted
+    assert woken == [legs[0], *legs]
+    await second.end("stopped")
+    assert line() == "" and not voice_lines.voice_on
+    second.ports._chat_key()  # what was still on its way
+    assert line() == ""
+    third = await routes_voice._talk(page, place, chat)
+    assert line() == wanted
+    third.post("fail", reason="error")
+    await asyncio.wait_for(third.over.wait(), 15)
+    assert line() == ""
+    kept, state.sessions = state.sessions, {}
+    found, legs[:] = list(legs), []
+    last = await routes_voice._talk(page, place, chat)  # the chat is not known yet
+    assert not voice_lines.voice_on
+    state.sessions, legs[:] = kept, found
+    last.ports._chat_key()
+    assert line() == wanted
+    await last.end("stopped")
 
 
 async def test_a_chats_voice_log_shows_its_talks_and_what_the_old_voice_mode_saved(voice_deck):

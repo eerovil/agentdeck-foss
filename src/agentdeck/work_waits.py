@@ -41,6 +41,7 @@ RETRY = "retry"  # the deck tries again after a usage limit (#2928)
 PARTS = "parts"  # its open sub-issues (#5910)
 SCHEDULE = "schedule"  # a schedule's issue stays open on purpose (#2998)
 UNKNOWN = "unknown"
+NOT_TOLD = "not_told"  # nobody can tell whether its agent works (#6869)
 HANDOVER = "handover"  # a message is on its way to its chat (#6257)
 SETTLING = "settling"  # a stop too new to tell, or its agent is asked about it (#6346)
 
@@ -70,6 +71,8 @@ class Wait:
         """The wait as a sentence under a headline that says Waiting."""
         if not self.what:
             return f"{SOMETHING}."
+        if self.kind == NOT_TOLD:
+            return f"{self.what}."
         what = self.what.rstrip(".")
         if self.kind == REMINDER and self.until is not None:
             return f"{work_date.waiting_text(self.until, datetime.now(UTC))}: {what}."
@@ -94,6 +97,10 @@ def unknown(until: datetime | None = None) -> Wait:
     return Wait("", UNKNOWN, until=until)
 
 
+def not_told() -> Wait:
+    return Wait("", NOT_TOLD, "What its chat is doing is not known")
+
+
 def of_wake_on(wait: Any) -> Wait:
     """A chat's wake-on (``wake_on.WakeRequest``)."""
     until = datetime.fromtimestamp(wait.deadline, UTC)
@@ -108,6 +115,8 @@ def ordered(waits: Iterable[Wait]) -> tuple[Wait, ...]:
     def place(wait: Wait) -> tuple:
         rank = _ORDER.index(wait.kind) if wait.kind in _ORDER else len(_ORDER)
         until = wait.until.timestamp() if wait.until is not None else float("inf")
-        return wait.who == AGENT, not wait.what, rank, until, wait.kind, wait.what
+        # Said before why the core cannot tell: that is the same fact in the deck's own words.
+        untold = not wait.who and wait.kind != NOT_TOLD
+        return wait.who == AGENT, not wait.what, rank, until, untold, wait.kind, wait.what
 
     return tuple(sorted(waits, key=place))

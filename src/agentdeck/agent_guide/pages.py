@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from .. import mac_runner
-from ..providers.instructions import messages_offered, session_guide_fingerprint
+from ..providers.session_roles import session_guide_fingerprint
+from ..work_drafts import messages_offered
 from .composer import Composer, Facts
 
 

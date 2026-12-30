@@ -11,8 +11,9 @@ from fastapi.responses import PlainTextResponse
 
 from ..agent_guide.composer import Composer
 from ..agent_guide.pages import host_facts
-from ..providers.instructions import GUIDE_ROUTE
 from .deps import require_access
+
+GUIDE_ROUTE = "/api/guide"
 
 router = APIRouter(dependencies=[Depends(require_access)])
 

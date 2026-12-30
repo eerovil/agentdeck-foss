@@ -21,16 +21,12 @@ import time
 from pathlib import Path
 
 import pytest
+from told_texts import start_text, told
 from worker_harness import claude_host as _host
 from worker_harness import settle as _settle
 
 from agentdeck.providers.claude_code import locked
-from agentdeck.providers.instructions import (
-    GUIDED_ROLES,
-    LOCKED_SYSTEM_PROMPT,
-    agentdeck_session_instructions,
-    stored_session_role,
-)
+from agentdeck.providers.session_roles import stored_session_role
 
 ROOT = Path(__file__).resolve().parent.parent
 READER = ROOT / "scripts" / "locked_fetch_server.py"
@@ -527,7 +523,9 @@ async def test_a_locked_chat_spawns_with_its_limits_fresh_and_resumed(tmp_path, 
     assert "--strict-mcp-config" in args and "--disable-slash-commands" in args
     assert _flag(args, "--permission-mode") == "dontAsk"
     assert _flag(args, "--allowedTools") == "WebSearch mcp__deckfetch__hae_sivu mcp__keep__*"
-    assert _flag(args, "--system-prompt") == f"{LOCKED_SYSTEM_PROMPT}\n\nVastaa suomeksi."
+    assert _flag(args, "--system-prompt") == (
+        f"{told('locked', 'claude_code', 'tok-k')}\n\nVastaa suomeksi."
+    )
     assert _flag(args, "--model") == "haiku"
     assert not any("bypass" in item or "dangerously" in item for item in args)
     assert "--settings" not in args
@@ -658,10 +656,9 @@ def test_a_bad_server_name_refuses_and_codex_has_no_locked_role(tmp_path):
     with pytest.raises(locked.LockedChatRefused):
         locked.mcp_servers(str(folder))
     with pytest.raises(ValueError):
-        agentdeck_session_instructions(provider="codex", role="locked")
+        start_text("locked", "codex")
     # A resumed locked chat stays locked: it never falls back to a guided role.
     assert stored_session_role("locked") == "locked"
-    assert "locked" not in GUIDED_ROLES
 
 
 def _cli_check():

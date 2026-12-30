@@ -17,7 +17,6 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from worker_harness import claude_host as _host
@@ -269,7 +268,7 @@ async def test_an_open_chat_page_follows_the_wake(tmp_path):
     """The sentence promises a restart only while one is planned, without a reload (#5275)."""
     from test_web import _app_with_state
 
-    from agentdeck.web.routes_sse import _session_stream
+    from agentdeck.web.chat.details import panels
 
     app = _app_with_state(tmp_path)
     key = "claude_code:test:sid1"
@@ -289,48 +288,28 @@ async def test_an_open_chat_page_follows_the_wake(tmp_path):
         scheduled.schedule(wake)
         return wake
 
-    async def connected():
-        return False
+    def notice():
+        """What the page's stream sends next: the watch draws it again at each look."""
+        return panels(app, state.chat_identity_key(key), state.sessions[key])["worker-exit"]
 
-    request = SimpleNamespace(app=app, query_params={}, is_disconnected=connected)
-    stream = _session_stream(request, key)
-
-    async def notice(expected):
-        """The stream's next notices, up to the one with ``expected`` in it."""
-        for _ in range(40):
-            event = await asyncio.wait_for(stream.__anext__(), timeout=5.0)
-            if "event: worker-exit\n" in event and expected(event):
-                return
-        pytest.fail("the open page never got the notice")
-
-    def restarts(event):
-        return "AgentDeck starts it again by itself" in event
-
-    def asks(event):
-        return "Send another message to start it again." in event
-
-    def empty(event):
-        return "worker-exit-notice" not in event
-
-    try:
-        await notice(empty)
-        # It dies while the page is open, then the person cancels the wake.
-        wake = stop(now)
-        await notice(restarts)
-        assert scheduled.cancel(wake.id, wake.chat_id)
-        await notice(asks)
-        # The next death's wake could not be sent.
-        wake = stop(now + timedelta(seconds=1))
-        await notice(restarts)
-        scheduled._give_up(wake, "refused", "refused")
-        await notice(asks)
-        # The worker runs again: nothing left to say.
-        state.update_session(replace(
-            state.sessions[key], status=SessionStatus.LIVE, worker_exit_reason=""
-        ))
-        await notice(empty)
-    finally:
-        await stream.aclose()
+    restarts = "AgentDeck starts it again by itself"
+    asks = "Send another message to start it again."
+    assert "worker-exit-notice" not in notice()
+    # It dies while the page is open, then the person cancels the wake.
+    wake = stop(now)
+    assert restarts in notice()
+    assert scheduled.cancel(wake.id, wake.chat_id)
+    assert asks in notice()
+    # The next death's wake could not be sent.
+    wake = stop(now + timedelta(seconds=1))
+    assert restarts in notice()
+    scheduled._give_up(wake, "refused", "refused")
+    assert asks in notice()
+    # The worker runs again: nothing left to say.
+    state.update_session(
+        replace(state.sessions[key], status=SessionStatus.LIVE, worker_exit_reason="")
+    )
+    assert "worker-exit-notice" not in notice()
 
 
 @pytest.mark.asyncio

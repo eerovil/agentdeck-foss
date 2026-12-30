@@ -40,6 +40,8 @@ class _Store:
 class _Injector:
     """Mutable queue items, with the same twelve-item presentation window."""
 
+    saves_at_once = False
+
     def __init__(self, outcome="failed", *, churn=0, previous=None, missing=None):
         self.outcome = outcome
         self.churn = churn

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from scan_state import from_scan
 from worker_harness import settle
 
 from agentdeck import keep_warm
@@ -65,25 +66,29 @@ def test_only_a_chat_whose_works_all_wait_on_the_deck_is_pinged(cards, expected)
     assert keep_warm.waiting_chats([_card(*card) for card in cards], owners.get) == expected
 
 
+def _window(session):
+    return keep_warm.window(session, from_scan(session))
+
+
 def test_a_ping_is_due_45_to_50_minutes_after_the_last_call_for_four_hours():
     # Counted from the call's own row, not from the chat's last message.
-    assert keep_warm.window(_session(call_at=T0 + _minutes(3))) == (
+    assert _window(_session(call_at=T0 + _minutes(3))) == (
         T0 + _minutes(48),
         T0 + _minutes(53),
     )
     # Each ping's own call opens the next window, while that falls within four hours of
     # the last real turn: the fifth ping at 3 h 45 min is the last.
     warm_ping = dict(keep_warm_turn=True, last=T0)
-    assert keep_warm.window(_session(call_at=T0 + _minutes(180), **warm_ping)) is not None
-    assert keep_warm.window(_session(call_at=T0 + _minutes(194), **warm_ping)) is not None
-    assert keep_warm.window(_session(call_at=T0 + _minutes(195), **warm_ping)) is None
+    assert _window(_session(call_at=T0 + _minutes(180), **warm_ping)) is not None
+    assert _window(_session(call_at=T0 + _minutes(194), **warm_ping)) is not None
+    assert _window(_session(call_at=T0 + _minutes(195), **warm_ping)) is None
     # A warm ping writes a little and reads the rest: the pings go on.
-    assert keep_warm.window(_session(read=90_000, written=1_200, **warm_ping)) is not None
+    assert _window(_session(read=90_000, written=1_200, **warm_ping)) is not None
     # A ping that came too late rebuilt the cache, and ends the series ...
-    assert keep_warm.window(_session(read=0, written=90_000, **warm_ping)) is None
-    assert keep_warm.window(_session(read=20_000, written=70_000, **warm_ping)) is None
+    assert _window(_session(read=0, written=90_000, **warm_ping)) is None
+    assert _window(_session(read=20_000, written=70_000, **warm_ping)) is None
     # ... until the next real turn, whose own cold start is no reason to stop.
-    assert keep_warm.window(_session(read=0, written=90_000)) is not None
+    assert _window(_session(read=0, written=90_000)) is not None
 
 
 @pytest.mark.parametrize(
@@ -101,9 +106,9 @@ def test_a_ping_is_due_45_to_50_minutes_after_the_last_call_for_four_hours():
     ],
 )
 def test_a_chat_that_is_working_failed_or_without_an_hour_cache_gets_no_ping(over):
-    assert keep_warm.window(_session(**over)) is None
+    assert _window(_session(**over)) is None
     # #4752: a stopped process is no reason. The runtime may resume it.
-    assert keep_warm.window(_session(status=SessionStatus.IDLE)) == (
+    assert _window(_session(status=SessionStatus.IDLE)) == (
         T0 + _minutes(45),
         T0 + _minutes(50),
     )
@@ -138,6 +143,8 @@ def test_a_chat_whose_only_wait_is_a_time_over_five_hours_away_is_not_pinged(wai
 
 
 def test_an_account_at_its_limit_or_of_unknown_usage_is_not_spent_on():
+    now = datetime.now(UTC)
+
     def usage(*values, stale=False):
         return UsageSnapshot(
             account_key="claude_code:main",
@@ -145,7 +152,7 @@ def test_an_account_at_its_limit_or_of_unknown_usage_is_not_spent_on():
             five_hour_resets_at=None,
             seven_day_pct=values[1] if len(values) > 1 else None,
             seven_day_resets_at=None,
-            fetched_at=T0,
+            fetched_at=now,
             stale=stale,
         )
 
@@ -180,6 +187,7 @@ def _service(tmp_path, session, provider, **flags):
         queued=lambda key: flags.get("queued", False),
         at_limit=lambda key: flags.get("at_limit", False),
         on_change=changed.append,
+        doing=from_scan,
     )
     return service, db, changed
 

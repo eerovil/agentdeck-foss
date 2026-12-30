@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from told_texts import pages, start_text
 
 from agentdeck import live_prototype
 from agentdeck.agent_guide.folder import PRIVATE, RULES
 from agentdeck.app import create_app
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, InjectConfig
 from agentdeck.models import Capability, Session, SessionStatus
-from agentdeck.providers.instructions import AGENTDECK_SESSION_INSTRUCTIONS, guide_topics
 
 pytestmark = pytest.mark.anyio
 
@@ -69,15 +69,15 @@ async def test_agent_registers_link_records_steps_and_page_shows_them(tmp_path):
         )
         # Every chat's guide sends any "live prototype" ask here (#3760), through the
         # prototype topic it reads on request since #4459.
-        pointer = " ".join(AGENTDECK_SESSION_INSTRUCTIONS.split())
+        pointer = " ".join(start_text("primary").split())
         assert 'says "live prototype" in any wording' in pointer
         assert "asks for a diagram" in pointer
-        assert "`GET $AGENTDECK_URL/api/guide/prototype`" in pointer
+        assert "[page prototype]" in pointer
         trigger = " ".join((await client.get("/api/guide/prototype")).text.split())
         # Every topic moved out of the guide is served word for word (#4459).
         # The public copy has no page for the owner's own tools.
         private = set() if (RULES / PRIVATE).exists() else {"mac-runner", "messages"}
-        topics = {t: text for t, text in guide_topics().items() if t not in private}
+        topics = {t: text for t, text in pages().items() if t not in private}
         for topic, text in topics.items():
             served = await client.get(f"/api/guide/{topic}")
             assert served.status_code == 200 and served.text == text, topic

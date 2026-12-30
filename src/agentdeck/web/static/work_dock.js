@@ -47,6 +47,8 @@
     var move = window.navigation && window.navigation.activation;
     var from = move && move.navigationType === 'push' && move.from && move.from.url;
     if (!before || !from || !/^\/(sessions|chats)\//.test(new URL(from).pathname)) return false;
+    // The empty side chat and a new Work from a reply (`?writing=`) are pages of their own.
+    if ([from, location.href].some(function (at) { return new URL(at).searchParams.has('writing'); })) return false;
     var work = document.querySelector('body.work-page .work-main[data-open-chat]');
     if (work ? location.hash === '#page' : !dock) return false;
     var here = work ? work.dataset.openChatKey + ' ' + location.pathname : dock.shown;
@@ -149,7 +151,7 @@
 
   // At its lowest the chat still shows its handle, header and message box.
   function lowHeight() {
-    var form = dock.detail.querySelector('.inject-form');
+    var form = dock.detail.querySelector('.chat-box');
     var need = dock.handle.offsetHeight + dock.head.offsetHeight + (form ? form.offsetHeight + 20 : 24);
     return Math.min(need, dock.layout.clientHeight * .6);
   }
@@ -171,7 +173,7 @@
       seen = detail.clientHeight;
     });
     observer.observe(detail);
-    var form = detail.querySelector('.inject-form');
+    var form = detail.querySelector('.chat-box');
     if (form) observer.observe(form);
     return observer;
   }

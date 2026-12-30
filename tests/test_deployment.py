@@ -138,6 +138,27 @@ def test_a_blocked_deploy_is_visible_without_any_release_markers(tmp_path, monke
     assert status.blocked_reason == "live checkout is dirty and a deploy is waiting"
 
 
+def test_the_mark_names_each_program_that_is_behind(tmp_path, monkeypatch):
+    """#6844: a program without a record is not in use here; the runtime always is."""
+    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(tmp_path))
+    new, old = "a" * 40, "b" * 40
+    for record, sha in {"web": new, "runtime": new, "services": old, "speech": old}.items():
+        (tmp_path / f"{record}_sha").write_text(f"{sha}\n")
+
+    assert deployment_status().behind == ("Work services", "Speech")
+    assert not deployment_status().in_sync
+
+    for record in ("services", "speech"):
+        (tmp_path / f"{record}_sha").write_text(f"{new}\n")
+    assert deployment_status().behind == () and deployment_status().in_sync
+    (tmp_path / "speech_sha").unlink()
+    (tmp_path / "speech_failed_sha").write_text(f"{new}\n")  # given up on until a merge
+    assert deployment_status().behind == ("Speech",)
+    (tmp_path / "speech_failed_sha").unlink()
+    (tmp_path / "runtime_sha").unlink()  # restarted by hand, not proven yet
+    assert deployment_status().behind == ("Runtime",)
+
+
 def test_a_render_on_the_event_loop_reads_no_deploy_file(tmp_path, monkeypatch):
     """#4849: every page renders the pill on the event loop, so the template global only
     reads what the collector's thread last read: no file, no ``git show``. Before that

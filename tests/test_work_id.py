@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 import pytest
+from chat_rows import register
 
 from agentdeck.db import Db
 from agentdeck.models import IssueRef, Session, SessionStatus
@@ -104,7 +105,7 @@ def test_state_records_registered_inferred_and_already_known_work(tmp_path):
     path = tmp_path / "deck.db"
     db = Db(path)
     # An issue registered before the works table existed.
-    db.record_session_issue("claude_code:main:old-1", IssueRef("eerovil/agentdeck", 1))
+    register(db, "claude_code:main:old-1", issues=[IssueRef("eerovil/agentdeck", 1)])
     state = AppState(db=db, budget_db=db)
     state.set_issues("claude_code:main:reg-1", (IssueRef("EeroVil/agentdeck", 2),))
     state.replace_account_sessions(

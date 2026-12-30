@@ -801,6 +801,62 @@ def _no_live_epic_parent(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def saves_at_once(monkeypatch):
+    """What is saved about chats is there when the call that saves it returns (#6721).
+
+    The deck saves it beside its main loop, so a test that reads it back at once would be a
+    race. ``test_chat_facts`` tests that line itself, and puts nothing in this one's place.
+    """
+    from concurrent.futures import wait
+
+    from agentdeck.chat_facts import SaveLine
+
+    put = SaveLine.put
+
+    def put_and_wait(line, sessions, save):
+        future = put(line, sessions, save)
+        wait([future])
+        return future
+
+    monkeypatch.setattr(SaveLine, "put", put_and_wait)
+
+
+@pytest.fixture(autouse=True)
+def _state_from_the_given_session(request, monkeypatch):
+    """A chat that the chat table does not know does what the test wrote on its ``Session``
+    (#6869). Most tests of pages and jobs have no agent's file for the table to read. One about
+    the table or the door itself marks itself ``real_chat_state``.
+    """
+    if request.node.get_closest_marker("real_chat_state") is not None:
+        return
+    from scan_state import from_scan
+
+    from agentdeck.chat_door import ChatDoor
+    from agentdeck.chat_state import Why
+    from agentdeck.state import AppState
+
+    say, earlier = ChatDoor._say, ChatDoor.of_earlier
+
+    def known(said, door, session):
+        if said.why is not Why.NOT_READ:
+            return said
+        sessions = door._state.sessions.values()
+        works = any(s.thinking and s.parent_session_key == session.key for s in sessions)
+        return from_scan(session, works)
+
+    def told(door, chats, session):
+        return known(say(door, chats, session), door, session)
+
+    def told_earlier(door, session, chats=None):
+        return known(earlier(door, session, chats), door, session)
+
+    monkeypatch.setattr(ChatDoor, "_say", told)
+    monkeypatch.setattr(ChatDoor, "of_earlier", told_earlier)
+    monkeypatch.setattr(AppState, "told_for_pages", lambda self, chats=None: from_scan)
+    monkeypatch.setattr(AppState, "told_of_earlier", lambda self, s, chats=None: from_scan(s))
+
+
+@pytest.fixture(autouse=True)
 def _forget_cwd_derived_caches():
     """Start every test with the process-wide project cache empty (#1303).
 

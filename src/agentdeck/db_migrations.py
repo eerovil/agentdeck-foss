@@ -410,6 +410,14 @@ MIGRATIONS = (
         _drop_message_matches,
     ),
     Migration(34, "end matters no agent was asked about", (), _let_go_of_sent_messages),
+    Migration(
+        35,
+        "usage history keeps reset times",
+        tuple(
+            ("usage_history", f"{window}_resets_at", "TEXT")
+            for window in ("five_hour", "seven_day", "month")
+        ),
+    ),
 )
 
 

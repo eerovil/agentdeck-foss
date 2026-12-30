@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from chat_rows import continue_chat, give_chats
 
 from agentdeck.db import Db
 from agentdeck.models import IssueRef, PullRequestRef, Session, SessionStatus
@@ -312,8 +313,8 @@ def test_app_state_worker_continuation_review_and_delegate(state):
     review = "codex:main:review-1"
     delegate = "claude_code:main:delegate-1"
     bystander = "claude_code:main:other-1"
-    state.budget_db.ensure_session_chats((worker_old, review, delegate, bystander))
-    state.budget_db.append_chat_leg(worker_old, worker_new)
+    give_chats(state.budget_db, (worker_old, review, delegate, bystander))
+    continue_chat(state.budget_db, worker_old, worker_new)
     state.sessions = {
         worker_old: _session(worker_old, issue_url=A_URL),
         worker_new: _session(worker_new, issue_url=A_URL),
@@ -350,9 +351,9 @@ def test_app_state_worker_continuation_review_and_delegate(state):
 def test_app_state_registration_on_an_old_leg_folds_into_the_chat(state):
     old = "claude_code:main:leg-1"
     new = "claude_code:other:leg-2"
-    state.budget_db.ensure_session_chats((old,))
+    give_chats(state.budget_db, (old,))
     state.set_issues(old, (B,))
-    state.budget_db.append_chat_leg(old, new)
+    continue_chat(state.budget_db, old, new)
     state.sessions = {new: _session(new)}
 
     projection = state.work_projection()
@@ -367,8 +368,8 @@ def test_app_state_each_leg_keeps_the_work_saved_at_its_own_delegation(state):
     parent_b = "codex:main:parent-b"
     child_old = "claude_code:main:child-1"
     child_new = "codex:second:child-2"
-    state.budget_db.ensure_session_chats((parent_a, parent_b, child_old))
-    state.budget_db.append_chat_leg(child_old, child_new)
+    give_chats(state.budget_db, (parent_a, parent_b, child_old))
+    continue_chat(state.budget_db, child_old, child_new)
     state.sessions = {key: _session(key) for key in (parent_a, parent_b, child_old, child_new)}
     state.set_issues(parent_a, (A,))
     state.set_issues(parent_b, (B,))
@@ -387,8 +388,8 @@ def test_app_state_parent_that_moved_to_a_new_leg_is_still_found(state, referenc
     parent_old = "claude_code:main:parent-1"
     parent_new = "codex:second:parent-2"
     child = "claude_code:main:child-1"
-    state.budget_db.ensure_session_chats((parent_old, child))
-    state.budget_db.append_chat_leg(parent_old, parent_new)
+    give_chats(state.budget_db, (parent_old, child))
+    continue_chat(state.budget_db, parent_old, parent_new)
     # The old leg has rolled over and is no longer scanned.
     state.sessions = {parent_new: _session(parent_new), child: _session(child)}
     state.set_issues(parent_new, (A,))
@@ -407,7 +408,7 @@ def test_app_state_parent_that_moved_to_a_new_leg_is_still_found(state, referenc
 def test_app_state_child_membership_is_saved_not_recomputed(state):
     parent = "claude_code:main:parent-1"
     child = "claude_code:main:child-1"
-    state.budget_db.ensure_session_chats((parent, child))
+    give_chats(state.budget_db, (parent, child))
     state.sessions = {key: _session(key) for key in (parent, child)}
     state.set_issues(parent, (A,))
     state.mark_delegated_session(child, parent)
@@ -423,7 +424,7 @@ def test_app_state_child_membership_is_saved_not_recomputed(state):
 def test_app_state_parent_in_several_works_places_the_child_in_none(state):
     parent = "claude_code:main:parent-1"
     child = "claude_code:main:child-1"
-    state.budget_db.ensure_session_chats((parent, child))
+    give_chats(state.budget_db, (parent, child))
     state.sessions = {key: _session(key) for key in (parent, child)}
     state.set_issues(parent, (A, B))
     state.mark_delegated_session(child, parent)
@@ -496,7 +497,7 @@ def test_backfill_saves_the_legacy_result_once(state):
     orphan = "claude_code:main:child-3"
     subagent = "claude_code:main:agent-1"
     keys = (parent, busy, child, torn, orphan)
-    state.budget_db.ensure_session_chats(keys)
+    give_chats(state.budget_db, keys)
     state.sessions = {key: _session(key) for key in keys}
     state.sessions[subagent] = _session(subagent, parent_session_key=parent)
     state.set_issues(parent, (A,))
@@ -719,7 +720,7 @@ def test_a_failed_backfill_write_leaves_no_marker_and_is_retried(state):
 
 def test_app_state_reuses_the_projection_while_nothing_moved(state):
     key = "claude_code:main:cached-1"
-    state.budget_db.ensure_session_chats((key,))
+    give_chats(state.budget_db, (key,))
     state.sessions = {key: _session(key, issue_url=A_URL)}
 
     first = state.work_projection()
@@ -730,8 +731,8 @@ def test_app_state_reuses_the_projection_while_nothing_moved(state):
 def test_app_state_rebuilds_the_projection_when_any_input_moves(state, tmp_path):
     key = "claude_code:main:cached-1"
     other = "codex:main:cached-2"
-    state.budget_db.ensure_session_chats((key, other))
-    state.sessions = {key: _session(key, issue_url=A_URL), other: _session(other)}
+    give_chats(state.budget_db, (key, other))
+    state.sessions.update({key: _session(key, issue_url=A_URL), other: _session(other)})
     before = state.work_projection()
     assert before.works_for_chat(_chat(state, other)) == ()
 
@@ -754,7 +755,7 @@ def test_app_state_rebuilds_the_projection_when_any_input_moves(state, tmp_path)
         assert _members(bound, WORK_A) == (_chat(state, key),)
 
         # Two legs joined into one chat by the runtime.
-        runtime.append_chat_leg(other, key)
+        continue_chat(runtime, other, key)
         joined = state.work_projection()
         assert _chat(state, key) == _chat(state, other)
         assert _members(joined, WORK_A) == (_chat(state, key),)
@@ -762,6 +763,58 @@ def test_app_state_rebuilds_the_projection_when_any_input_moves(state, tmp_path)
     finally:
         runtime.close()
     assert state.work_projection() is state.work_projection()
+
+
+def test_an_unmoved_projection_looks_at_no_chat_however_many_there_are(state):
+    """#6889: every open chat page asks at each update, and each ask compared every chat."""
+    looked = []
+
+    class Watched(type(_session("claude_code:main:any"))):
+        def __getattribute__(self, name):
+            if name == "issue_url":
+                looked.append(1)
+            return super().__getattribute__(name)
+
+    keys = [f"claude_code:main:many-{number}" for number in range(30)]
+    give_chats(state.budget_db, tuple(keys))
+    for key in keys:
+        chat = _session(key)
+        chat.__class__ = Watched
+        state.sessions[key] = chat
+    first = state.work_projection()
+    assert looked
+
+    looked.clear()
+    assert state.work_projection() is first
+    assert not looked
+
+    # Written again with nothing new in it: compared once, and then free again.
+    state.sessions[keys[0]] = state.sessions[keys[0]]
+    assert state.work_projection() is first
+    assert looked
+    looked.clear()
+    assert state.work_projection() is first
+    assert not looked
+
+
+def test_a_marked_dict_marks_every_kind_of_write():
+    from agentdeck.state import MarkedDict
+
+    writes = (
+        lambda d: d.__setitem__("b", 2),
+        lambda d: d.__delitem__("a"),
+        lambda d: d.pop("a"),
+        lambda d: d.popitem(),
+        lambda d: d.update(b=2),
+        lambda d: d.setdefault("b", 2),
+        lambda d: d.__ior__({"b": 2}),
+        lambda d: d.clear(),
+    )
+    for write in writes:
+        marked = MarkedDict(a=1)
+        before = marked.mark
+        write(marked)
+        assert marked.mark is not before and marked != {"a": 1}
 
 
 def test_saved_bindings_are_the_same_rows_until_one_moves(tmp_path):

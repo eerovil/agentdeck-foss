@@ -13,7 +13,6 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 from fastapi.responses import HTMLResponse
 
 from agentdeck import work_waits
@@ -651,26 +650,18 @@ def test_an_approval_or_browser_step_is_not_a_question(tmp_path, monkeypatch, ki
     assert "answer" not in story.lower()
 
 
-def test_a_message_to_the_work_is_sent_through_the_chosen_chats_own_send(tmp_path, monkeypatch):
-    from agentdeck.web import routes_actions
+def test_a_chat_that_never_read_its_message_waits_on_the_person(tmp_path, monkeypatch):
+    """#6694, with nothing else open in the chat: the new core alone knows it."""
+    app = _app(tmp_path)
+    unread = ("claude_code:test:worker",)
+    monkeypatch.setattr(app.state.injector, "unread_sessions", lambda: unread)
 
-    sent: list[tuple[str, str]] = []
+    status = _status_box(app)
 
-    async def fake_inject(request, session_key):
-        form = await request.form()
-        sent.append((session_key, form["message"]))
-        return HTMLResponse(
-            "chat status", status_code=202, headers={"X-AgentDeck-Action-State": "accepted"}
-        )
-
-    monkeypatch.setattr(routes_actions, "inject_message", fake_inject)
-    response = _client(_app(tmp_path)).post(
-        work_href(WORK.work_id) + "/message", data={"message": "please also update the docs"}
-    )
-
-    assert response.status_code == 202
-    assert sent == [("claude_code:test:worker", "please also update the docs")]
-    assert 'data-wd-receipt="accepted"' in response.text and "Worker chat" in response.text
+    assert 'data-wd-attention-kind="chat_action"' in status
+    assert "Worker chat has not read your message" in status
+    assert "Look at the message on the chat&#39;s page: send it again or put it away" in status
+    assert "The agent has not read your message" in _client(app).get("/").text
 
 
 def _asking_app(tmp_path, monkeypatch, sent):
@@ -708,28 +699,12 @@ def test_a_rows_panel_answers_the_chats_question_it_shows(tmp_path, monkeypatch)
     db = app.state.control_db
     assert WORK.work_id in db.works_opened()
     html = panel.text
-    assert "Which branch?" in html and 'class="fr-reply"' in html
-    assert 'name="expect_chat" value="claude_code:test:worker"' in html
+    # The reply is the chat's own box, tied to this Work and to the question shown.
     key = "chat:claude_code:test:worker:interaction:3"
-    assert f'name="expect_question" value="{key}"' in html
-    assert "data-fr-quick" in html and "pending-interaction" not in html
-
-    def send(**fields):
-        data = {"message": "main", "expect_chat": "claude_code:test:worker"} | fields
-        return client.post(url + "/message", data=data)
-
-    # A changed question, a missing key or another chat is refused before anything is sent.
-    for fields in (
-        {"expect_question": "chat:claude_code:test:worker:trailing:2"},
-        {"expect_question": ""},
-        {"expect_question": key, "expect_chat": "claude_code:test:other"},
-    ):
-        refused = send(**fields)
-        assert refused.status_code == 409 and "the question changed" in refused.text
-    assert sent == []
-
-    assert send(expect_question=key).status_code == 202
-    assert sent == [("claude_code:test:worker", "main")]
+    box = html[html.index("data-chat-compact") :]
+    assert WORK.work_id in box and key in box
+    assert "data-chat-box" in box and "pending-interaction" not in html
+    assert "<form class=\"fr-reply" not in html and sent == []
 
 
 def test_a_rows_panel_draws_a_question_box_scoped_to_the_row(tmp_path, monkeypatch):
@@ -787,7 +762,7 @@ async def test_the_question_boxes_need_no_whole_build(tmp_path, monkeypatch):
 def test_a_work_page_with_no_question_box_fetches_none(tmp_path):
     app = _app(tmp_path)
     page = _client(app).get(work_href(WORK.work_id)).text
-    assert "/questions" not in page and "data-wd-questions" not in page
+    assert f"{work_href(WORK.work_id)}/questions" not in page and "data-wd-questions" not in page
     assert _client(app).get(work_href(WORK.work_id) + "/questions").text.strip() == ""
 
 
@@ -795,8 +770,7 @@ def test_a_work_page_with_no_question_box_fetches_none(tmp_path):
 @pytest.mark.asyncio
 async def test_a_rows_question_box_is_locked_while_its_answer_goes(tmp_path, monkeypatch):
     """#5341: no control of a box can change while its answer is on its way; a lost reply
-    and a refusal both unlock it, keep what was entered, and a refusal says why. The row and
-    the chat page keep one half-given answer between them."""
+    and a refusal both unlock it, keep what was entered, and a refusal says why."""
     from dataclasses import replace
 
     from conftest import async_playwright
@@ -881,41 +855,6 @@ async def test_a_rows_question_box_is_locked_while_its_answer_goes(tmp_path, mon
             assert await submit.is_enabled(), ending
             assert await answer.input_value() == "main", ending
 
-        # Half answered in the row, then changed on the chat's own page, a field cleared and
-        # a pick swapped: the row, opened again, shows the chat page's answer, not its own.
-        await box.locator('input[value="unit"]').check()
-        await box.locator('input[value="key-b"]').check()
-        saved = "() => JSON.stringify(sessionStorage)"
-        assert "unit" in await page.evaluate(saved)
-        assert "key-b" not in await page.evaluate(saved)
-        await row.locator("a.fr-body").click()
-        await row.locator("[data-fr-panel]").wait_for(state="detached")
-        # One an older page saved is dropped, never put back.
-        await page.evaluate("""() => {
-            const key = Object.keys(sessionStorage).find(k => k.includes('question-draft'));
-            const kept = JSON.parse(sessionStorage.getItem(key));
-            kept.answer__q3 = ['key-a'];
-            sessionStorage.setItem(key, JSON.stringify(kept));
-        }""")
-        await page.goto(base + "/sessions/claude_code:test:worker")
-        chat = page.locator("#pending-interaction form")
-        await chat.wait_for()
-        assert not await chat.locator('input[value="key-a"]').is_checked()
-        assert "key-a" not in await page.evaluate(saved)
-        assert await chat.locator('input[name="other__q1"]').input_value() == "main"
-        assert await chat.locator('input[value="unit"]').is_checked()
-        await chat.locator('input[name="other__q1"]').fill("")
-        await chat.locator('input[value="unit"]').uncheck()
-        await chat.locator('input[value="browser"]').check()
-        await page.goto(base + "/inbox")
-        await row.locator("a.fr-body").click()
-        await box.wait_for()
-        assert await answer.input_value() == ""
-        assert not await box.locator('input[value="unit"]').is_checked()
-        assert await box.locator('input[value="browser"]').is_checked()
-        assert await submit.is_enabled()  # put back before Send was decided
-        await answer.fill("main")
-
         # Corrected and sent again, it is answered: the earlier refusal goes with it.
         await submit.click()
         await row.locator("[data-fr-answered]").wait_for()
@@ -977,17 +916,8 @@ async def test_a_rows_question_box_is_locked_while_its_answer_goes(tmp_path, mon
         await page.locator('[data-wd-questions] button[value="dismiss:q3"]').wait_for(
             state="detached"
         )
-        kept = await page.evaluate(saved)
+        kept = await page.evaluate("() => JSON.stringify(sessionStorage)")
         assert "main" in kept and "unit" in kept, kept
-        # The chat page's own box says the same of an answer that may have landed.
-        work_tries.clear()
-        await page.goto(base + "/sessions/claude_code:test:worker")
-        await page.locator("#pending-interaction button[name=decision][value=accept]").click()
-        unsure = page.locator("#pending-interaction [data-interaction-unknown]")
-        await unsure.wait_for()
-        assert "Delivery unknown" in await unsure.inner_text()
-        await page.locator("#pending-interaction button[name=decision][value=accept]").click()
-        await unsure.filter(has_text="busy").wait_for(timeout=3000)
         await browser.close()
 
 
@@ -995,148 +925,6 @@ def _merged(number=2300, state="merged", hours=2):
     when = datetime.now(UTC) - timedelta(hours=hours) if state == "merged" else None
     url = f"https://github.com/eerovil/agentdeck/pull/{number}"
     return OutputFact(url, "eerovil/agentdeck", number, "registered", state, merged_at=when)
-
-
-def test_a_refused_send_answers_in_words(tmp_path, monkeypatch):
-    from agentdeck.web import routes_actions
-
-    async def refuse(request, session_key):
-        raise HTTPException(status_code=422, detail="that word cannot be delivered")
-
-    monkeypatch.setattr(routes_actions, "inject_message", refuse)
-    response = _client(_app(tmp_path)).post(
-        work_href(WORK.work_id) + "/message", data={"message": "Stuck?"}
-    )
-
-    assert response.status_code == 422
-    assert "Not sent: that word cannot be delivered" in response.text
-    assert response.headers["content-type"].startswith("text/html")
-
-
-def test_with_no_chat_able_to_take_it_nothing_is_sent(tmp_path, monkeypatch):
-    from agentdeck.web import routes_actions
-
-    async def forbidden(request, session_key):
-        raise AssertionError("sent to a chat that cannot take a message")
-
-    monkeypatch.setattr(routes_actions, "inject_message", forbidden)
-    client = _client(_app(tmp_path, injectable=False))
-    response = client.post(work_href(WORK.work_id) + "/message", data={"message": "hi"})
-    assert response.status_code == 409 and 'data-wd-receipt="refused"' in response.text
-
-
-def test_a_work_send_is_a_direct_send_action():
-    from starlette.requests import Request
-
-    from agentdeck.web.action_timing import identify_action
-
-    def request(method: str, path: str) -> Request:
-        return Request(
-            {"type": "http", "method": method, "path": path, "headers": [], "query_string": b""}
-        )
-
-    path = "/works/github_issue:eerovil/agentdeck#2218/message"
-    assert identify_action(request("POST", path)) == ("send", None)
-    assert identify_action(request("GET", path)) == (None, None)
-    assert identify_action(request("POST", "/works/github_issue:x/y#1")) == (None, None)
-
-
-@pytest.mark.asyncio
-async def test_a_retried_work_send_reaches_the_chat_once(tmp_path, monkeypatch):
-    """An uncertain Work send retried under its action ID is one message, not two."""
-    import asyncio
-
-    from httpx import ASGITransport, AsyncClient
-
-    from agentdeck.models import InjectResult
-    from agentdeck.providers import PROVIDERS
-
-    app = _app(tmp_path)
-    app.state.app_state.sessions["claude_code:test:worker"].cwd = tmp_path
-    delivered: list[str] = []
-    release = asyncio.Event()
-
-    async def fake_inject(account, session, message, *, timeout_s, allow_over_budget=False):
-        delivered.append(message)
-        await release.wait()
-        return InjectResult(True)
-
-    monkeypatch.setattr(PROVIDERS["claude_code"], "inject", fake_inject)
-    url = work_href(WORK.work_id) + "/message"
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        first, again = [
-            await client.post(
-                url,
-                data={"message": "ship it"},
-                headers={"X-AgentDeck-Action-ID": "work-send-0001"},
-            )
-            for _ in range(2)
-        ]
-        other = await client.post(
-            url,
-            data={"message": "and the docs"},
-            headers={"X-AgentDeck-Action-ID": "work-send-0002"},
-        )
-        for _ in range(20):
-            await asyncio.sleep(0)
-
-    assert (first.status_code, again.status_code, other.status_code) == (202, 202, 202)
-    # The action ID came from the client and went back out unchanged.
-    assert first.headers["X-AgentDeck-Action-ID"] == "work-send-0001"
-    items = app.state.injector.status("claude_code:test:worker").items
-    assert [item.client_action_id for item in items] == ["work-send-0001", "work-send-0002"]
-    assert delivered == ["ship it"]
-    release.set()
-    await app.state.injector.stop()
-
-
-@pytest.mark.asyncio
-async def test_a_ticked_work_send_posts_to_the_works_own_issue(tmp_path, monkeypatch):
-    """Also post to issue (#2416) from the Work page goes to the Work's issue, once."""
-    import asyncio
-
-    from httpx import ASGITransport, AsyncClient
-
-    from agentdeck import gh_cli, issue_post
-    from agentdeck.models import InjectResult
-    from agentdeck.providers import PROVIDERS
-
-    app = _app(tmp_path)
-    app.state.app_state.sessions["claude_code:test:worker"].cwd = tmp_path
-
-    async def fake_inject(account, session, message, *, timeout_s, allow_over_budget=False):
-        return InjectResult(True)
-
-    posted = []
-
-    async def run_once(argv, *, timeout, stdin=None, repo=None, owner=None):
-        posted.append((argv[3], repo, stdin.decode()))
-        return 0, b"https://github.com/eerovil/agentdeck/issues/2218#issuecomment-1\n", b""
-
-    monkeypatch.setattr(PROVIDERS["claude_code"], "inject", fake_inject)
-    monkeypatch.setattr(issue_post.shutil, "which", lambda name: "/usr/bin/gh")
-    monkeypatch.setattr(gh_cli, "run_once", run_once)
-    url = work_href(WORK.work_id) + "/message"
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        sent = await client.post(
-            url,
-            data={"message": "keep the old API", "post_to_issue": "eerovil/agentdeck#2218"},
-            headers={"X-AgentDeck-Action-ID": "work-post-0001", "origin": "http://test"},
-        )
-        wrong = await client.post(
-            url,
-            data={"message": "elsewhere", "post_to_issue": "eerovil/agentdeck#1"},
-            headers={"X-AgentDeck-Action-ID": "work-post-0002", "origin": "http://test"},
-        )
-        for _ in range(20):
-            await asyncio.sleep(0)
-
-    assert sent.status_code == 202
-    assert 'data-wd-issue-post="done"' in sent.text and "Posted to #2218" in sent.text
-    assert posted == [("2218", "eerovil/agentdeck", posted[0][2])]
-    assert "> keep the old API" in posted[0][2]
-    assert wrong.status_code == 409 and "issue changed" in wrong.text
-    await app.state.injector.stop()
 
 
 # --- in the browser -------------------------------------------------------------------------
@@ -1799,6 +1587,9 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     held = line(part)
     assert "<b>The map</b>" in held and "3/7 issues closed" in held and "The epic itself" in held
     assert held.count("data-epic-part=") == 3 and held.count('aria-current="page"') == 1
+    done_first = replace(part, siblings=(tree.children[1], me, tree.children[0]))
+    drawn = line(done_first)
+    assert drawn.index("Asks") < drawn.index("Me") < drawn.index("Elsewhere")  # #6881
     assert 'href="/works/me"' not in held and 'href="/works/x"' in held
     alone = line(replace(part, siblings=()))
     assert 'class="wd-epic-only"' in alone and "The map" in alone and "<details" not in alone
@@ -2311,3 +2102,14 @@ def test_a_changed_question_box_redraws_the_work_pages_questions(tmp_path):
     both, one = detail(("msg-1:0", "msg-1:1")), detail(("msg-1:1",))
     assert SECTION_INPUTS["questions"](both, line) != SECTION_INPUTS["questions"](one, line)
     assert drawn(both) != drawn(one) and 'hx-trigger="load"' in drawn(one)
+
+
+def test_w8_a_row_on_the_new_page_only_uses_the_shared_box(tmp_path, monkeypatch):
+    app = _asking_app(tmp_path, monkeypatch, [])
+    client = _client(app)
+    html = client.get(work_href(WORK.work_id) + "/inbox").text
+    assert 'data-chat-box' in html and 'data-work-message' not in html
+    assert 'data-chat-phrase="Yes"' in html
+    assert 'chat:claude_code:test:worker:interaction:3' in html
+    path = work_href(WORK.work_id)
+    assert 'class="chat-box"' in client.get(path).text

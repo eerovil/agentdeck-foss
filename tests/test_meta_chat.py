@@ -7,11 +7,15 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from chat_rows import with_box
 from deck_chat_guide import CALLS, GUIDE, SHAPES, guide_holds, shape_holds
 from httpx import ASGITransport, AsyncClient
 from public_copy import shipped
+from scan_state import from_scan
+from told_texts import pages
 
 from agentdeck import meta_chat, rare_fault
 from agentdeck.app import create_app
@@ -80,20 +84,24 @@ def _client(app):
     )
 
 
+def _needs_fresh_leg(session, **limits):
+    return meta_chat.needs_fresh_leg(session, from_scan(session), **limits)
+
+
 def test_a_fresh_leg_only_after_the_whole_quiet_window():
     now = datetime.now(UTC)
     session = Session(KEY, "claude_code:main", "sid1", SessionStatus.IDLE)
     for minutes, expected in ((59, False), (61, True)):
         quiet = replace(session, last_activity=now - timedelta(minutes=minutes))
-        assert meta_chat.needs_fresh_leg(quiet, busy=False, now=now, minutes=60) is expected
+        assert _needs_fresh_leg(quiet, busy=False, now=now, minutes=60) is expected
     stale = replace(session, last_activity=now - timedelta(hours=3))
     # A working turn, a queued message or no recorded activity keeps the message here.
-    assert not meta_chat.needs_fresh_leg(
+    assert not _needs_fresh_leg(
         replace(stale, thinking=True), busy=False, now=now, minutes=60
     )
-    assert not meta_chat.needs_fresh_leg(stale, busy=True, now=now, minutes=60)
-    assert not meta_chat.needs_fresh_leg(session, busy=False, now=now, minutes=60)
-    assert meta_chat.needs_fresh_leg(
+    assert not _needs_fresh_leg(stale, busy=True, now=now, minutes=60)
+    assert not _needs_fresh_leg(session, busy=False, now=now, minutes=60)
+    assert _needs_fresh_leg(
         replace(session, last_activity=now - timedelta(minutes=11)), busy=False, now=now, minutes=10
     )
 
@@ -117,14 +125,14 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     # The fields themselves are told once, in the guide (#6767).
     assert "with the owner's-answer fields that `GET $AGENTDECK_URL/api/guide/deck-chat`" in brief
     assert "owner_words" not in brief
-    guide = " ".join(meta_chat.API_GUIDE.split())
+    guide = " ".join(pages()["deck-chat"].split())
     assert '`"owner_answer": true`, `"owner_words"' in guide
     assert "your reply held a link or did not name that Work alone" in guide
     assert '`"answered_reply": "<your reply just before it, exactly>"`' in guide
     # #5564 review: and the reply that asks them names that one Work, before they answer.
     assert "When you ask the owner about a Work's question, name that one Work" in brief
     assert "as owner/repo#n, with no link and no other issue" in brief
-    assert "(the token, not your key)" in meta_chat.API_GUIDE
+    assert "(the token, not your key)" in pages()["deck-chat"]
     assert "Never answer a question box by chat message" in brief
     # #3773: "do you need me?" is one call, answered by the 🔊 paragraph alone.
     assert "make one call, GET $AGENTDECK_URL/api/works/needs-you" in brief
@@ -186,7 +194,7 @@ async def test_the_deck_chat_guide_names_each_endpoint_with_its_shape(tmp_path):
     app = create_app(AppConfig(accounts=[], db_path=tmp_path / "deck.db"))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://deck") as client:
         guide = (await client.get("/api/guide/deck-chat")).text
-    assert guide == meta_chat.API_GUIDE
+    assert guide == pages()["deck-chat"]
     flat = " ".join(guide.split())
     for endpoint in (
         "GET /api/works/needs-you",
@@ -333,7 +341,13 @@ async def test_continuing_the_deck_chat_starts_its_next_leg_in_its_own_folder(tm
     state.update_session(replace(state.sessions[KEY], cwd=repository))
     async with _client(app) as client:
         response = await client.post(
-            f"/sessions/{KEY}/continue", data={"account_key": "claude_code:main"}
+            f"/sessions/{KEY}/continue",
+            data={
+                "account_key": "claude_code:main",
+                "mode": "handoff-complete",
+                "session_token": "d" * 32,
+                "handoff": "Where the talk stands.",
+            },
         )
         assert response.status_code == 202, response.text
         for _ in range(10):
@@ -356,30 +370,27 @@ async def test_a_recent_deck_chat_or_any_other_chat_keeps_the_message_where_it_i
     assert recent_sends == other_sends == ["hi"]
 
 
-async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
+async def test_meta_redirects_to_the_deck_chat_once_it_has_started(tmp_path):
     app, starts, _sends = _app(tmp_path, idle_minutes=5, deck_chat=False)
     app.state.templates.env.globals["host_speech"] = True
     app.state.templates.env.globals["speech_language"] = "fi"
+    with_box(app, KEY)
     async with _client(app) as client:
         page = await client.get("/meta")
-        assert page.status_code == 200 and 'hx-post="/meta/new"' in page.text
+        assert page.status_code == 200 and "data-chat-box" in page.text
         # Before it is the deck chat, the chat offers no "Stay on deck chat" (#4959).
-        plain = (await client.get(f"/sessions/{KEY}")).text
+        # Its account starts no new chats here, only another one does; it opens all the same.
+        opened = await client.get(f"/sessions/{KEY}")
+        assert opened.status_code == 200
+        plain = opened.text
         assert "data-deck-voice-hold" not in plain and "data-deck-chat" not in plain
         assert "data-voice-start" not in plain
         assert "🎧" not in plain and 'title="Dictate"' in plain
-        started = await client.post("/meta/new", data={"message": "Hello deck"})
-        assert started.status_code == 202, started.text
-        [start] = starts
-        # The first Claude account, in the configured folder, with the first-leg brief.
-        assert start["account"] == "claude_code:main" and start["cwd"] == tmp_path
-        assert start["message"] == meta_chat.with_brief("Hello deck")
-        assert start["role"] == "deck"
-        assert "Earlier conversation" not in start["message"]
-        assert (await client.post("/meta/new", data={"message": "again"})).status_code == 409
+        assert starts == []
 
         state = app.state.app_state
-        state.budget_db.record_session_token(start["session_token"], KEY)
+        app.state.db.record_deck_chat_start("first-start", meta_chat.FIRST)
+        state.budget_db.record_session_token("first-start", KEY)
         # The start's "Open it" link lands on the chat itself, which names it, over the
         # chat's own self-chosen title.
         state.set_generated_title(KEY, "Agent's own name", "sig", source="agent")
@@ -413,25 +424,6 @@ def test_the_deck_chat_runs_only_on_a_claude_account():
     assert meta_chat.resolve_account(accounts, "work") is None
 
 
-async def test_a_first_start_lost_to_a_restart_still_blocks_a_second_one(tmp_path):
-    """A web restart drops the start's record, not the start: while the runtime may still
-    be spawning it, /meta/new refuses; a start lost for longer frees the way."""
-    app, starts, _sends = _app(tmp_path, idle_minutes=5, deck_chat=False)
-    db = app.state.db
-    db.record_deck_chat_start("lost-now", meta_chat.FIRST)
-    async with _client(app) as client:
-        refused = await client.post("/meta/new", data={"message": "Hello deck"})
-        assert refused.status_code == 409 and starts == []
-        # A secret never rides a first message, whatever the fence says.
-        secret = await client.post("/meta/new", data={"message": "/secret API_TOKEN abc123"})
-        assert secret.status_code == 422 and "abc123" not in secret.text
-        long_ago = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
-        db._write("UPDATE deck_chat_starts SET created_at = ?", (long_ago,))
-        accepted = await client.post("/meta/new", data={"message": "Hello deck"})
-    assert accepted.status_code == 202, accepted.text
-    assert len(starts) == 1
-
-
 async def test_a_chat_moves_only_its_own_pages_to_another_chat(tmp_path):
     """#3816, #3857: the deck chat, or any chat naming itself as ``from``, names a chat;
     only a stream showing the asking chat carries the jump, once, as it is made and
@@ -439,7 +431,7 @@ async def test_a_chat_moves_only_its_own_pages_to_another_chat(tmp_path):
     import asyncio
 
     from agentdeck.chat_jump import jump_topic
-    from agentdeck.web.routes_sse import _session_stream
+    from agentdeck.web.chat.page import _beside
 
     app, _starts, _sends = _app(tmp_path, idle_minutes=5)
     state = app.state.app_state
@@ -450,29 +442,21 @@ async def test_a_chat_moves_only_its_own_pages_to_another_chat(tmp_path):
     state.budget_db.record_session_token("work-token", work.key)
     state.set_generated_title(other.key, "The login bug", "sig", source="agent")
 
-    class Page:
-        query_params: dict = {}
+    app.state.chat_pages = SimpleNamespace(chats=SimpleNamespace(chat=lambda _chat: None))
+    request = SimpleNamespace(app=app)
 
-        def __init__(self):
-            self.app = app
-
-        async def is_disconnected(self):
-            return False
-
-    async def frames_until_jump(stream):
-        while "event: chat_jump" not in (frame := await asyncio.wait_for(anext(stream), 5)):
-            assert "data-chat-jump" not in frame
-        return frame
+    streams = [_beside(request, state.chat_identity_key(key)) for key in (KEY, other.key, work.key)]
 
     def listening(key):
         return state.bus.subscribers(jump_topic(state.chat_identity_key(key)))
 
-    deck, elsewhere = _session_stream(Page(), KEY), _session_stream(Page(), other.key)
-    working = _session_stream(Page(), work.key)
+    # An open page of each chat, waiting for what its stream says next.
+    deck, elsewhere, working = (asyncio.create_task(anext(stream)) for stream in streams)
     try:
-        # Each stream subscribes at its first frame, to its own chat's jumps alone.
-        for stream in (deck, elsewhere, working):
-            await asyncio.wait_for(anext(stream), 5)
+        # Each stream subscribes to its own chat's jumps alone.
+        async with asyncio.timeout(5):
+            while not all(listening(key) for key in (KEY, other.key, work.key)):
+                await asyncio.sleep(0.01)
         assert [listening(key) for key in (KEY, other.key, work.key)] == [1, 1, 1]
         async with _client(app) as client:
             chats = (await client.get("/api/view/chats")).json()
@@ -494,17 +478,20 @@ async def test_a_chat_moves_only_its_own_pages_to_another_chat(tmp_path):
             guide_holds("POST /api/view/open-chat", answer.json())
             path = state.chat_path_for_session(other.key)
             assert answer.json() == {"opened": path, "title": title, "pages": 1}
-            frame = await frames_until_jump(deck)
+            frame = await asyncio.wait_for(deck, 5)
             # A Work's chat, named by its token, moves its own page, to the chat
             # ``opened`` named; the deck chat's page has nothing more to hear.
             answer = await client.post(
                 "/api/view/open-chat", json={"chat": path, "from": "work-token"}
             )
             assert answer.json() == {"opened": path, "title": title, "pages": 1}
-            moved = await frames_until_jump(working)
+            moved = await asyncio.wait_for(working, 5)
             assert app.state.chat_jumps.fresh(state.chat_identity_key(other.key)) is None
+        assert not elsewhere.done()
     finally:
-        for stream in (deck, elsewhere, working):
+        elsewhere.cancel()
+        await asyncio.gather(elsewhere, return_exceptions=True)
+        for stream in streams:
             await stream.aclose()
     assert f"&#34;path&#34;: &#34;{path}&#34;" in frame
     assert frame.count("event: chat_jump") == 1

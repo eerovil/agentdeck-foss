@@ -29,6 +29,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .models import UsageSnapshot
+from .providers.account_health import full_now
 
 log = logging.getLogger(__name__)
 
@@ -101,7 +102,10 @@ def _number(value: object) -> bool:
 
 
 def candidates(
-    readings: Iterable[tuple[str, str, UsageSnapshot]], state: dict, now: datetime
+    readings: Iterable[tuple[str, str, UsageSnapshot]],
+    state: dict,
+    now: datetime,
+    usage_cache: Path | None = None,
 ) -> tuple[list[Run], list[str]]:
     """Every run due now, first to start first, and why each other account is skipped.
 
@@ -142,6 +146,9 @@ def candidates(
         # as in dream.py.
         if _number(five_hour) and five_hour >= FIVE_HOUR_STOP_PCT:
             skipped.append(f"{key}: the 5-hour meter is at {five_hour:.0f}%")
+            continue
+        if why := full_now(usage_cache, key, snapshot, now=now):
+            skipped.append(f"{key}: {why}")
             continue
         run = Run(key, label, kind, budget, window, resets_at.astimezone(UTC).isoformat())
         due.append((0 if kind == "final" else 1, resets_at, run))
@@ -196,7 +203,9 @@ class AutoDream:
         start: Callable[[Run], Awaitable[tuple[bool, str]]],
         directory: Path | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        usage_cache: Path | None = None,
     ):
+        self._usage_cache = usage_cache
         self._readings = readings
         self._start = start
         self._directory = directory or state_dir()
@@ -210,7 +219,9 @@ class AutoDream:
 
     async def check(self, now: datetime | None = None) -> Run | None:
         moment = now or datetime.now(UTC)
-        runs, skipped = candidates(self._readings(), read_state(self.state_path), moment)
+        runs, skipped = candidates(
+            self._readings(), read_state(self.state_path), moment, self._usage_cache
+        )
         if runs and lock_held(self._directory / "dream.lock", moment.timestamp()):
             skipped.append("another dream holds dream.lock")
             runs = []

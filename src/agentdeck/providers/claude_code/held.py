@@ -83,12 +83,11 @@ class HolderInfo:
         return f"{self.exit}.writes"
 
     def written(self) -> set[str] | None:
-        """The ids in the ledger; empty when the holder never accepted one, and None when
-        the ledger exists but cannot be read, which proves nothing either way."""
+        """The ids in the ledger, or None when it is missing or cannot be read, which proves
+        nothing either way. A holder makes its ledger when it starts; one from before that
+        (#6692) has none until its first id, so its missing list settles nothing."""
         try:
             return set(Path(self.ledger).read_text().splitlines())
-        except FileNotFoundError:
-            return set()
         except (OSError, UnicodeDecodeError):
             log.warning("could not read the write ledger %s", self.ledger, exc_info=True)
             return None
@@ -320,4 +319,9 @@ async def spawn_holder(
     if held is None:
         stop()
         raise OSError("the worker holder did not accept a connection")
+    # asyncio kills a child still running when its transport is closed or collected, which on
+    # a Python with pidfds is whenever this process's loop ends: every chat with it (#6694).
+    transport = getattr(process, "_transport", None)
+    if transport is not None:
+        transport.get_extra_info("subprocess").kill = lambda: None
     return held

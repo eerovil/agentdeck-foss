@@ -1,8 +1,9 @@
 """The one rule for two web versions running at once (#6659).
 
 A background job that sends or starts something must not run in both, so a new web process
-starts such jobs when every web process that ran beside it at its start has exited. A new job
-of that kind goes in the list in ``app.lifespan``; a pass that pages need asks `gone` first.
+starts such jobs when every web process that ran beside it at its start has exited, and it has
+then taken in the last of what they saved (#6721). A new job of that kind goes in the list in
+``app.lifespan``; a pass that pages need asks `may_act` first.
 
 Only the exit counts. The supervisor's drained command names no process: after two quick
 updates it may mean the middle one while the oldest still sends (#5107).
@@ -12,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Awaitable, Callable, Hashable, Iterable
 
 from .scheduled_messages import replaced_web_workers, still_running, stop_process
 
@@ -38,12 +39,18 @@ class OldVersion:
         self._left = set(others())
         self._alive = alive
         self._stop = stop
+        self._looked = not self._left
 
     @property
     def gone(self) -> bool:
         """Whether every one of them has exited; once true it stays true."""
         self._left = {process for process in self._left if self._alive(process)}
         return not self._left
+
+    @property
+    def may_act(self) -> bool:
+        """Whether they are gone and what they saved last is known here."""
+        return self._looked and self.gone
 
     async def wait(self) -> None:
         """Until they have exited: one stopped at ``WAIT_LIMIT_S`` is waited for all the same."""
@@ -59,14 +66,19 @@ class OldVersion:
             await asyncio.sleep(POLL_S)
         log.info("the replaced web worker exited; sending")
 
-    def start_jobs(self, starts: Iterable[Callable[[], object]]) -> asyncio.Task | None:
-        """Call each of ``starts`` once they are gone; the task that waits, if one must."""
-        if self.gone:
+    def start_jobs(
+        self, starts: Iterable[Callable[[], object]], last_look: Callable[[], Awaitable[object]]
+    ) -> asyncio.Task | None:
+        """Call each of ``starts`` once they are gone and ``last_look``, which returns only
+        when it has succeeded, is done; the task that waits, if one must."""
+        if self.may_act:
             _start_all(starts)
             return None
 
         async def start_later() -> None:
             await self.wait()
+            await last_look()
+            self._looked = True
             _start_all(starts)
 
         return asyncio.create_task(start_later(), name="jobs-after-old-version")

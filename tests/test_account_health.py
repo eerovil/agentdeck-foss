@@ -1,8 +1,14 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from agentdeck import auto_dream, guess, keep_warm, worker_chat
+from agentdeck.delivery_scheduling import choose_account
+from agentdeck.models import Account, UsageSnapshot
 from agentdeck.providers import account_health
+from agentdeck.providers.usage import write_shared_cache
+from agentdeck.web_research import research_account
 
 
 def test_hard_quota_circuit_survives_a_fresh_reader(tmp_path):
@@ -83,7 +89,7 @@ def test_new_healthy_usage_probe_reopens_unknown_reset_circuit(tmp_path):
         tmp_path,
         "claude_code:main",
         fetched_at=now + timedelta(seconds=2),
-        percentages=(10.0, 100.0),
+        percentages=(10.0, 99.0),  # Codex refused at 99 (#6894)
     )
     assert account_health.reconcile_healthy_usage(
         tmp_path,
@@ -190,3 +196,103 @@ def test_a_refusal_that_arrives_while_an_older_one_is_cleared_stays(tmp_path, mo
         tmp_path, account, fetched_at=now + timedelta(hours=1), percentages=(10.0, 20.0)
     )
     assert account_health.open_circuit(tmp_path, account, now=newer).reason == "newer"
+
+
+# --- one rule for "this account is full" (#6894) ----------------------------------------------
+
+KEY = "claude_code:main"
+SOON, PAST = timedelta(hours=30), timedelta(minutes=-1)
+OLD = timedelta(hours=2)
+# The figures of (five hours, week, month), when they reset, the reading's age, and full or not.
+FULL_CASES = {
+    "99": ((10.0, 99.0, None), SOON, timedelta(), False),
+    "100 before the reset": ((10.0, 100.0, None), SOON, timedelta(), True),
+    "100 before the reset, old reading": ((10.0, 100.0, None), SOON, OLD, True),
+    "100 after the reset": ((10.0, 100.0, None), PAST, timedelta(), False),
+    "100, no reset time": ((10.0, 100.0, None), None, timedelta(), True),
+    "100, no reset time, old reading": ((10.0, 100.0, None), None, OLD, False),
+    "month full": ((10.0, 20.0, 100.0), SOON, timedelta(), True),
+    "no figure": ((None, None, None), SOON, timedelta(), False),
+}
+
+
+def _snapshot(figures, resets_in, age):
+    now = datetime.now(UTC)
+    five, week, month = figures
+    resets = now + resets_in if resets_in is not None else None
+    return UsageSnapshot(
+        account_key=KEY,
+        five_hour_pct=five,
+        five_hour_resets_at=resets,
+        seven_day_pct=week,
+        seven_day_resets_at=resets,
+        month_pct=month,
+        month_resets_at=resets,
+        fetched_at=now - age,
+    )
+
+
+def _passed_over(cache, snapshot):
+    """Each place that picks an account, and whether it passes this one over."""
+    main = Account(key=KEY, provider_id="claude_code", label="main", root=cache)
+    alt = Account(key="claude_code:alt", provider_id="claude_code", label="alt", root=cache)
+    write_shared_cache(snapshot, main, cache)
+    row = {
+        "account_key": "codex:main",
+        "five_hour_pct": 0.0,
+        "full": account_health.full_now(cache, KEY, snapshot),
+    }
+    return {
+        "a start": choose_account([KEY, alt.key], cache, [], cold=False) != KEY,
+        "a guess": guess.guess_account([main, alt], {KEY: snapshot}, cache_dir=cache) != main,
+        "research": research_account([row]) is None,
+    }, {
+        "keep warm": keep_warm.at_limit(snapshot, cache),
+        "robot": not worker_chat.room(snapshot, datetime.now(UTC))
+        or account_health.open_circuit(cache, KEY) is not None,
+        "dream": not auto_dream.candidates(
+            [(KEY, "main", replace(snapshot, seven_day_resets_at=datetime.now(UTC) + SOON))],
+            {},
+            datetime.now(UTC),
+            cache,
+        )[0],
+    }
+
+
+@pytest.mark.parametrize("case", list(FULL_CASES))
+def test_every_place_that_picks_an_account_calls_the_same_ones_full(tmp_path, case):
+    figures, resets_in, age, full = FULL_CASES[case]
+    same, stricter = _passed_over(tmp_path, _snapshot(figures, resets_in, age))
+    assert same == dict.fromkeys(same, full)
+    if full:  # these also ask for figures, or for more room than this
+        assert stricter == dict.fromkeys(stricter, True)
+
+
+@pytest.mark.parametrize("trip", ["quota", "signed out"])
+def test_no_place_picks_an_account_its_provider_refused(tmp_path, trip):
+    now, roomy = datetime.now(UTC), _snapshot((5.0, 5.0, None), SOON, timedelta(minutes=1))
+    if trip == "quota":
+        account_health.trip_hard_quota(tmp_path, KEY, reason="weekly quota", now=now)
+    else:
+        account_health.trip_signed_out(tmp_path, KEY, "Failed to authenticate", now=now)
+    same, stricter = _passed_over(tmp_path, roomy)
+    assert {*same.values(), *stricter.values()} == {True}
+
+
+def test_signing_in_forgets_the_sign_out_and_not_the_quota(tmp_path):
+    now = datetime(2026, 12, 30, 8, 0, tzinfo=UTC)
+    account_health.trip_hard_quota(tmp_path, KEY, reason="weekly quota", now=now)
+    account_health.trip_signed_out(tmp_path, KEY, "Failed to authenticate", now=now)
+    assert "signed out" in account_health.refusal_detail(tmp_path, KEY, now=now)[0]
+
+    account_health.clear_signed_out(tmp_path, KEY)
+
+    assert "weekly quota" in account_health.refusal_detail(tmp_path, KEY, now=now)[0]
+    # A reading that succeeds proves the sign-in, also one that shows a full week.
+    account_health.trip_signed_out(tmp_path, KEY, "Failed to authenticate", now=now)
+    for seconds, still in ((-1, True), (1, False)):
+        account_health.reconcile_healthy_usage(
+            tmp_path, KEY, fetched_at=now + timedelta(seconds=seconds), percentages=(100.0,)
+        )
+        assert (account_health.signed_out(tmp_path, KEY) is not None) is still
+    assert account_health.open_circuit(tmp_path, KEY, now=now).reason == "weekly quota"

@@ -21,9 +21,6 @@ counts source files only (#2331): tests, docs and non-code files
 The same list's ``changeType`` splits that size into lines in new files and lines in edited
 ones (#3617): a large diff of new files is usually fine to review, so the front page's icon is
 graded by the edited lines alone.
-
-An output whose auto-merge waits on a required check that never reported carries those
-checks' names (#2275), from the row ``merge_checks`` caches for armed pull requests only.
 """
 
 from __future__ import annotations
@@ -35,7 +32,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .issue_context import issue_number_from_branch
-from .merge_checks import armed, head_committed_at, merge_answer
 from .work import WorkRef
 from .work_date import WorkDate
 from .work_waits import Wait
@@ -114,30 +110,15 @@ class OutputFact:
     new_lines: int | None = None
     new_files: int | None = None
     draft: bool = False
-    # GitHub auto-merge is on for it, per the cached row (#2275).
-    auto_merge: bool = False
-    # GitHub's merge answer for exactly this head (``merge_checks``, #2332): ``mergeable``
-    # (``MERGEABLE``/``CONFLICTING``/``UNKNOWN``) and ``merge_state`` (``CLEAN``, ``DIRTY``,
-    # ``BEHIND``…), "" when the deck holds none for this head.
-    mergeable: str = ""
-    merge_state: str = ""
     # The cached row's per-file list is as complete as a re-read could make it — every file,
     # or cut at gh's limit — so a backfill has nothing more to fetch for it (#2331).
     file_list: bool = False
-    # When its head commit was made, from the ``merge_checks`` row for exactly that head
-    # (#3199); None when the deck holds no such row.
-    head_at: datetime | None = None
     # Its own title and description as the Work page shows them (#4137), from the cached row;
     # "" when the row has none. They are read by nothing that decides a Work's status.
     title: str = ""
     body: str = ""
     # When it merged, from the cached row's ``mergedAt`` (#4585); None while open or unknown.
     merged_at: datetime | None = None
-
-    @property
-    def conflicting(self) -> bool:
-        """GitHub says this head conflicts with its base: nothing can merge it as it is."""
-        return self.mergeable == "CONFLICTING" or self.merge_state == "DIRTY"
 
     @property
     def label(self) -> str:
@@ -537,17 +518,12 @@ def discovery_urls(
     return tuple(dict.fromkeys(url for url in urls if url))
 
 
-def output_from_row(
-    url: str, found_by: str, row: Mapping[str, Any], checks: Mapping[str, Mapping[str, Any]]
-) -> OutputFact:
+def output_from_row(url: str, found_by: str, row: Mapping[str, Any]) -> OutputFact:
     """One pull request as the Work shows it, from its cached row (``{}`` when the deck never
-    resolved it) and its ``merge_checks`` rows by lowercased URL."""
+    resolved it)."""
     where = pull_identity(url)
     state = pull_state(row)
     head = str(row.get("headRefOid") or "")
-    mergeable, merge_state = (
-        merge_answer(checks.get(url.lower()), head) if state not in _SETTLED else ("", "")
-    )
     repository, number = where if where is not None else ("", 0)
     additions, deletions, files = source_size(row) or (None, None, None)
     new_lines, new_files = new_source_size(row) or (None, None)
@@ -566,13 +542,7 @@ def output_from_row(
         new_lines=new_lines,
         new_files=new_files,
         draft=bool(row.get("isDraft")),
-        auto_merge=state not in _SETTLED and armed(row),
-        mergeable=mergeable,
-        merge_state=merge_state,
         file_list=_complete_file_list(row),
-        head_at=(
-            head_committed_at(checks.get(url.lower()), head) if state not in _SETTLED else None
-        ),
         title=str(row.get("title") or ""),
         body=page_text(row.get("body")),
         merged_at=_stamp(row.get("mergedAt")) if state == MERGED else None,
@@ -586,7 +556,6 @@ def work_facts(
     rows: Mapping[str, Mapping[str, Any]] | None = None,
     open_pulls: Sequence[Mapping[str, Any]] = (),
     registered: Sequence[Registration] = (),
-    checks: Mapping[str, Mapping[str, Any]] | None = None,
     homes: Mapping[str, str] | None = None,
     round_: Any = None,
 ) -> WorkFacts:
@@ -594,14 +563,12 @@ def work_facts(
 
     ``rows`` is the cached row of each pull request by lowercased URL; ``open_pulls`` the
     cached open pull requests joined to this issue (``IssueBacklog.pulls_for_work``);
-    ``registered`` the pull requests the Work's chats registered; and ``checks`` the cached
-    ``merge_checks`` row of each armed or mergeable-candidate pull request, by lowercased URL;
+    ``registered`` the pull requests the Work's chats registered;
     ``homes`` the Work the release places each pull request in, both as lowercased
     ``owner/repo#n``. ``round_`` is the Work's current round (``work_rounds``, #4585): its
     earlier pull requests go to ``earlier_outputs``.
     """
     rows = rows or {}
-    checks = checks or {}
     finished_at = work_finished_at(record)
     seen: set[str] = set()
     outputs = []
@@ -610,7 +577,7 @@ def work_facts(
         if url.lower() in seen:
             continue
         seen.add(url.lower())
-        outputs.append(output_from_row(url, found_by, rows.get(url.lower()) or {}, checks))
+        outputs.append(output_from_row(url, found_by, rows.get(url.lower()) or {}))
     earlier = frozenset(getattr(round_, "earlier", None) or ())
     return WorkFacts(
         ref=ref,

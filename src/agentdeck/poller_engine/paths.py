@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-__all__ = ["resolve", "resolve_all"]
+__all__ = ["resolve"]
 
 
 def resolve(path: str) -> str:
@@ -30,21 +30,3 @@ def resolve(path: str) -> str:
         return str(expanded.resolve())
     except (OSError, RuntimeError):
         return str(expanded)
-
-
-def resolve_all(paths: object) -> list[str]:
-    """Resolve a recorded list of paths, dropping non-strings and repeats, order preserved.
-
-    Two spellings of one directory collapse to the first one seen, so a record written before
-    resolution existed reads back as the single path it always meant.
-    """
-    if not isinstance(paths, list | tuple):
-        return []
-    seen: list[str] = []
-    for path in paths:
-        if not isinstance(path, str):
-            continue
-        resolved = resolve(path)
-        if resolved not in seen:
-            seen.append(resolved)
-    return seen

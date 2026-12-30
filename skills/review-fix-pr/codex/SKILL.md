@@ -15,5 +15,5 @@ The review phase runs the installed sibling `rate-my-pr` procedure
 Run it yourself, in this chat, and start no other agent or chat (#5510).
 
 Unlike `rate-my-pr`, this skill **does** edit: the fix phase applies changes in
-this chat. The review lanes themselves stay read-only. Commit-trailer and
+this chat. The review phase itself stays read-only. Commit-trailer and
 PR-body conventions come from the repository's root guide.

@@ -41,6 +41,7 @@ from .review_refs import (
     DIAGRAM_NOTE,
     ReviewBusy,
     ReviewError,
+    ReviewFault,
     _read_json,
 )
 from .review_text import (
@@ -785,7 +786,7 @@ class AgentReviewer:
             raise ReviewBusy(f"reading the default branch of {repository} timed out")
         found = re.search(r"^ref:\s+refs/heads/(\S+)\s+HEAD", out, re.M) if not code else None
         if found is None:
-            raise ReviewError(f"could not read the default branch of {repository}: {out}")
+            raise ReviewFault(f"could not read the default branch of {repository}: {out}")
         base = found.group(1)
         await self._fetch(
             root, f"{repository} {base}", f"+refs/heads/{base}:refs/remotes/origin/{base}"
@@ -867,7 +868,7 @@ class AgentReviewer:
         if code == GIT_TIMED_OUT:
             raise ReviewBusy(f"fetching {what} timed out")
         if code:
-            raise ReviewError(f"could not fetch {what}: {out}")
+            raise ReviewFault(f"could not fetch {what}: {out}")
 
     async def _add_worktree(self, root: Path, path: Path, commit: str, what: str) -> None:
         """A detached checkout at ``path``, a name only this review's token gives. What is
@@ -881,7 +882,7 @@ class AgentReviewer:
         if code == GIT_TIMED_OUT:
             raise ReviewBusy(f"checking out {what} timed out")
         if code:
-            raise ReviewError(f"could not check out {what}: {out}")
+            raise ReviewFault(f"could not check out {what}: {out}")
 
 
 _ORIGIN_RE = re.compile(r"github\.com[:/]+(?P<repository>[^/\s]+/[^/\s]+?)(?:\.git)?/?$")

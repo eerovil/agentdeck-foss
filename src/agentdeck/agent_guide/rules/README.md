@@ -1,10 +1,10 @@
 # The rules agents are told
 
 Every word the deck tells its agents at a start, on a guide page or in a Work's first message.
-The web program puts the start texts on a shelf (`publish.py`), from where chats are started and
-running chats are told what changed. The older texts in `providers/instructions.py` and its
-neighbours stay until they are removed after the switch of #6663: change the rule there too, or
-`tests/test_agent_guide_compare.py` fails.
+The web program puts the start texts on a shelf (`publish.py`), from where chats are started
+and running chats are told what changed. A few sentences are also said by code, in the same
+words (`rare_fault.py`, `meta_chat.WORK_START_CHECK`, `work_message.DISMISS_QUESTION_STEPS`,
+`session_roles.LOCKED_SYSTEM_PROMPT`): change both, or `tests/test_instructions.py` fails.
 
 A file is a list of rules, each like this:
 
@@ -35,3 +35,4 @@ A file is a list of rules, each like this:
 | `private/` | the same files again, for what the public copy leaves out |
 
 See any finished text with `python -m agentdeck.agent_guide work claude_code`.
+When you merge or cut rules, keep every full address, limit, condition and exception.

@@ -87,6 +87,11 @@ def _project_published(provider, account: Account, sessions: list[Session]) -> N
 
 
 class Collector:
+    #: What one program of a pair leaves to the other (#6909): the scans, and what only a page
+    #: shows (the computer's load, the Mac's count, the deploy's state, the accounts' usage).
+    scans = True
+    samples = True
+
     def __init__(self, config: AppConfig, state: AppState):
         self.config = config
         self.state = state
@@ -103,7 +108,7 @@ class Collector:
         # One scan of an account at a time, so a scan run for a chat being opened
         # (``scan_now``) cannot land under an older loop scan that lacks it (#2841).
         self._scan_locks: dict[str, asyncio.Lock] = {}
-        self._companion_scans: set[asyncio.Task] = set()
+        self._soon_scans: set[asyncio.Task] = set()
         self._host_sampler = HostStatsSampler()
         self._chat_use_meter = chat_use.ChatUseMeter()
         # Set to sweep an account's liveness now: a source write, a watched exit.
@@ -127,6 +132,7 @@ class Collector:
         await self._reconcile_open_questions(provider, account, sessions)
         # Controls from the account's state now, not the scan's start (#5362).
         _project_published(provider, account, sessions)
+        await self.state.give_chats(sessions)
         self.state.replace_account_sessions(account.key, sessions)
         self.state.sessions_scanned(account.key)
         # Liveness reads what a scan applied: a chat already live at startup needs its
@@ -137,12 +143,14 @@ class Collector:
         # scan again now, so a chat comes back whole rather than in five minutes.
         missing = self.state.publish_live_companions()
         for account_key in sorted({key.rsplit(":", 1)[0] for key in missing}):
-            task = asyncio.create_task(
-                self.scan_now(account_key), name=f"live-companions-{account_key}"
-            )
-            self._companion_scans.add(task)
-            task.add_done_callback(self._companion_scans.discard)
+            self.scan_soon(account_key)
         return sessions
+
+    def scan_soon(self, account_key: str) -> None:
+        """``scan_now`` without waiting for it. It ends with the collector."""
+        task = asyncio.create_task(self.scan_now(account_key), name=f"scan-soon-{account_key}")
+        self._soon_scans.add(task)
+        task.add_done_callback(self._soon_scans.discard)
 
     async def _merge_changed(
         self, provider: SessionProvider, account: Account, sessions: list[Session]
@@ -151,6 +159,7 @@ class Collector:
         await self._reconcile_open_questions(provider, account, sessions)
         # Controls from the account's state now, not the scan's start (#5362).
         _project_published(provider, account, sessions)
+        await self.state.give_chats(sessions)
         self.state.merge_account_sessions(account.key, sessions)
 
     async def load_sessions(self, account_key: str, session_ids: frozenset[str]) -> bool:
@@ -173,6 +182,7 @@ class Collector:
                 sessions = await provider.scan_sessions(account, only=session_ids)
                 await self._reconcile_open_questions(provider, account, sessions)
                 _project_published(provider, account, sessions)
+                await self.state.give_chats(sessions)
                 self.state.add_account_sessions(account.key, sessions)
             except Exception as exc:  # noqa: BLE001 — the page answers "not found" instead
                 log.warning("on-demand load failed for %s: %s", account.key, exc)
@@ -541,6 +551,7 @@ class Collector:
                 deadline: float | None = None
                 retry_s: float | None = None
                 try:
+                    await provider.prepare_sweep(account)
                     current = self.state.account_sessions(account.key)
                     # The sweep refreshes state's own session objects and publishes
                     # "sessions" once through AppState if anything changed, so the
@@ -717,6 +728,7 @@ class Collector:
                         failed = False
                 except Exception as exc:  # noqa: BLE001 -- a bad read must not kill the loop
                     log.debug("job queue read failed: %s", exc)
+                self.state.queue_known = not failed
                 # Read again when the runtime says the queue moved (#2865); on the old
                 # cadence while it cannot say so, or after a read that failed.
                 await changes.wait(JOBS_INTERVAL_S, retry=failed)
@@ -845,6 +857,43 @@ class Collector:
 
     async def start(self) -> None:
         self._start_runtime_feed()
+        if self.samples:
+            await self._start_samples()
+        if self.scans:
+            self._tasks.append(asyncio.create_task(self._chat_use_loop(), name="chat:use"))
+        if self.config.jobs.enabled:
+            self._tasks.append(
+                asyncio.create_task(self._jobs_loop(), name="jobs:watch")
+            )
+        for account in self.accounts:
+            try:
+                await self._provider(account).start_account(account, self.state)
+            except Exception as exc:  # noqa: BLE001 -- scans remain useful without controls
+                log.warning("provider runtime failed for %s: %s", account.key, exc)
+            if self.scans:
+                self._start_scans(account)
+            if self.samples and (usage := self._make_usage_task(account)) is not None:
+                self._tasks.append(usage)
+        log.info("collector started for %d account(s)", len(self.accounts))
+
+    def _start_scans(self, account: Account) -> None:
+        provider = self._provider(account)
+        if provider.watch_paths(account) or provider.watch_roots(account):
+            wake = asyncio.Event()
+            self._scan_wakes[account.key] = wake
+            self._tasks.append(
+                asyncio.create_task(
+                    self._account_watch_loop(account, wake), name=f"watch:{account.key}"
+                )
+            )
+        self._tasks.append(
+            asyncio.create_task(self._scan_loop(account), name=f"scan:{account.key}")
+        )
+        self._tasks.append(
+            asyncio.create_task(self._liveness_loop(account), name=f"liveness:{account.key}")
+        )
+
+    async def _start_samples(self) -> None:
         # The deploy pill's first read, before any page is served: a page rendered
         # before it would show no pill, and a stream that connects after the loop's
         # first publish is never sent one (#4849). Off the loop, and never fatal.
@@ -854,44 +903,15 @@ class Collector:
             log.warning("deployment status read failed: %s", exc)
         self._tasks.append(asyncio.create_task(self._host_loop(), name="usage:host"))
         self._tasks.append(asyncio.create_task(self._mac_waiting_loop(), name="mac:waiting"))
-        self._tasks.append(asyncio.create_task(self._chat_use_loop(), name="chat:use"))
         self._tasks.append(
             asyncio.create_task(self._deployment_loop(), name="deployment:watch")
         )
-        if self.config.jobs.enabled:
-            self._tasks.append(
-                asyncio.create_task(self._jobs_loop(), name="jobs:watch")
-            )
-        for account in self.accounts:
-            provider = self._provider(account)
-            try:
-                await provider.start_account(account, self.state)
-            except Exception as exc:  # noqa: BLE001 -- scans remain useful without controls
-                log.warning("provider runtime failed for %s: %s", account.key, exc)
-            if provider.watch_paths(account) or provider.watch_roots(account):
-                wake = asyncio.Event()
-                self._scan_wakes[account.key] = wake
-                self._tasks.append(
-                    asyncio.create_task(
-                        self._account_watch_loop(account, wake),
-                        name=f"watch:{account.key}",
-                    )
-                )
-            self._tasks.append(
-                asyncio.create_task(self._scan_loop(account), name=f"scan:{account.key}")
-            )
-            self._tasks.append(
-                asyncio.create_task(self._liveness_loop(account), name=f"liveness:{account.key}")
-            )
-            usage = self._make_usage_task(account)
-            if usage is not None:
-                self._tasks.append(usage)
-        log.info("collector started for %d account(s)", len(self.accounts))
 
     async def stop(self) -> None:
-        for t in self._tasks:
+        tasks = [*self._tasks, *self._soon_scans]
+        for t in tasks:
             t.cancel()
-        for t in self._tasks:
+        for t in tasks:
             try:
                 await t
             except (asyncio.CancelledError, Exception):  # noqa: BLE001

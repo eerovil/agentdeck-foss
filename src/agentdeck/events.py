@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable
 from typing import Any
 
 
@@ -31,6 +32,7 @@ class Subscription:
         self._seen_revisions += self._bus.revision(*new)
         for topic in new:
             self._bus._subs.setdefault(topic, set()).add(self)
+        self._bus.on_followed()
 
     async def get(self) -> tuple[str, Any]:
         return await self.queue.get()
@@ -85,6 +87,11 @@ class EventBus:
         self._maxsize = maxsize
         self._subs: dict[str, set[Subscription]] = {}
         self._revisions: dict[str, int] = {}
+        # For the pair of programs (#6909): who hears every publication, which topics pages of
+        # the other program follow, and who is told when a followed topic comes or goes.
+        self.taps: list[Callable[[str, Any], object]] = []
+        self.elsewhere: frozenset[str] = frozenset()
+        self.on_followed: Callable[[], object] = lambda: None
 
     def revision(self, *topics: str) -> tuple[int, ...]:
         """How many times each topic has been published.
@@ -101,7 +108,11 @@ class EventBus:
         sub = Subscription(self, topics, self._maxsize)
         for topic in topics:
             self._subs.setdefault(topic, set()).add(sub)
+        self.on_followed()
         return sub
+
+    def followed(self, prefix: str) -> frozenset[str]:
+        return frozenset(topic for topic in self._subs if topic.startswith(prefix))
 
     def subscribers(self, topic: str) -> int:
         """How many open subscriptions listen on ``topic``.
@@ -109,7 +120,7 @@ class EventBus:
         Work nobody is watching is not done (ADR 0007): a view that only exists for
         connected pages asks this before rebuilding.
         """
-        return len(self._subs.get(topic, ()))
+        return len(self._subs.get(topic, ())) + (topic in self.elsewhere)
 
     def _unsubscribe(self, sub: Subscription) -> None:
         for topic in sub.topics:
@@ -124,3 +135,5 @@ class EventBus:
         self._revisions[topic] = self._revisions.get(topic, 0) + 1
         for sub in tuple(self._subs.get(topic, ())):
             sub._deliver(topic, data)
+        for tap in self.taps:
+            tap(topic, data)

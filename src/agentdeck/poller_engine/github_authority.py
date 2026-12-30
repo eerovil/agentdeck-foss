@@ -75,7 +75,6 @@ ACCOUNTS_FILE_ENV = "AGENTDECK_GITHUB_AUTHORITY_FILE"
 DEFAULT_ACCOUNTS_FILE = "~/.config/agentdeck/github-authority.toml"
 # The #2274 owner map. Never read here: it may still say "operator".
 LEGACY_ACCOUNTS_FILE = "~/.config/agentdeck/github-accounts.toml"
-LEGACY_ACCOUNTS_FILE_ENV = "AGENTDECK_GITHUB_ACCOUNTS"
 # With no accounts file at all, no owner: every one is refused with the file to create
 # (#3623). Each host names its own owners; there is no built-in account.
 DEFAULT_OWNERS: dict[str, str] = {}

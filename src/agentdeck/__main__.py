@@ -10,6 +10,7 @@ import errno
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from . import loop_watchdog, shutdown
 from .command_artifact_client import ArtifactClientError, request_artifact
 from .command_artifacts import ACCOUNT_KEY_ENV
 from .config import DEFAULT_DELEGATION_TIMEOUT_S, AppConfig, config_path, load_config
-from .error_reporting import initialize_error_reporting
+from .error_reporting import initialize_error_reporting, install_redaction_filter
 from .job_client import (
     JobClientError,
     cancel_job,
@@ -68,7 +69,7 @@ def main() -> None:
             epilog=(
                 "Commands: job, delegate, chat-read, session-key, bookkeep, artifact, "
                 "research, read, github-account, gh, git-credential, mcp-call, secret-run, "
-                "resolve-context-delivery, deck-request, codex-runtime, services, "
+                "resolve-context-delivery, deck-request, codex-runtime, core, services, "
                 "restart-runtime, nudge-on-restart. "
                 "For example, use agentdeck job --help to see job options."
             ),
@@ -108,6 +109,10 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "codex-runtime":
         _codex_runtime(sys.argv[2:])
         return
+    if len(sys.argv) > 1 and sys.argv[1] == "core":
+        from .core.command import main as core
+
+        raise SystemExit(core(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "services":
         from .services_process import main as services_main
 
@@ -190,10 +195,9 @@ def _serve_web(path: Path, config: AppConfig, listeners: list[socket.socket]) ->
     )
     # Loaded here, not at the top: every other command would wait over half a second for it.
     from .app import create_app
-    from .web_worker import _install_redaction_filter
 
     # Never emit bearer tokens even if something tries to log one.
-    _install_redaction_filter()
+    install_redaction_filter()
     initialize_error_reporting("web")
 
     app = create_app(config)
@@ -572,8 +576,7 @@ def _job(argv: list[str]) -> int:
             "first instead, moving to desktop and then kube when this host is full. "
             "Another listed project's pytest goes to kube, and anything else runs here. "
             "local forces this host's heavy slots, at low priority, worth doing when the "
-            "cluster lanes are backed up or down; mac runs pytest in a pod on the Mac "
-            "lane, and only when named"
+            "cluster lanes are backed up or down"
         ),
     )
     submit.add_argument(
@@ -1310,20 +1313,36 @@ def _codex_runtime(argv: list[str]) -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    _install_redaction_filter()
+    install_redaction_filter()
     initialize_error_reporting("codex-runtime")
     from .github_accounts import check_at_start
 
     check_at_start("codex-runtime")
+    from .core.door import Door
+    from .core.ownership import own_agents, without_agents
     from .runtime import create_runtime_app
+    from .runtime_socket import runner_socket_path
 
     socket = runtime_socket_path()
     socket.parent.mkdir(parents=True, exist_ok=True)
     socket.unlink(missing_ok=True)
+    # Message copies a killed runtime left. The folder outlives the service, so nothing else would.
+    shutil.rmtree(socket.parent / "uploads", ignore_errors=True)
     os.umask(0o077)
     config = load_config(config_path())
+    door = None
+    # Before anything can join, start or sweep an agent, and until this process ends (#6692).
+    database = Path(config.history.db_path).expanduser()
+    owned = own_agents(database, "old")
+    if owned is None:
+        logging.getLogger(__name__).info("the new core owns the agents; running without them")
+        config = without_agents(config)
+        door = Door(database)
+    else:
+        # Left by a runner that was killed: the permission hook would wait on it for ever.
+        runner_socket_path().unlink(missing_ok=True)
     logging.getLogger(__name__).info("Codex runtime listening on %s", socket)
-    app = create_runtime_app(config)
+    app = create_runtime_app(config, door)
     server = uvicorn.Server(
         uvicorn.Config(app, uds=str(socket), log_level="info", loop=loop_watchdog.EVENT_LOOP)
     )
@@ -1827,20 +1846,6 @@ def _unknown_delegation(response: httpx.Response) -> bool:
         return response.json().get("detail") == "unknown delegation"
     except (ValueError, AttributeError):
         return False
-
-
-def _install_redaction_filter() -> None:
-    import re
-
-    pattern = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+|sk-ant-[A-Za-z0-9._\-]+")
-
-    class _Redact(logging.Filter):
-        def filter(self, record: logging.LogRecord) -> bool:
-            if isinstance(record.msg, str):
-                record.msg = pattern.sub(r"\g<1>[redacted]", record.msg)
-            return True
-
-    logging.getLogger().addFilter(_Redact())
 
 
 if __name__ == "__main__":

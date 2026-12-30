@@ -59,7 +59,7 @@ from ..chat_owners import controller_chat_link, owner_of_issue
 from ..jobs import WorkRows, rows_for_work
 from ..loop_watchdog import steps_since
 from ..memory_retry import wake_pending as memory_wake_pending
-from ..models import BACKGROUND_ACTIVITIES, BACKGROUND_TASK_ACTIVITY, IssueRef
+from ..models import BACKGROUND_ACTIVITIES, IssueRef
 from ..poller_engine import verification
 from ..quota_retry import message_id_for as quota_retry_message_id
 from ..run_evidence import DEFAULT_DIRNAME as EVIDENCE_DIRNAME
@@ -68,6 +68,7 @@ from ..runtime_feed import RUNTIME_TOPIC
 from ..scheduled_messages import ScheduledMessage
 from ..staging_deploys import staging_copy
 from ..state import READ, REVIEWS_TOPIC, chat_topic
+from ..triage import CAUSE_UNREAD, KIND_WAITING, attention_card
 from ..wake_on import (
     KIND_NEEDS_YOU,
     KIND_WATCH,
@@ -102,7 +103,6 @@ from ..work_facts import (
     discovery_urls,
     page_text,
     pull_identity,
-    pull_state,
     round_key,
     source_size,
     work_facts,
@@ -123,10 +123,12 @@ from ..work_overview import (
     WorkCandidate,
     WorkCard,
     WorkChat,
+    as_shown,
     attribute_insights,
     build_work_card,
     chat_job_pending,
     chat_legs,
+    chat_row,
     continued_at,
     front_page_works,
     in_inventory,
@@ -447,6 +449,27 @@ def _mac_runs(app: Any, now: datetime) -> dict[str, datetime]:
         return {}
 
 
+def core_waits(door: Any, work: Work | None) -> list[Wait]:
+    """Both pages need to show messages that only the person can settle (#6695)."""
+    if door is None or work is None:
+        return []
+
+    def instant(at: float | None) -> datetime | None:
+        return datetime.fromtimestamp(at, UTC) if at is not None else None
+
+    return [
+        Wait(
+            "" if wait.who == "not known" else wait.who,
+            wait.kind,
+            wait.thing,
+            instant(wait.since),
+            instant(wait.until),
+        )
+        for chat in {m.chat_id for m in work.memberships if m.direct}
+        for wait in _per_pass(("core_waits", chat), lambda chat=chat: door.waits(chat))
+    ]
+
+
 def background_waits(
     app: Any,
     snapshot: Any,
@@ -465,9 +488,10 @@ def background_waits(
     from ..providers import PROVIDERS
     from .background_view import command_title  # imports this module
 
-    found, approved, unnamed = [], [], []
+    found, approved, unnamed, unknown = [], [], [], False
     for chat_id in {m.chat_id for m in (work.memberships if work is not None else ()) if m.direct}:
-        for key in snapshot.legs.get(chat_id, ()) or (chat_id,):
+        legs = snapshot.legs.get(chat_id, ()) or (chat_id,)
+        for key in legs:
             session = snapshot.state.sessions.get(key)
             if (
                 session is None
@@ -478,7 +502,11 @@ def background_waits(
                 continue
             if (started := (mac_runs or {}).get(key)) is not None:
                 approved.append(started)
-            if not session.thinking or session.activity != BACKGROUND_TASK_ACTIVITY:
+            session = as_shown(session, snapshot.presentation)
+            if session.state_unknown and not unknown:  # its present session speaks for a chat
+                present, _ = chat_row(snapshot.state, chat_id, legs, snapshot.chats)
+                unknown = present is not None and present.key == key
+            if not session.only_command:
                 continue
             account = next((a for a in app.state.accounts if a.key == session.account_key), None)
             commands = ()
@@ -509,6 +537,8 @@ def background_waits(
         ))  # fmt: skip
     if unnamed and now < (until := max(unnamed)):
         waits.append(work_waits.unknown(until))
+    elif unknown:  # nobody can tell whether its agent stopped (#6721)
+        waits.append(work_waits.not_told())
     return waits
 
 
@@ -612,6 +642,12 @@ def _board_and_backlog(app: Any) -> tuple[Any, Any]:
     return board, backlog
 
 
+def _quota_retry_id(session: Any) -> str | None:
+    """Of the retry on its way, also while the answer is old for a moment."""
+    told = getattr(session, "told", None)
+    return quota_retry_message_id(session, replace(told, confirmed=True)) if told else None
+
+
 def _attention(
     app: Any,
     insights: Sequence[Any],
@@ -628,12 +664,14 @@ def _attention(
     sessions = state.sessions
     rows = []
     for insight in insights:
-        session = sessions.get(insight.session_key)
+        session = as_shown(sessions.get(insight.session_key), presentation)
         shown = presentation.display(session) if session is not None and presentation else session
         asks, question, interaction, header, key, ids = _open_question(
             state, assistant, insight, session
         )
-        retry_id = quota_retry_message_id(session) if session is not None else None
+        if insight.cause == CAUSE_UNREAD and not (asks or interaction):
+            interaction = CAUSE_UNREAD
+        retry_id = _quota_retry_id(session)
         rows.append(
             WorkAttention(
                 session_key=insight.session_key,
@@ -848,6 +886,7 @@ class _PassReads:
     dates: dict[str, WorkDate] = field(default_factory=dict)
     dates_held: datetime | None = None  # when ``dates`` were read, if not by this pass
     controller_starts: Mapping[str, tuple[str, str]] | None = None
+    unread: tuple[str, ...] = ()
 
 
 def _wake_registry(app: Any) -> Any:
@@ -893,6 +932,13 @@ def _pass_reads(app: Any) -> _PassReads:
     except Exception:  # noqa: BLE001 -- unreadable: the loop keeps the waits it holds
         logger.debug("wake-on registry unreadable for the Work overview", exc_info=True)
         wake_fresh = None
+    not_read = getattr(getattr(app.state, "injector", None), "unread_sessions", None)
+    try:
+        unread = not_read() if not_read is not None else ()
+    except Exception:  # noqa: BLE001 -- the page goes on without them
+        _degraded("unread_messages")
+        logger.warning("Which messages were not read is unknown", exc_info=True)
+        unread = ()
     dates, dates_held = _work_dates(app)
     starts = getattr(getattr(state, "db", None), "controller_starts", None)
     return _PassReads(
@@ -904,6 +950,7 @@ def _pass_reads(app: Any) -> _PassReads:
         pending_message_ids=pending_message_ids,
         cancelled_retry_ids=cancelled_retry_ids,
         message_handoffs=message_handoffs,
+        unread=unread,
         # Before the chat map, so a start read here has its chat in the map read after it.
         controller_starts=starts() if starts is not None else None,
         chats=state.chat_snapshot() if hasattr(state, "chat_snapshot") else READ,
@@ -1018,6 +1065,10 @@ def gather_pass(app: Any, reads: _PassReads | None = None) -> _Pass:
         logger.debug("wake-on registry not adopted for the Work overview", exc_info=True)
         waits = None
     insights = tuple(assistant.visible_insights) if assistant is not None else ()
+    shown = {insight.session_key for insight in insights}
+    insights += tuple(
+        attention_card(key, KIND_WAITING, CAUSE_UNREAD) for key in reads.unread if key not in shown
+    )
     chat_of = {
         insight.session_key: state.chat_identity_key(insight.session_key, chats)
         for insight in insights
@@ -1252,6 +1303,7 @@ def _asked_first(app: Any, card: WorkCard, now: datetime) -> WorkCard:
     session = app.state.app_state.sessions.get(card.main_chat[0])
     if session is None or session.last_message_at is None:
         return card
+    session = app.state.app_state.told(session)
     if session.turn_failed or session.turn_cut_off or session.turn_refusal:
         return card
     asked = deck_notices.STOPPED_PREFIX in (session.last_prompt or "")
@@ -1286,7 +1338,8 @@ def stopped_ask_wanted(message: ScheduledMessage, session: Any) -> bool:
     if not message.id.startswith("work-stopped:"):
         return True
     last = session.last_message_at
-    return not session.thinking and last is not None and (
+    resting = not session.thinking and not session.state_unknown
+    return resting and last is not None and (
         message.id.endswith(f":{_utc(last).isoformat()}")
     )
 
@@ -1306,7 +1359,10 @@ def ask_stopped_agents(app: Any, cards: Sequence[WorkCard], *, degraded: Sequenc
         if card.ask_stopped is None or card.main_chat is None:
             continue
         session = state.sessions.get(card.main_chat[0])
-        if session is None or session.thinking or session.last_message_at is None:
+        if session is None or session.last_message_at is None:
+            continue
+        shown = state.told(session)
+        if shown.thinking or shown.state_unknown:
             continue
         if _utc(session.last_message_at) == card.ask_stopped:  # nothing came since the pass read it
             chat_id = state.chat_identity_key(session.key)
@@ -1454,14 +1510,14 @@ def _card_inputs(
         tuple(snapshot.insight_states.get(key) for key in owned_keys),
         tuple(
             (
-                quota_retry_message_id(session) in snapshot.pending_message_ids,
-                quota_retry_message_id(session) in snapshot.cancelled_retry_ids,
+                _quota_retry_id(session) in snapshot.pending_message_ids,
+                _quota_retry_id(session) in snapshot.cancelled_retry_ids,
                 memory_wake_pending(session, snapshot.pending_message_ids),
             )
             if session is not None
             else False
             for key in owned_keys
-            for session in (sessions.get(key),)
+            for session in (as_shown(sessions.get(key), presentation),)
         ),
         snapshot.titles.get(ref.work_id, ""),
         snapshot.agent_titles.get(ref.work_id, ""),
@@ -1597,10 +1653,6 @@ def _card(
     return built, chats
 
 
-# The rescans ``_publish_live_works`` starts, held so none is collected mid-flight.
-_LIVE_SCANS: set[asyncio.Task] = set()
-
-
 def _publish_live_works(
     app: Any,
     snapshot: _Pass,
@@ -1679,12 +1731,10 @@ def _publish_live_works(
     # any Work was known. Only on a change, so a chat no scan can find costs one scan.
     missing = {key.rsplit(":", 1)[0] for key in added if key not in state.sessions}
     collector = getattr(app.state, "collector", None)
-    scan_now = getattr(collector, "scan_now", None)
-    if missing and scan_now is not None:
+    scan_soon = getattr(collector, "scan_soon", None)
+    if missing and scan_soon is not None:
         for account_key in sorted(missing):
-            task = asyncio.create_task(scan_now(account_key), name=f"live-window-{account_key}")
-            _LIVE_SCANS.add(task)
-            task.add_done_callback(_LIVE_SCANS.discard)
+            scan_soon(account_key)
 
 
 def _registrations(
@@ -1787,29 +1837,6 @@ def _placed_pulls(
         return {}
 
 
-def _cached_merge_checks(app: Any, rows: Mapping[str, Mapping[str, Any]]) -> dict[str, dict]:
-    """The cached ``merge_checks`` row of every open pull request among ``rows``, by
-    lowercased URL (#2275, #2332). One local read; a pull request not yet checked has no row.
-    Only armed ones are ever fetched for their checks, and only Merge candidates for their
-    merge answer (``merge_watch_pulls``); a row for anything else is simply absent."""
-    issues = getattr(app.state, "issues", None)
-    lookup = getattr(issues, "cached_merge_checks", None)
-    wanted = {}
-    for url, row in rows.items():
-        identity = pull_identity(url)
-        if identity is not None and pull_state(row) == "open":
-            wanted[identity] = url
-    if lookup is None or not wanted:
-        return {}
-    try:
-        records = lookup(wanted)
-    except Exception:  # noqa: BLE001 -- a check we cannot read is never reported as missing
-        logger.debug("merge check cache unreadable for the Work overview", exc_info=True)
-        _degraded("merge_checks")
-        return {}
-    return {wanted[ref]: record for ref, record in records.items() if ref in wanted}
-
-
 def _staging_sites(app: Any, repositories: Iterable[str]) -> dict[str, Any]:
     """Each repository's ``StagingSite`` from its manifest's ``[staging]`` (#3180), by
     lowercased ``owner/repo``; a repository that deploys into no staging copy is absent."""
@@ -1894,7 +1921,6 @@ def gather_facts(
     wanted = _PASS_COUNTS.get()
     if wanted is not None:
         wanted.extend(_wanted_counts(snapshot, inputs, candidates, rows))
-    checks = _cached_merge_checks(app, rows)
     cutoff, signoffs = signoff_inputs(app)
     starred = starred_ids(app)
     working_boxes = boxes_while_working(app, snapshot)
@@ -1922,7 +1948,6 @@ def gather_facts(
             rows=rows,
             open_pulls=open_pulls,
             registered=registered,
-            checks=checks,
             homes=homes,
         )
         signed = signoffs.get(ref.work_id)
@@ -1949,7 +1974,10 @@ def gather_facts(
             # No agent works on it yet (#3558): the label that would start one.
             labels = snapshot.backlog.board.ownership_labels(ref.repository)
             facts = replace(facts, start_label=labels[0])
-        waits = background_waits(app, snapshot, getattr(item, "work", None), now, mac_runs)
+        work = getattr(item, "work", None)
+        waits = background_waits(app, snapshot, work, now, mac_runs)
+        door = getattr(getattr(app.state, "injector", None), "door", None)
+        waits.extend(core_waits(door, work))
         if (wait := chat_waits.get(ref.work_id)) is not None:
             waits.append(work_waits.of_wake_on(wait))
         if waits:
@@ -1957,7 +1985,7 @@ def gather_facts(
         if (view := views.get(ref.work_id)) is not None:
             if _action_answered(app, ref.work_id, waits, view):
                 view = replace(view, action_answered=True)
-            facts = _with_controller(facts, view, rows, checks)
+            facts = _with_controller(facts, view, rows)
         found[ref.work_id] = facts
     emojis = work_emojis(app, found, (), give=False)
     for work_id, emoji in emojis.items():
@@ -1969,7 +1997,6 @@ def _with_controller(
     facts: WorkFacts,
     view: Any,
     rows: Mapping[str, Any] | None = None,
-    checks: Mapping[str, Any] | None = None,
 ) -> WorkFacts:
     """A Controller Work's facts (#5826): its pull requests are the Controller's links, read
     or not, so a cached one it does not link leaves the card and one only it links joins it.
@@ -1994,7 +2021,7 @@ def _with_controller(
             # Linked by the Controller alone, but cached: its size and title (#5948).
             from ..work_facts import FOUND_BY_CONTROLLER, output_from_row
 
-            output = output_from_row(pull.url, FOUND_BY_CONTROLLER, row, checks or {})
+            output = output_from_row(pull.url, FOUND_BY_CONTROLLER, row)
         (earlier_outputs if earlier else outputs).append(_linked_output(pull, output))
     return replace(
         facts,
@@ -2006,10 +2033,9 @@ def _with_controller(
 
 def _linked_output(pull: Any, output: Any) -> Any:
     """One Controller link as an output: the cached row with the Controller's facts over it,
-    or, with none cached, the link alone. The cache's size is for one head, and GitHub's
-    merge answer for one head into one base while open: each goes when the Controller read
-    another, so nothing from an older head or target is shown as current."""
-    from ..work_facts import _SETTLED, FOUND_BY_CONTROLLER, OutputFact
+    or, with none cached, the link alone. The cache's size is for one head: it
+    goes when the Controller read another, so nothing from an older head is shown as current."""
+    from ..work_facts import FOUND_BY_CONTROLLER, OutputFact
 
     if output is None:
         repository, _, number = pull.ref.partition("#")
@@ -2022,16 +2048,12 @@ def _linked_output(pull: Any, output: Any) -> Any:
     head = pull.head or output.head
     base = pull.base or output.base
     moved = head != output.head
-    stale = moved or base != output.base or state in _SETTLED
     return replace(
         output,
         state=state,
         draft=pull.draft,
         head=head,
         base=base,
-        mergeable="" if stale else output.mergeable,
-        merge_state="" if stale else output.merge_state,
-        head_at=None if moved else output.head_at,
         additions=None if moved else output.additions,
         deletions=None if moved else output.deletions,
         files=None if moved else output.files,
@@ -2065,10 +2087,12 @@ def boxes_while_working(app: Any, snapshot: Any) -> dict[str, tuple[str, tuple[s
     accounts = getattr(getattr(app.state, "assistant", None), "accounts", None)
     found: dict[str, tuple[str, tuple[str, ...]]] = {}
     for session in list(snapshot.state.sessions.values()) if accounts else ():
-        if not session.thinking or session.activity in BACKGROUND_ACTIVITIES:
-            continue
+        # The box first: hardly any session has one, and its shown state costs more (#6922).
         box = pending_interaction_for(session, accounts)
         if box is None or box.kind != "question":
+            continue
+        session = as_shown(session, snapshot.presentation)
+        if not session.thinking or session.activity in BACKGROUND_ACTIVITIES:
             continue
         chat = snapshot.state.chat_identity_key(session.key, snapshot.chats)
         for ref in snapshot.projection.works_for_chat(chat):
@@ -2302,7 +2326,7 @@ def _end_dates(
         rested = None if date.ahead(now) else before.get(row)
         if rested is not None:
             rests[row] = rested
-        elif not date.ahead(now) and not card.working_count:
+        elif not date.ahead(now) and not (card.working_count or card.unclear):
             rests[row] = max(now, last) if last is not None else now
         why = work_date.ended(
             date,
@@ -2485,13 +2509,6 @@ class WorkOverview:
     # Listed Works' pull requests whose cached row predates the size fields, Needs you first:
     # the same backfill re-reads them, so the row can show ``+a/−d · N files`` (#2236).
     unsized: tuple[tuple[str, int, str], ...] = field(default=(), compare=False)
-    # Listed Works' open pull requests, each with its head: the same backfill re-reads one
-    # whose cached row has not been rewritten for a while, so a merge no webhook delivered
-    # still settles it (#3217).
-    open_rows: tuple[tuple[str, int, str], ...] = field(default=(), compare=False)
-    # Listed Works' open pull requests with auto-merge on: the service keeps their required
-    # checks read, so one whose check never ran leaves Working now (#2275).
-    merge_watch: tuple[tuple[str, int], ...] = field(default=(), compare=False)
     # Every chat some Work owns (#2256): the chat list leaves these out. Compared, so a chat
     # joining a Work republishes and the list drops it without waiting for a session change.
     work_chat_ids: frozenset[str] = frozenset()
@@ -3061,14 +3078,13 @@ def chat_has_page(state: Any, keys: Iterable[str]) -> bool:
 
 
 def voice_mode_on(state: Any, keys: Iterable[str]) -> bool:
-    """Whether a talk is on in the chat ``keys`` name (#3875) and a page of the chat is
-    still open, so a tab closed without turning it off stops counting."""
+    """Whether a talk is on in the chat ``keys`` name (#3875). A talk ends by itself soon after
+    its page is gone, so no open page is asked for: the new chat page was not seen as one, and
+    the deck's messages were then answered, and read aloud, in English (#6947)."""
     keys = tuple(key for key in keys if key)
     chat = {state.chat_identity_key(key) for key in keys}
-    on = voice_lines.voice_on
-    if not any(key in keys or state.chat_identity_key(key) in chat for key in on):
-        return False
-    return chat_has_page(state, keys)
+    on = (*voice_lines.voice_on, *state.talks)
+    return any(key in keys or state.chat_identity_key(key) in chat for key in on)
 
 
 def needs_you_stops(
@@ -3481,35 +3497,6 @@ def other_deck_pulls(items: Sequence[OtherDeckWork]) -> tuple[tuple[str, int, st
     return tuple(dict.fromkeys(found))
 
 
-def open_pull_rows(cards: Sequence[WorkCard]) -> tuple[tuple[str, int, str], ...]:
-    """Listed Works' open pull requests, each with its head (#3217).
-
-    Nothing else reads a Work's pull request again once its chat went quiet: a merge whose
-    webhook never arrived (the repository's hook came later, a delivery was dropped) left the
-    row open for good, and a finished Work with an open pull request reads its chat's next
-    ending as one without a next step.
-    """
-    found = (
-        (output.repository, output.number, output.head)
-        for card in cards
-        for output in card.outputs
-        if output.is_open and output.repository
-    )
-    return tuple(dict.fromkeys(found))
-
-
-def merge_watch_pulls(cards: Sequence[WorkCard]) -> tuple[tuple[str, int], ...]:
-    """Open pull requests whose ``merge_checks`` row is worth reading: those with auto-merge
-    on, for their required checks (#2275)."""
-    found = (
-        (output.repository, output.number)
-        for card in cards
-        for output in card.outputs
-        if output.repository and not output.settled and output.auto_merge
-    )
-    return tuple(dict.fromkeys(found))
-
-
 def unresolved_issues(
     candidates: Sequence[Any], records: dict[str, dict], backlog: Any
 ) -> tuple[tuple[str, int], ...]:
@@ -3637,6 +3624,7 @@ async def _work_candidates(app: Any, snapshot: _Pass, queue: Sequence[dict]) -> 
         snapshot.projection,
         owned_insights=snapshot.owned,
         legs_by_chat=snapshot.legs,
+        chats=snapshot.chats,
         current_work_ids=(
             await current_work_ids(app, queue)
             | waiting_work_ids(
@@ -3794,8 +3782,9 @@ SILENT_RETRY = timedelta(seconds=15)
 class HeldPass:
     """The last whole front-page pass, kept so a Work opens without waiting for another (#5785).
 
-    Only a first paint reads it: the page's stream builds the Work from a pass of its own and
-    sends every section this one drew differently.
+    A first paint reads it, and the page's stream then builds the Work afresh and sends every
+    section this one drew differently. A redraw that only a newer pass caused reads it too
+    (``pass_since``, #6910). With two programs it is kept in the background program.
     """
 
     snapshot: _Pass
@@ -3803,9 +3792,35 @@ class HeldPass:
     cards: Mapping[str, tuple[WorkCard, tuple[WorkChat, ...]]]
     began: datetime  # before its first read, so a press after it is surely not in it
     began_s: float  # the same on the monotonic clock, which its age is told by
+    # The Works it read all of, as a build of their own would; the rest is for a first paint.
+    whole: frozenset[str] = frozenset()
 
     def holds(self, work_id: str) -> bool:
         return work_id in self.cards and time.monotonic() - self.began_s < HELD_PASS_S
+
+    def part(self, work_id: str) -> WorkPart | None:
+        facts = self.facts.get(work_id)
+        if not self.holds(work_id) or facts is None or not facts.record:
+            return None
+        card, chats = self.cards[work_id]
+        title = self.snapshot.titles.get(work_id, "")
+        return WorkPart(card, chats, facts, title, self.began, self.began_s)
+
+
+@dataclass(frozen=True)
+class WorkPart:
+    """What a Work page needs of a pass over all Works, and nothing of the other Works: with
+    two programs it comes from the background program (#6910)."""
+
+    card: WorkCard
+    chats: tuple[WorkChat, ...]
+    facts: WorkFacts
+    custom_title: str
+    began: datetime  # nothing in it was read before
+    began_s: float  # the same on the monotonic clock, which every program here shares
+    workspace: WorkWorkspace | None = None
+    #: Whether anything on the deck names the Work apart from its issue's own record.
+    named: bool = True
 
 
 async def _load_work_overview(
@@ -3995,8 +4010,6 @@ async def _load_work_overview(
         unsized=tuple(
             dict.fromkeys((*unsized_pulls(listed_cards), *other_deck_pulls(other_decks)))
         ),
-        open_rows=open_pull_rows([*listed_cards, *other_decks]),
-        merge_watch=merge_watch_pulls(listed_cards),
         work_chat_ids=owned_chat_ids(snapshot.projection),
         projection=snapshot.projection,
         degraded=tuple(degraded),
@@ -4012,7 +4025,17 @@ async def _load_work_overview(
     )
     # A pass that could not read something opens no page (#5785): its Works are half read.
     app.state.work_held_pass = (
-        None if degraded else HeldPass(snapshot, facts, held, began, began_s)
+        None
+        if degraded
+        else HeldPass(
+            snapshot,
+            facts,
+            held,
+            began,
+            began_s,
+            # Of one the Controller says is over the pass changes a fact (above).
+            frozenset(listed) - {item.ref.work_id for item in chatless},
+        )
     )
     return overview
 
@@ -4061,9 +4084,6 @@ class WorkOverviewService:
     # An issue tried once waits this long before it is tried again, so one that cannot be
     # read never holds the few slots against the rest.
     BACKFILL_RETRY_S = 3600.0
-    # An open pull request's cached row older than this is read again by the same backfill
-    # (#3217): a webhook rewrites a moving one within seconds, so only a missed one ages out.
-    OPEN_ROW_STALE_S = 3600.0
     DEBOUNCE_S = 1.0  # a burst of session changes becomes one rebuild
     # A working chat publishes on every write; the cards need at most one pass per this.
     MIN_INTERVAL_S = 3.0
@@ -4083,7 +4103,6 @@ class WorkOverviewService:
         self._backfilled_at: float | None = None
         # ``("issue" | "pull", (repository, number))`` -> when it was last tried.
         self._backfill_tried: dict[tuple[str, tuple[str, int]], float] = {}
-        self._merges_checked_at: float | None = None
         self._soon: asyncio.Task | None = None
         # A rebuild was asked for while ``_soon`` ran (#3328): that one owes another pass.
         self._again = False
@@ -4127,18 +4146,16 @@ class WorkOverviewService:
             self._task = asyncio.create_task(self._run(), name="work-overview")
 
     async def stop(self) -> None:
-        task, self._task = self._task, None
-        if task is not None:
+        tasks = [task for task in (self._task, self._soon) if task is not None]
+        self._task = self._soon = None
+        for task in tasks:
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _may_send(self) -> bool:
         """Whether the version this one replaces is gone (#6659): until then it still sends."""
         old = getattr(self._app.state, "old_version", None)
-        if old is None or old.gone:
+        if old is None or old.may_act:
             return True
         self._sends_owed = True
         return False
@@ -4309,6 +4326,9 @@ class WorkOverviewService:
         if self._due():
             self.refresh_soon(first_only=self.overview is None)
 
+    async def _build(self, *, now: datetime, changed_since: datetime | None) -> WorkOverview:
+        return await load_work_overview(self._app, now=now, changed_since=changed_since)
+
     async def refresh(self, *, first_only: bool = False) -> bool:
         """Rebuild; publish ``works`` and return True only when something changed.
 
@@ -4330,9 +4350,7 @@ class WorkOverviewService:
             work_counter.count(work_counter.WORK_OVERVIEW)
             now = datetime.now(UTC)
             try:
-                overview = await load_work_overview(
-                    self._app, now=now, changed_since=changed_since
-                )
+                overview = await self._build(now=now, changed_since=changed_since)
             except BaseException:
                 # Nothing was built: keep the change owed, and when it first arrived, so
                 # a retry or the next connect still catches it up (#2865).
@@ -4377,7 +4395,8 @@ class WorkOverviewService:
         # publishes, neither of which is thread-safe.
         try:
             self._keep_warm_at = keep_warm.tend_waiting_chats(
-                self._app, overview.cards, degraded=overview.degraded, now=datetime.now(UTC)
+                self._app, overview.cards, degraded=overview.degraded, now=datetime.now(UTC),
+                projection=overview.projection,
             ) if may_send else None
         except Exception:  # noqa: BLE001 -- a ping is never worth a failed pass
             self._keep_warm_at = None
@@ -4541,7 +4560,6 @@ class WorkOverviewService:
                 try:
                     await self.refresh()
                     read = await self.backfill(loop.time())
-                    read += await self.check_merges(loop.time())
                     if read:
                         await self.refresh()
                 except asyncio.CancelledError:
@@ -4588,8 +4606,7 @@ class WorkOverviewService:
         many were read.
 
         Issue records first, then pull request rows cached before they carried the pull
-        request's size (#2236), then open pull requests' rows no webhook rewrote for
-        ``OPEN_ROW_STALE_S`` (#3217), in one budget: ``BACKFILL_MAX`` per ``BACKFILL_EVERY_S``,
+        request's size (#2236), in one budget: ``BACKFILL_MAX`` per ``BACKFILL_EVERY_S``,
         through the shared metadata cache and its lease, so the same key is never read twice
         across processes.
         """
@@ -4599,7 +4616,6 @@ class WorkOverviewService:
             "issue": getattr(issues, "refresh_issue_records", None),
             "pull": getattr(issues, "refresh_pull_rows", None),
         }
-        stale = getattr(issues, "stale_pull_rows", None)
         if overview is None:
             return 0
         if self._backfilled_at is not None and now - self._backfilled_at < self.BACKFILL_EVERY_S:
@@ -4612,10 +4628,6 @@ class WorkOverviewService:
             *(("issue", ref) for ref in overview.unresolved if refreshers["issue"] is not None),
             *(("pull", ref) for ref in overview.unsized if refreshers["pull"] is not None),
         ]
-        if stale is not None and refreshers["pull"] is not None:
-            aging = [ref for ref in overview.open_rows if ("pull", ref) not in tried]
-            if aging:
-                wanted += [("pull", ref) for ref in stale(aging, self.OPEN_ROW_STALE_S)]
         batch = [item for item in dict.fromkeys(wanted) if item not in tried][: self.BACKFILL_MAX]
         if not batch:
             return 0
@@ -4627,25 +4639,6 @@ class WorkOverviewService:
             if refs and refresh is not None:
                 read += await refresh(refs, limit=self.BACKFILL_MAX)
         return read
-
-
-    async def check_merges(self, now: float) -> int:
-        """Keep Merge candidates' check rows current; how many rows are held (#2275, #2332).
-
-        At most once per ``BACKFILL_EVERY_S`` and ``BACKFILL_MAX`` pull requests. The fetch is
-        not forced, so a row still inside the cache's open TTL costs no GitHub call.
-        """
-        overview = self.overview
-        refresh = getattr(getattr(self._app.state, "issues", None), "refresh_merge_checks", None)
-        if overview is None or refresh is None or not overview.merge_watch:
-            return 0
-        if self._merges_checked_at is not None and now - self._merges_checked_at < (
-            self.BACKFILL_EVERY_S
-        ):
-            return 0
-        self._merges_checked_at = now
-        return await refresh(overview.merge_watch, limit=self.BACKFILL_MAX)
-
 
 # --- one Work -------------------------------------------------------------------------------
 
@@ -4816,6 +4809,8 @@ class WorkDetail:
     # The one message that waits in them, for the card's Don't send (#6563); None with several,
     # as a press there could not say which.
     draft: Draft | None = None
+    # When the reads behind its card began (``WorkPart.began_s``).
+    read_s: float = field(default=0.0, compare=False)
 
     @property
     def asks_about_draft(self) -> bool:
@@ -4865,24 +4860,6 @@ class WorkDetail:
             and sum(_issue_line_rows(line) for line in self.issue_text.split("\n"))
             <= ISSUE_PREVIEW_LINES
         )
-
-    @property
-    def resolution_behind(self) -> datetime | None:
-        """When the newest head of the Work's open pull requests was committed, if the
-        resolution was written before it (#3199); None while the resolution is current or
-        either time is unknown."""
-        written = self.resolution.updated_at if self.resolution is not None else None
-        heads = [
-            output.head_at
-            for output in self.card.outputs
-            if not output.settled and output.head_at is not None
-        ]
-        if written is None or not heads:
-            return None
-        if written.tzinfo is None:
-            written = written.replace(tzinfo=UTC)
-        newest = max(heads)
-        return newest if newest > written else None
 
     @property
     def status(self) -> WorkStatus:
@@ -5205,28 +5182,53 @@ async def load_work_card(app: Any, ref: WorkRef) -> WorkCard | None:
     return card
 
 
-async def load_work_detail(
+async def _pass_since(
+    app: Any, since: float, times: StepTimes | None
+) -> tuple[_Pass, datetime, float]:
+    """What every Work's card reads, and when its reads began: at ``since`` or later. Pages that
+    ask close together share one (#6910)."""
+    lock = getattr(app.state, "work_pass_lock", None)
+    if lock is None:
+        lock = app.state.work_pass_lock = asyncio.Lock()
+    async with lock:
+        last = getattr(app.state, "work_shared_pass", None)
+        if last is None or last[2] < since:
+            began, began_s = datetime.now(UTC), time.monotonic()
+            # What another program saved about chats, though it may not have rung yet.
+            if take_in := getattr(app.state, "take_in_saved", None):
+                await take_in()
+            last = (await gather_pass_off_loop(app, times), began, began_s)
+            app.state.work_shared_pass = last
+        return last
+
+
+async def read_work_part(
     app: Any,
     ref: WorkRef,
     *,
     workspace: bool = False,
+    since: float | None = None,
+    pass_since: float | None = None,
     times: StepTimes | None = None,
-    wait_for_issue: bool = True,
-) -> WorkDetail | None:
-    """One Work's page, or None when nothing on the deck names it.
-
-    ``wait_for_issue=False`` draws a page from the issue record and text the deck holds and
-    reads GitHub behind it (#4639): a text never read is drawn empty and swapped in. The
-    record of a Work with none yet is still waited for, and so is an action press, which
-    decides on what the record says.
-
-    ``workspace=True`` inspects the workspace (bounded git reads, in a thread), for what reads
-    the Work's checkouts: its diff, and where a new chat of it runs.
-    """
+) -> WorkPart | None:
+    """One Work's part of a pass, in the program that makes the passes. ``since``: nothing older
+    than this will do, but a last whole pass that began at ``pass_since`` or later. None: the
+    last whole pass, or no answer."""
+    held: HeldPass | None = getattr(app.state, "work_held_pass", None)
+    if since is None:
+        return held.part(ref.work_id) if held is not None else None
+    if (
+        held is not None
+        and pass_since is not None
+        and held.began_s >= pass_since
+        and ref.work_id in held.whole
+    ):
+        if (part := held.part(ref.work_id)) is not None:
+            return part
     lap = times.lap if times is not None else (lambda _name: None)
     begin = times.begin if times else (lambda _: None)
     begin("full")
-    snapshot = await gather_pass_off_loop(app, times)
+    snapshot, began, began_s = await _pass_since(app, since, times)
     work = snapshot.projection.get(ref)
     lap("pass")
     begin("runtime_queue")
@@ -5246,11 +5248,6 @@ async def load_work_detail(
     begin("controller")
     await controller_view.read_views(app, [ref.work_id])
     facts = (await _page_thread(times, gather_facts, app, snapshot, [candidate]))[ref.work_id]
-    begin("issue")
-    if facts.record and not wait_for_issue:
-        _reread_issue_behind(app, ref, facts)
-    elif await _reread_issue(app, ref, facts):
-        facts = (await _page_thread(times, gather_facts, app, snapshot, [candidate]))[ref.work_id]
     lap("facts")
     begin("card")
     card, chats = _card(
@@ -5265,30 +5262,75 @@ async def load_work_detail(
     )
     card = _settled(app, card)
     lap("card")
+    named = (
+        work is not None
+        or in_inventory(snapshot.state.db, ref)
+        or ref.work_id in (snapshot.dates or ())  # listed for its date alone (#5766)
+        # Or only a workspace claim or a Run's chat names it.
+        or _workspace_facts(app, snapshot, ref, jobs=jobs, claims=claims).known
+    )
+    title = snapshot.titles.get(ref.work_id, "")
+    return WorkPart(card, chats, facts, title, began, began_s, inspected, named)
+
+
+async def _work_part(app: Any, ref: WorkRef, **how: Any) -> WorkPart | None:
+    """``read_work_part`` where the passes are made: the background program of a pair, or here.
+    Without its answer this program reads for itself, from its copies of the lists."""
+    copy = getattr(app.state, "page_copy", None)
+    if copy is None:
+        return await read_work_part(app, ref, **how)
+    times = how.pop("times", None)
+    try:
+        part = await copy.work_part(ref, **how)
+    except RuntimeError as error:  # ``NotLive``, or it failed there
+        logger.info("%s is read here: %s", ref.work_id, error)
+        return await read_work_part(app, ref, times=times, **how)
+    if times:
+        times.lap("pass")
+    return part
+
+
+async def load_work_detail(
+    app: Any,
+    ref: WorkRef,
+    *,
+    workspace: bool = False,
+    times: StepTimes | None = None,
+    wait_for_issue: bool = True,
+    pass_since: float | None = None,
+) -> WorkDetail | None:
+    """One Work's page, or None when nothing on the deck names it.
+
+    ``wait_for_issue=False`` draws a page from the issue record and text the deck holds and
+    reads GitHub behind it (#4639): a text never read is drawn empty and swapped in. The
+    record of a Work with none yet is still waited for, and so is an action press, which
+    decides on what the record says.
+
+    ``workspace=True`` inspects the workspace (bounded git reads, in a thread), for what reads
+    the Work's checkouts: its diff, and where a new chat of it runs.
+
+    ``pass_since``: a pass that began then or later (monotonic) will do. Without it nothing read
+    before this call is used, as an action press needs.
+    """
+    part = await _work_part(
+        app, ref, workspace=workspace, since=time.monotonic(), pass_since=pass_since, times=times
+    )
+    if part.facts.record and not wait_for_issue:
+        _reread_issue_behind(app, ref, part.facts)
+    elif await _reread_issue(app, ref, part.facts):
+        part = await _work_part(app, ref, workspace=workspace, since=part.began_s, times=times)
+    facts = part.facts
     if (
-        work is None
+        not part.named
         and not facts.awaiting_finish
         and not facts.start_label  # an issue no agent works on yet is a Work too (#3558)
         # A parent issue's row, and each sub-issue its page lists, opens its page whether or
         # not an agent works on it (#3622).
         and work_tree.sub_issue_counts(facts.record) is None
         and work_tree.parent_ref(facts.record) is None
-        and not in_inventory(snapshot.state.db, ref)
-        # Nor one only a workspace claim or a Run's chat names.
-        and not _workspace_facts(app, snapshot, ref, jobs=jobs, claims=claims).known
     ):
         return None
-    return await _work_detail(
-        app,
-        snapshot,
-        ref,
-        facts,
-        card,
-        chats,
-        workspace=inspected,
-        wait_for_issue=wait_for_issue,
-        times=times,
-    )
+    return await _work_detail(app, ref, part, wait_for_issue=wait_for_issue, times=times)
 
 
 def _workspace_facts(app: Any, snapshot: _Pass, ref: WorkRef, *, jobs: Any, claims: Any) -> Any:
@@ -5304,6 +5346,23 @@ def _workspace_facts(app: Any, snapshot: _Pass, ref: WorkRef, *, jobs: Any, clai
     )
 
 
+def _saved_since(app: Any, ref: WorkRef, part: WorkPart) -> bool:
+    """Whether a press, a name or a date was saved that ``part`` may not know. Presses end in
+    any order, so not only the newest one is asked."""
+    control = getattr(app.state, "control_db", None)
+    if control is None:
+        return False
+    if not all(press.done_before(part.began) for press in control.load_work_actions(ref.work_id)):
+        return True
+    try:
+        date = control.work_date(ref.work_id)
+    except sqlite3.Error:
+        return True  # not known, so not from an old pass
+    if date is not None and not date.ahead(part.began):
+        date = None
+    return date != part.facts.date or part.custom_title != _custom_titles(app).get(ref.work_id, "")
+
+
 async def load_held_detail(
     app: Any, ref: WorkRef, *, times: StepTimes | None = None
 ) -> WorkDetail | None:
@@ -5312,57 +5371,39 @@ async def load_held_detail(
 
     Its card is as old as that pass, so a page drawn from it must be corrected by a later
     build: the Work page's stream makes one as it connects. Nothing is decided on it. A Work
-    with a press newer than the pass is not drawn from it: the person would see their own
-    press undone.
+    with a press, name or date newer than the pass is not drawn from it: the person would see
+    their own press undone.
     """
-    held: HeldPass | None = getattr(app.state, "work_held_pass", None)
-    if held is None or not held.holds(ref.work_id):
+    part = await _work_part(app, ref, times=times)
+    if part is None:
         return None
-    facts = held.facts.get(ref.work_id)
-    if facts is None or not facts.record:
+    if _saved_since(app, ref, part):
         return None
-    control = getattr(app.state, "control_db", None)
-    presses = control.load_work_actions(ref.work_id, limit=1) if control is not None else ()
-    if presses and not presses[0].done_before(held.began):
-        return None
-    card, chats = held.cards[ref.work_id]
-    state = held.snapshot.state
-    if not any(leg in state.sessions for chat in chats for leg in chat.legs) and any(
+    state = app.state.app_state
+    if not any(leg in state.sessions for chat in part.chats for leg in chat.legs) and any(
         leg in state.sessions for legs in live_chats.work_chats(state, ref.work_id) for leg in legs
     ):
         return None  # its chat was let go, and opening this page just loaded it (#3229)
-    detail = await _work_detail(
-        app,
-        held.snapshot,
-        ref,
-        facts,
-        card,
-        chats,
-        held_only=True,
-        times=times,
-    )
+    detail = await _work_detail(app, ref, part, held_only=True, times=times)
     tree = detail.tree
     if tree is not None and (tree.unreadable or (tree.diagram and tree.diagram.partial)):
         return None  # sub-issues or a map never read yet: the whole build waits for them
-    _reread_issue_behind(app, ref, facts)
+    _reread_issue_behind(app, ref, part.facts)
     return detail
 
 
 async def _work_detail(
     app: Any,
-    snapshot: _Pass,
     ref: WorkRef,
-    facts: WorkFacts,
-    card: WorkCard,
-    chats: tuple[WorkChat, ...],
+    part: WorkPart,
     *,
-    workspace: WorkWorkspace | None = None,
     wait_for_issue: bool = False,
     held_only: bool = False,
     times: StepTimes | None,
 ) -> WorkDetail:
     """The Work page around a card: its issue's text and tree, and the deck's own records.
     ``held_only`` waits for no GitHub read, not even of something never read."""
+    card, chats, facts, state = part.card, part.chats, part.facts, app.state.app_state
     lap = times.lap if times else (lambda _: None)
     if times:
         times.begin("held.tree" if held_only else "full.tree")
@@ -5389,17 +5430,18 @@ async def _work_detail(
     resolution = control.work_resolution(ref.work_id) if control is not None else None
     detail = WorkDetail(
         card=card,
-        workspace=workspace,
+        workspace=part.workspace,
         chats=chats,
+        read_s=part.began_s,
         last_action=_this_round(presses[0], card.round_started_at) if presses else None,
         standin_replies=tuple(control._query(
             "SELECT t.id,t.status,s.status FROM standin_turns t JOIN standin_sends s"
             " ON s.previous=t.id WHERE t.work_id=? ORDER BY s.rowid DESC", (ref.work_id,)
         )) if control is not None else (),
-        date_by=_date_by(snapshot.state, card.date),
-        custom_title=snapshot.titles.get(ref.work_id, ""),
+        date_by=_date_by(state, card.date),
+        custom_title=part.custom_title,
         resolution=resolution,
-        shipped=_shipped_of(snapshot.state, ref, card),
+        shipped=_shipped_of(state, ref, card),
         tree=tree,
         issue_text=issue_text,
         diagram=await _page_thread(times, work_diagram, app, ref, chats),
@@ -5817,7 +5859,7 @@ SECTION_INPUTS: dict[str, Callable[[WorkDetail, Any], tuple]] = {
     "timeline": lambda d, line: (d.timeline,),
     "screenshots": lambda d, line: (d.screenshots,),
     "issue": lambda d, line: (d.card.work_id, d.issue_text, d.issue_ticks),
-    "resolution": lambda d, line: (d.resolution, d.resolution_behind),
+    "resolution": lambda d, line: (d.resolution,),
 }
 
 

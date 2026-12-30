@@ -66,7 +66,7 @@
 {%- elif e.answer -%}
 <div id="event-{{ event_id }}" class="ev user{% if e.subagent %} sub{% endif %}" data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
   <div class="ev-head">
-    <span class="ev-role">you</span>
+    <span class="ev-role">{{ written_by | default(none) or 'you' }}</span>
     <span class="ev-head-meta">
       {% if e.ts %}<time class="ev-time" datetime="{{ e.ts.isoformat() }}" title="{{ e.ts | chat_time_title }}">{{ e.ts | chat_time }}</time>{% endif %}
     </span>
@@ -92,21 +92,16 @@
 {% endif -%}
 <div id="event-{{ event_id }}" class="ev {{ e.role }}{% if e.failed %} failed{% endif %}{% if e.subagent %} sub{% endif %}"{% if e.queued %} data-queued{% endif %} data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
   <div class="ev-head">
-    <span class="ev-role">{{ e.role }}{% if e.subagent %} · {{ e.subagent }}{% endif %}</span>
+    <span class="ev-role{% if written_by | default(none) and named %} ev-from{% endif %}">{{ written_by | default(none) or e.role }}{% if e.subagent %} · {{ e.subagent }}{% endif %}</span>
     <span class="ev-head-meta">
       {% if e.model %}<span class="ev-model">{{ e.model }}</span>{% endif %}
       {% if e.ts %}<time class="ev-time" datetime="{{ e.ts.isoformat() }}" title="{{ e.ts | chat_time_title }}">{{ e.ts | chat_time }}</time>{% endif %}
-      {#- Side chats (#2485). Both stay hidden: `side_chat.js` shows ＋ (start new work
-          from here, #3171) only on a reply that ends a finished turn of a leg the deck
-          can cut, and ↩ only on a side chat's own replies, so neither costs a row or a
-          guess on the server. #}
-      {%- if e.role == 'assistant' and e.text and not e.subagent and not e.failed %}<button type="button" class="fork-toggle" data-fork-toggle data-fork-seq="{{ e.seq }}" data-fork-session-key="{{ session_key }}" hidden
-              aria-label="Start new work from message #{{ event_id }}" title="Start new work from here">＋</button><button type="button" class="send-back-toggle" data-send-back hidden
-              aria-label="Send message #{{ event_id }} to the original chat" title="Send to original chat">↩</button>{% endif %}
-      {#- Roll the chat back to before this message (#3474). Hidden: `rollback.js` shows it
-          only on the leg the chat page can roll back, and while the agent is not working. #}
-      {%- if e.role == 'user' and e.text and not e.subagent %}<button type="button" class="rollback-toggle" data-rollback-toggle data-rollback-seq="{{ e.seq }}" data-rollback-session-key="{{ session_key }}" hidden
-              aria-label="Roll the chat back to before message #{{ event_id }}" title="Roll back to before this message">↶</button>{% endif %}
+      {#- Side chats (#2485): hidden until `chat/page.js` shows ＋ (new work from here, #3171)
+          on a reply that ends a finished turn, or ↩ on a side chat's own replies. #}
+      {%- if chat_writing|default(false) and e.role == 'assistant' and e.text and not e.subagent and not e.failed %}
+      <button type="button" class="fork-toggle" data-chat-cut hidden aria-label="New Work from reply {{ event_id }}">＋</button>
+      <button type="button" class="send-back-toggle" data-chat-return hidden aria-label="Add reply to main chat draft">↩</button>
+      {%- endif %}
     </span>
   </div>
   {% set shown = e.text | display_message(keep_notes=not (deck_notes | default([])), keep_routine=e.role != 'user') %}{% if shown %}<div class="ev-text">{{ shown }}</div>{% endif %}

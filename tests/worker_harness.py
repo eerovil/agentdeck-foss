@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from told_texts import SHELF
+
 from agentdeck.models import Account, InjectResult
 from agentdeck.providers.claude_code.worker import ClaudeWorkerHost
 from agentdeck.providers.codex.worker import CodexWorkerHost
@@ -88,7 +90,7 @@ def claude_host(tmp_path: Path, **kwargs) -> tuple[ClaudeWorkerHost, list]:
         Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
         state_dir=tmp_path / "state",
         process_factory=factory,
-        **kwargs,
+        **{"shelf": SHELF, **kwargs},
     )
     return host, spawned
 
@@ -117,7 +119,7 @@ def codex_account(tmp_path: Path) -> Account:
 
 
 def codex_client() -> MagicMock:
-    client = MagicMock(tells_rules=False)
+    client = MagicMock()
     client.owns.return_value = False
     client.active_turn.return_value = None
     client.interaction.return_value = None
@@ -211,6 +213,7 @@ def claude_harness(tmp_path: Path) -> KeyedWorkerHarness:
             Account("claude_code:test", "claude_code", "test", tmp_path / "cfg"),
             state_dir=tmp_path / "state",
             process_factory=factory,
+            shelf=SHELF,
         )
 
     return KeyedWorkerHarness(

@@ -19,6 +19,8 @@ from contextlib import contextmanager
 # The steps counted. A display copy of one chat, a Work card, a whole Work overview pass,
 # one read of the poller board from disk, and one fetch of a runtime worker snapshot.
 CHAT_DISPLAY = "chat_display"
+# One copy of a session with the new saved state in it, for pages (#6885).
+CHAT_TOLD = "chat_told"
 SESSION_PRESENTATION = "session_presentation"
 WORK_CARD = "work_card"
 WORK_OVERVIEW = "work_overview"

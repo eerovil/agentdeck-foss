@@ -3,7 +3,12 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+from chat_rows import give_chats
+from public_copy import shipped
+from told_texts import pages
+
 from agentdeck.action_context import current_client_action_id
+from agentdeck.agent_guide.pages import fingerprints
 from agentdeck.config import InjectConfig
 from agentdeck.db import Db
 from agentdeck.inject import InjectionService
@@ -338,7 +343,7 @@ def test_a_shown_message_splits_back_into_its_notes_and_itself():
 def guide_deck(tmp_path):
     """A deck with one real chat that began before any guide changed."""
     db = Db(tmp_path / "control.db")
-    chat = db.ensure_session_chats(["codex:test:sid"])[0].chat_id
+    chat = give_chats(db, ["codex:test:sid"])[0].chat_id
     notes, service = deck(tmp_path, {"codex:test:sid": chat, "codex:test:new": "unknown"})
     notes.store.record_guide_texts({"epics": "e1", "waits": "w1"})
     return notes, service, chat
@@ -387,7 +392,7 @@ async def test_only_the_newest_note_per_guide_waits(tmp_path):
 async def test_a_chat_begun_after_the_change_gets_no_note(tmp_path):
     notes, _service, _chat = guide_deck(tmp_path)
     notes.store.record_guide_texts({"epics": "e2", "waits": "w1"})
-    later = notes.store.ensure_session_chats(["codex:test:new"])[0].chat_id
+    later = give_chats(notes.store, ["codex:test:new"])[0].chat_id
     assert later != "unknown"
     fresh = PendingEvents(notes.store, lambda key: [later, key])
     assert fresh.claim("codex:test:new", "a1", lambda _notes: True) == []
@@ -404,18 +409,19 @@ async def test_a_guide_note_that_cannot_be_made_never_stops_the_message(tmp_path
     assert provider.sent == ["hello"]
 
 
+@shipped("src/agentdeck/agent_guide/rules/private/pages/messages.txt")
 def test_setting_up_the_mac_tool_or_the_messages_is_not_a_changed_guide(monkeypatch):
+
     from agentdeck import mac_runner
-    from agentdeck.providers import instructions
-    from agentdeck.providers.instructions import guide_topic_fingerprints, guide_topics
+    from agentdeck.agent_guide import pages as guide
 
     monkeypatch.setattr(mac_runner, "configured", lambda: False)
-    monkeypatch.setattr(instructions, "messages_offered", lambda: False)
-    off = guide_topic_fingerprints()
+    monkeypatch.setattr(guide, "messages_offered", lambda: False)
+    off = fingerprints()
     monkeypatch.setattr(mac_runner, "configured", lambda: True)
-    monkeypatch.setattr(instructions, "messages_offered", lambda: True)
-    on = guide_topic_fingerprints()
-    assert set(on) == set(guide_topics())
+    monkeypatch.setattr(guide, "messages_offered", lambda: True)
+    on = fingerprints()
+    assert set(on) == set(pages())
     assert set(on) - set(off) == {"mac-runner", "messages"}
     assert all(on[topic] == off[topic] for topic in off)
 

@@ -1,0 +1,79 @@
+{# The box a message is written in: the chat page's own, and the small one
+   under a Work or a row (`compact`), where the tools stand inside the box. #}
+{% set talks = host_speech and is_deck_chat and not writing and not voice_only %}
+{% set text_id = box_id ~ "-text" if compact else "inject-message" %}
+{% set files_id = box_id ~ "-files" if compact else "chat-files" %}
+{% set on_side = writing == "side" or is_side %}
+<form {% if talks %}data-voice-live="/api/voice/live" {% endif %}class="chat-box{% if not compact %} chat-writer{% endif %}{% if on_side %} side-mode{% endif %}" data-chat-box {% if work %}data-work="{{ work }}" {% endif %}data-shelf="{{ shelf|default(chat) }}" data-options="{{ box_options|default({})|tojson|forceescape }}"{% if next_options %} data-next="{{ next_options|tojson|forceescape }}"{% endif %} data-session="{{ session.key }}" data-active="{{ active_session|default(session.key) }}" data-old-draft="{{ old_draft }}" onsubmit="return false">
+  <div class="chat-box-top">
+  {% if writing == "cut" %}
+  <div class="chat-box-head">New Work from reply {{ box_options.line }}
+  <select data-chat-repository aria-label="Repository" required>
+    <option value="">Choose a repository</option>
+    {% for target in repositories %}<option>{{ target.repository }}</option>{% endfor %}
+  </select></div>
+  {% endif %}
+  <div class="chat-box-head" data-chat-cost hidden>Wake this chat for {{ cold.cost if cold else '' }}% of the week?
+    <button type="button" class="phrase-chip" data-chat-wake="{{ cold.stamp if cold else '' }}">Wake it</button>
+    {% if next_options %}<button type="button" class="phrase-chip" data-chat-continue>Continue in a new session</button>{% endif %}
+  </div>
+  <p class="chat-box-says" data-chat-says role="status" hidden></p>
+  </div>
+  {% if question_id %}
+  <div class="fr-reply-bar">
+    {% for word in ("Yes", "No", "Do what you recommend") %}
+    <button type="button" class="fr-quick" data-chat-phrase="{{ word }}">{{ word }}</button>
+    {% endfor %}
+  </div>
+  {% endif %}
+  <label for="{{ text_id }}" class="composer-label">Message</label>
+  <div class="composer-input composer-box"{% if voice_only %} hidden{% endif %}{% if commands %} data-composer-autocomplete{% endif %}>
+    <label class="image-picker" for="{{ files_id }}" aria-label="Attach files" title="Attach files">＋</label>
+    <button type="button" class="clipboard-image-button" data-chat-shot
+            title="Paste image from clipboard" aria-label="Paste image from clipboard">📋</button>
+    <textarea id="{{ text_id }}" rows="1" placeholder="{{ 'Message' if compact else 'Ask the side chat…' if on_side else 'Send a follow-up…' }}"
+              autocomplete="off" data-reload-safe></textarea>
+    <div id="{{ text_id }}-suggestions" class="composer-suggestions" role="listbox"
+         aria-label="Commands and skills" data-composer-suggestions hidden></div>
+    <script type="application/json">{{ commands|default([])|tojson }}</script>
+  {% if not compact %}</div>{% endif %}
+  <input id="{{ files_id }}" class="image-input" type="file" data-chat-upload multiple>
+  {% if not compact %}<div class="paste-previews" data-chat-files></div>{% endif %}
+  <div class="composer-actions">
+    {% if on_side or can_side or (side and side.session) %}
+    {% set main = main_key or session.key %}
+    <nav class="side-switch" aria-label="Where this message goes">
+      <a href="/sessions/{{ main }}"{% if not on_side %} aria-current="page"{% endif %}{% if main_chat %} data-main-chat="{{ main_chat }}"{% endif %}>Main<span class="side-switch-more"> chat</span></a>
+      <a href="{% if is_side %}/sessions/{{ session.key }}{% else %}/sessions/{{ main }}?writing=side{% endif %}" data-side-mode="side"{% if on_side %} aria-current="page"{% endif %}>↗ Side<span class="side-switch-more"> chat</span>{% if not on_side %}<span sse-swap="side_reply"></span>{% endif %}</a>
+    </nav>
+    {% elif main_key or writing %}
+    <nav class="side-switch"><a href="/sessions/{{ main_key or session.key }}"{% if main_chat %} data-main-chat="{{ main_chat }}"{% endif %}>← Main chat</a></nav>
+    {% endif %}
+    {% with voice_mic=talks %}{% include "partials/speech_button.html" %}{% endwith %}
+    {% if talks %}
+    <span class="speech-control voice-control" data-host-speech>
+      <button type="button" class="speech-button voice-button" data-voice-start aria-pressed="false" aria-label="Talk with the deck chat">🎧</button>
+      <button type="button" class="speech-button pocket-button" data-pocket-button aria-label="Pocket mode">🌙</button>
+      <span class="speech-status" role="status" data-voice-status hidden></span>
+    </span>
+    {% endif %}
+    <details class="phrase-menu" data-chat-menu data-composer-menu{% if not phrases and not main_key %} hidden{% endif %}>
+      <summary aria-label="Quick phrases" title="Quick phrases">⚡</summary>
+      <div class="phrase-menu-panel">
+        <p class="phrase-menu-hint">Sends right away. If you have already typed
+          something, the phrase is added to your draft instead.</p>
+        <div class="phrase-menu-list">
+          {% if main_key %}<button type="button" class="phrase-chip" data-chat-phrase="{{ summary_prompt }}">Summarise for the main chat</button>{% endif %}
+          {% for phrase in phrases %}
+          <button type="button" class="phrase-chip" data-chat-phrase="{{ phrase.text }}" title="{{ phrase.text }}">{{ phrase.label }}</button>
+          {% endfor %}
+        </div>
+      </div>
+    </details>
+    <div class="composer-controls">
+      <button type="button" class="stop-button" data-chat-stop="{{ stop_turn|default('') }}"{% if not stop_turn %} hidden{% endif %} aria-label="Stop active turn" title="Stop">Stop</button>
+      <button type="submit" class="chat-send" aria-label="Send" title="Send">↑</button>
+    </div>
+  </div>
+  {% if compact %}<div class="paste-previews" data-chat-files></div></div>{% endif %}
+</form>

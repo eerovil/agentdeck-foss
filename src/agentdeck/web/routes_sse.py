@@ -19,17 +19,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from markupsafe import escape
 
-from .. import mac_runner, step_questions, work_counter
+from .. import mac_runner, work_counter
 from ..board_watch import BOARD_TOPIC
-from ..chat_jump import JUMP_TOPIC, jump_topic
-from ..chat_notes import TOPIC as CHAT_NOTES_TOPIC
+from ..chat_jump import JUMP_TOPIC
 from ..chat_transcript import chat_event_id, parse_chat_event_id, switch_into_leg
 from ..helpers import TOPIC as HELPERS_TOPIC
-from ..memory_retry import wake_pending as memory_wake_pending
 from ..models import (
     ACTIVITY_LOOKBACK,
-    STALL_S,
-    SessionStatus,
     TranscriptEvent,
     transcript_event_is_progress,
 )
@@ -50,11 +46,8 @@ from .deps import (
     resolve_session,
 )
 from .render import (
-    SESSION_FRAGMENTS,
     SESSION_FRAGMENTS_BY_NAME,
     SessionView,
-    render_assistant_session,
-    render_chat_notes,
     render_deployment_status,
     render_job_queue,
     render_leg_switch,
@@ -62,14 +55,11 @@ from .render import (
     render_mac_runner_link,
     render_transcript_events,
     resolve_activity_label,
-    session_issue_chips,
     session_labels,
-    session_pull_request_chips,
 )
 from .routes_helpers import render_row
 from .routes_works import (
     WORKS_INDEX_TOPICS,
-    chat_work_events,
     render_works_index,
     works_index_context,
 )
@@ -80,13 +70,11 @@ from .work_view import (
     WORKS_CHATS_VIEW,
     WORKS_INBOX_VIEW,
     WORKS_INDEX_VIEW,
-    WORKS_TOPIC,
     WORKS_VIEWS,
     SentRows,
     chats_front,
     chats_starred,
     render_chat_rows,
-    render_chat_work_actions,
     render_chats_more,
     render_work_front,
     render_work_other,
@@ -108,8 +96,6 @@ ACCOUNTS_VIEW = "accounts"
 ACCOUNT_VIEW = "account"
 
 HEARTBEAT_S = 15.0
-# Brief recency fallback for ambiguous detail-page progress events.
-THINKING_OFF_S = 3.0
 # A stream that has sent nothing for this long re-sends the usage bars: base.html's
 # watchdog reopens a stream that goes 75 s without an event, and a comment is not one.
 # The bars come from the shared cache, so this is a keep-alive, not a rebuild.
@@ -121,27 +107,14 @@ READ_MARK_INTERVAL_S = 5.0
 # A chat page asks the live window to keep its chat for an hour (``ON_DEMAND_S``); it
 # renews well inside that.
 LIVE_WINDOW_RENEW_S = 900.0
-# What a chat page wakes for besides its own chat's topic (ADR 0007, #2865). It never
-# wakes on a clock: a change to one of these, or a deadline the page computed itself.
-CHAT_PAGE_TOPICS = (
-    ALL_CHATS_TOPIC,
-    BOARD_TOPIC,
-    REVIEWS_TOPIC,
-    "assistant",
-    "usage",
-    "host",
-    "deployment",
-    "jobs",
-    "mac_runner",
-    NEEDS_YOU_TOPIC,
-    CHAT_NOTES_TOPIC,
-    VIEW_TOPIC,
-)
-# Topics that can move a chat page's own fragments; the rest only touch the top bar.
-_CHAT_VIEW_TOPICS = frozenset({ALL_CHATS_TOPIC, BOARD_TOPIC, REVIEWS_TOPIC, "assistant", "jobs"})
+# What the stream wakes for besides its own chat's topic (ADR 0007, #2865). It never wakes
+# on a clock: a change to one of these, or a deadline it computed itself.
+CHAT_TOPICS = (ALL_CHATS_TOPIC, BOARD_TOPIC, REVIEWS_TOPIC, "assistant", "jobs")
 # Fragments that print the page's own clock (the tool pill's elapsed seconds): built per
 # tab, because a tab that connects later must not be handed an earlier tab's count.
 _CLOCK_FRAGMENTS = frozenset({"tools"})
+# The parts of a chat the Kiosk shows beside its lines.
+KIOSK_FRAGMENTS = ("status", "tools")
 
 
 # Which publications can move a fragment every attached client renders alike.
@@ -175,18 +148,6 @@ async def _seed_recent_events(provider, account, session, last_ev) -> list[Trans
         return [last_ev]
     detail = await provider.load_transcript(account, session)
     return list(detail.events)[-ACTIVITY_LOOKBACK:] or [last_ev]
-
-
-def _usage_sig(accounts, state) -> tuple:
-    """Cheap change-detector for the usage snapshots (keyed by fetch time), so
-    the session stream re-renders the topbar only when a poll lands."""
-    out = []
-    for a in accounts:
-        snap = state.usage.get(a.key)
-        out.append((a.key, snap.fetched_at if snap else None))
-    host = state.host_stats
-    out.append(("host", host.sampled_at if host else None))
-    return tuple(out)
 
 
 def mac_runner_event(shared, templates) -> str:
@@ -590,20 +551,38 @@ async def events(request: Request) -> StreamingResponse:
 
 @router.get("/events/topbar")
 @router.get("/events/mac-runner")  # the path before #3239, for a tab open across the deploy
-async def topbar_events(request: Request) -> StreamingResponse:
+async def topbar_events(request: Request, usage_of: str | None = None) -> StreamingResponse:
     """The top bar's live icons alone, for a page with no stream of its own (#2864, #3239).
 
     `/works`, the Work page and the local-file view render no page stream, so the top bar
     connects here itself for the Mac icon, the new Needs you list and the deploy and job-queue
     pills (#4852). All are primed once after subscribing, for the same reason as every other
     stream: a change that landed after the page rendered is already counted as seen.
+    The new chat page's stream asks for the usage bars too, with ``usage_of``'s account marked.
     """
     state = get_state(request)
     templates = get_templates(request)
     shared = get_shared_fragments(request)
+    also = USAGE_FRAGMENT_TOPICS if usage_of is not None else ()
 
     def icons(topics) -> str:
         out = ""
+        if also and not set(also).isdisjoint(topics):
+            out += format_sse(
+                "usage",
+                shared.get(
+                    "usage",
+                    also,
+                    (usage_of,),
+                    lambda: render_limit_bars(
+                        templates,
+                        request.app.state.accounts,
+                        state,
+                        request.app.state.auth_watch,
+                        active_account_key=usage_of,
+                    ),
+                ),
+            )
         if "mac_runner" in topics:
             out += mac_runner_event(shared, templates)
         if NEEDS_YOU_TOPIC in topics:
@@ -628,7 +607,7 @@ async def topbar_events(request: Request) -> StreamingResponse:
 
     async def stream() -> AsyncIterator[str]:
         loop = asyncio.get_running_loop()
-        both = ("mac_runner", NEEDS_YOU_TOPIC)
+        both = ("mac_runner", NEEDS_YOU_TOPIC, *also)
         # The deploy and job-queue pills too (#4852). Primed on connect, unlike on
         # `/events`: these pages have no other stream to carry a change made while this
         # one was closed (a hidden tab, a dropped connection). Never in the quiet
@@ -837,47 +816,15 @@ async def _migrate_leg(
     return resolved, caught_up, last_ev, list(recent)
 
 
-def _session_stream(
-    request: Request, session_key: str, *, after_seq: int | str | None = None, work: str = ""
-) -> AsyncIterator[str]:
-    """Per-session live tail; see `_tail_session`.
-
-    Reads the pending interaction now, before the response starts, rather than
-    on the generator's first step. The page asks for the interaction once its
-    stream opens (base.html), so a read taken after the headers went out could
-    land after that ask: a question arriving between the two was then neither
-    fetched nor pushed, and sat unseen until a reload (#2611)."""
-    try:
-        leg_key = get_state(request).chat_reachable_leg_key(session_key) or session_key
-        account, session, provider = resolve_session(request, leg_key)
-    except HTTPException:
-        # The tail raises this itself on its first step, where it always has.
-        connect_interaction = None
-    else:
-        connect_interaction = (leg_key, provider.pending_interaction(account, session))
-    return _tail_session(
-        request,
-        session_key,
-        after_seq=after_seq,
-        connect_interaction=connect_interaction,
-        work=work,
-    )
-
-
 async def _tail_session(
     request: Request,
     session_key: str,
     *,
     after_seq: int | str | None = None,
-    connect_interaction: tuple[str, object] | None = None,
-    work: str = "",
 ) -> AsyncIterator[str]:
-    """Per-session live tail: appends new transcript events, and pushes a status
-    fragment whenever the session flips LIVE↔IDLE *or* its thinking state
-    changes. "Thinking" is driven directly off the tail here (transcript written
-    within THINKING_OFF_S), so on the page you're watching it reacts within one
-    poll instead of waiting for the ~10s sweep. Polls from a byte cursor, so an
-    idle session costs almost nothing.
+    """The Kiosk's live tail: appends new transcript events, and pushes the status and
+    activity lines when they change. Reads from a byte cursor, so an idle session costs
+    almost nothing. The chat page has a stream of its own (``web/chat/page.py``).
 
     The stream follows the *chat*, not the leg the URL happened to name. A page
     opened before an automatic account or provider switch keeps its socket and
@@ -887,26 +834,21 @@ async def _tail_session(
     templates = get_templates(request)
     accounts = get_accounts(request)
     injector = get_injector(request)
-    auth_watch = request.app.state.auth_watch
-    shared = get_shared_fragments(request)
     # Every tab on this chat shares one tail read and one render per change (#2865).
     renders = get_chat_renders(request)
     loop = asyncio.get_event_loop()
 
-    # The topbar meters, shared with every other attached client. They differ only by
-    # the leg this page selected, so two pages on the same chat, and a chat page and a
-    # board alike, build them once between them (#1357).
-    def _limit_bars(active_account_key: str | None) -> str:
-        return shared.get(
+    def _limit_bars() -> str:
+        return get_shared_fragments(request).get(
             "usage",
             USAGE_FRAGMENT_TOPICS,
-            (active_account_key,),
+            (session.account_key,),
             lambda: render_limit_bars(
                 templates,
                 accounts,
                 state,
-                auth_watch,
-                active_account_key=active_account_key,
+                request.app.state.auth_watch,
+                active_account_key=session.account_key,
             ),
         )
 
@@ -927,29 +869,6 @@ async def _tail_session(
     leg_key = state.chat_reachable_leg_key(session_key) or session_key
     account, session, provider = resolve_session(request, leg_key)
     leg_index = _leg_index_by_key().get(leg_key, 0)
-
-    def _held_messages() -> tuple:
-        return request.app.state.scheduled_messages.visible(
-            state.chat_identity_key(session_key)
-        )
-
-    def _render_held_messages(messages: tuple) -> str:
-        return templates.get_template("partials/held_messages.html").render(
-            session_key=leg_key,
-            held_messages=messages,
-        )
-
-    def _held_signature(messages: tuple) -> tuple:
-        return tuple(
-            (
-                item.id,
-                item.state,
-                item.due_at,
-                item.reason,
-                item.text,
-            )
-            for item in messages
-        )
 
     cursor = parse_chat_event_id(after_seq)
     backfill_html, backfill = "", []
@@ -980,25 +899,10 @@ async def _tail_session(
     )
     last_activity_t = loop.time() - init_age
     last_fragment_signatures: dict[str, tuple[object, ...]] = {}
-    mac_primed = False
-    notes_html: str | None = None
-    assistant = request.app.state.assistant
-    # Registration can land after the page paint but before EventSource starts.
-    # Repair that gap inside the stream — but never in front of it: this used to
-    # be awaited, so a chat whose context was not cached held every primed
-    # fragment behind `git status`/`gh pr view` (measured up to 7s on a loaded
-    # host, #766). The repair now runs behind the stream and the related-links
-    # fragment, signature-gated on context read fresh each tick,
-    # publishes it on the first tick after it lands.
-    assistant.session_context(session)
-    last_registration = {ref.identity for ref in session.pull_requests}
-    # The topbar and the chat's own Deckhand section ride this same stream (see
-    # session.html), so the page still holds one socket. Each fragment is re-pushed only
-    # when its underlying state changes. No chat list rides it any more (#2603).
-    # The page wakes for its own chat's topic and the few shared ones in
-    # CHAT_PAGE_TOPICS, never on a clock (ADR 0007, #2865). The chat's topic is
-    # keyed on its durable identity; the leg's own key is added for a chat that
-    # has none yet, and each leg the page moves onto joins it.
+    # The stream wakes for its own chat's topic and the few shared ones in CHAT_TOPICS,
+    # never on a clock (ADR 0007, #2865). The chat's topic is keyed on its durable
+    # identity; the leg's own key is added for a chat that has none yet, and each leg the
+    # page moves onto joins it.
     def _chat_topics() -> set[str]:
         return {chat_topic(state.chat_identity_key(leg_key)), chat_topic(leg_key)}
 
@@ -1044,23 +948,8 @@ async def _tail_session(
             (leg_key, leg_index, offset, seq, _tail_revision()), read
         )
 
-    # A page moves when the chat it shows jumps to another chat, and only then (#3857).
-    jumps = getattr(request.app.state, "chat_jumps", None)
-    jump_chat = state.chat_identity_key(leg_key)
-    jump_topics = (jump_topic(jump_chat),) if jumps is not None else ()
-    # The Work's buttons under the chips follow the Work (#6126), on a chat that has one.
-    work_topics = (WORKS_TOPIC,) if work else ()
-    work_buttons: str | None = None
-    with state.bus.subscribe(
-        *sorted(chat_topics), *CHAT_PAGE_TOPICS, *jump_topics, *work_topics
-    ) as sidebar_sub:
-        watching_needs_you(request)
-        presentation = state.session_presentation()
-        yield format_sse("usage", _limit_bars(session.account_key))
-        yield format_sse(
-            "assistant-session",
-            render_assistant_session(templates, request.app.state.assistant, leg_key),
-        )
+    with state.bus.subscribe(*sorted(chat_topics), *CHAT_TOPICS) as changes:
+        yield format_sse("usage", _limit_bars())
         if backfill_html:
             yield format_sse(
                 "transcript",
@@ -1075,41 +964,7 @@ async def _tail_session(
                 last_ev = progress_events[-1]
                 recent_evs = (recent_evs + progress_events)[-ACTIVITY_LOOKBACK:]
                 last_activity_t = loop.time() - _progress_age_s(last_ev)
-        # Transcript catch-up keeps its established place in the prime order;
-        # a new presentation fragment must never postpone durable user events.
-        held_messages = _held_messages()
-        held_signature = _held_signature(held_messages)
-        yield format_sse(
-            "held-messages",
-            _render_held_messages(held_messages),
-        )
-        # The pending-interaction widget is server-rendered on page load and kept
-        # live here — pushed ONLY when the interaction actually changes (a new
-        # question, or the current one answered/cancelled). Never re-pushing an
-        # unchanged interaction is what lets the user select radios/checkboxes and
-        # type an answer without a refresh wiping it mid-interaction. Seed from the
-        # already-rendered state so we don't clobber it on connect/reconnect —
-        # read at connect, before the page's own catch-up ask (#2611).
-        if connect_interaction is not None and connect_interaction[0] == leg_key:
-            _pending = connect_interaction[1]
-        else:
-            _pending = provider.pending_interaction(account, session)
-        # The page refreshes its own interaction on resume. Always prime the step panel,
-        # including an empty one: the browser may still show the pre-disconnect state.
-        watching_steps = set()
-        connect_view = SessionView(
-            current=session,
-            effective=presentation.display(session),
-            interaction=_pending,
-            **step_questions.view_parts(request.app, session, _pending, watching_steps),
-        )
-        chat_topics.update(map(chat_topic, watching_steps))
-        sidebar_sub.listen(*sorted(chat_topics))
-        fragment = SESSION_FRAGMENTS_BY_NAME["interaction"]
-        last_fragment_signatures["interaction"] = fragment.signature(connect_view)
-        last_usage_sig = _usage_sig(accounts, state)
         last_usage_push = loop.time()
-        forced_sidebar: set[str] = set()
         # Watching a chat is reading it (#2599). While this page is open, any
         # movement of the chat's activity clocks — a transcript update shown
         # here, or a write the collector saw that rendered nothing — advances the
@@ -1129,20 +984,18 @@ async def _tail_session(
         window_requested_at: float | None = None
         current = session
         label: str | None = None
-        live = False
         while True:
             if await request.is_disconnected():
                 break
-            sidebar_dirty = forced_sidebar
-            forced_sidebar = set()
-            while woken or (item := sidebar_sub.get_nowait()) is not None:
+            dirty: set[str] = set()
+            while woken or (item := changes.get_nowait()) is not None:
                 if woken:
                     item = woken.pop()
-                sidebar_dirty.add(item[0])
-            sidebar_dirty.update(sidebar_sub.changed_topics())
+                dirty.add(item[0])
+            dirty.update(changes.changed_topics())
             if (
-                chat_topics & sidebar_dirty
-                or _CHAT_VIEW_TOPICS & sidebar_dirty
+                chat_topics & dirty
+                or dirty.intersection(CHAT_TOPICS)
                 or loop.time() >= next_deadline
             ):
                 chat_due = True
@@ -1191,7 +1044,7 @@ async def _tail_session(
                         leg_index = _leg_index_by_key().get(leg_key, leg_index + 1)
                         offset, seq = caught_up.offset, caught_up.seq
                         chat_topics |= _chat_topics()
-                        sidebar_sub.listen(*sorted(chat_topics))
+                        changes.listen(*sorted(chat_topics))
                         if caught_up.html:
                             yield format_sse(
                                 "transcript",
@@ -1199,13 +1052,8 @@ async def _tail_session(
                                 event_id=chat_event_id(leg_index, seq),
                             )
                         last_activity_t = loop.time()
-                        # Every session fragment names the leg — the account on the
-                        # composer estimate, the controls, the diff link. Drop the
-                        # signatures so all of them re-render for the leg that is
-                        # now being billed, and refresh the row and Deckhand section
-                        # beside them rather than waiting for an unrelated change.
+                        # Draw the status and activity again for the new leg.
                         last_fragment_signatures.clear()
-                        forced_sidebar = {"assistant"}
                         chat_due = True
                         continue
                 new_events, offset, seq, transcript_html = await _shared_tail()
@@ -1223,7 +1071,10 @@ async def _tail_session(
                         recent_evs = (recent_evs + progress_events)[-ACTIVITY_LOOKBACK:]
                         last_activity_t = loop.time() - _progress_age_s(last_ev)
                     read_mark_due = True
-                current = state.sessions.get(leg_key) or session
+                # The projection is shared by every page and rebuilt only when a chat
+                # changed (#1296, #2865), so asking for it here is a cache read.
+                presentation = state.session_presentation()
+                current = presentation.own(state.sessions.get(leg_key) or session)
                 if (current.last_activity, current.last_progress) != read_seen_activity:
                     read_seen_activity = (current.last_activity, current.last_progress)
                     read_mark_due = True
@@ -1235,66 +1086,26 @@ async def _tail_session(
                     state.mark_session_opened(leg_key)
                     read_mark_due = False
                     read_marked_at = loop.time()
-                # An agent registers its own PR mid-turn, so the context cached for
-                # this chat can go stale while the page is open. Re-resolve on the
-                # registration edge only: Deckhand's own sweep covers triaged
-                # sessions, and a level check would re-run `gh` on every pass for as
-                # long as a lookup could not complete. Behind the pass, not inside
-                # it — awaiting `gh` here stalled the transcript tail for as long as
-                # the lookup took (#766).
-                registration = {ref.identity for ref in current.pull_requests}
-                if registration != last_registration:
-                    last_registration = registration
-                    assistant.session_context(current)
-                # The projection is shared by every page and rebuilt only when a chat
-                # changed (#1296, #2865), so asking for it here is a cache read.
-                presentation = state.session_presentation()
                 effective = presentation.display(current)
-                active_child_sessions = presentation.active_child_sessions(current)
-                live = current.status == SessionStatus.LIVE
                 age = loop.time() - last_activity_t
-                streaming = live and age < THINKING_OFF_S
-                # "Busy" (pulsing dot + activity marker) tracks the open turn, not just
-                # recent writes — so a long tool run or slow first token stays busy.
                 label = resolve_activity_label(
-                    has_question=bool(current.question),
-                    live=live,
-                    streaming=streaming,
-                    last_event=last_ev,
-                    age_s=age,
-                    has_working_subagent=presentation.has_working_subagent(current),
-                    lifecycle_active=current.lifecycle_active,
-                    recent_events=recent_evs,
+                    working=effective.thinking, last_event=last_ev, recent_events=recent_evs
                 )
                 busy = label is not None
-                interaction = provider.pending_interaction(account, current)
-                pull_requests = session_pull_request_chips(assistant.contexts.get(leg_key))
                 view = SessionView(
                     current=current,
                     effective=effective,
                     busy=busy,
                     label=label,
                     age=age,
-                    active_child_sessions=active_child_sessions,
-                    interaction=interaction,
-                    issues=session_issue_chips(current),
-                    pull_requests=pull_requests,
-                    memory_waking=memory_wake_pending(
-                        current, request.app.state.scheduled_messages.pending_ids()
-                    ),
                     has_background=has_background(request.app, current),
-                    **step_questions.view_parts(request.app, current, interaction, watching_steps),
                 )
-                added = set(map(chat_topic, watching_steps)) - chat_topics
-                if added:
-                    chat_topics.update(added)
-                    sidebar_sub.listen(*sorted(added))
                 # The revisions every input of the view moves with: a tab woken by the
                 # same change gets the HTML the first one built (#2865).
                 view_revision = state.bus.revision(
-                    *sorted(chat_topics), *sorted(_CHAT_VIEW_TOPICS)
+                    *sorted(chat_topics), *CHAT_TOPICS
                 )
-                for fragment in SESSION_FRAGMENTS:
+                for fragment in map(SESSION_FRAGMENTS_BY_NAME.get, KIOSK_FRAGMENTS):
                     if fragment.changed(view, last_fragment_signatures):
                         if fragment.name in _CLOCK_FRAGMENTS:
                             html = fragment.render(templates, view)
@@ -1311,97 +1122,14 @@ async def _tail_session(
                                 ),
                             )
                         yield format_sse(fragment.name, html)
-                held_messages = _held_messages()
-                next_held_signature = _held_signature(held_messages)
-                if next_held_signature != held_signature:
-                    held_signature = next_held_signature
-                    yield format_sse(
-                        "held-messages",
-                        _render_held_messages(held_messages),
-                    )
-            if {"usage", "host"} & sidebar_dirty:
-                sig = _usage_sig(accounts, state)
-                if sig != last_usage_sig:
-                    last_usage_sig = sig
-                    last_usage_push = loop.time()
-                    yield format_sse("usage", _limit_bars(session.account_key))
             if loop.time() - last_usage_push >= USAGE_REFRESH_S:
                 # The keep-alive: see USAGE_REFRESH_S.
                 last_usage_push = loop.time()
-                yield format_sse("usage", _limit_bars(session.account_key))
-            if "deployment" in sidebar_dirty:
-                yield format_sse(
-                    "deployment",
-                    shared.get(
-                        "deployment",
-                        ("deployment",),
-                        (),
-                        lambda: render_deployment_status(templates),
-                    ),
-                )
-            if "jobs" in sidebar_dirty:
-                yield format_sse(
-                    "jobs",
-                    shared.get(
-                        "jobs", ("jobs",), (), lambda: render_job_queue(templates)
-                    ),
-                )
-            if "mac_runner" in sidebar_dirty and (mac := mac_runner_event(shared, templates)):
-                yield mac
-            if NEEDS_YOU_TOPIC in sidebar_dirty:
-                yield needs_you_event(shared, templates)
-            # Primed once per connection, then only when a button changed (#6126).
-            if work and (work_buttons is None or WORKS_TOPIC in sidebar_dirty):
-                before, work_buttons = work_buttons, render_chat_work_actions(
-                    templates, request.app, work, leg_key
-                )
-                if work_buttons != before:
-                    yield format_sse("work-actions", work_buttons)
-            if (
-                jump_topics
-                and jump_topics[0] in sidebar_dirty
-                and (jump := jump_event(jumps, jump_chat))
-            ):
-                yield jump
-            if VIEW_TOPIC in sidebar_dirty and (view_change := view_event(request)):
-                yield view_change
-            # The chat's notes (#3227): primed once per connection, so a note that landed
-            # between the page render and this subscription is not missed, then on change.
-            # A chat with none sends nothing.
-            if notes_html is None or CHAT_NOTES_TOPIC in sidebar_dirty:
-                next_notes = render_chat_notes(
-                    templates,
-                    getattr(request.app.state, "control_db", None),
-                    state.chat_identity_key(leg_key),
-                )
-                before, notes_html = notes_html or "", next_notes
-                if next_notes != before:
-                    yield format_sse("chat-notes", next_notes)
-            if "assistant" in sidebar_dirty:
-                yield format_sse(
-                    "assistant-session",
-                    render_assistant_session(
-                        templates, request.app.state.assistant, leg_key
-                    ),
-                )
-            # The Mac icon, once per connection and after the established primes
-            # (#2864): a count that moved between the page render and this subscription
-            # is already counted as seen, so only a prime can repair it.
-            if not mac_primed:
-                mac_primed = True
-                if mac := mac_runner_event(shared, templates):
-                    yield mac
-                # The new Needs you list too (#3239), for the same window.
-                yield needs_you_event(shared, templates)
-            if chat_due:
-                continue
+                yield format_sse("usage", _limit_bars())
             # Nothing is due: sleep until something this page shows changes, or until
             # the chat's view changes by itself — a deadline, not a tick (ADR 0007).
             next_deadline = _chat_view_deadline(
                 loop.time(),
-                live=live,
-                busy=label is not None,
-                last_activity_t=last_activity_t,
                 read_mark_at=(
                     read_marked_at + READ_MARK_INTERVAL_S
                     if read_mark_due and not current.thinking
@@ -1412,9 +1140,7 @@ async def _tail_session(
                     if window_requested_at is not None
                     else None
                 ),
-                wall_deadlines=(
-                    state.presentation_deadline(),
-                ),
+                mute_ends=state.mute_lease_deadline(),
             )
             # Capped at the heartbeat so a closed page is noticed; a wake that finds
             # nothing dirty and nothing due does no work.
@@ -1424,7 +1150,7 @@ async def _tail_session(
                 loop.time() + HEARTBEAT_S,
             ) - loop.time()
             try:
-                woken.append(await asyncio.wait_for(sidebar_sub.get(), timeout=max(0.0, wait)))
+                woken.append(await asyncio.wait_for(changes.get(), timeout=max(0.0, wait)))
             except TimeoutError:
                 pass
 
@@ -1432,33 +1158,23 @@ async def _tail_session(
 def _chat_view_deadline(
     now: float,
     *,
-    live: bool,
-    busy: bool,
-    last_activity_t: float,
     read_mark_at: float | None,
     window_renew_at: float | None,
-    wall_deadlines,
+    mute_ends: datetime | None,
 ) -> float:
     """The loop time a chat page's own view next changes with no event, or infinity.
 
-    Each one is a state the page derives from the clock (ADR 0007): the recency
-    fallback ending ``THINKING_OFF_S`` after the last write, an open turn reading as
-    stalled ``STALL_S`` after it, a batched read marker falling due, the live-window
-    request needing renewal, and the presentation's own activity deadline.
+    Each one is a state the page derives from the clock (ADR 0007): a batched read
+    marker falling due, the live-window request needing renewal, and a mute that ends. What
+    the chat is doing has its own clock in the chat table, which wakes the page.
     """
     candidates: list[float] = []
-    if live:
-        candidates.append(last_activity_t + THINKING_OFF_S)
-    if busy:
-        candidates.append(last_activity_t + STALL_S)
     if read_mark_at is not None:
         candidates.append(read_mark_at)
     if window_renew_at is not None:
         candidates.append(window_renew_at)
-    wall_now = datetime.now(UTC)
-    for deadline in wall_deadlines:
-        if deadline is not None:
-            candidates.append(now + (deadline - wall_now).total_seconds())
+    if mute_ends is not None:
+        candidates.append(now + (mute_ends - datetime.now(UTC)).total_seconds())
     future = [moment for moment in candidates if moment > now]
     return min(future, default=float("inf"))
 
@@ -1505,9 +1221,6 @@ async def session_events(
     request: Request,
     session_key: str,
     after_seq: str | None = None,
-    work: str = "",
-    sig: str | None = None,
-    chat: bool = False,
 ) -> StreamingResponse:
     # Both spellings are chat-level identities now: leg 0 is still the bare seq
     # it always was, and a later leg is "<leg>.<seq>" — so a reconnect after the
@@ -1515,19 +1228,8 @@ async def session_events(
     last_event_id = request.headers.get("last-event-id")
     if parse_chat_event_id(last_event_id) is not None:
         after_seq = last_event_id
-    if sig is not None and work:
-        # The page shows the chat with its Work (#6187): ``sig`` names the Work's sections that
-        # page has, ``chat`` asks which chat is the Work's own (``_work_stream``), and the
-        # chat's own set of the Work's buttons is not drawn. A browser coming back after a
-        # break has been sent more since, so it is sent them all.
-        stream = _with_work(
-            _session_stream(request, session_key, after_seq=after_seq),
-            chat_work_events(request, work, "" if last_event_id else sig, name_chat=chat),
-        )
-    else:
-        stream = _session_stream(request, session_key, after_seq=after_seq, work=work)
     return StreamingResponse(
-        stream,
+        _tail_session(request, session_key, after_seq=after_seq),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

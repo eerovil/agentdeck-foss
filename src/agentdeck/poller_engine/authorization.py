@@ -31,8 +31,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-from .intake import CommandKind
-
 
 class Tier(Enum):
     WORK = "work"        # request work, stop work, hand ownership to the engine
@@ -56,21 +54,6 @@ DEFAULT_BARS = {Tier.WORK: "triage", Tier.RELEASE: "maintain"}
 # skipped for them — the pre-filter, never a grant.
 _NO_RELATIONSHIP = frozenset({"NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER"})
 
-# Which tier each command needs. `/merge review` sits at Release because it opens the guarded,
-# auto-progressing publication pipeline: the authority to start it equals the authority to merge.
-# `/reviewed` sits there for the same reason one step removed (#2108): it writes one of the three
-# bits that let the poller merge with nobody in the loop, so whoever can write it can ship code,
-# and the authority to say so has to equal the authority to merge.
-REQUIRED_TIERS = {
-    CommandKind.CLAUDE: Tier.WORK,
-    CommandKind.STOP: Tier.WORK,
-    CommandKind.MERGE: Tier.RELEASE,
-    CommandKind.MERGE_REVIEW: Tier.RELEASE,
-    CommandKind.REVIEWED: Tier.RELEASE,
-}
-
-# Handing the engine ownership by hand (adding or removing the label) is a work-level act.
-OWNERSHIP_TIER = Tier.WORK
 
 # An outside reviewer's account, a Work controller in every project whatever its Manifest says
 # (#2441). Every review chat AgentDeck opens posts its findings as one `/claude` comment from the
@@ -171,40 +154,6 @@ def parse_policy(raw: dict) -> Policy:
             ),
         )
     return Policy(tiers=tiers, bot=str(raw.get("bot") or "").lower())
-
-
-def required_tier(
-    kind: str,
-    *,
-    extension_tiers: dict[str, str] | None = None,
-    reviewed_merges: bool = True,
-) -> Tier | None:
-    """The tier a command kind needs, or None when no commenter authority applies.
-
-    An extension-declared command carries its own tier (#112 declares it, the engine enforces
-    it); an unknown tier is read as Release, because guessing *down* would be a privilege
-    escalation and guessing up only ever asks for more proof.
-
-    ``/reviewed`` sits at Release only because its pass can merge with nobody in the loop, and
-    it can do that only where the project merges on its release bits (``auto_release``).
-    Everywhere else (``reviewed_merges`` false, #2375) a pass asks for at most a verify turn —
-    the same thing a Work-tier ``/claude`` asks for — so it needs Work. That is what lets an
-    outside reviewer that holds only a bot account report a clean pass at all.
-    """
-    if kind == CommandKind.REVIEWED.value and not reviewed_merges:
-        return Tier.WORK
-    for command_kind, tier in REQUIRED_TIERS.items():
-        if command_kind.value == kind:
-            return tier
-    declared = (extension_tiers or {}).get(kind)
-    if declared is None:
-        return None
-    return Tier.WORK if str(declared).lower() == Tier.WORK.value else Tier.RELEASE
-
-
-def needs_lookup(policy: Policy, tier: Tier, *, login: str, association: str | None) -> bool:
-    """Is a live permission lookup needed at all? (The allowlist and pre-filter are free.)"""
-    return _prefilter(policy, tier, login=login, association=association) is None
 
 
 def _prefilter(

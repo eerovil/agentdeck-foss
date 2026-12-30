@@ -13,7 +13,8 @@ find out:
 5. a checkout, and a small poller project for the repository (no board, no extensions,
    merged when a person presses Merge), checked with the engine's ``set-up``, and the same
    repository in the config's ``[work_controller]``, which is what starts its agents (#6064);
-6. the deck's systemd units; its services process files the project's issues (#6096).
+6. the deck's systemd units; its services process files the project's issues (#6096). While
+   they are stopped a new deck, or one still on the old core, gets the new core (#6849).
 
 Each step that finds its result already there leaves it alone and says so, so running it
 again after a failure carries on where it stopped. Nothing here keeps or prints the user's
@@ -63,10 +64,13 @@ DECK_UNITS = (
     "agentdeck.socket",
     "agentdeck.service",
     "agentdeck-codex.service",
+    # Hands every message to the agents (#6849).
+    "agentdeck-runner.service",
     # The Work Controller, which starts, reviews and merges every Work (#5822).
     "agentdeck-services.service",
 )
 PATH_UNITS = DECK_UNITS[1:]
+PATH_DROPIN = "agentdeck-init-path.conf"
 DEFAULT_REPO_NAME = "agent-tasks"
 _NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 _REPO = re.compile(r"^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$")
@@ -114,6 +118,9 @@ def config_text(example: str, accounts: list[tuple[str, str, str]]) -> str:
     text = example.replace("[inject]\nenabled = false", "[inject]\nenabled = true", 1)
     text = text.replace("#[claude_workers]\n#enabled = true", "[claude_workers]\nenabled = true", 1)
     text = text.replace('#permission_mode = "auto"', 'permission_mode = "auto"', 1)
+    if sys.platform != "darwin":  # it needs systemd
+        codex = "[keyed_workers]\n{}persistent_backend = true"
+        text = text.replace("#" + codex.format("#"), codex.format(""), 1)
     head, sep, _rest = text.partition("\n[[accounts]]\n")
     blocks = [
         f'[[accounts]]\nprovider = "{provider}"\nlabel = "{label}"\nconfig_dir = "{folder}"\n'
@@ -918,7 +925,7 @@ def write_path_dropins(units: Path, home: Path) -> None:
             base += [e for e in dict.fromkeys(given.split(":")) if e[:1] == "/" and e not in base]
     extra = extra_tool_dirs(base)
     for unit in PATH_UNITS:
-        dropin = units / f"{unit}.d" / "agentdeck-init-path.conf"
+        dropin = units / f"{unit}.d" / PATH_DROPIN
         if extra:
             value = ":".join([base[0], *extra, *base[1:]]).replace("%", "%%")
             dropin.parent.mkdir(parents=True, exist_ok=True)
@@ -928,6 +935,52 @@ def write_path_dropins(units: Path, home: Path) -> None:
             )
         else:
             dropin.unlink(missing_ok=True)
+
+
+def share_runtime_settings(units: Path) -> None:
+    """The runner starts the chats' programs now, so it needs what a person gave the runtime
+    (the deck's web address, error reports): links to the same files, and none replaced."""
+    folder = units / "agentdeck-runner.service.d"
+    for file in sorted((units / "agentdeck-codex.service.d").glob("*.conf")):
+        link = folder / file.name
+        if file.name != PATH_DROPIN and not link.is_symlink() and not link.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(Path("..") / file.parent.name / file.name)
+
+
+def lacks_new_core() -> bool:
+    """Whether the deck's database does not name the new core yet. Raises where setup must stop
+    the deck and may not: in one of its chats, as setup would then end with the chat. On a Mac
+    every run stops it, and nobody would be left to start it again."""
+    from .config import load_config
+    from .core.ownership import saved_mode
+    from .core.records import NEW
+
+    lacks = saved_mode(Path(load_config().history.db_path).expanduser()) != NEW
+    # The last one is all that every chat's shell has, a Codex chat's too.
+    marks = ("AGENTDECK_SESSION_TOKEN", "AGENTDECK_SESSION_KEY", "AGENTDECK_GH_CONSUMER")
+    if (lacks or sys.platform == "darwin") and any(os.environ.get(name) for name in marks):
+        raise SetupError(
+            "setup must stop the deck for a moment, and this runs in one of its chats, which would "
+            "stop too: run the same command in a terminal outside the deck"
+        )
+    return lacks
+
+
+def choose_new_core() -> str:
+    """Choose it, with the old core's chats and waiting messages taken over in the same step.
+    Everything must be stopped. Returns why it was not done, or nothing; then nothing changed."""
+    from .config import load_config
+    from .core.command import main as core
+    from .db import Db
+
+    try:
+        Db(Path(load_config().history.db_path).expanduser()).close()  # makes a new deck's tables
+        if core(["use", "new"]) == 0:
+            return ""
+        return "the deck was not moved to the new core (the lines above say why)"
+    except Exception as exc:  # noqa: BLE001 - whatever it was, the deck must be started again
+        return f"the deck was not moved to the new core: {type(exc).__name__}: {exc}"
 
 
 def step_linger(then: str) -> None:
@@ -950,12 +1003,26 @@ def step_linger(then: str) -> None:
         )
 
 
+def _systemctl(*words: str) -> None:
+    command = ["systemctl", "--user", *words]
+    ran = subprocess.run(command, capture_output=True, text=True)
+    if ran.returncode != 0:
+        raise SetupError(f"`{' '.join(command)}` failed: {ran.stderr.strip()}")
+
+
 def step_services(then: str) -> None:
+    choose = lacks_new_core()
+    trouble = ""
     if sys.platform == "darwin":
         from . import launchd
 
         home = Path.home()
-        failures = launchd.install(launchd.deck_jobs(REPO, home), home)
+        jobs = launchd.deck_jobs(REPO, home)
+        if choose:
+            trouble = "; ".join(launchd.stop(jobs)) or choose_new_core()
+        failures = launchd.install(jobs, home)
+        if trouble:
+            failures.insert(0, trouble)
         if failures:
             raise SetupError("; ".join(failures))
         _say("✓ the deck is running as launchd agents.")
@@ -967,25 +1034,22 @@ def step_services(then: str) -> None:
         if not target.exists():
             target.symlink_to(REPO / "systemd" / name)
     write_path_dropins(units, Path.home())
-    systemctl = ["systemctl", "--user"]
-    for command in (
-        [*systemctl, "daemon-reload"],
-        # A rerun on a running deck: these two read their settings and code at start. The
-        # runtime is left alone, as restarting it would stop the chats it holds.
-        [*systemctl, "try-restart", "agentdeck-services", "agentdeck"],
-        [
-            *systemctl,
-            "enable",
-            "--now",
-            "agentdeck.socket",
-            "agentdeck-codex",
-            "agentdeck-services",
-            "agentdeck",
-        ],
-    ):
-        ran = subprocess.run(command, capture_output=True, text=True)
-        if ran.returncode != 0:
-            raise SetupError(f"`{' '.join(command)}` failed: {ran.stderr.strip()}")
+    share_runtime_settings(units)
+    _systemctl("daemon-reload")
+    if choose:
+        # In one command, and with the socket: a page request would start the web, and that the
+        # runtime, in the middle.
+        try:
+            _systemctl("stop", *DECK_UNITS)
+            trouble = choose_new_core()
+        except SetupError as exc:
+            trouble = str(exc)
+    # A rerun on a running deck: these read their settings and code at start. The runtime is
+    # left alone, as restarting it could stop the queued commands it runs.
+    _systemctl("try-restart", "agentdeck-runner", "agentdeck-services", "agentdeck")
+    _systemctl("enable", "--now", *DECK_UNITS)
+    if trouble:
+        raise SetupError(trouble)
     _say("✓ the deck is running.")
     step_linger(then)
 

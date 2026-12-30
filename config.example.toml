@@ -61,6 +61,12 @@ enabled = false
 # generated once and stored in the DB, never here.
 subject = ""                       # e.g. "mailto:you@example.com"
 
+# Follow the chats and build the Works list in a program of their own, apart from the one that
+# serves the pages, so pages answer while the lists are worked out. Takes about 0.6 GB more
+# memory. Read at each start and update of the web service; false goes back to one program.
+[background]
+own_program = false
+
 # The Work Controller runs Works: it starts an agent on each open issue with one of the labels,
 # has its pull request reviewed, and merges it. Nothing starts or merges while it is off, or for a
 # repository not listed here. `agentdeck-init` writes this for the first repository; add a block
@@ -117,7 +123,10 @@ enabled = false
 #max_workers = 3
 
 # Durable opaque-key state for provider-neutral keyed workers such as deck-started Codex threads.
+# `persistent_backend` runs Codex as a systemd service of its own, so its chats go on when the
+# deck is updated. `agentdeck-init` switches it on for a new deck on Linux; a Mac cannot have it.
 #[keyed_workers]
+#persistent_backend = true
 #state_dir = "~/.local/share/agentdeck/keyed-workers"
 
 # Chats to nudge after the next persistent-runtime restart. Agents register

@@ -103,27 +103,35 @@ class Quarantine:
         # The ownership label of a repository a poller manifest declares, or "" for any other.
         self._labels = labels
         self._clock = clock
+        # An unreadable file is left as it is (#6859): nothing is written over it, and it is
+        # read again at each sweep.
+        self._unread = False
         self._records: dict[str, dict[str, Any]] = self._read()
         self._wake = asyncio.Event()
 
     def _read(self) -> dict[str, dict[str, Any]]:
+        self._unread = False
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError):
-            log.exception("quarantine: cannot read %s; starting empty", self._path)
+            log.exception("quarantine: cannot read %s; leaving it alone", self._path)
+            self._unread = True
             return {}
         tests = raw.get("tests") if isinstance(raw, dict) else None
-        if not isinstance(tests, dict):
+        if not isinstance(tests, dict) or not all(
+            isinstance(value, dict) and value.get("repository") and value.get("test")
+            for value in tests.values()
+        ):
+            log.error("quarantine: %s holds something else; leaving it alone", self._path)
+            self._unread = True
             return {}
-        return {
-            str(key): dict(value)
-            for key, value in tests.items()
-            if isinstance(value, dict) and value.get("repository") and value.get("test")
-        }
+        return {str(key): dict(value) for key, value in tests.items()}
 
     def _save(self) -> bool:
+        if self._unread:
+            return False
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_name(self._path.name + ".tmp")
@@ -165,7 +173,7 @@ class Quarantine:
         """
         repository = str(repository or "").lower()
         label = self._labels(repository) if repository else ""
-        if not label:
+        if not label or self._unread:
             return []
         added: list[str] = []
         for item in tests:
@@ -203,6 +211,8 @@ class Quarantine:
 
     async def sweep(self) -> None:
         """File every missing fix issue and release every test whose issue closed."""
+        if self._unread:
+            self._records = self._read()
         for key in list(self._records):
             record = self._records.get(key)
             if record is None:

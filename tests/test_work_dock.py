@@ -11,9 +11,9 @@ import threading
 from dataclasses import replace
 from datetime import timedelta
 
-import httpx
 import pytest
 import test_work_ui as ui
+from chat_rows import with_box
 
 from agentdeck.models import Capability
 from agentdeck.web import routes_sse, routes_works, work_view
@@ -26,14 +26,12 @@ IN_PLACE = {"x-agentdeck-session-navigation": "detail"}
 NAMES_WORK = f'data-chat-work-path="{work_href(ui.WORK.work_id)}"'
 
 
-def test_a_chats_page_names_its_work_and_never_waits_for_it(tmp_path, monkeypatch, caplog):
+def test_a_chats_page_names_its_work_and_never_waits_for_it(tmp_path, monkeypatch):
     """O1/O2 (#6688): opening a chat builds no Work. The page says which one to read, for a whole
     page and an in-place open alike; a pane, a chat of no Work and another deck's name none."""
-    from agentdeck.web import routes_pages
 
     app = ui._browser_app(tmp_path)
     monkeypatch.setattr(routes_works, "work_page_view", pytest.fail)
-    monkeypatch.setattr(routes_pages, "SLOW_PAGE_MS", -1)
     client = ui._client(app)
     chat = app.state.app_state.chat_for_session(WORKER)
     for path in (f"/sessions/{WORKER}", f"/chats/{chat.chat_id}"):
@@ -43,53 +41,12 @@ def test_a_chats_page_names_its_work_and_never_waits_for_it(tmp_path, monkeypatc
             assert "data-chat-work " not in page.text
             assert "With-Work" not in page.headers["Vary"]
             assert "X-AgentDeck-Session-Navigation" in page.headers["Vary"]
-    assert "navigation=in_place" in caplog.text and " work=" not in caplog.text
     assert "data-chat-work-path" not in client.get(f"/sessions/{WORKER}?pane=extra").text
     assert "data-chat-work-path" not in client.get(f"/sessions/{MANUAL}").text
     monkeypatch.setattr(routes_works, "other_deck_work", lambda app, ref: object())
     other = client.get(f"/sessions/{WORKER}").text
     assert "data-chat-work-path" not in other
     assert f'<a class="session-work-link" href="{work_href(ui.WORK.work_id)}"' in other
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["full", "phone", "pane"])
-async def test_chat_keeps_serving_during_suggestion_reads(tmp_path, monkeypatch, mode, caplog):
-    from agentdeck import composer_suggestions as discovery
-
-    app = _long_chat(tmp_path)
-    chat = app.state.app_state.chat_for_session(WORKER)
-    phone = mode == "phone"
-    path = f"/chats/{chat.chat_id}" if phone else f"/sessions/{WORKER}"
-    monkeypatch.setattr("agentdeck.web.routes_pages.SLOW_PAGE_MS", -1)
-    if mode == "pane":
-        path += "?pane=extra"
-    command = tmp_path / ".claude" / "commands" / "example.md"
-    if phone:
-        command = tmp_path / ".claude" / "skills" / "example" / "SKILL.md"
-    command.parent.mkdir(parents=True, exist_ok=True)
-    command.write_text("---\ndescription: Example command\n---\n")
-    monkeypatch.setattr(discovery, "_project_roots", lambda cwd: (tmp_path,))
-    loop = asyncio.get_running_loop()
-    metadata = discovery._metadata
-    resumed = threading.Event()
-
-    def delayed_read(file):
-        if file == command:
-            loop.call_soon_threadsafe(resumed.set)
-            assert resumed.wait(1), "server loop blocked by suggestion discovery"
-        return metadata(file)
-
-    monkeypatch.setattr(discovery, "_metadata", delayed_read)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
-    ) as client:
-        page = await client.get(path, headers=IN_PLACE if phone else {})
-    assert resumed.is_set()
-    assert "Example command" in page.text
-    if mode != "pane":
-        assert " suggestions=" in caplog.text and "composer_suggestions.queue=" in caplog.text
-        assert "composer_suggestions.resume=" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -175,31 +132,6 @@ async def test_the_chats_connection_brings_the_works_changes(tmp_path, monkeypat
     assert "Renamed since" in (await names(view["signature"], 1))[0]
     assert len(tries) == 2
 
-    # The route: with ``sig`` the two are joined, and a returning browser names none.
-    seen = []
-
-    async def work_events(request, work_id, sig, *, name_chat=False):
-        seen.append((work_id, sig))
-        yield "work"
-
-    async def chat_events(request, key, *, after_seq, work=""):
-        seen.append(work)
-        yield "chat"
-
-    monkeypatch.setattr(routes_sse, "chat_work_events", work_events)
-    monkeypatch.setattr(routes_sse, "_session_stream", chat_events)
-    for headers, sig, expect in (
-        ({}, "status-1", ["", ("w", "status-1")]),
-        ({"last-event-id": "7"}, "status-1", ["", ("w", "")]),
-        ({}, None, ["w"]),
-    ):
-        request = _Request()
-        request.headers = headers
-        response = await routes_sse.session_events(request, WORKER, work="w", sig=sig)
-        assert "chat" in [event async for event in response.body_iterator]
-        assert sorted(seen, key=str) == sorted(expect, key=str)
-        seen.clear()
-
 
 @pytest.mark.asyncio
 async def test_the_chat_decides_when_the_shared_connection_ends():
@@ -275,7 +207,7 @@ def _long_chat(tmp_path):
         )
     )
     app.state.config.inject.enabled = True
-    return app
+    return with_box(app, WORKER)
 
 
 _LOOK = """() => {
@@ -289,7 +221,9 @@ _LOOK = """() => {
 async def _settled(page, size):
     await page.wait_for_function(
         "size => document.querySelector('.session-layout')?.dataset.dock === size"
-        " && document.getAnimations().length === 0",
+        # A working chat's mark turns for as long as it works.
+        " && document.getAnimations().every(one =>"
+        " one.effect.getComputedTiming().endTime === Infinity)",
         arg=size,
     )
     return await page.evaluate(_LOOK)
@@ -437,7 +371,11 @@ async def test_a_phone_docks_the_chat_over_its_work(tmp_path):
         await browser.close()
 
 
-LINES = "() => [...document.querySelectorAll('.session-detail .ev')].map(e => e.innerText)"
+# Without the line that counts how long the agent has worked.
+LINES = (
+    "() => [...document.querySelectorAll('.session-detail .ev:not(.tool-wait)')]"
+    ".map(e => e.innerText)"
+)
 
 
 @pytest.mark.browser
@@ -595,7 +533,7 @@ async def test_a_pressed_row_shows_its_chat_before_its_work(tmp_path):
             await page.wait_for_timeout(300)
             assert await page.locator("#inject-message").input_value() == "typed before the Work"
             assert await page.evaluate("document.activeElement.id") == "inject-message"
-            assert len([u for u in asked if u.startswith(("/chats/", "/sessions/"))]) == 1
+            assert len([u for u in asked if re.fullmatch("/(chats|sessions)/[^/]+", u)]) == 1
             assert await page.evaluate("decodeURIComponent(location.pathname)") == (
                 "/works/" + ui.WORK.work_id)
             assert await page.evaluate("window.__doubled") == []

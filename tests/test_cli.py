@@ -123,7 +123,7 @@ def test_standalone_web_owns_listener_before_app(tmp_path, monkeypatch, capsys, 
     monkeypatch.setattr(cli.sys, "argv", ["agentdeck"])
     monkeypatch.setattr(cli, "config_path", lambda: path)
     monkeypatch.setattr(cli, "initialize_error_reporting", lambda _: None)
-    monkeypatch.setattr("agentdeck.web_worker._install_redaction_filter", lambda: None)
+    monkeypatch.setattr(cli, "install_redaction_filter", lambda: None)
     served = []
 
     def build(config):
@@ -848,9 +848,10 @@ def test_job_submit_sends_a_suite_to_a_pod_unless_told_otherwise(tmp_path, monke
     assert calls[-1]["lane"] == "local"
     assert "in a pod on" not in capsys.readouterr().out
 
-    cli._job(["submit", "--where", "mac", "--cwd", str(worktree), "--", "pytest", "-q"])
-    assert calls[-1]["lane"] == "mac"
-    assert "Mac's Kubernetes" in capsys.readouterr().out
+    # The Mac's own cluster is no longer a place to run (#6859).
+    with pytest.raises(SystemExit):
+        cli._job(["submit", "--where", "mac", "--cwd", str(worktree), "--", "pytest", "-q"])
+    assert "mac" in capsys.readouterr().err
 
     # A build has nowhere else to go, so it runs here rather than being refused.
     cli._job(["submit", "--cwd", str(worktree), "--", "make", "build"])

@@ -5,30 +5,21 @@ from __future__ import annotations
 import logging
 import re
 import time
-import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from fastapi import Request
 
+from .action_ids import action_id
+from .action_ids import supplied_action_id as supplied_action_id
+
 log = logging.getLogger(__name__)
 
-_ACTION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _SESSION_ACTION_RE = re.compile(
-    r"^/sessions/(?P<session_key>[^/]+)/(?P<action>inject|steer|interrupt|interaction)$"
+    r"^/sessions/(?P<session_key>[^/]+)/(?P<action>inject|interaction|messages|answers)$"
 )
 _SESSION_NAVIGATION_RE = re.compile(r"^/sessions/(?P<session_key>[^/]+)$")
-# A side chat (#2485) is a start like New chat, but cut from one leg's history, so the
-# client's action ID is what makes a resent press find the start its first one made.
-_SESSION_FORK_RE = re.compile(r"^/sessions/(?P<session_key>[^/]+)/fork$")
-# The message box's side chat (#4313) starts one the same way, or sends to the one it has:
-# either way a resent press must carry the ID its first attempt used.
-_SESSION_SIDE_CHAT_RE = re.compile(r"^/sessions/(?P<session_key>[^/]+)/side-chat$")
-# Message this Work (#2218) is a send like the chat's own: the chat is chosen only once the
-# route runs, and ``inject_message`` binds it, but the client's action ID must be taken here
-# so a retried Work send reaches the queue under the ID its first attempt used.
-_WORK_MESSAGE_RE = re.compile(r"^/works/.+/message$")
 
 
 def _request_action(request: Request) -> tuple[str | None, str | None]:
@@ -47,23 +38,13 @@ def _request_action(request: Request) -> tuple[str | None, str | None]:
     if match:
         action = {
             "inject": "send",
-            "steer": "steer",
-            "interrupt": "stop",
+            "messages": "send",
+            "answers": "interaction",
             "interaction": "interaction",
         }[match.group("action")]
         return action, match.group("session_key")
     if request.url.path == "/sessions/new":
         return "new_session", None
-    match = _SESSION_FORK_RE.match(request.url.path)
-    if match:
-        return "fork_session", match.group("session_key")
-    match = _SESSION_SIDE_CHAT_RE.match(request.url.path)
-    if match:
-        return "side_chat", match.group("session_key")
-    # The scope's own path: a Work id carries a ``#``, which ``request.url`` reads as the
-    # start of a fragment and cuts off.
-    if _WORK_MESSAGE_RE.match(request.scope.get("path", "")):
-        return "send", None
     return None, None
 
 
@@ -81,10 +62,12 @@ class ActionTiming:
 
     @classmethod
     def from_request(cls, request: Request, action: str, session_key: str | None):
-        supplied = request.headers.get("x-agentdeck-action-id", "")
-        if _ACTION_ID_RE.fullmatch(supplied):
-            return cls(supplied, action, session_key, supplied=True)
-        return cls(uuid.uuid4().hex, action, session_key)
+        return cls(
+            action_id(request),
+            action,
+            session_key,
+            supplied=supplied_action_id(request) is not None,
+        )
 
     @contextmanager
     def span(self, name: str) -> Iterator[None]:
@@ -102,10 +85,7 @@ class ActionTiming:
 
     def finish(self, status_code: int) -> tuple[str, float]:
         total_ms = (time.perf_counter_ns() - self.started_ns) / 1_000_000
-        parts = [
-            f"{name};dur={duration:.1f}"
-            for name, duration in self.spans_ms.items()
-        ]
+        parts = [f"{name};dur={duration:.1f}" for name, duration in self.spans_ms.items()]
         parts.append(f"total;dur={total_ms:.1f}")
         log.debug(
             "action_timing action_id=%s action=%s session_key=%s provider=%s "
@@ -140,16 +120,9 @@ def bind_action(
     request: Request, *, session_key: str | None = None, provider: str | None = None
 ) -> str | None:
     timing = action_timing(request)
-    if timing is None:
-        return None
-    timing.bind(session_key=session_key, provider=provider)
-    return timing.client_action_id
-
-
-def supplied_action_id(request: Request) -> str | None:
-    """The client's own action id, or None when the request carried none."""
-    timing = action_timing(request)
-    return timing.client_action_id if timing is not None and timing.supplied else None
+    if timing is not None:
+        timing.bind(session_key=session_key, provider=provider)
+    return action_id(request)
 
 
 def identify_action(request: Request) -> tuple[str | None, str | None]:

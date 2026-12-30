@@ -46,7 +46,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .providers import PROVIDERS
-from .providers.instructions import DISMISS_QUESTION_STEPS
 from .scheduled_messages import ScheduledMessage
 from .voice_lines import split_page_lines
 from .work import WorkRef
@@ -55,6 +54,13 @@ from .work import WorkRef
 MAX_TEXT = 4000
 
 HEADER = "AgentDeck message for this Work ({target}) from {sender}, another agent, not the owner:"
+#: How an agent takes one question out of its own box
+#: (#5423); the page ``old-question`` says it too.
+DISMISS_QUESTION_STEPS = (
+    "GET $AGENTDECK_URL/api/sessions/<your session key>/interaction and, for a dismissible "
+    "box, POST JSON to the same URL with only `interaction_id` (interaction.id) and "
+    "`decision` (`dismiss:<question id>`). Leave unresolved questions open. "
+)
 _ACT = (
     "Act on it when it changes or corrects what this Work is asked to do, and say so on the "
     "issue. If it conflicts with what the owner told you, ask the owner in your question box. "

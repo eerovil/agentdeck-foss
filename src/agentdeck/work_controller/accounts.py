@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
+from ..db import StartChoice
 from .policy import SUPPORTED_PROVIDER
 
 log = logging.getLogger(__name__)
@@ -34,12 +35,23 @@ def review_provider(accounts: Iterable[str]) -> str:
     return SUPPORTED_PROVIDER
 
 
-def candidates(repo, deck_accounts: list[str]) -> list[str]:
-    """The accounts a Work of ``repo`` may start on, preferred first: its pin when it has
-    one, else its ``account`` and then every account of the deck."""
-    if repo.accounts:
-        return list(dict.fromkeys(a for a in repo.accounts if a))
-    return list(dict.fromkeys(a for a in [repo.account, *deck_accounts] if a))
+def candidates(repo, deck_accounts: list[str], choice: StartChoice | None = None) -> list[str]:
+    """The accounts a Work of ``repo`` may run on, preferred first: its pin when it has
+    one, else its ``account`` and then every account of the deck. The one such list (#6838):
+    the Controller's starts, New work's and the usage move (``chat_start.work_accounts``)
+    read it. ``repo`` is None for a repository the Controller does not manage. ``choice``,
+    what a person picked for this Work, leaves only its account, or for a model or effort
+    alone the Claude accounts, whose menu the form showed it from (#4181)."""
+    if repo is None:
+        listed = deck_accounts
+    else:
+        listed = repo.accounts or [repo.account, *deck_accounts]
+    found = list(dict.fromkeys(a for a in listed if a))
+    if choice is not None and choice.account_key:
+        return [a for a in found if a == choice.account_key]
+    if choice is not None and (choice.model or choice.effort):
+        return [a for a in found if a.partition(":")[0] == SUPPORTED_PROVIDER]
+    return found
 
 
 class AccountChooser:
@@ -63,9 +75,11 @@ class AccountChooser:
         clears first, as ``choose_account`` answers."""
         from ..delivery_scheduling import choose_account
         from ..poller_engine.github import account_refusal_detail
+        from ..providers import account_health
 
         if not order:
-            return "", "no account is configured to start it on"
+            return "", "no account may start it"
+        every = f"every account ({', '.join(order)})" if len(order) > 1 else order[0]
         cache = self._cache()
         try:
             resets = self._resets()
@@ -77,12 +91,12 @@ class AccountChooser:
         for note in notes:
             log.info("work controller: account choice: %s", note)
         if not chosen:
-            return "", f"every account ({', '.join(order)}) is out of quota"
+            out = [a for a in order if account_health.signed_out(cache, a)]
+            if out:
+                return "", f"no account can start it: {', '.join(out)} must be signed in again"
+            return "", f"{every} is out of quota"
         reason, clears = account_refusal_detail(cache, chosen)
         if reason and wait_when_full:
             when = f" ({chosen} first, at {clears.astimezone():%H:%M %d.%m.})" if clears else ""
-            return (
-                "",
-                f"every account ({', '.join(order)}) is full; it starts when one clears{when}",
-            )
+            return "", f"{every} is full; it starts when one clears{when}"
         return chosen, ""

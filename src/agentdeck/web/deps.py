@@ -18,6 +18,7 @@ from ..chat_jobs import NoJob, NotCertain, choose_job
 from ..config import AppConfig
 from ..models import Account, Session
 from ..providers import PROVIDERS, SessionProvider
+from ..saving import NotRead
 from ..state import AppState
 
 log = logging.getLogger(__name__)
@@ -129,7 +130,7 @@ def resolve_session(request: Request, session_key: str) -> tuple[Account, Sessio
     if account is None:
         raise HTTPException(status_code=404, detail="unknown account")
     provider = PROVIDERS[account.provider_id]
-    return account, session, provider
+    return account, state.told(session), provider
 
 
 def resolve_current_leg(
@@ -181,7 +182,7 @@ def resolve_chat_key(request: Request, session_key: str) -> tuple[str, Session |
             raise
         try:
             minted = get_state(request).session_key_has_token(session_key)
-        except sqlite3.Error as error:
+        except (sqlite3.Error, NotRead) as error:
             raise _unread("this chat", error) from error
         if not minted:
             raise
@@ -209,9 +210,9 @@ def chat_jobs(request: Request, session_key: str) -> tuple[str, ...]:
     try:
         chat, joined = get_control_db(request).chat_work_links(session_key)
         started = controller_store(request).works_of_session(
-            session_key, chat.chat_id if chat is not None else ""
+            session_key, chat or ""
         )
-    except sqlite3.Error as error:
+    except (sqlite3.Error, NotRead) as error:
         raise _unread("this chat's Works", error) from error
     return tuple(dict.fromkeys((*started, *joined)))
 

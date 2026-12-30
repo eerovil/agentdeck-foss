@@ -11,8 +11,6 @@ BASE_URL_ENV = "AGENTDECK_MAC_RUNNER_URL"
 TOKEN_ENV = "AGENTDECK_MAC_RUNNER_TOKEN"
 CALLBACK_TOKEN_ENV = "AGENTDECK_MAC_RUNNER_CALLBACK_TOKEN"
 STATE_ENV = "AGENTDECK_MAC_RUNNER_STATE"
-# What `/api/guide/mac-runner` serves here (#4459); no chat is pointed at it.
-MAC_RUNNER_GUIDE = "The Mac command-approval tool is not set up in this edition."
 
 
 def configured() -> bool:
@@ -45,10 +43,6 @@ def awaited_run_link(text: str, control_db, mac_waiting: int) -> str:
 
 def note_handover(control_db, _session_key: str, action_id: str) -> None:
     return None
-
-
-def session_instructions(session_token: str | None, *, token_in_env: bool = False) -> str:
-    return ""
 
 
 async def waiting_count() -> int:

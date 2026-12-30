@@ -176,8 +176,7 @@ def test_every_later_consumer_of_the_work_resolves_the_same_workspace(service, h
         assert again.claim.path == first.claim.path
 
     assert len(host.created) == 1
-    assert len(service.store.active()) == 1
-    assert service.claimed_paths() == [first.claim.path]
+    assert [claim.path for claim in service.store.active()] == [first.claim.path]
 
 
 def test_a_later_request_naming_another_directory_still_gets_the_works_own(service, checkout):
@@ -732,53 +731,6 @@ def test_a_worktree_of_the_wrong_repository_at_the_path_is_refused(tmp_path, ser
 # --- release -------------------------------------------------------------------------
 
 
-def test_a_spare_the_agent_runs_in_is_adopted_without_a_fetch_and_linked(service, checkout):
-    """#3590: the agent started before its issue existed; its spare becomes the Work's."""
-    spare = checkout / ".worktrees" / "work-spare-1a2b3c4d"
-    assert claims.GitHost(runner=_offline).create_spare(str(checkout), str(spare), "master") == ""
-    assert _git(spare, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"  # detached
-    link = checkout / ".worktrees" / "issue-7"
-    ran: list[list[str]] = []
-
-    def watched(args, **kwargs):
-        ran.append(list(args))
-        return _offline(args, **kwargs)
-
-    service.host = claims.GitHost(runner=watched)
-    request = _request(checkout, path=str(spare), spare=True, link=str(link))
-
-    result = service.ensure(request)
-
-    assert result.outcome == claims.ADOPTED and result.claim.confirmed
-    assert result.claim.path == str(spare.resolve())
-    assert _git(spare, "rev-parse", "--abbrev-ref", "HEAD") == "agent/issue-7"
-    assert link.is_symlink() and link.resolve() == spare.resolve()
-    assert not any("fetch" in args for args in ran)
-    # Asked again (a Run, a review), the Work gets the same spare back.
-    assert service.ensure(_request(checkout)).claim.path == result.claim.path
-
-    outcomes, _unclaimed = service.release(WORK)
-
-    assert [item.released for item in outcomes] == [True]
-    assert not spare.exists() and not link.is_symlink()
-
-
-@pytest.mark.parametrize("case", ["not-a-spare", "on-a-branch", "changed"])
-def test_a_spare_that_is_not_plainly_untouched_is_never_adopted(service, checkout, case):
-    name = "issue-7" if case == "not-a-spare" else "work-spare-1a2b3c4d"
-    spare = checkout / ".worktrees" / name
-    assert claims.GitHost(runner=_offline).create_spare(str(checkout), str(spare), "master") == ""
-    if case == "on-a-branch":
-        _git(spare, "switch", "-qc", "someone-elses")
-    if case == "changed":
-        (spare / "file.txt").write_text("edited\n")
-
-    result = service.ensure(_request(checkout, path=str(spare), spare=True))
-
-    assert result.outcome == claims.FAILED and result.claim is None
-    assert service.store.active() == []
-
-
 def test_a_run_ending_releases_nothing(service, checkout):
     """No Run-level call exists that deletes; the next Run finds the same tree."""
     first = service.ensure(_request(checkout, run_id="run-1"))
@@ -973,18 +925,16 @@ def test_another_works_claim_is_never_released_through_this_one(service, checkou
 def test_read_claims_is_read_only_and_says_unknown_when_unreadable(tmp_path, service, checkout):
     first = service.ensure(_request(checkout))
 
-    found = claims.read_claims(service.store.path, WORK)
+    found = claims.read_claims_of(service.store.path, [WORK])[WORK]
     assert [claim.path for claim in found] == [first.claim.path]
     assert claims.read_claims_of(service.store.path, [WORK, "other"]) == {WORK: found, "other": []}
-    assert claims.read_claims(tmp_path / "missing.sqlite3", WORK) == []
+    assert claims.read_claims_of(tmp_path / "missing.sqlite3", [WORK]) == {WORK: []}
     broken = tmp_path / "broken.sqlite3"
     broken.write_text("not a database")
-    assert claims.read_claims(broken, WORK) is None
+    assert claims.read_claims_of(broken, [WORK]) == {WORK: None}
 
 
 def test_the_route_spellings_agree_across_both_sides():
-    assert engine_github.WORK_WORKSPACE_ENSURE_PATH == claims.ENSURE_PATH
-    assert engine_github.WORK_WORKSPACE_RELEASE_PATH == claims.RELEASE_PATH
     assert engine_github.WORK_WORKSPACE_CLAIMS_PATH == claims.CLAIMS_PATH
 
 

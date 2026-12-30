@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import uvicorn
+from chat_rows import reports as saved_reports
+from told_texts import SHELF
 from worker_harness import claude_host, leave_command_running, settle
 
 from agentdeck.config import AccountConfig, AppConfig
@@ -640,7 +642,7 @@ async def test_a_chat_killed_again_on_its_revival_is_flagged_rather_than_revived
     await nudges.deliver_all()
 
     host.deliver.assert_not_awaited()
-    reports = state.budget_db.load_session_attention_reports()
+    reports = saved_reports(state.budget_db)
     assert reports["claude_code:main:sid-1"].state == "waiting"
     assert reports["claude_code:main:sid-1"].detail == LOOP_ATTENTION_DETAIL
 
@@ -668,7 +670,7 @@ async def test_a_revival_turn_cut_off_by_a_planned_restart_is_revived_again_at_b
     await nudges.deliver_all()
 
     host.deliver.assert_awaited_once()
-    assert "claude_code:main:sid-1" not in state.budget_db.load_session_attention_reports()
+    assert "claude_code:main:sid-1" not in saved_reports(state.budget_db)
 
 
 async def test_a_refused_revival_is_not_remembered_as_delivered(tmp_path):
@@ -936,7 +938,7 @@ async def test_a_chat_already_told_its_background_task_died_is_left_alone_unflag
 
     host.deliver.assert_not_awaited()
     assert "already told its background tasks died" in caplog.text
-    assert "claude_code:main:sid-1" not in state.budget_db.load_session_attention_reports()
+    assert "claude_code:main:sid-1" not in saved_reports(state.budget_db)
 
 
 async def test_an_idle_chat_is_not_touched_on_boot(tmp_path):
@@ -1147,7 +1149,7 @@ async def test_a_dashboard_chat_killed_on_its_revival_is_flagged_not_revived(
     await nudges.deliver_all()
 
     runtime.nudge_session.assert_not_awaited()
-    reports = state.budget_db.load_session_attention_reports()
+    reports = saved_reports(state.budget_db)
     assert reports["codex:main:thread-1"].state == "waiting"
 
 
@@ -1334,7 +1336,7 @@ def _abort(path, turn="cut", **changes):
 def _codex_boot(tmp_path, monkeypatch):
     state = _runtime(tmp_path, "codex")
     runtime = state.runtime
-    server = CodexAppServer(runtime.accounts["main"], persistent_backend=False)
+    server = CodexAppServer(runtime.accounts["main"], persistent_backend=False, shelf=SHELF)
     runtime.clients["main"] = server
     server.start = AsyncMock()
     server._request = AsyncMock(return_value={"turn": {"id": "next"}})
@@ -1382,7 +1384,9 @@ async def test_accounts_publish_independently_during_shutdown(tmp_path, monkeypa
     state.codex_workers.host = MagicMock(return_value=host)
     nudges = state.restart_nudges
     for label in ("second", "stalled"):
-        state.runtime.clients[label] = CodexAppServer(server.account, persistent_backend=False)
+        state.runtime.clients[label] = CodexAppServer(
+            server.account, persistent_backend=False, shelf=SHELF
+        )
         _own(state, f"codex:{label}:thread-1")
     for label, client in state.runtime.clients.items():
         client._owned.add("thread-1")

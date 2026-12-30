@@ -224,3 +224,38 @@ def record_browser_error(
         _bounded(stack) or "(no stack)",
     )
     return summary
+
+
+def install_redaction_filter() -> None:
+    """Keep login tokens out of this process's log."""
+    pattern = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+|sk-ant-[A-Za-z0-9._\-]+")
+    token = re.compile(r"sk-ant-[A-Za-z0-9._\-]+")
+    previous = logging.getLogRecordFactory()
+
+    def redacting_factory(*args, **kwargs) -> logging.LogRecord:
+        record = previous(*args, **kwargs)
+        if isinstance(record.msg, str):
+            # Uvicorn's AccessFormatter consumes a five-field tuple directly;
+            # flattening it into msg would make every access log fail. Redact
+            # string fields in place and preserve that formatter contract.
+            if record.name == "uvicorn.access" and isinstance(record.args, tuple):
+                record.msg = pattern.sub(r"\g<1>[redacted]", record.msg)
+                record.args = tuple(
+                    PRIVATE_PLACE.sub("[redacted]", token.sub("[redacted]", value))
+                    if isinstance(value, str)
+                    else value
+                    for value in record.args
+                )
+                return record
+            try:
+                rendered = record.getMessage()
+            except (TypeError, ValueError):
+                rendered = record.msg
+            redacted = pattern.sub(r"\g<1>[redacted]", rendered)
+            redacted = PRIVATE_PLACE.sub("[redacted]", redacted)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = ()
+        return record
+
+    logging.setLogRecordFactory(redacting_factory)

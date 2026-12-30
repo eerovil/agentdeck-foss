@@ -621,7 +621,9 @@ async def test_during_an_update_only_the_old_version_sends_and_the_new_one_catch
     service.start()
     try:
         running[0] = False
-        service.old_version_gone()
+        await app.state.old_version.start_jobs(
+            [service.old_version_gone], lambda: asyncio.sleep(0)
+        )
         for _ in range(400):
             if pinged and (phone or old_told_it):
                 break
@@ -924,7 +926,6 @@ def test_a_work_whose_agent_stopped_long_ago_is_listed_without_telling_anyone():
     assert pushed(old, kind="other") == (1, False)
 
 
-
 # --- in the browser ------------------------------------------------------------------------------
 
 
@@ -939,11 +940,14 @@ async def test_the_top_bar_list_stays_open_through_a_push_and_opening_a_work_cle
     its chat is on screen is marked read by that page (#3289)."""
     import os
     from pathlib import Path
+    from urllib.parse import urlsplit
 
     from conftest import async_playwright
     from playwright.async_api import expect
     from test_web import _live_server
     from test_work_ui import WORK
+
+    from agentdeck.work_overview import work_href
 
     app = _deck(tmp_path, monkeypatch)
     await app.state.work_overview.refresh()  # the first pass: what waits already is seen
@@ -983,12 +987,23 @@ async def test_the_top_bar_list_stays_open_through_a_push_and_opening_a_work_cle
         (row,) = (await app.state.work_overview.current()).front.needs_you
         assert row.card.chat_href.startswith("/chats/")
         await expect(item).to_have_attribute("href", row.card.chat_href)
-        await item.click()
+        # The chat page then loads the Work's own page beside the chat, and that marks the Work
+        # read once more. A stop made before that lands is rightly not new, so the Work stops
+        # again only once it is answered and the rebuild it asked for is done (#6968).
+        async with page.expect_response(
+            lambda r: urlsplit(r.url).path == work_href(WORK.work_id)
+        ) as shown:
+            await item.click()
+        assert (await shown.value).ok
         await page.wait_for_url(f"**{row.card.chat_href}")
         await expect(page.locator("#needs-you-slot .needs-you-menu")).to_have_attribute(
             "data-new", "0", timeout=10_000
         )
         await page.wait_for_function("() => window.__sseOpen === true")
+        # Nor may a mark from the list as it was before the open still be on its way.
+        await expect(page.locator(".htmx-request")).to_have_count(0)
+        if (rebuild := app.state.work_overview._soon) is not None:
+            await rebuild
         opened = app.state.control_db.works_opened()[WORK.work_id]
 
         _pretend_it_left(app, WORK.work_id)
@@ -1175,7 +1190,6 @@ async def test_a_dashboard_connecting_arms_the_deadline_an_unwatched_pass_skippe
 
     from agentdeck.events import EventBus
     from agentdeck.web import work_view
-    from agentdeck.web.routes_sse import CHAT_PAGE_TOPICS
 
     bus = EventBus()
     app = SimpleNamespace(state=SimpleNamespace(app_state=SimpleNamespace(bus=bus)))
@@ -1207,9 +1221,7 @@ async def test_a_dashboard_connecting_arms_the_deadline_an_unwatched_pass_skippe
                     break
                 await asyncio.sleep(0.01)
             assert len(builds) == 2
-            # #5753: and a chat's change rebuilds at once: a chat page open on the epic where
-            # the person just answered a step's question shows that list too.
-            assert "needs_you" in CHAT_PAGE_TOPICS
+            # #5753: and a chat's change rebuilds at once.
             bus.publish("sessions")
             for _ in range(300):
                 if len(builds) == 3:

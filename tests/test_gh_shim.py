@@ -10,6 +10,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -17,7 +18,7 @@ import pytest
 
 from agentdeck import sqlite_open
 from agentdeck.gh_shim import install, limits, main
-from agentdeck.gh_shim.classify import classify, credential_identity
+from agentdeck.gh_shim.classify import classify, credential_identity, target_owner
 from agentdeck.github_cache import GitHubLookup, GitHubMetadataCache
 from agentdeck.poller_engine import rate_limits
 
@@ -37,6 +38,8 @@ class FakeGh:
         self.calls: list[list[str]] = []
         # A label the repository lacks, as `gh issue create` refuses it before writing.
         self.refuse_labels = False
+        # What the real one wrote to stderr on an ordinary call.
+        self.words = ""
 
     def __call__(self, argv, environment, *, stderr_seen=None, kind="", quiet=False):
         self.calls.append(list(argv))
@@ -59,6 +62,8 @@ class FakeGh:
                 f"x-ratelimit-resource: {resource}\n"
                 f"x-ratelimit-remaining: {remaining}\n\n{{}}",
             )
+        if stderr_seen is not None:
+            stderr_seen.append(self.words)
         return (self.code, self.answer)
 
     @property
@@ -772,6 +777,59 @@ def test_a_pending_pr_checks_keeps_exit_8_and_is_cached(shim, capsys):
     assert len(shim.reads) == 1
 
 
+def test_a_failure_that_prints_a_body_is_shown_and_never_kept(shim, capsys):
+    """A6 of #6840: a 404 or 502 body with a non-zero code was served to every later reader."""
+    call = ["api", "repos/o/r/contents/x"]
+    shim.answer = "good"
+    assert main.main(call) == 0
+    shim.code, shim.answer = 1, '{"message":"Not Found","status":"404"}'
+    assert main.main([*call, "--agentdeck-fresh"]) == 1
+    assert "Not Found" in capsys.readouterr().out
+
+    shim.code, shim.answer = 0, "unused"
+    assert main.main(call) == 0
+
+    assert capsys.readouterr().out == "good"
+
+    # The same on `pr checks`, for a code that is not one of its two answers.
+    shim.code, shim.answer = 4, "log in first"
+    assert main.main(["-R", "o/r", "pr", "checks", "7"]) == 4
+    shim.code, shim.answer = 1, "build fail"
+    assert main.main(["-R", "o/r", "pr", "checks", "7"]) == 1
+    asked = len(shim.reads)
+    assert main.main(["-R", "o/r", "pr", "checks", "7"]) == 1
+    assert len(shim.reads) == asked
+
+
+NO_PULL = 'no pull requests found for branch "agent/issue-1"\n'
+
+
+def test_no_pull_request_yet_is_asked_again_at_once(shim, capsys):
+    """A4 of #6840: the next look may find it, so it is neither kept nor backed off."""
+    shim.code, shim.answer, shim.words = 1, "", NO_PULL
+    assert main.main(["pr", "view"]) == 1
+    assert main.main(["pr", "view"]) == 1
+    assert len(shim.reads) == 2
+
+    shim.code, shim.answer, shim.words = 0, "#7", ""
+    assert main.main(["pr", "view"]) == 0
+    assert capsys.readouterr().out == "#7"
+
+
+def test_no_pull_request_yet_is_shown_and_not_logged_as_a_failure(failing_gh, tmp_path, capsys):
+    """A4 of #6840: these lines were more than half of the failure log."""
+    (tmp_path / "trace.txt").write_text(NO_PULL, encoding="utf-8")
+    log = tmp_path / "cache" / main.FAILURE_LOG_NAME
+
+    assert main._run_real(["pr", "view"], failing_gh, kind="read") == (1, "")
+    assert capsys.readouterr().err == NO_PULL
+    assert not log.exists()
+
+    # A write that fails with the same words did not do what was asked: still logged.
+    main._run_real(["pr", "merge"], failing_gh, kind="write")
+    assert log.exists()
+
+
 def test_a_shim_launched_gh_never_wraps_itself_again(shim, monkeypatch, capsys):
     monkeypatch.setenv(install.RECURSION_GUARD, "1")
 
@@ -911,6 +969,75 @@ def test_a_worktree_interpreter_is_never_written_without_a_stable_venv(
 
     assert directory is None
     assert not (tmp_path / "shim" / "gh").exists()
+
+
+def test_the_shim_is_switched_in_whole_and_only_when_it_changed(tmp_path, monkeypatch):
+    """A1, A3 of #6840: the file was emptied and refilled while agents were running it."""
+    path = install.ensure_shim(tmp_path / "shim") / "gh"
+    first = path.stat()
+    assert first.st_mode & 0o111
+    install.ensure_shim(tmp_path / "shim")
+    assert path.stat().st_ino == first.st_ino
+
+    path.write_text("#!/bin/sh\n# an older deck's\n")
+    with path.open() as running:
+        install.ensure_shim(tmp_path / "shim")
+        # A `gh` that had already opened the old file still reads the old file, whole.
+        assert running.read() == "#!/bin/sh\n# an older deck's\n"
+    whole = path.read_text()
+    assert "agentdeck.gh_shim" in whole
+
+    path.write_text("old")
+
+    def full(self, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(install.Path, "replace", full)
+    assert install.ensure_shim(tmp_path / "shim") is None
+    assert path.read_text() == "old"
+    assert [entry.name for entry in (tmp_path / "shim").iterdir()] == ["gh"]
+
+
+def test_a_program_run_from_a_temporary_copy_leaves_the_hosts_shim_alone(tmp_path, monkeypatch):
+    """A2 of #6840. The test's own scratch stands for the host, so the temporary root is moved."""
+    scratch = tmp_path / "scratch"
+    monkeypatch.setattr(install, "_is_temporary", lambda folder: scratch in folder.parents)
+    monkeypatch.setattr(install, "__file__", str(scratch / "copy" / "src" / "install.py"))
+    host = tmp_path / "host"
+
+    assert install.ensure_shim(host) is None
+    assert not (host / "gh").exists()
+
+    host.mkdir()
+    (host / "gh").write_text(f"#!/bin/sh\n{install._MARKER}\n")
+    before = (host / "gh").read_text()
+    assert install.ensure_shim(host) == host
+    assert (host / "gh").read_text() == before
+
+    monkeypatch.setattr(install, "launcher_interpreter", lambda: Path("/usr/bin/python3"))
+    assert install.ensure_shim(scratch / "own") == scratch / "own"
+
+
+def test_the_temporary_folders_are_the_hosts_scratch():
+    assert install._is_temporary(Path("/tmp"))
+    assert install._is_temporary(Path("/tmp/copy/src"))
+    assert not install._is_temporary(Path("/opt/agentdeck/src"))
+
+
+def test_a_temporary_environment_whose_python_is_a_link_is_a_temporary_copy(tmp_path, monkeypatch):
+    """Every venv's python is a link out of the venv; following it hid where the venv is."""
+    host = tmp_path / "host"
+    python = tmp_path / "scratch" / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    scratch = tmp_path / "scratch"
+    monkeypatch.setattr(
+        install, "_is_temporary", lambda folder: scratch in folder.resolve().parents
+    )
+    monkeypatch.setattr(install.sys, "executable", str(python))
+
+    assert install.ensure_shim(host) is None
+    assert not host.exists()
 
 
 def test_the_real_gh_is_found_past_the_shims_own_directory(tmp_path, monkeypatch):
@@ -1089,6 +1216,26 @@ def test_a_call_with_no_target_owner_is_refused(shim, monkeypatch, capsys):
     assert main.main(["issue", "view", "1"]) == 77
     assert "or pass --repo owner/name" in capsys.readouterr().err
     assert shim.calls == []
+
+
+@pytest.mark.parametrize(
+    ("argv", "owner"),
+    [
+        (["search", "issues", "--owner", "Acme", "x"], "acme"),
+        (["search", "prs", "x", "--owner=acme"], "acme"),
+        (["search", "code", "x", "--owner", "acme,acme", "--owner", "acme"], "acme"),
+        (["search", "issues", "x", "--owner", "acme", "--repo", "eerovil/agentdeck"], "eerovil"),
+        (["search", "issues", "x", "--owner", "acme,eerovil"], ""),
+        (["search", "issues", "x", "--owner", "acme", "--owner", "eerovil"], ""),
+        (["search", "issues", "x"], "eerovil"),
+        (["issue", "list", "--owner", "acme"], "eerovil"),
+    ],
+)
+def test_a_search_speaks_as_the_one_owner_it_names(argv, owner):
+    """#6835: before the checkout's own owner, and never as one of several."""
+    assert target_owner(argv, remote="git@github.com:eerovil/agentdeck.git") == owner
+    if owner == "acme":
+        assert target_owner(argv, remote="") == "acme"
 
 
 def test_the_owners_authority_is_the_only_credential_the_real_gh_sees(tmp_path, shim, monkeypatch):

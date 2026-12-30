@@ -55,6 +55,7 @@ class Mouth:
         self.lines: list[Line] = []  # not yet settled, and the settled ones of a live source
         self.count = 0
         self.held = False  # somebody is speaking: nothing new goes to the page
+        self.over = False  # but this has waited too long, and goes over their talk
         self.last_end = 0.0
 
     @property
@@ -98,7 +99,7 @@ class Mouth:
         """The lines that go to the page now, in order."""
         given = []
         for line in self.lines:
-            if line.state in ("queued", "making") or self.held:
+            if line.state in ("queued", "making") or self.held and not self.over:
                 break
             if line.state == "ready":
                 line.state, line.given = "out", now
@@ -127,5 +128,5 @@ class Mouth:
             line.state = "cut"
             if line.entry is not None:
                 line.entry.state = "cut"
-        self.lines, self.held = [], False
+        self.lines, self.held, self.over = [], False, False
         return Stopped(heard, " ".join(line.text for line in left))

@@ -1,7 +1,7 @@
 {# The Mac command-approval tool's whole presence in the session view (#1865).
 
    Renders nothing at all when no Mac program is configured, so the include in
-   session.html needs no condition around it.
+   chat_details.html needs no condition around it.
 
    The frame is a cross-origin frame from the Mac program's own address, and that
    is the point: the browser seals it off, so this page cannot read the command it
@@ -47,18 +47,15 @@
      clicks never reach it at all.
 
      None of that is the boundary, because an agent can edit this file too. The
-     Mac program is what enforces it, by refusing approve and deny whenever
-     `window.top !== window.self`. This half exists so that the honest path is
-     also the only convenient one. #}
-  {# Above the frame, not below it: the Mac's own page draws working-looking
-     buttons that do nothing here, so you have to be told before you see them. #}
+     Mac program is what enforces it: every page with something to tap refuses to
+     be framed, and `/preview`, the one that may be, has no buttons (#6861). #}
   <p class="mac-runner-direct">
-    Read-only preview — the buttons below do nothing here.
+    Read-only preview.
     <a class="mac-runner-open" href="{{ mac_runner.approval_url }}"
        target="_blank" rel="noopener noreferrer">Open the approval page</a>
     to approve or deny, and check the address bar says the Mac before you tap.
   </p>
-  <iframe src="{{ mac_runner.approval_url }}" title="Mac command approvals, read-only"
+  <iframe src="{{ mac_runner.preview_url }}" title="Mac command approvals, read-only"
           sandbox="allow-same-origin" referrerpolicy="no-referrer" loading="lazy"
           tabindex="-1" aria-hidden="true"></iframe>
 </details>

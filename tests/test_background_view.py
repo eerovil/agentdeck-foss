@@ -126,6 +126,7 @@ def test_jobs_and_shell_commands_are_named_without_their_command(app, monkeypatc
         WORK,
         title="Worker chat",
         status=SessionStatus.LIVE,
+        thinking=True,
         activity=BACKGROUND_TASK_ACTIVITY,
     )
     commands = (

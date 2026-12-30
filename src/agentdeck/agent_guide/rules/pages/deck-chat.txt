@@ -108,7 +108,8 @@ Reading
   newest chats but the deck chat itself, with key and title, to find or open one.
 - `GET /api/usage` -> `{"stale_after_s", "token_pressure_hours", "usage": [{"account_key",
   "five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at",
-  "month_pct", "month_resets_at", "fetched_at", "stale", "five_hour_absent"}]}`.
+  "month_pct", "month_resets_at", "fetched_at", "stale", "five_hour_absent",
+  "full"}]}`. `full`: why the account cannot run a turn now, or "".
   Each account's usage limits, in percent; times are ISO UTC. `five_hour_absent`:
   the meter said this plan has no five-hour limit. `token_pressure_hours` is token
   pressure, also called token pace: how many hours all accounts together are ahead

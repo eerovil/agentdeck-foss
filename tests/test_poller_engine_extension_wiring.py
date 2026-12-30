@@ -81,7 +81,7 @@ def test_an_extension_checks_its_own_block_into_the_one_report(tmp_path):
     )
     manifest, overlay = _write_config(tmp_path)
     draft = config.inspect(
-        manifest, overlay, extension_validators=extensions.validators_for([extension])
+        manifest, overlay, extension_validators={"probe": extensions.config_validator(extension)}
     )
     assert not draft.ok
     assert "manifest.extensions.probe.threshold" in [p.location for p in draft.report.problems]
@@ -91,7 +91,7 @@ def test_a_happy_extension_leaves_the_report_clean(tmp_path):
     extension = program(tmp_path, 'json.load(sys.stdin)\nprint(json.dumps({}))\n')
     manifest, overlay = _write_config(tmp_path)
     draft = config.inspect(
-        manifest, overlay, extension_validators=extensions.validators_for([extension])
+        manifest, overlay, extension_validators={"probe": extensions.config_validator(extension)}
     )
     assert draft.ok, draft.report.render()
 
@@ -100,16 +100,11 @@ def test_settings_nobody_could_check_are_a_problem_not_a_pass(tmp_path):
     extension = program(tmp_path, 'raise SystemExit(2)')
     manifest, overlay = _write_config(tmp_path)
     draft = config.inspect(
-        manifest, overlay, extension_validators=extensions.validators_for([extension])
+        manifest, overlay, extension_validators={"probe": extensions.config_validator(extension)}
     )
     # Silently accepting settings nobody validated would let a broken project activate.
     problem = next(p for p in draft.report.problems if p.location == "manifest.extensions.probe")
     assert "could not be checked" in problem.what
-
-
-def test_only_extensions_with_the_hook_are_asked_to_validate(tmp_path):
-    extension = program(tmp_path, "raise SystemExit(1)", hooks=frozenset({Hook.HEALTH}))
-    assert extensions.validators_for([extension]) == {}
 
 
 # --- what an observe hook is told, and what it may leave with the engine ---
@@ -458,67 +453,14 @@ def test_a_malformed_proposal_is_ignored_without_stopping_the_wake(tmp_path):
 
 # --- declared command words (the protocol; no wake routes them any more) ---
 
-_COMMANDER = """
-json.load(sys.stdin)
-print(json.dumps({"commands": [{"word": "/shot", "tier": "work", "help": "screenshots"}]}))
-"""
-
-
-def test_two_extensions_cannot_claim_the_same_word(tmp_path):
-    first = program(tmp_path, _COMMANDER, name="first")
-    second = program(tmp_path, _COMMANDER, name="second")
-    table = extensions.declared_commands([first, second])
-    assert table["/shot"][0].name == "first"
-
 
 def test_a_declared_word_must_be_a_single_command_word(tmp_path):
     extension = program(
         tmp_path,
         'json.load(sys.stdin)\nprint(json.dumps({"commands": [{"word": "take a shot"}]}))\n',
     )
-    assert extensions.declared_commands([extension]) == {}
+    assert not extensions.invoke(extension, Hook.COMMAND).ok
 
-
-# --- the release-gate protocol still normalizes what an extension reports ---
-
-_GATE = """
-payload = json.load(sys.stdin)
-builds = payload["context"].get("builds", {})
-print(json.dumps({"requests": [
-    {"kind": "release-status", "payload": {"repo": repo, "status": "ok", "link": "https://ci/1"}}
-    for repo in builds
-]}))
-"""
-
-
-def _release_states(extension):
-    return extensions.release_states([extension], context={"builds": {"store": {"sha": "abc"}}})
-
-
-def test_a_release_gate_reports_normalized_states_for_the_watched_builds(tmp_path):
-    extension = program(tmp_path, _GATE)
-    states, degraded = _release_states(extension)
-    assert states == {"store": {"status": "ok", "link": "https://ci/1"}}
-    assert degraded == []
-
-
-def test_a_gate_that_speaks_its_vendors_language_contributes_nothing(tmp_path):
-    extension = program(
-        tmp_path,
-        'json.load(sys.stdin)\nprint(json.dumps({"requests": [{"kind": "release-status",'
-        ' "payload": {"repo": "store", "status": "killed"}}]}))\n',
-    )
-    states, degraded = _release_states(extension)
-    # An unrecognized state leaves the repo pending: the release waits rather than guessing.
-    assert states == {}
-    assert degraded == []
-
-
-def test_a_skipped_gate_leaves_the_deploy_pending_and_says_which_one(tmp_path):
-    extension = program(tmp_path, "raise SystemExit(1)")
-    states, degraded = _release_states(extension)
-    assert states == {}
-    assert degraded == ["probe"]
 
 
 # --- health ---
@@ -800,5 +742,3 @@ def test_a_proposal_is_never_acknowledged_with_a_reaction(tmp_path):
 
     assert outcome.report.errors == []
     assert outcome.report.ok
-
-

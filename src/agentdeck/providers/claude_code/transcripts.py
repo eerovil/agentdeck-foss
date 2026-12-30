@@ -593,7 +593,45 @@ def _usage_totals(usage: object) -> TokenTotals | None:
     )
 
 
+def message_ids(data: dict) -> tuple[str, ...]:
+    """The ids of the sent messages that this line proves the agent has read (#6692).
+
+    Tried on Claude Code 2.1.358: messages joined into one line leave the last one's id as the
+    line's own and the earlier ones in ``mergedSendUuids``; one taken while a command runs is an
+    ``attachment`` line. A ``queue-operation`` names ids too, but only says that it waits. A line
+    nobody sent (a tool result, a typed message) gives its own id, which matches no send.
+    """
+    if data.get("isSidechain"):
+        return ()
+    if data.get("type") == "attachment":
+        attachment = data.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+            return ()
+        found = [attachment.get("source_uuid")]
+    elif data.get("type") == "user":
+        merged = data.get("mergedSendUuids")
+        found = [*(merged if isinstance(merged, list) else ()), data.get("uuid")]
+    else:
+        return ()
+    return tuple(item for item in found if isinstance(item, str) and item)
+
+
+# Claude Code's own words after a stop, on a line that is otherwise like a person's.
+_INTERRUPTED = ("[Request interrupted by user]", "[Request interrupted by user for tool use]")
+
+
 def _event_from_line(seq: int, data: dict) -> TranscriptEvent | None:
+    event = _shown_event(seq, data)
+    if event is not None and event.role == "user":
+        event.message_ids = message_ids(data)
+        event.by_program = event.text in _INTERRUPTED
+        # A deck, like any program, talks to Claude Code through its SDK.
+        entrypoint = data.get("entrypoint")
+        event.typed_outside = isinstance(entrypoint, str) and not entrypoint.startswith("sdk")
+    return event
+
+
+def _shown_event(seq: int, data: dict) -> TranscriptEvent | None:
     ltype = data.get("type")
     if ltype == "attachment":
         attachment = data.get("attachment")

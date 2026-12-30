@@ -80,6 +80,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agentdeck import kanban  # noqa: E402
 from agentdeck.chat_use import INPUT, OUTPUT, READ, WRITE, model_price  # noqa: E402, F401
+from agentdeck.chats import ChatReads  # noqa: E402
 from agentdeck.command_artifacts import BASH_OUTPUT_CHARS  # noqa: E402
 from agentdeck.deck_notices import without_routine  # noqa: E402
 from agentdeck.models import IssueRef  # noqa: E402
@@ -796,10 +797,10 @@ def work_of_sessions(db_path: str) -> dict[str, list[tuple[float, str]]]:
         if work.startswith("github_issue:"):
             ref = work.removeprefix("github_issue:").lower()
             works.setdefault(key.split(":")[-1], [(0.0, ref)])
-    for key, repo, number in db.execute(
-        "select session_key, repository, number from session_issues order by added_at desc"
-    ):
-        works.setdefault(key.split(":")[-1], [(0.0, f"{repo}#{number}".lower())])
+    issues = ChatReads(db).facts().issues
+    for link in sorted(issues, key=lambda link: link.at, reverse=True):
+        ref = f"{link.repository}#{link.number}".lower()
+        works.setdefault(link.session.split(":")[-1], [(0.0, ref)])
     return works
 
 
@@ -1473,10 +1474,8 @@ def work_pulls(db_path: str, chats: dict[tuple, list[Call]]) -> dict[str, str]:
         return {}
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        rows = db.execute(
-            "select session_key, repository, number, work_id from session_pull_requests"
-            " order by rowid"
-        ).fetchall()
+        links = ChatReads(db).facts().pull_requests
+        rows = [(link.session, link.repository, link.number, link.work) for link in links]
     except sqlite3.OperationalError as error:
         if "no such table" not in str(error):  # a locked database is not an empty one
             raise

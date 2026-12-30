@@ -94,15 +94,12 @@ from ..delivery import (
     DeliveryReceipts,
     ReceiptSweep,
 )
-from ..instructions import (
-    CLAUDE_SUBAGENT_INSTRUCTIONS,
+from ..session_roles import (
     LOCKED_SYSTEM_PROMPT,
     WORK_ROLES,
     SessionRole,
-    agentdeck_session_instructions,
     relocation_notice,
     resolve_session_role,
-    session_guide_fingerprint,
     stored_session_role,
 )
 from ..usage import read_shared_cache
@@ -417,6 +414,23 @@ _CLOUDFLARE_BLOCK_FAILURE = re.compile(
 CLOUDFLARE_BLOCK_RETRY_DELAY_S = NETWORK_RETRY_DELAY_S
 
 
+# What the CLI answers when an account's sign-in no longer works (19 Dec and 17 Nov 2026).
+_SIGNED_OUT_FAILURE = re.compile(r"^failed to authenticate\b", re.IGNORECASE)
+
+
+def _signed_out_evidence(event: dict[str, Any]) -> str:
+    """The CLI's own line that this account must be signed in again, or ``""`` (#6894).
+
+    Like the quota refusal, the line has to be the whole answer. A lost refresh race and
+    Cloudflare's page pass by themselves, so they do not count.
+    """
+    answer = event.get("result")
+    text = answer.strip() if isinstance(answer, str) else ""
+    if len(text) > 300 or "\n" in text or not _SIGNED_OUT_FAILURE.match(text):
+        return ""
+    return "" if _transient_failure_retry_delay(event) is not None else text
+
+
 def _transient_failure_retry_delay(event: dict[str, Any]) -> float | None:
     """How long to wait before continuing a turn the CLI ended on a passing failure.
 
@@ -669,6 +683,21 @@ class _Spare:
     role: SessionRole | None = None
     # Taken over by a chat: its process is that chat's now, never the spare's to stop.
     adopted: bool = False
+# What a snapshot's rows can be read for, and what a chat here can be asked to do.
+SNAPSHOT_CAPABILITIES = (
+    *WORKER_SNAPSHOT_CAPABILITIES,
+    SNAPSHOT_CONTEXT_MANAGEMENT_V1,
+    SNAPSHOT_DECK_ROLE_V1,
+    SNAPSHOT_REVIEWER_ROLE_V1,
+    SNAPSHOT_FORK_V1,
+    SNAPSHOT_KEEP_WARM_V1,
+    SNAPSHOT_VOICE_DENY_V1,
+    SNAPSHOT_RELOCATE_V1,
+    SNAPSHOT_REWIND_V1,
+    SNAPSHOT_SPARE_V1,
+    SNAPSHOT_WAKE_V1,
+)
+
 # Events after which a held worker's read position is saved at once (#3248): each changes
 # what the next runtime would have to rebuild, so a restart never asks a question twice.
 _HOLDER_SAVE_EVENTS = frozenset({"system", "result", "control_request"})
@@ -1007,12 +1036,16 @@ class ClaudeWorkerHost:
         artifact_root: Path | None = None,
         container_tags: tuple[Path, str] | None = None,
         scope_ledger: Path | None = None,
-        shelf: Shelf | None = None,
+        shelf: Shelf,
+        set_strays_aside: bool = False,
     ) -> None:
         self.account = account
-        # Where each spawn takes its start text (#6674). None for a directly-constructed
-        # host, which composes it from ``instructions`` as before.
+        # Where each spawn takes its start text (#6674).
         self._shelf = shelf
+        # A running holder that fits no chat, or does not answer, is left alone and named
+        # here instead of being ended (the new core, #6692).
+        self._set_strays_aside = set_strays_aside
+        self.set_aside: set[str] = set()
         # Where each spawn's scope entry goes (#4926): which chat runs in which systemd
         # scope, so the programs it leaves behind can be stopped. None writes none.
         self._scope_ledger = scope_ledger
@@ -1111,7 +1144,7 @@ class ClaudeWorkerHost:
                 self._allow_rules if auto else None,
                 capture=False,
                 cut=cut,
-                start_rules=self._shelf is not None,
+                start_rules=True,
             )
             self._settings_files[(auto, cut)] = path
         return path
@@ -1491,7 +1524,10 @@ class ClaudeWorkerHost:
             return victim_key
         return None
 
-    def _note_lost_background(self, key: str, live: _LiveWorker) -> None:
+    def _program_died(self, key: str, live: _LiveWorker) -> None:
+        """Its program ended with nobody asking for it. The new core tells the chat (#6693)."""
+
+    def _note_lost_background(self, key: str, live: _LiveWorker, **also: Any) -> None:
         """Save what is about to be stopped with ``live``, for its chat to be told (#6359).
 
         The CLI's own notice of the kill is written as it exits and starts no turn, so
@@ -1519,7 +1555,7 @@ class ClaudeWorkerHost:
         if not work:
             return
         earlier = (rec.lost_background or {}).get("work", [])
-        rec.lost_background = {"at": time.time(), "work": [*earlier, *work]}
+        rec.lost_background = {"at": time.time(), "work": [*earlier, *work], **also}
         try:
             self._save_state()
         except OSError:
@@ -1715,8 +1751,8 @@ class ClaudeWorkerHost:
         """Fresh paths for one holder: its socket in the runtime dir, its log on disk.
 
         Not under ``$XDG_RUNTIME_DIR/agentdeck``: that is the runtime service's own
-        ``RuntimeDirectory``, which systemd empties every time the service stops, and a
-        holder whose socket is gone cannot be reconnected to.
+        ``RuntimeDirectory``. It is kept over a service restart but is that service's to
+        clear, and a holder whose socket is gone cannot be reconnected to.
         """
         token = uuid.uuid4().hex[:16]
         run_dir = (
@@ -1784,6 +1820,9 @@ class ClaudeWorkerHost:
         for key, info in list(self._holders.items()):
             rec = self._records.get(key)
             if rec is None or not rec.session_id or key in self._live:
+                if self._set_strays_aside and info.alive():
+                    self.set_aside.add(key)
+                    continue
                 kill_holder(info)
                 info.remove_files()
                 del self._holders[key]
@@ -1791,10 +1830,25 @@ class ClaudeWorkerHost:
             if not info.alive():
                 self._read_rest(key, info)
                 self._settle_writes(rec, info)
+                gone = asyncio.get_running_loop().create_future()
+                gone.cancel()
+                self._program_died(
+                    key,
+                    _LiveWorker(
+                        process=None,  # type: ignore[arg-type]
+                        reader_task=None,  # type: ignore[arg-type]
+                        initialized=gone,
+                        started_at=info.started_at,
+                        background_agents=dict(info.background_agents),
+                    ),
+                )
                 info.remove_files()
                 del self._holders[key]
                 continue
             process = await HeldProcess.attach(info, limit=STDOUT_LINE_LIMIT)
+            if process is None and self._set_strays_aside:
+                self.set_aside.add(key)
+                continue
             if process is None:
                 # Not one this runtime can talk to: stop it, and the chat is revived.
                 kill_holder(info)
@@ -2140,6 +2194,12 @@ class ClaudeWorkerHost:
         workers = self._snapshot_rows(self._records.items())
         return self._snapshot_envelope(workers)
 
+    def snapshot_of(self, keys: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """The snapshot's rows for these workers; one this host does not have is left out."""
+        return self._snapshot_rows(
+            (key, self._records[key]) for key in keys if key in self._records
+        )
+
     def _snapshot_rows(
         self, records: Iterable[tuple[str, WorkerRecord]]
     ) -> dict[str, dict[str, Any]]:
@@ -2228,19 +2288,7 @@ class ClaudeWorkerHost:
             SNAPSHOT_BOOTED_AT_KEY: RUNTIME_BOOTED_AT,
             # What these records can be read for. A poller from a newer deployment uses it
             # to tell an absent field from a runtime that cannot publish one (#1407).
-            SNAPSHOT_CAPABILITIES_KEY: [
-                *WORKER_SNAPSHOT_CAPABILITIES,
-                SNAPSHOT_CONTEXT_MANAGEMENT_V1,
-                SNAPSHOT_DECK_ROLE_V1,
-                SNAPSHOT_REVIEWER_ROLE_V1,
-                SNAPSHOT_FORK_V1,
-                SNAPSHOT_KEEP_WARM_V1,
-                SNAPSHOT_VOICE_DENY_V1,
-                SNAPSHOT_RELOCATE_V1,
-                SNAPSHOT_REWIND_V1,
-                SNAPSHOT_SPARE_V1,
-                SNAPSHOT_WAKE_V1,
-                        ],
+            SNAPSHOT_CAPABILITIES_KEY: [*SNAPSHOT_CAPABILITIES],
             "live_count": sum(
                 1 for w in self._live.values() if w.process.returncode is None
             ),
@@ -2384,6 +2432,7 @@ class ClaudeWorkerHost:
         keep_warm: bool = False,
         past_cap: bool = False,
         spare_running: bool = False,
+        message_uuid: str | None = None,
     ) -> DeliverResult:
         """Idempotent work delivery: steer if live, revive if finished, else spawn.
 
@@ -2406,6 +2455,9 @@ class ClaudeWorkerHost:
         should always provide one. An accepted id is persisted with a fingerprint and
         its original result before the HTTP response is returned, so an ambiguous retry
         cannot write the same message twice or replace a successfully spawned worker.
+
+        ``message_uuid`` goes on the message itself. The chat's own log keeps it, also when
+        Claude joins several waiting messages into one line, so it proves the reading (#6692).
         """
         role = resolve_session_role(delegated=delegated, role=role)
         fingerprint = DeliveryReceipts.fingerprint(
@@ -2601,6 +2653,7 @@ class ClaudeWorkerHost:
                     fingerprint,
                     session_id=rec.session_id,
                     correlation=correlation,
+                    staged=message_uuid is not None,
                 )
                 self._save_state()
                 rec.receipts.begin_write(
@@ -2633,7 +2686,7 @@ class ClaudeWorkerHost:
                 try:
                     await self._close_pending_question(live)
                     await self._write_user_message(
-                        live, message, image_blocks, delivery_id=delivery_id
+                        live, message, image_blocks, delivery_id=delivery_id, uuid=message_uuid
                     )
                 except WorkerError as exc:
                     unread_undone = False
@@ -2812,6 +2865,7 @@ class ClaudeWorkerHost:
                 fingerprint,
                 session_id=resume_id,
                 correlation=correlation,
+                staged=message_uuid is not None,
             )
             rec.command_artifacts = (
                 dict(command_artifacts) if command_artifacts is not None else None
@@ -2863,6 +2917,7 @@ class ClaudeWorkerHost:
                     permission_mode=spawn_permission_mode,
                     before_write=begin_provider_write,
                     delivery_id=delivery_id,
+                    message_uuid=message_uuid,
                     # Only the first spawn copies the source. ``resume_id`` is None for
                     # it, so a failure below never falls back to an empty fresh chat.
                     fork_from=fork_from if resume_id is None else None,
@@ -2931,6 +2986,7 @@ class ClaudeWorkerHost:
                             permission_mode=spawn_permission_mode,
                             before_write=begin_provider_write,
                             delivery_id=delivery_id,
+                            message_uuid=message_uuid,
                         )
                     except WorkerError as fallback_exc:
                         if fallback_exc.write_started:
@@ -3420,7 +3476,9 @@ class ClaudeWorkerHost:
                     },
                 )
             except WorkerError as exc:
-                return DeliverResult(False, "rejected", reason=str(exc))
+                # Begun and maybe read by the CLI: never told as not sent (#4927).
+                action = "uncertain" if exc.write_started else "rejected"
+                return DeliverResult(False, action, reason=str(exc))
             live.pending_interaction = None
             self._save_holder(key, live)
         elif answered:
@@ -3430,14 +3488,24 @@ class ClaudeWorkerHost:
             fence = hashlib.sha256(
                 "\n".join([*sorted(resolved), note]).encode()
             ).hexdigest()[:16]
+            note_id = f"question-answer:{fence}"
             result = await self.deliver(
                 key,
                 note,
-                delivery_id=f"question-answer:{fence}",
+                delivery_id=note_id,
                 delegated=rec.delegated,
                 role=rec.role,
             )
             if not result.accepted:
+                # A write that broke half way is "rejected" too; only its receipt tells.
+                # A refusal, and a write that never began, leave no open receipt behind.
+                receipt = self.delivery_receipt(key, note_id)
+                if (
+                    receipt is not None
+                    and not receipt.get("action")
+                    and receipt.get("delivery_stage") != "prepared_before_write"
+                ):
+                    return replace(result, action="uncertain")
                 return result
         self._close_questions(rec, resolved)
         return DeliverResult(True, "answered", session_id=rec.session_id)
@@ -3724,20 +3792,10 @@ class ClaudeWorkerHost:
             return "worker_not_resumable"
         return ""
 
-    def _current_guide(self, rec: WorkerRecord) -> str:
-        """The guide a process started for ``rec`` now gets, without a relocation note."""
-        return agentdeck_session_instructions(
-            role=resolve_session_role(delegated=rec.delegated, role=rec.role),
-            provider="claude_code",
-            session_token=rec.session_token,
-        )
-
     def _has_todays_guide(self, rec: WorkerRecord) -> bool:
         """Whether the chat's process needs no restart for its rules. One started from the
         shelf never does: messages and its own hook tell it what changed (#6674)."""
-        if self._shelf is not None:
-            return (rec.guide_fingerprint or "").startswith(SHELF_GUIDE)
-        return rec.guide_fingerprint == session_guide_fingerprint(self._current_guide(rec))
+        return (rec.guide_fingerprint or "").startswith(SHELF_GUIDE)
 
     def _from_shelf(self, rec: WorkerRecord, role: str, otherwise: str = EMERGENCY) -> ShelfText:
         return self._shelf.start(
@@ -3752,10 +3810,11 @@ class ClaudeWorkerHost:
     def _guide_refresh_due(self, rec: WorkerRecord, live: _LiveWorker) -> bool:
         """Whether an idle process holds an older guide than today's (#3850).
 
-        The resumed chat still holds its old guide until its history is compacted, and is
-        told what changed with its next message (``start_text``, #6669). The restart is for
-        that compaction, which nearly always comes in the middle of a turn: the chat then
-        falls back to the guide its process was started with, so that one should be recent.
+        Only one started before the shelf (#6674) can. The resumed chat still holds its old
+        guide until its history is compacted, and is told the rules with its next message. The
+        restart is for that compaction, which nearly always comes in the middle of a turn: the
+        chat then falls back to the guide its process was started with, so that one should be
+        recent.
         Never while a turn, a Claude-native background agent or a background shell runs:
         ending the process would cut that work, so a later idle delivery refreshes it.
         """
@@ -3801,23 +3860,12 @@ class ClaudeWorkerHost:
         effort: str | None = None,
         permission_mode: str | None = None,
         base_permission_mode: str | None = None,
-        delegated: bool = False,
-        role: SessionRole | None = None,
-        session_token: str | None = None,
         fork_from: ForkFrom | None = None,
-        relocated: tuple[str, str] | None = None,
         resume_at: str | None = None,
         cut: Cut | None = None,
-        start_text: str | None = None,
-        helper_text: str = CLAUDE_SUBAGENT_INSTRUCTIONS,
+        start_text: str,
+        helper_text: str,
     ) -> list[str]:
-        instructions = start_text or agentdeck_session_instructions(
-            role=resolve_session_role(delegated=delegated, role=role),
-            provider="claude_code",
-            session_token=session_token,
-        )
-        if relocated is not None:
-            instructions = f"{instructions}\n\n{relocation_notice(*relocated)}"
         cmd = [
             "claude",
             "-p",
@@ -3827,7 +3875,7 @@ class ClaudeWorkerHost:
             "stream-json",
             "--verbose",
             "--append-system-prompt",
-            instructions,
+            start_text,
             # Subagents get none of the above. Hidden from `--help`; tried on 2.1.358 (#6505).
             "--append-subagent-system-prompt",
             helper_text,
@@ -4319,11 +4367,7 @@ class ClaudeWorkerHost:
                 command, scope_unit, scope_prefix, cwd=rec.cwd, env=env
             )
         # A spare is taken only when its argv matches, so this is the guide it holds.
-        rec.guide_fingerprint = (
-            session_guide_fingerprint(self._current_guide(rec))
-            if self._shelf is None
-            else f"{SHELF_GUIDE}{Path(env.get(TEXT_ENV, '')).stem}"
-        )
+        rec.guide_fingerprint = f"{SHELF_GUIDE}{Path(env.get(TEXT_ENV, '')).stem}"
         return self._register_spawn(
             key,
             rec,
@@ -4412,35 +4456,27 @@ class ClaudeWorkerHost:
         scope_unit, scope_prefix = await self._memory_scope(key, rec.session_token)
         cut = await self._cut_for(rec)
         relocated = (rec.relocated_from, rec.cwd) if rec.relocated_from and resume_id else None
-        texts: dict[str, str] = {}
-        if self._shelf is not None:
-            role = resolve_session_role(delegated=rec.delegated, role=rec.role)
-            start = self._from_shelf(rec, role)
-            helper = self._from_shelf(rec, HELPER_ROLE, CLAUDE_SUBAGENT_INSTRUCTIONS)
-            texts = {"start_text": start.text, "helper_text": helper.text}
-            # What the chat's own hook compares and adds (``rule_shelf.hook_texts``).
-            env[TEXT_ENV], env[KEY_ENV] = start.path, start.key
-            env[ADDRESS_ENV] = public_origin()
-            if relocated is not None:
-                # By the hook, once: in the start text it would come back at a compaction.
-                env[MOVED_ENV] = relocation_notice(*relocated)
-                relocated = None
+        role = resolve_session_role(delegated=rec.delegated, role=rec.role)
+        start = self._from_shelf(rec, role)
+        # What the chat's own hook compares and adds (``rule_shelf.hook_texts``).
+        env[TEXT_ENV], env[KEY_ENV] = start.path, start.key
+        env[ADDRESS_ENV] = public_origin()
+        if relocated is not None:
+            # By the hook, once: in the start text it would come back at a compaction.
+            env[MOVED_ENV] = relocation_notice(*relocated)
         command = self._command(
             resume_id,
             model=model,
             effort=effort,
             permission_mode=permission_mode,
             base_permission_mode=self._base_permission_mode(rec),
-            delegated=rec.delegated,
-            role=rec.role,
-            session_token=rec.session_token,
             fork_from=fork_from,
-            relocated=relocated,
             resume_at=(
                 rec.resume_at if resume_id and resume_id == rec.resume_at_session else None
             ),
             cut=cut,
-            **texts,
+            start_text=start.text,
+            helper_text=self._from_shelf(rec, HELPER_ROLE, "").text,
         )
         command[0] = heavy_shim.real_claude(env)
         return env, scope_unit, scope_prefix, command
@@ -4467,11 +4503,7 @@ class ClaudeWorkerHost:
             fetch,
             servers,
             guide,
-            base=(
-                self._from_shelf(rec, locked.LOCKED_ROLE, LOCKED_SYSTEM_PROMPT).text
-                if self._shelf is not None
-                else LOCKED_SYSTEM_PROMPT
-            ),
+            base=self._from_shelf(rec, locked.LOCKED_ROLE, LOCKED_SYSTEM_PROMPT).text,
             model=model or rec.model,
             resume_id=resume_id,
             resume_at=(
@@ -4594,6 +4626,7 @@ class ClaudeWorkerHost:
         before_write: Callable[[], None] | None = None,
         fork_from: ForkFrom | None = None,
         delivery_id: str | None = None,
+        message_uuid: str | None = None,
     ) -> _LiveWorker:
         live = await self._spawn(
             key,
@@ -4608,7 +4641,9 @@ class ClaudeWorkerHost:
         try:
             if before_write is not None:
                 before_write()
-            await self._write_user_message(live, message, image_blocks, delivery_id=delivery_id)
+            await self._write_user_message(
+                live, message, image_blocks, delivery_id=delivery_id, uuid=message_uuid
+            )
             wrote = True  # payload is now in the child's stdin — never re-send it
             if resume_id is not None and resume_id == rec.resume_at_session:
                 # The message hangs off the rollback point now; a later plain resume
@@ -4787,17 +4822,14 @@ class ClaudeWorkerHost:
         image_blocks: list[dict[str, Any]],
         *,
         delivery_id: str | None = None,
+        uuid: str | None = None,
     ) -> None:
         content = list(image_blocks)
         content.append({"type": "text", "text": text})
-        await self._write(
-            live,
-            {
-                "type": "user",
-                "message": {"role": "user", "content": content},
-            },
-            delivery_id=delivery_id,
-        )
+        line = {"type": "user", "message": {"role": "user", "content": content}}
+        if uuid is not None:
+            line["uuid"] = uuid
+        await self._write(live, line, delivery_id=delivery_id)
 
     async def _read_loop(self, key: str, live: _LiveWorker) -> None:
         process = live.process
@@ -4861,6 +4893,7 @@ class ClaudeWorkerHost:
         live.pending_control_requests.clear()
         if self._live.get(key) is live:
             del self._live[key]
+            self._program_died(key, live)
             live.turn_active = False
             # The reader is tearing down while still the registered worker.
             # On a clean process exit the child is already gone (returncode
@@ -5087,6 +5120,11 @@ class ClaudeWorkerHost:
                     log.warning("hard quota circuit opened for %s", self.account.key)
                 else:
                     log.error("could not persist hard quota circuit for %s", self.account.key)
+            if signed_out := _signed_out_evidence(event):
+                account_health.trip_signed_out(
+                    self._usage_cache_dir, self.account.key, signed_out
+                )
+                log.warning("%s must be signed in again", self.account.key)
             # The turn is over (finished or interrupted). Any interaction the CLI
             # was blocked on is abandoned — drop it so the widget clears and a late
             # answer can't write a control_response for a request that's gone.

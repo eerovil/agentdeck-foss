@@ -1,6 +1,8 @@
 """Keep shared behavior out of adapters after architecture cleanups."""
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 SOURCE = Path(__file__).parents[1] / "src" / "agentdeck"
@@ -35,6 +37,12 @@ def _defined_functions(path: Path) -> set[str]:
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
+
+
+def test_the_door_loads_no_agent_programs_code():
+    # That code loads who asks the door, so any of them loaded first would fail (#6782 review).
+    code = "import sys, agentdeck.chat_door; assert 'agentdeck.providers' not in sys.modules"
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_injection_domain_does_not_depend_on_the_web_layer():

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from agentdeck.auth_watch import AuthWatch
 from agentdeck.models import Account
+from agentdeck.providers import account_health
 from agentdeck.providers.claude_code import auth
 
 _REAL_LOGIN_OUTPUT = """\
@@ -246,6 +248,21 @@ def test_a_login_that_prints_no_url_fails_visibly(tmp_path, account, monkeypatch
     assert "authorization URL" in flow.detail
 
 
+def test_a_login_that_hangs_ends_at_its_time_limit(tmp_path, account, monkeypatch):
+    """#6894: a CLI that printed half a line and no more held the page for good."""
+    stub = tmp_path / "claude"
+    stub.write_text("#!/bin/sh\nprintf 'Opening browser'\nexec sleep 30\n")
+    stub.chmod(0o755)
+    monkeypatch.setattr(auth.shutil, "which", lambda name: str(stub))
+    monkeypatch.setattr(auth, "URL_TIMEOUT_S", 0.1)
+
+    flow = auth.LoginFlow(account_key=account.key, config_dir=account.root)
+    flow.start()
+
+    assert flow.state == "failed" and "authorization URL" in flow.detail
+    assert flow._process is None or flow._process.poll() is not None
+
+
 # --- the watch -------------------------------------------------------------
 
 
@@ -275,14 +292,24 @@ def test_a_second_login_replaces_the_first(cli, account):
 
 
 def test_submitting_a_code_updates_what_the_deck_believes(cli, account):
-    watch = AuthWatch()
+    signed_out = lambda: account_health.signed_out(cli, account.key) is not None  # noqa: E731
+    watch = AuthWatch(cache_dir=cli)
     watch.refresh(account)
-    assert watch.status(account.key).broken
+    assert watch.status(account.key).broken and signed_out()
 
     watch.start_login(account)
     watch.submit_code(account, "good-code")
 
-    assert watch.status(account.key).logged_in is True
+    assert watch.status(account.key).logged_in is True and not signed_out()
+
+    # #6894: a check that began before the login and ends after it knows less than the login.
+    def slow(root):
+        before = replace(watch.status(account.key), logged_in=False)
+        watch._status[account.key] = auth.read_status(root)
+        return before
+
+    watch._reader = slow
+    assert watch.refresh(account).logged_in is True and not signed_out()
 
 
 def test_a_render_never_waits_for_a_status_read(cli, account):

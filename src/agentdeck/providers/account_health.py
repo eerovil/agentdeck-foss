@@ -1,10 +1,13 @@
 """Durable provider-account health circuits.
 
-A hard provider quota is account-global evidence: once observed, fresh work must not be sent to
-that account on every wake. This module persists that evidence beside the shared usage cache so
-web/runtime restarts do not forget it. Recovery is evidence-based: a trustworthy reset boundary
-may expire the circuit, or a later successful usage snapshot below the provider's hard refusal
-boundary proves the account can be considered again.
+A hard provider quota, or a sign-in that no longer works (#6894), is account-global evidence:
+once observed, fresh work must not be sent to that account on every wake.
+This module persists that evidence beside the shared usage cache so web/runtime restarts do not
+forget it. Recovery is evidence-based: a trustworthy reset boundary may expire the circuit, or a
+later successful usage snapshot below the provider's hard refusal boundary proves the account
+can be considered again.
+
+It also holds the one rule for "this account is full" (``full_windows``).
 """
 
 from __future__ import annotations
@@ -14,11 +17,22 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from ..models import USAGE_WINDOWS, UsageSnapshot
+
+HARD_QUOTA, SIGNED_OUT = "hard_quota", "signed_out"
+FULL_PCT = 100.0
+# A provider refuses a little before its meter says 100: Codex did at 99 (12 and 14 Dec 2026).
+# So a refusal is over only once the meter reads less than this.
+REFUSED_FROM_PCT = 99.0
+# A reading older than this no longer says where an account stands.
+READING_MAX_AGE = timedelta(minutes=30)
 
 
 @dataclass(frozen=True)
@@ -28,6 +42,7 @@ class AccountCircuit:
     observed_at: datetime
     clears_at: datetime | None = None
     evidence: str = ""
+    kind: str = HARD_QUOTA
 
 
 def _aware(value: datetime) -> datetime:
@@ -49,23 +64,21 @@ def _parse_time(value: object) -> datetime | None:
         return None
 
 
-def circuit_path(cache_dir: Path, account: str) -> Path:
+def circuit_path(cache_dir: Path, account: str, kind: str = HARD_QUOTA) -> Path:
+    """One file for each kind: signing in again must not forget that the quota is used up."""
     safe = str(account).replace(":", "-", 1).replace("/", "_")
-    return cache_dir / f"account-health-{safe}.json"
+    name = "account-signed-out" if kind == SIGNED_OUT else "account-health"
+    return cache_dir / f"{name}-{safe}.json"
 
 
-def _read(cache_dir: Path | None, account: str) -> AccountCircuit | None:
+def _read(cache_dir: Path | None, account: str, kind: str = HARD_QUOTA) -> AccountCircuit | None:
     if cache_dir is None or not account:
         return None
     try:
-        raw = json.loads(circuit_path(cache_dir, account).read_text())
+        raw = json.loads(circuit_path(cache_dir, account, kind).read_text())
     except (OSError, ValueError):
         return None
-    if (
-        not isinstance(raw, dict)
-        or raw.get("account") != account
-        or raw.get("kind") != "hard_quota"
-    ):
+    if not isinstance(raw, dict) or raw.get("account") != account or raw.get("kind") != kind:
         return None
     observed = _parse_time(raw.get("observed_at"))
     if observed is None:
@@ -76,6 +89,7 @@ def _read(cache_dir: Path | None, account: str) -> AccountCircuit | None:
         observed_at=observed,
         clears_at=_parse_time(raw.get("clears_at")),
         evidence=str(raw.get("evidence") or ""),
+        kind=kind,
     )
 
 
@@ -90,13 +104,14 @@ def _locked(cache_dir: Path):
 
 def clear(cache_dir: Path | None, account: str, seen: AccountCircuit | None = None) -> bool:
     """Forget the account's refusal; with ``seen``, only while that is still the one kept."""
+    kind = seen.kind if seen is not None else HARD_QUOTA
     if cache_dir is None or not account:
         return False
     try:
         with _locked(cache_dir):
-            if seen is not None and _read(cache_dir, account) != seen:
+            if seen is not None and _read(cache_dir, account, kind) != seen:
                 return False
-            circuit_path(cache_dir, account).unlink(missing_ok=True)
+            circuit_path(cache_dir, account, kind).unlink(missing_ok=True)
         return True
     except OSError:
         return False
@@ -108,6 +123,9 @@ def open_circuit(
     *,
     now: datetime | None = None,
 ) -> AccountCircuit | None:
+    """What keeps the account from running a turn: signed out, else a quota refusal."""
+    if (out := signed_out(cache_dir, account)) is not None:
+        return out
     circuit = _read(cache_dir, account)
     if circuit is None:
         return None
@@ -129,6 +147,8 @@ def refusal_detail(
     circuit = open_circuit(cache_dir, account, now=now)
     if circuit is None:
         return None, None
+    if circuit.kind == SIGNED_OUT:
+        return "signed out, until someone signs it in again", None
     reset = (
         f" until {circuit.clears_at.isoformat()}"
         if circuit.clears_at is not None
@@ -145,6 +165,7 @@ def trip_hard_quota(
     evidence: str = "",
     clears_at: datetime | None = None,
     now: datetime | None = None,
+    kind: str = HARD_QUOTA,
 ) -> bool:
     """Keep a refusal seen at ``now``. One seen later stays: a report read late says nothing
     newer about the account (#5749). False only when it could not be written."""
@@ -160,7 +181,7 @@ def trip_hard_quota(
     payload = {
         "version": 1,
         "account": account,
-        "kind": "hard_quota",
+        "kind": kind,
         "reason": reason[:200],
         "observed_at": moment.isoformat(),
         "clears_at": reset.isoformat() if reset is not None else None,
@@ -168,20 +189,85 @@ def trip_hard_quota(
     }
     try:
         with _locked(cache_dir):
-            kept = _read(cache_dir, account)
+            kept = _read(cache_dir, account, kind)
             if kept is not None and kept.observed_at > moment:
                 return True
             fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=".account-health-", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w") as handle:
                     json.dump(payload, handle)
-                os.replace(tmp, circuit_path(cache_dir, account))
+                os.replace(tmp, circuit_path(cache_dir, account, kind))
             finally:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
     except OSError:
         return False
     return True
+
+
+def trip_signed_out(
+    cache_dir: Path | None, account: str, evidence: str, *, now: datetime | None = None
+) -> bool:
+    """Keep that the provider no longer accepts this account's sign-in (#6894).
+
+    Only the CLI's own word counts. A refused usage read does not: an idle account's
+    short-lived token runs out while its sign-in is fine, and with no work sent there nothing
+    would renew it. The next usage reading that succeeds clears this."""
+    return trip_hard_quota(
+        cache_dir, account, reason="signed out", evidence=evidence, now=now, kind=SIGNED_OUT
+    )
+
+
+def signed_out(cache_dir: Path | None, account: str) -> AccountCircuit | None:
+    return _read(cache_dir, account, SIGNED_OUT)
+
+
+def clear_signed_out(cache_dir: Path | None, account: str) -> None:
+    """Someone signed the account in: forget that it was signed out, and nothing else."""
+    if (circuit := signed_out(cache_dir, account)) is not None:
+        clear(cache_dir, account, circuit)
+
+
+def full_windows(
+    windows: Iterable[tuple[str, object, datetime | None]], *, fetched_at: datetime, now: datetime
+) -> tuple[str, datetime | None]:
+    """The one rule for "this account is full" (#6894): why, and when the last full window clears.
+
+    A window is full at 100% until its reset; with no reset time, for as long as the reading is
+    fresh. A missing figure is unknown, not zero and not full: ``("", None)`` says only that
+    no window is known to be full, and each asker decides what not knowing means to it.
+    """
+    reason, clears_at, unknown_end = "", None, False
+    for window, pct, resets_at in windows:
+        if not isinstance(pct, int | float) or isinstance(pct, bool) or pct < FULL_PCT:
+            continue
+        if resets_at is None:
+            if now - _aware(fetched_at) > READING_MAX_AGE:
+                continue
+            unknown_end = True
+        elif resets_at <= now:
+            continue
+        else:
+            clears_at = max(clears_at or resets_at, resets_at)
+        until = f" until {resets_at.isoformat()}" if resets_at is not None else ""
+        reason = reason or f"{window} window at {pct:.0f}%{until}"
+    return reason, None if unknown_end else clears_at
+
+
+def full_now(
+    cache_dir: Path | None,
+    account: str,
+    snapshot: UsageSnapshot | None,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Why this account cannot run a turn now, or ``""``: a kept refusal, or a full window."""
+    moment = _aware(now or datetime.now(UTC))
+    reason, _ = refusal_detail(cache_dir, account, now=moment)
+    if reason or snapshot is None:
+        return reason or ""
+    windows = [(window, *snapshot.window(window)) for window in USAGE_WINDOWS]
+    return full_windows(windows, fetched_at=snapshot.fetched_at, now=moment)[0]
 
 
 def reconcile_healthy_usage(
@@ -191,14 +277,20 @@ def reconcile_healthy_usage(
     fetched_at: datetime,
     percentages: tuple[float | None, ...],
 ) -> bool:
-    """Close only on newer complete evidence that every relevant window is below its limit."""
-    circuit = open_circuit(cache_dir, account, now=fetched_at)
+    """Close only on newer complete evidence that every relevant window is below its limit.
+
+    That the read succeeded at all is the proof an account is signed in again. ``fetched_at``
+    is when the read was asked for: one already under way says nothing about a newer refusal."""
+    out = signed_out(cache_dir, account)
+    if out is not None and _aware(fetched_at) > out.observed_at:
+        clear(cache_dir, account, out)
+    circuit = _read(cache_dir, account)
     if circuit is None or _aware(fetched_at) <= circuit.observed_at:
         return False
     if not percentages or any(value is None for value in percentages):
         return False
     reported = [float(value) for value in percentages if value is not None]
-    if max(reported) >= 100.0:
+    if max(reported) >= REFUSED_FROM_PCT:
         return False
     return clear(cache_dir, account, circuit)
 

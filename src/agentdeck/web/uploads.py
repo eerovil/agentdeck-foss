@@ -56,8 +56,7 @@ def _safe_file_name(name: str) -> str:
     """A readable basename with traversal and control characters removed."""
     basename = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
     cleaned = "".join(
-        char if char.isprintable() and char not in "\x00/" else "_"
-        for char in basename
+        char if char.isprintable() and char not in "\x00/" else "_" for char in basename
     )
     if not cleaned or cleaned in {".", ".."}:
         cleaned = "attachment"
@@ -170,7 +169,10 @@ def _save_generic_file(
 def is_private_upload_path(path: Path) -> bool:
     """Whether a host-file request targets AgentDeck's private generic spool."""
     try:
-        return path.resolve().is_relative_to(GENERIC_UPLOAD_ROOT.resolve())
+        resolved = path.resolve()
+        return ".chat-uploads" in resolved.parts or resolved.is_relative_to(
+            GENERIC_UPLOAD_ROOT.resolve()
+        )
     except OSError:
         return False
 
@@ -179,11 +181,7 @@ async def save_uploaded_files(
     form: FormData, config: InjectConfig, *, action_id: str
 ) -> SavedUploads:
     """Validate and save native images plus arbitrary path-addressed files."""
-    file_parts = [
-        (name, item)
-        for name, item in form.multi_items()
-        if isinstance(item, UploadFile)
-    ]
+    file_parts = [(name, item) for name, item in form.multi_items() if isinstance(item, UploadFile)]
     if any(name != "images" for name, _upload in file_parts):
         for _name, upload in file_parts:
             await upload.close()
@@ -237,9 +235,7 @@ async def save_uploaded_files(
                     )
                 finally:
                     await upload.close()
-                files.append(
-                    UploadedFile(path, _safe_file_name(upload.filename or "attachment"))
-                )
+                files.append(UploadedFile(path, _safe_file_name(upload.filename or "attachment")))
                 total += size
                 if total > config.max_file_total_bytes:
                     raise UploadError("files are too large in total")

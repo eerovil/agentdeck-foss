@@ -55,13 +55,12 @@ def stylesheet(directory: Path) -> bytes:
 
 
 def file_marks(directory: str) -> dict[str, tuple[int, int]]:
-    """When each file directly in ``directory`` was written, and its size."""
-    with os.scandir(directory) as entries:
-        return {
-            entry.name: ((stat := entry.stat()).st_mtime_ns, stat.st_size)
-            for entry in entries
-            if entry.is_file()
-        }
+    """When each file in ``directory`` was written, and its size, subfolders too."""
+    return {
+        path.relative_to(directory).as_posix(): ((stat := path.stat()).st_mtime_ns, stat.st_size)
+        for path in Path(directory).rglob("*")
+        if path.is_file()
+    }
 
 
 class VersionedStaticFiles(StaticFiles):
@@ -86,7 +85,6 @@ class VersionedStaticFiles(StaticFiles):
         self._css = css
 
     def _may_be_kept(self, path: str, scope: Scope) -> bool:
-        # Files in subfolders are not part of the version, so they have no mark either.
         mark = self._marks.get(path)
         if mark is None:
             return False

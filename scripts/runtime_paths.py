@@ -22,7 +22,15 @@ merge release, which the deploy restarts after the web when one of them moved. T
 settings files are among them, as the process reads their labels when it starts (#4794),
 and the rule folder, which it writes a Work's first message from.
 
-Usage: runtime_paths.py [--services] [REPO]   (defaults to this script's repository)
+``--runner`` lists the files of the new core's runner (#6692). It is the same walk, except for
+imports that only a type checker reads and the few in ``RUNNER_NOT_FOLLOWED``, which the runner
+never comes to;
+``tests/test_core_borders.py`` proves that with a real one.
+
+``--speech`` lists the files of voice mode's speech program, which imports none of the deck's.
+
+Usage: runtime_paths.py [--runtime | --services | --runner | --speech] [REPO]
+(defaults to ``--runtime`` and this script's repository)
 """
 
 from __future__ import annotations
@@ -53,10 +61,12 @@ ROOTS = (
     "src/agentdeck/providers/codex/runtime_client.py",
     "src/agentdeck/providers/codex/worker.py",
     "src/agentdeck/providers/delivery.py",
-    "src/agentdeck/providers/instructions.py",
     "src/agentdeck/providers/usage.py",
 )
 
+
+# Voice mode's speech program: imports none of the deck's code, so its files are listed.
+SPEECH = ("scripts/speech_server.py", "systemd/agentdeck-speech.service")
 
 # The services process (``agentdeck services``), walked the same way.
 SERVICES_FIXED = (
@@ -67,6 +77,25 @@ SERVICES_FIXED = (
     "src/agentdeck/__main__.py",
 )
 SERVICES_ROOTS = ("src/agentdeck/services_process.py",)
+
+
+# The new core's runner (``python -m agentdeck.core.runner``).
+RUNNER_FIXED = (
+    "pyproject.toml",
+    "uv.lock",
+    ".python-version",  # another Python rebuilds the environment it runs from
+    "systemd/agentdeck-runner.service",
+)
+RUNNER_ROOTS = ("src/agentdeck/core/runner.py",)
+# (the module that imports, what it imports): not followed for the runner.
+RUNNER_NOT_FOLLOWED = frozenset(
+    {
+        # Looked up only when somebody asks this package for a provider.
+        ("agentdeck.providers", "agentdeck.providers.known"),
+        # Which account speaks on GitHub: the poller's side of it.
+        ("agentdeck.github_accounts", "agentdeck.poller_ops"),
+    }
+)
 
 
 def _module_file(repo: Path, dotted: str) -> Path | None:
@@ -87,9 +116,20 @@ def _package_of(repo: Path, path: Path) -> list[str]:
     return list(path.relative_to(repo / SRC).parts[:-1])
 
 
-def _imports(repo: Path, path: Path) -> set[str]:
+class _RunCode(ast.NodeTransformer):
+    """Takes out what only a type checker reads."""
+
+    def visit_If(self, node: ast.If) -> ast.AST | list[ast.stmt]:
+        if isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            return node.orelse
+        return self.generic_visit(node)
+
+
+def _imports(repo: Path, path: Path, *, run_code_only: bool = False) -> set[str]:
     """Every dotted ``agentdeck`` name ``path`` imports, at any depth."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    if run_code_only:
+        tree = _RunCode().visit(tree)
     package = _package_of(repo, path)
     names: set[str] = set()
     for node in ast.walk(tree):
@@ -109,7 +149,7 @@ def _imports(repo: Path, path: Path) -> set[str]:
     return {name for name in names if name == PACKAGE or name.startswith(PACKAGE + ".")}
 
 
-def runtime_paths(repo: Path, roots=ROOTS, fixed=FIXED) -> list[str]:
+def runtime_paths(repo: Path, roots=ROOTS, fixed=FIXED, not_followed=frozenset()) -> list[str]:
     seen: set[Path] = set()
     if not (repo / roots[0]).is_file():
         raise FileNotFoundError(f"{roots[0]} is missing from {repo}")
@@ -121,7 +161,14 @@ def runtime_paths(repo: Path, roots=ROOTS, fixed=FIXED) -> list[str]:
         if path in seen:
             continue
         seen.add(path)
-        for name in _imports(repo, path):
+        dotted = path.relative_to(repo / SRC).with_suffix("").parts
+        module = ".".join(dotted).removesuffix(".__init__")
+        for name in _imports(repo, path, run_code_only=bool(not_followed)):
+            if any(
+                module == at and (name == cut or name.startswith(f"{cut}."))
+                for at, cut in not_followed
+            ):
+                continue
             parts = name.split(".")
             # Importing a.b.c runs every package __init__ on the way down.
             for depth in range(1, len(parts) + 1):
@@ -134,12 +181,20 @@ def runtime_paths(repo: Path, roots=ROOTS, fixed=FIXED) -> list[str]:
 
 def main(argv: list[str]) -> int:
     args = argv[1:]
+    if "--speech" in args:
+        print("\n".join(SPEECH))
+        return 0
     services = "--services" in args
-    args = [arg for arg in args if arg != "--services"]
+    runner = "--runner" in args
+    args = [arg for arg in args if arg not in ("--services", "--runner", "--runtime")]
     repo = Path(args[0]) if args else Path(__file__).resolve().parent.parent
     roots, fixed = (SERVICES_ROOTS, SERVICES_FIXED) if services else (ROOTS, FIXED)
+    if runner:
+        roots, fixed = RUNNER_ROOTS, RUNNER_FIXED
     try:
-        paths = runtime_paths(repo.resolve(), roots, fixed)
+        paths = runtime_paths(
+            repo.resolve(), roots, fixed, RUNNER_NOT_FOLLOWED if runner else frozenset()
+        )
         if services:
             manifests = sorted(repo.glob("poller/manifests/*/poller.toml"))
             # A Work's first message is made from the rules, read once a process (#6675).

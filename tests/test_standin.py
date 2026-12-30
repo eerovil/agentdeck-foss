@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
+from weakref import WeakSet
 
 import pytest
 from starlette.requests import Request
@@ -57,9 +58,24 @@ def page_left_pass(monkeypatch):
     return ended
 
 
+_states = WeakSet()
+
+
+@pytest.fixture(autouse=True)
+def close_databases():
+    """An open page's timer stays on the loop that all tests share and holds its app, so these
+    tests piled up open files until a worker had none left (#6721)."""
+    yield
+    while _states:
+        state = _states.pop()
+        state.saves.close()
+        state.db.close()
+
+
 def example(tmp_path, monkeypatch):
     app = _app_with_state(tmp_path)
     state = app.state.app_state
+    _states.add(state)
     state.update_session(
         replace(
             state.sessions[LEG],

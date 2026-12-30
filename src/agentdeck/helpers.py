@@ -36,7 +36,6 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .events import EventBus, Subscription
-from .helper_guide import RULES
 from .models import Capability
 from .pending_events import refused_before_write
 from .titles import title_evidence_signature
@@ -54,11 +53,14 @@ COMMAND_TIMEOUT_S = 60.0
 START_GAP = timedelta(minutes=30)
 #: A look just started counts as running until its chat can be seen working: this long once
 #: the chat is known, and ``START_GAP`` while it is not, when the start may still be on its way.
+#: Once it was seen working, the look is over as soon as it stops (#6898).
 SETTLING = timedelta(minutes=2)
 #: How long a send into the running conversation may take before it counts as unclear.
 SEND_TIMEOUT_S = 60.0
 #: Why a look counts as started when the running conversation took it.
 CONTINUED = "continued"
+#: The same when nobody knows whether that conversation got it.
+UNCLEAR = "not known whether its conversation got it"
 #: How much of a trigger's output the look is told.
 MAX_DETAIL = 600
 
@@ -230,32 +232,32 @@ def set_limit(directory: Path, slug: str, limit: float) -> None:
         log.warning("helper %s: its new limit was not committed: %s", slug, exc)
 
 
-def _parts(helper: Helper) -> dict[str, str]:
+def _parts(helper: Helper, rules: str) -> dict[str, str]:
     """What a look is told besides why it was woken."""
     assert helper.settings is not None
     return {
         "Projects you may file Works in": ", ".join(helper.settings.projects)
         or "none, so file nothing",
-        "Common rules": RULES,
+        "Common rules": rules,
         "Base prompt (prompt.md)": helper.prompt,
         "Your own part (own.md)": helper.own,
     }
 
 
-def _told(helper: Helper) -> dict[str, str]:
+def _told(helper: Helper, rules: str) -> dict[str, str]:
     """A fingerprint of each part, to tell later which have changed."""
     return {
         name: hashlib.sha256(text.encode()).hexdigest()[:16]
-        for name, text in _parts(helper).items()
+        for name, text in _parts(helper, rules).items()
     }
 
 
-def brief(helper: Helper, reasons: Sequence[str]) -> str:
+def brief(helper: Helper, rules: str, reasons: Sequence[str]) -> str:
     """The first message of a conversation."""
     settings = helper.settings
     assert settings is not None
     why = "\n".join(f"- {reason}" for reason in reasons)
-    (projects, listed), (_, rules), *files = _parts(helper).items()
+    (projects, listed), _, *files = _parts(helper, rules).items()
     told = "".join(f"\n\n## {name}\n\n{text}" for name, text in files if text)
     return (
         f"{settings.emoji} {settings.name}: a new look\n\nWhy now:\n{why}\n\n"
@@ -263,14 +265,16 @@ def brief(helper: Helper, reasons: Sequence[str]) -> str:
     )
 
 
-def brief_more(helper: Helper, reasons: Sequence[str], told: dict[str, str]) -> str:
+def brief_more(
+    helper: Helper, rules: str, reasons: Sequence[str], told: dict[str, str]
+) -> str:
     """The message of a look that goes on in a conversation that was ``told`` the rest."""
-    settings, now = helper.settings, _told(helper)
+    settings, now = helper.settings, _told(helper, rules)
     assert settings is not None
     why = "\n".join(f"- {reason}" for reason in reasons)
     changed = "".join(
         f"## {name}: changed, this replaces the old\n\n{text or 'Empty now.'}\n\n"
-        for name, text in _parts(helper).items()
+        for name, text in _parts(helper, rules).items()
         if told.get(name) != now[name]
     )
     return (
@@ -299,6 +303,7 @@ class HelperService:
         self,
         directory: Path,
         *,
+        rules: str,
         pressure: Callable[[], float | None],
         start: Callable[[Look], Awaitable[tuple[bool, str]]],
         busy: Callable[[str], bool],
@@ -313,6 +318,7 @@ class HelperService:
     ):
         self.directory = directory
         self.circles: tuple[Circle, ...] = ()
+        self._rules = rules  # what every helper is told: ``helper-rules`` in the rule folder
         self._pressure = pressure
         self._start_look = start
         self._busy = busy
@@ -326,9 +332,11 @@ class HelperService:
         self._task: asyncio.Task | None = None
         self._refused: dict[str, str] = {}
         self._bus = bus
-        # The entries of the helpers that wake for questions, as the last pass left them, and
-        # the ``started`` of each one's look once its chat was seen working.
+        # The entries, as the last pass left them, of the helpers that wake for questions and
+        # of those with a look under way: its end starts the next pass at once (#6898).
         self._prompt: dict[str, dict] = {}
+        # The ``started`` of each helper's look once its chat was seen working. A pass keeps it
+        # in the entry too, as ``seen``, for the process after this one.
         self._seen: dict[str, str] = {}
         self._working: set[str] = set()  # kept over a pass, so a look that ends in one is noticed
 
@@ -369,6 +377,9 @@ class HelperService:
                 entry["chat"] = key
                 if helper.settings is not None:
                     self._name_chat(key, f"{helper.settings.emoji} {helper.settings.name}")
+            self._at_work(helper.slug, entry)
+            if self._was_seen(helper.slug, entry):
+                entry["seen"] = entry["started"]
         await asyncio.gather(
             *(
                 self._ask_triggers(helper, state[helper.slug], now)
@@ -386,8 +397,11 @@ class HelperService:
             helper.slug: state[helper.slug]
             for helper in helpers
             if not helper.error
-            and helper.settings.on
-            and any(trigger.questions for trigger in helper.settings.trigger)
+            and (
+                helper.settings.on
+                and any(trigger.questions for trigger in helper.settings.trigger)
+                or self._running(helper.slug, state[helper.slug], now)
+            )
         }
         return look
 
@@ -440,17 +454,23 @@ class HelperService:
         started = _when(entry, "started")
         if self._at_work(slug, entry):
             return True
-        if slug in self._prompt and started and self._seen.get(slug) == entry["started"]:
+        if self._was_seen(slug, entry):
             return False  # its chat was seen working and has stopped, so the look is over
         known = entry.get("token") and self._chat_of(entry["token"])
         return started is not None and now - started < (SETTLING if known else START_GAP)
 
+    def _was_seen(self, slug: str, entry: dict) -> bool:
+        started = entry.get("started")
+        return bool(started) and started in (self._seen.get(slug), entry.get("seen"))
+
     def _at_work(self, slug: str, entry: dict) -> bool:
         # By its token: a new chat is not in the entry before the next pass.
-        chat = (entry.get("token") and self._chat_of(entry["token"])) or entry.get("chat")
+        own, started = entry.get("token") and self._chat_of(entry["token"]), entry.get("started")
+        chat = own or entry.get("chat")
         working = bool(chat) and self._busy(chat)
-        if working and entry.get("started"):
-            self._seen[slug] = entry["started"]
+        # While a new chat is on its way, work in the one before it is not this look's.
+        if working and started and (own or entry.get("unclear") == started):
+            self._seen[slug] = started
         return working
 
     def _prompt_at_work(self) -> set[str]:
@@ -490,14 +510,18 @@ class HelperService:
         # What was told holds for the chat of the last start. When that chat is not known, or
         # the last send was unclear, neither is what the conversation has read.
         told = entry.get("told") if entry.get("token") and self._chat_of(entry["token"]) else None
-        more = brief_more(helper, reasons, told) if told else ""
-        return Look(helper, uuid.uuid4().hex, brief(helper, reasons), entry.get("chat"), more)
+        more = brief_more(helper, self._rules, reasons, told) if told else ""
+        text = brief(helper, self._rules, reasons)
+        return Look(helper, uuid.uuid4().hex, text, entry.get("chat"), more)
 
     async def _begin(self, look: Look, state: dict, now: datetime) -> Look | None:
         slug = look.helper.slug
         before = copy.deepcopy(state[slug])
         state[slug].update(
-            token=look.token, started=now.isoformat(), waiting={}, told=_told(look.helper)
+            token=look.token,
+            started=now.isoformat(),
+            waiting={},
+            told=_told(look.helper, self._rules),
         )
         self._write_state(state)
         started, why = await self._start_look(look)
@@ -505,6 +529,9 @@ class HelperService:
             self._refused.pop(slug, None)
             if why == CONTINUED:  # no new chat will show up under the look's own token
                 state[slug]["token"] = before["token"]
+                self._write_state(state)
+            elif why == UNCLEAR:  # it went to the known chat or nowhere
+                state[slug]["unclear"] = state[slug]["started"]
                 self._write_state(state)
             log.info("helper %s: a look started%s", slug, f" ({why})" if why else "")
             return look
@@ -607,7 +634,7 @@ class HelperService:
                     await asyncio.wait_for(self._signal(signals), CHECK_INTERVAL_S)
 
     async def _signal(self, signals: Subscription) -> None:
-        """Until something a prompt helper may start for: a signal, or the end of its look."""
+        """Until something a helper may start for: a question's signal, or the end of a look."""
         self._working |= self._prompt_at_work()
         while True:
             await signals.get()
@@ -645,6 +672,7 @@ async def continue_look(app: Any, usage_cache: Path | None, look: Look) -> str:
         return "Refused"
     if meta_chat.needs_fresh_leg(
         session,
+        app.state.chat_door.of(session),
         busy=injector.session_busy(session.key),
         now=datetime.now(UTC),
         minutes=app.state.config.meta_chat.idle_reset_minutes,
@@ -668,7 +696,7 @@ async def continue_look(app: Any, usage_cache: Path | None, look: Look) -> str:
         delivery_notice=lambda status: None if outcome.done() else outcome.set_result(status),
     )
     if not result.accepted:
-        return "Refused"
+        return "Refused" if refused_before_write(result) else "Uncertain"
     try:
         return await asyncio.wait_for(outcome, SEND_TIMEOUT_S)
     except TimeoutError:
@@ -690,7 +718,7 @@ async def start_look(app: Any, usage_cache: Path | None, look: Look) -> tuple[bo
     sent = await continue_look(app, usage_cache, look)
     if sent != "Refused":
         # An unclear send is held like a start whose chat never shows up: never sent again.
-        return True, CONTINUED if sent == "Accepted" else ""
+        return True, CONTINUED if sent == "Accepted" else UNCLEAR
     state, injector, db = app.state.app_state, app.state.injector, app.state.db
     able = [a for a in app.state.accounts if PROVIDERS[a.provider_id].can_start_session(a)]
     # No current account to leave out: a look may stay where the last one ran.
@@ -702,7 +730,7 @@ async def start_look(app: Any, usage_cache: Path | None, look: Look) -> tuple[bo
     continued: dict[str, str] = {}
     if look.chat:
         source = state.chat_newest_leg_key(look.chat)
-        reservation = reserve_successor(state, lambda: injector, source, look.token)
+        reservation = await reserve_successor(state, lambda: injector, source, look.token)
         if reservation not in ("new", "reserved"):
             return False, f"its chat could not be continued ({reservation})"
         continued = {"origin": "continue", "source_session_key": source}
@@ -723,13 +751,14 @@ async def start_look(app: Any, usage_cache: Path | None, look: Look) -> tuple[bo
     started = not refused_before_write(answer)
     why = "" if started else str(answer.reason or "the start was refused")
     if not started and continued:
-        state.release_chat_successor(look.token)
+        await state.let_go_start(look.token)
     return started, why
 
 
 def service_for(
     app: Any,
     *,
+    rules: str,
     pressure: Callable[[], float | None],
     usage_cache: Callable[[], Path | None],
     ready: Callable[[], Awaitable[bool]],
@@ -754,8 +783,13 @@ def service_for(
         """Mid-turn, or owing an answer. A question to the owner is not work."""
         if waits_for_owner(key):
             return False
+        # The record last: a message is read only once its turn is on it, so between the
+        # questions no look can seem over while it runs (#6898).
         return capable(key, Capability.STEER) or any(
-            injector.session_busy(leg) or injector.awaits_answer(leg) for leg in legs(key)
+            injector.session_busy(leg)
+            or injector.awaits_answer(leg)
+            or injector.turn_on_record(leg)
+            for leg in legs(key)
         )
 
     def name_chat(key: str, title: str) -> None:
@@ -766,6 +800,7 @@ def service_for(
 
     return HelperService(
         db_path.parent / "helpers",
+        rules=rules,
         pressure=pressure,
         start=lambda look: start_look(app, usage_cache(), look),
         busy=busy,

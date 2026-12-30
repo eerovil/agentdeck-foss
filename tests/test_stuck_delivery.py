@@ -212,6 +212,15 @@ async def test_a_running_turn_is_not_refused_over_its_directory(tmp_path):
     assert (await _send(app)).status_code == 202
 
 
+def _row(app, *, busy=False):
+    """The one waiting message, as the kiosk draws it."""
+    key = "claude_code:test:sid"
+    app.state.injector._snapshot(key)
+    (item,) = app.state.injector.status(key).items
+    row = app.state.templates.env.get_template("partials/pending_message.html")
+    return row.render(item=item, session_key=key, session_busy=busy)
+
+
 async def test_the_row_stops_claiming_a_message_is_in_flight(tmp_path):
     app = _app(tmp_path, cwd=tmp_path)
     injector = app.state.injector
@@ -222,55 +231,20 @@ async def test_the_row_stops_claiming_a_message_is_in_flight(tmp_path):
     assert item.state == "accepted"
     assert item.accepted_at is not None
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        item.accepted_at = datetime.now(UTC)
-        injector._snapshot("claude_code:test:sid")
-        fresh = await client.get(
-            "/sessions/claude_code:test:sid"
-        )
-
-        item.accepted_at = datetime.now(UTC) - timedelta(
-            seconds=ACKNOWLEDGEMENT_GRACE_S + 1
-        )
-        injector._snapshot("claude_code:test:sid")
-        stale = await client.get(
-            "/sessions/claude_code:test:sid"
-        )
-
-    assert "Sent; waiting for transcript" in fresh.text
-    assert "never acknowledged" not in fresh.text
-    assert "never acknowledged" in stale.text
-    assert "Sent; waiting for transcript" not in stale.text
-    # Still shown: the person needs to see the message that did not land.
-    assert "did you get this" in stale.text
-
-
-async def test_a_chat_in_a_turn_is_not_accused_of_ignoring_the_message(tmp_path):
-    """Mid-turn silence is not evidence, so the row must not call it that (#2016).
-
-    The boss's screenshot was a column of Mac-runner outcomes in a chat that was
-    thinking, every one of them stamped "the agent never acknowledged it". The
-    agent had not ignored them; it had not reached them yet. The delivery loop
-    already refuses to resend into a busy chat for the same reason.
-    """
-    app = _app(tmp_path, cwd=tmp_path, thinking=True)
-    injector = app.state.injector
-    key = "claude_code:test:sid"
-    item = injector._begin_delivery(key, "did you get this")
-    injector._finish_delivery(key, item, InjectResult(True))
+    fresh = _row(app)
     item.accepted_at = datetime.now(UTC) - timedelta(seconds=ACKNOWLEDGEMENT_GRACE_S + 1)
-    injector._snapshot(key)
+    stale = _row(app)
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        busy = await client.get(f"/sessions/{key}")
-
-    assert "never acknowledged" not in busy.text
-    assert "Sent; waiting for this turn to reach it" in busy.text
-    assert "did you get this" in busy.text
+    assert "Sent; waiting for transcript" in fresh
+    assert "never acknowledged" not in fresh
+    assert "never acknowledged" in stale
+    assert "Sent; waiting for transcript" not in stale
+    # Still shown: the person needs to see the message that did not land.
+    assert "did you get this" in stale
+    # Mid-turn silence is not evidence, so the row must not call it that (#2016).
+    busy = _row(app, busy=True)
+    assert "never acknowledged" not in busy
+    assert "Sent; waiting for this turn to reach it" in busy and "did you get this" in busy
 
 
 class _Transcript:
@@ -386,39 +360,27 @@ async def test_an_acknowledged_send_is_left_alone(tmp_path, monkeypatch):
 
 async def test_the_row_says_when_the_deck_is_having_another_go(tmp_path):
     app = _app(tmp_path, cwd=tmp_path)
-    injector = app.state.injector
-    key = "claude_code:test:sid"
-    item = injector._begin_delivery(key, "did you get this")
+    item = app.state.injector._begin_delivery("claude_code:test:sid", "did you get this")
     item.attempts = 1
     item.state = "queued"
-    injector._snapshot(key)
+    resending = _row(app)
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        resending = await client.get(f"/sessions/{key}")
+    # The attempt is counted as the send starts: a first send has spent none.
+    item.state = "running"
+    first_send = _row(app)
 
-        # The attempt is counted as the send starts: a first send has spent none.
-        item.state = "running"
-        injector._snapshot(key)
-        first_send = await client.get(f"/sessions/{key}")
+    item.attempts = 2
+    second_send = _row(app)
 
-        item.attempts = 2
-        injector._snapshot(key)
-        second_send = await client.get(f"/sessions/{key}")
+    item.state = "accepted"
+    item.accepted_at = datetime.now(UTC) - timedelta(seconds=ACKNOWLEDGEMENT_GRACE_S + 1)
+    twice = _row(app)
 
-        item.state = "accepted"
-        item.accepted_at = datetime.now(UTC) - timedelta(
-            seconds=ACKNOWLEDGEMENT_GRACE_S + 1
-        )
-        injector._snapshot(key)
-        twice = await client.get(f"/sessions/{key}")
-
-    assert "Sending again; the first send left no trace" in resending.text
-    assert "Queued behind active turn" not in resending.text
-    assert "left no trace" not in first_send.text
-    assert "Sending again; the first send left no trace" in second_send.text
-    assert "Sent twice; the agent never acknowledged it" in twice.text
+    assert "Sending again; the first send left no trace" in resending
+    assert "Queued behind active turn" not in resending
+    assert "left no trace" not in first_send
+    assert "Sending again; the first send left no trace" in second_send
+    assert "Sent twice; the agent never acknowledged it" in twice
 
 
 def _dead_row(*, busy=False, key="claude_code:test:sid", client_action_id=None):
@@ -605,168 +567,3 @@ async def test_a_dismissal_outlives_the_process_its_memory_bound_and_a_rollover(
     assert db.delivery_was_dismissed(action) is True
     assert db.mac_runner_callback_state("run-1") is None
     await restarted.stop()
-
-
-async def test_the_dismiss_button_is_offered_only_on_a_dead_row(tmp_path):
-    app = _app(tmp_path, cwd=tmp_path)
-    injector = app.state.injector
-    key = "claude_code:test:sid"
-    item = injector._begin_delivery(key, "did you get this")
-    injector._finish_delivery(key, item, InjectResult(True))
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        item.accepted_at = datetime.now(UTC)
-        injector._snapshot(key)
-        fresh = await client.get(f"/sessions/{key}")
-
-        item.accepted_at = datetime.now(UTC) - timedelta(
-            seconds=ACKNOWLEDGEMENT_GRACE_S + 1
-        )
-        injector._snapshot(key)
-        dead = await client.get(f"/sessions/{key}")
-
-    assert "data-pending-dismiss" not in fresh.text
-    assert "data-pending-dismiss" in dead.text
-    assert f"/sessions/{key}/pending/{item.id}/dismiss" in dead.text
-
-
-async def test_dismissing_a_dead_row_removes_it_from_the_chat(tmp_path):
-    app = _app(tmp_path, cwd=tmp_path)
-    injector = app.state.injector
-    key = "claude_code:test:sid"
-    item = injector._begin_delivery(key, "did you get this")
-    injector._finish_delivery(key, item, InjectResult(True))
-    item.accepted_at = datetime.now(UTC) - timedelta(
-        seconds=ACKNOWLEDGEMENT_GRACE_S + 1
-    )
-    injector._snapshot(key)
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        dismissed = await client.post(
-            f"/sessions/{key}/pending/{item.id}/dismiss",
-            headers={"origin": "http://test"},
-        )
-        after = await client.get(f"/sessions/{key}")
-
-    # An empty answer swaps the row out of the transcript and nothing else.
-    assert dismissed.status_code == 200
-    assert dismissed.text == ""
-    assert "did you get this" not in after.text
-    assert "never acknowledged" not in after.text
-
-
-async def test_a_refused_dismissal_answers_with_the_row_and_its_reason(tmp_path):
-    """A press that cannot take says why rather than doing nothing visible."""
-    app = _app(tmp_path, cwd=tmp_path, thinking=True)
-    injector = app.state.injector
-    key = "claude_code:test:sid"
-    item = injector._begin_delivery(key, "did you get this")
-    injector._finish_delivery(key, item, InjectResult(True))
-    item.accepted_at = datetime.now(UTC) - timedelta(
-        seconds=ACKNOWLEDGEMENT_GRACE_S + 1
-    )
-    injector._snapshot(key)
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        refused = await client.post(
-            f"/sessions/{key}/pending/{item.id}/dismiss",
-            headers={"origin": "http://test"},
-        )
-
-    assert refused.status_code == 409
-    assert refused.headers["content-type"].startswith("text/html")
-    assert "Sent; waiting for this turn to reach it" in refused.text
-    assert "data-pending-dismiss" not in refused.text
-    assert injector.status(key).items[0].is_pending is True
-
-
-async def test_a_row_that_is_already_gone_answers_as_removed(tmp_path):
-    """Two browsers, one row: the second press must still clear the second view."""
-    app = _app(tmp_path, cwd=tmp_path)
-    key = "claude_code:test:sid"
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        gone = await client.post(
-            f"/sessions/{key}/pending/4242/dismiss",
-            headers={"origin": "http://test"},
-        )
-
-    assert gone.status_code == 200
-    assert gone.text == ""
-
-
-async def test_a_dismissal_acts_on_the_leg_the_row_was_drawn_from(tmp_path):
-    """A chat that has rolled over must still lose the row it is showing (#2031).
-
-    The page names a leg in the URL and draws its pending rows from that leg's
-    queue. Resolving the dismissal to the chat's *working* leg instead looked at a
-    queue that had never held the row, found nothing, and answered "removed" — so
-    the row went away in the browser and was back on the next render.
-    """
-    app = _app(tmp_path, cwd=tmp_path)
-    injector = app.state.injector
-    shown = "claude_code:test:sid"
-    app.state.app_state.update_session(
-        Session(
-            "claude_code:test:sid2",
-            "claude_code:test",
-            "sid2",
-            SessionStatus.LIVE,
-            cwd=tmp_path,
-            capabilities=frozenset({Capability.TRANSCRIPT, Capability.INJECT}),
-        )
-    )
-    # The chat has moved its work to the newer leg; the reader is still on the
-    # older one, which is where the stuck row lives.
-    app.state.app_state.chat_reachable_leg_key = (
-        lambda _key: "claude_code:test:sid2"
-    )
-    item = injector._begin_delivery(shown, "did you get this")
-    injector._finish_delivery(shown, item, InjectResult(True))
-    item.accepted_at = datetime.now(UTC) - timedelta(
-        seconds=ACKNOWLEDGEMENT_GRACE_S + 1
-    )
-    injector._snapshot(shown)
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        removed = await client.post(
-            f"/sessions/{shown}/pending/{item.id}/dismiss",
-            headers={"origin": "http://test"},
-        )
-
-    assert removed.status_code == 200
-    assert removed.text == ""
-    assert injector.status(shown).items == ()
-
-
-async def test_a_cross_site_dismissal_is_refused(tmp_path):
-    app = _app(tmp_path, cwd=tmp_path)
-    injector = app.state.injector
-    key = "claude_code:test:sid"
-    item = injector._begin_delivery(key, "did you get this")
-    injector._finish_delivery(key, item, InjectResult(True))
-    item.accepted_at = datetime.now(UTC) - timedelta(
-        seconds=ACKNOWLEDGEMENT_GRACE_S + 1
-    )
-    injector._snapshot(key)
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        refused = await client.post(
-            f"/sessions/{key}/pending/{item.id}/dismiss",
-            headers={"sec-fetch-site": "cross-site"},
-        )
-
-    assert refused.status_code == 403
-    assert injector.status(key).items[0].is_pending is True

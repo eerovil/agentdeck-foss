@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from told_texts import pages
 
 from agentdeck import agent_review
 from agentdeck.config import ReviewConfig
@@ -333,7 +334,6 @@ def test_origin_urls_name_their_repository():
 @pytest.mark.parametrize("name", ["Claude", "Codex"])
 def test_a_reviewer_checks_the_acceptance_cases_and_sends_no_note_about_it(name):
     """#6547: the deck threw the "Acceptance checked" note away, about 750 in a week."""
-    from agentdeck.providers.instructions import guide_topics
 
     text = agent_review.brief(
         name=name,
@@ -343,7 +343,7 @@ def test_a_reviewer_checks_the_acceptance_cases_and_sends_no_note_about_it(name)
         base="main",
     )
     assert "Check each case ID" in text and "Cite the snapshot version in every finding" in text
-    assert "Acceptance checked" not in text + guide_topics()["acceptance"]
+    assert "Acceptance checked" not in text + pages()["acceptance"]
 
 
 def test_a_plain_prompt_is_no_reviewer_brief():

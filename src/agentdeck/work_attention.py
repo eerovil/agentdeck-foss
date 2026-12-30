@@ -65,6 +65,7 @@ OPEN = "open"
 INSPECT = "inspect"
 REVIEW = "review"
 MERGE = "merge"
+START_AGAIN = "start_again"
 # An epic's Merge (#5261): shown in its place on an epic the deck releases (#5269).
 RELEASE = "release"
 CLOSE = "close"
@@ -218,6 +219,8 @@ def _controller(card: WorkCard, row_reason: str, made) -> OperatorAttention:
     view = card.controller
     if view.press_offered:
         return made(READY_FOR_MERGE, row_reason, MERGE, OPEN)
+    if view.start_offered:
+        return made(RELEASE_BLOCKED, row_reason, START_AGAIN, OPEN)
     if view.old_since and view.has(NEEDS_PRESS):
         # It stays in its group while the Controller does not answer, without the button (#6699).
         return made(READY_FOR_MERGE, row_reason, OPEN)

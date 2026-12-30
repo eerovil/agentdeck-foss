@@ -7,6 +7,7 @@ blocker, and an issue that closed.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import replace
 from types import SimpleNamespace
@@ -650,29 +651,20 @@ async def test_the_backfill_rereads_unsized_rows_inside_the_same_budget():
         calls.append(("pull", list(refs)))
         return len(refs)
 
-    # An open pull request's row no webhook rewrote within the hour is read again (#3217):
-    # only #20's has aged, and #12 is both unsized and open, so it is read once.
-    def stale(refs, older_than_s):
-        assert older_than_s == WorkOverviewService.OPEN_ROW_STALE_S
-        return [ref for ref in refs if ref[1] in (12, 20)]
-
     app = SimpleNamespace(
         state=SimpleNamespace(
-            issues=SimpleNamespace(
-                refresh_issue_records=issues, refresh_pull_rows=pulls, stale_pull_rows=stale
-            )
+            issues=SimpleNamespace(refresh_issue_records=issues, refresh_pull_rows=pulls)
         )
     )
     service = WorkOverviewService(app)
     service.overview = WorkOverview(
         unresolved=((f"{ORG}/agentdeck", 1), (f"{ORG}/agentdeck", 2)),
         unsized=tuple((f"{ORG}/agentdeck", n, HEAD) for n in (10, 11, 12)),
-        open_rows=tuple((f"{ORG}/agentdeck", n, HEAD) for n in (12, 20, 21)),
     )
 
     assert await service.backfill(0.0) == 4
     assert await service.backfill(30.0) == 0  # inside the minute's budget
-    assert await service.backfill(61.0) == 2
+    assert await service.backfill(61.0) == 1
     assert await service.backfill(122.0) == 0  # every one tried: nothing until the hour is up
     # A push is a new head, whose row lost its file list: that one is read again (#2331).
     service.overview = WorkOverview(unsized=((f"{ORG}/agentdeck", 10, "b" * 40),))
@@ -681,10 +673,31 @@ async def test_the_backfill_rereads_unsized_rows_inside_the_same_budget():
     assert calls == [
         ("issue", [(f"{ORG}/agentdeck", 1), (f"{ORG}/agentdeck", 2)]),
         ("pull", [(f"{ORG}/agentdeck", 10), (f"{ORG}/agentdeck", 11)]),
-        ("pull", [(f"{ORG}/agentdeck", 12), (f"{ORG}/agentdeck", 20)]),
+        ("pull", [(f"{ORG}/agentdeck", 12)]),
         ("pull", [(f"{ORG}/agentdeck", 10)]),
     ]
     assert WorkOverview(unsized=((ORG, 1),)) == WorkOverview()
+
+
+@pytest.mark.asyncio
+async def test_no_refresh_of_the_overview_outlives_its_stop(monkeypatch):
+    from agentdeck.web.work_view import WorkOverviewService
+
+    service = WorkOverviewService(SimpleNamespace(state=SimpleNamespace()))
+    begun, ended = asyncio.Event(), []
+
+    async def refresh(**_):
+        begun.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.append(True)
+
+    monkeypatch.setattr(service, "refresh", refresh)
+    service.refresh_soon()
+    await begun.wait()
+    await service.stop()
+    assert ended == [True]
 
 
 def test_only_a_held_row_without_the_size_is_backfilled(tmp_path):
@@ -702,25 +715,6 @@ def test_only_a_held_row_without_the_size_is_backfilled(tmp_path):
     assert long.diffstat is None and stale.diffstat is None
     assert unsized_pulls([held, sized, never, held, long]) == ((f"{ORG}/agentdeck", 7, HEAD),)
     assert unsized_pulls([stale]) == ((f"{ORG}/agentdeck", 7, HEAD),)
-
-
-def test_an_open_pull_request_row_ages_out_into_the_backfill(tmp_path):
-    """A merge no webhook delivered left a finished Work's pull request open for good (#3217)."""
-    from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
-    from agentdeck.issue_context import IssueResolver
-    from agentdeck.web.work_view import open_pull_rows
-
-    held = _work()
-    merged = _work(rows={PR.lower(): _row(state="merged")})
-    never = _work(rows={})
-    assert open_pull_rows([held, merged, never, held]) == ((f"{ORG}/agentdeck", 7, HEAD),)
-
-    cache = GitHubMetadataCache(tmp_path / "cache.sqlite3")
-    cache.offer(f"pr-ref:v1:{ORG}/agentdeck:7".lower(), GitHubMetadata(_row()))
-    resolver = IssueResolver(poller_root=tmp_path, metadata_cache=cache)
-    refs = [(f"{ORG}/AgentDeck", 7, HEAD), (f"{ORG}/agentdeck", 8, HEAD)]
-    assert resolver.stale_pull_rows(refs, 3600.0) == []  # just written; #8 has no row
-    assert resolver.stale_pull_rows(refs, 0.0) == [refs[0]]
 
 
 # --- where it shows ----------------------------------------------------------------------------
@@ -811,25 +805,6 @@ def test_the_work_page_shows_the_same_category_above_the_technical_story(tmp_pat
     result = dict(render_work_sections(_templates(tmp_path), detail))["result"]
     assert 'data-wd-staging="s1">Ready to test on staging: <a href="https://s1.example/"' in result
     assert '>Store</a> · <a href="https://admin-s1.example/"' in result
-
-    # A summary written before the head's commit says so on its one dated line (#3199).
-    from datetime import UTC, datetime, timedelta
-
-    from agentdeck.work_resolution import WorkResolution
-
-    pushed = datetime(2026, 9, 26, 13, 2, tzinfo=UTC)
-    outputs = tuple(replace(output, head_at=pushed) for output in work.outputs)
-    for written, behind in ((pushed - timedelta(hours=8), True), (pushed, False)):
-        resolution = WorkResolution(WORK.work_id, "p", "s", "r", "c", updated_at=written)
-        detail = WorkDetail(
-            card=replace(work, outputs=outputs),
-            workspace=None,
-            chats=(),
-            resolution=resolution,
-        )
-        html = dict(render_work_sections(_templates(tmp_path), detail))["resolution"]
-        assert ("written before the latest commit (<time" in html) is behind
-        assert html.count('<p class="rt-note wd-resolution-when">') == 1
 
 
 def test_facts_mark_follows_the_facts_and_nothing_else():

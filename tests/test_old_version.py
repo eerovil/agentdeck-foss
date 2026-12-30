@@ -3,14 +3,19 @@ has really exited (#6659, scenarios S1-S11 of Acceptance v1)."""
 
 import asyncio
 import logging
+import threading
 from collections import Counter
 from types import SimpleNamespace
 
 import pytest
+from older_deck import OlderDeck
 
 import agentdeck.old_version as old_version
-from agentdeck.app import create_app
+from agentdeck import chats, work_status_log
+from agentdeck.app import ALONE, BACKGROUND, PAGES, create_app
+from agentdeck.assistant import AssistantService
 from agentdeck.auto_dream import AutoDream
+from agentdeck.chat_notes import ChatNotesService
 from agentdeck.config import (
     AppConfig,
     AutoDreamConfig,
@@ -20,16 +25,23 @@ from agentdeck.config import (
 )
 from agentdeck.epic_preview import EpicPreviewService
 from agentdeck.helpers import HelperService
-from agentdeck.models import PullRequestRef
+from agentdeck.issue_latest_comment import LatestCommentService
+from agentdeck.issue_marks import IssueMarksService
+from agentdeck.issue_refresh import IssueRefreshService
+from agentdeck.memory_retry import MemoryRetryService
 from agentdeck.old_version import OldVersion
+from agentdeck.page_copy import CopiedAssistant
 from agentdeck.push import PushService
+from agentdeck.quota_retry import QuotaRetryService
 from agentdeck.scheduled_messages import ScheduledMessageService
-from agentdeck.state import AppState
-from agentdeck.usage_move import UsageMoveService
+from agentdeck.staging_deploys import StagingDeployService
+from agentdeck.usage_move import MovePlanner, UsageMoveService
 from agentdeck.wake_on import WakeOnService
 from agentdeck.web import standin
+from agentdeck.web.container_sweep import ContainerSweep
 from agentdeck.web.start_spares import StartSpares
 from agentdeck.web.work_view import WorkOverviewService
+from agentdeck.webhook_status_cache import WebhookStatusCacheService
 
 ACTING = {
     "messages": ScheduledMessageService,
@@ -40,6 +52,17 @@ ACTING = {
     "leftover": AutoDream,
     "helpers": HelperService,
 }
+NOTING = (
+    QuotaRetryService,
+    MemoryRetryService,
+    IssueRefreshService,
+    WebhookStatusCacheService,
+    LatestCommentService,
+    IssueMarksService,
+    StagingDeployService,
+    ChatNotesService,
+    ContainerSweep,
+)
 
 
 @pytest.fixture
@@ -82,6 +105,10 @@ def deck(tmp_path, monkeypatch):
 ALL_ONCE = dict.fromkeys([*ACTING, "catch-up", "open notes", "stand-in"], 1)
 
 
+async def _look():
+    """The last look at what the old one saved, which found nothing."""
+
+
 async def _until(done):
     for _ in range(400):
         if done():
@@ -106,9 +133,18 @@ async def test_an_ordinary_update_starts_every_acting_job_once_and_only_after_th
         assert deck.started == ALL_ONCE
 
 
-async def test_with_no_old_version_the_jobs_start_during_startup(deck):
+async def test_with_no_old_version_the_jobs_start_during_startup(deck, monkeypatch):
     """S2: a first start, or the next one after a crash."""
+    legs, whole = chats._legs, []
+
+    def read_legs(read, ids):
+        if ids is None:
+            whole.append(threading.current_thread() is threading.main_thread())
+        return legs(read, ids)
+
+    monkeypatch.setattr(chats, "_legs", read_legs)
     async with deck.app.router.lifespan_context(deck.app):
+        assert whole == [False]  # every chat there ever was is read, and not on the main loop
         assert {name: deck.started[name] for name in ACTING} == dict.fromkeys(ACTING, 1)
         await _until(lambda: deck.started == ALL_ONCE)
 
@@ -148,7 +184,7 @@ async def test_a_hung_old_version_is_stopped_at_the_limit_and_still_waited_for(
     old = OldVersion(
         lambda: ["old"], lambda _: now[0] < exit_at, lambda name: stopped.append((name, now[0]))
     )
-    await old.start_jobs([lambda: started_at.append(now[0])])
+    await old.start_jobs([lambda: started_at.append(now[0])], _look)
     assert stopped == ([("old", 600.0)] if exits_after_stop else [])
     assert started_at == [exit_at]
 
@@ -173,23 +209,99 @@ async def test_one_job_that_fails_to_start_keeps_no_other_from_starting(caplog):
     running = [True]
     jobs = [broken, lambda: started.append("next")]
     with caplog.at_level(logging.ERROR, old_version.__name__):
-        assert OldVersion(tuple).start_jobs(jobs) is None
+        assert OldVersion(tuple).start_jobs(jobs, _look) is None
         assert started == ["next"] and "did not start" in caplog.text
         caplog.clear()
         old = OldVersion(lambda: ["old"], lambda _: running[0])
-        later = old.start_jobs(jobs)
+        later = old.start_jobs(jobs, _look)
         running[0] = False
         await later
     assert started == ["next", "next"] and "no store" in caplog.text
 
 
-async def test_a_pull_request_registered_with_the_old_version_is_known_after_its_exit(deck):
-    """S11 (#3244): the new one had loaded its list before the registration."""
-    deck.beside("old")
-    state = deck.app.state.app_state
-    pull = PullRequestRef("eerovil/agentdeck", 9)
-    AppState(db=deck.app.state.db).add_pull_request("claude_code:main:a", pull)
+async def test_no_job_acts_before_the_last_look_has_succeeded(monkeypatch):
+    """#6721 V18: also a pass that asks by itself."""
+    monkeypatch.setattr(old_version, "POLL_S", 0.005)
+    running, looked, started = [True], asyncio.Event(), []
+    old = OldVersion(lambda: ["old"], lambda _: running[0])
+    later = old.start_jobs([lambda: started.append("job")], looked.wait)
+    assert not old.may_act
+    running[0] = False
+    await asyncio.sleep(0.02)
+    assert old.gone and not old.may_act and started == []
+    looked.set()
+    await later
+    assert old.may_act and started == ["job"]
+
+
+async def test_not_ready_before_the_first_look_has_succeeded(deck, monkeypatch):
+    """#6721 V19: an update waits for the start to end, so the old version goes on serving."""
+    from agentdeck import chat_facts
+
+    monkeypatch.setattr(chat_facts, "RETRY_S", 0.001)
+    look, fails = chat_facts.Follower.look, [1, 2, 3]
+    ready = []
+
+    async def failing(self):
+        assert not ready and deck.started == {} or not fails
+        if fails:
+            fails.pop()
+            raise OSError("disk I/O error")
+        await look(self)
+
+    monkeypatch.setattr(chat_facts.Follower, "look", failing)
     async with deck.app.router.lifespan_context(deck.app):
-        assert state.pull_requests_for("claude_code:main:a") == ()
-        deck.running["old"] = False
-        await _until(lambda: state.pull_requests_for("claude_code:main:a") == (pull,))
+        ready.append(True)
+        assert not fails
+        await _until(lambda: deck.started == ALL_ONCE)
+
+
+async def test_what_the_runtime_tells_of_makes_the_deck_look(deck, tmp_path, monkeypatch):
+    """#6721 V20: a program of an older version saves without ringing."""
+    from agentdeck import app as app_module
+    from agentdeck import runtime_feed
+
+    monkeypatch.setattr(app_module, "UNRUNG_SAVES_LOOK_S", 60.0)
+    state = deck.app.state.app_state
+    async with deck.app.router.lifespan_context(deck.app):
+        await asyncio.sleep(0.05)
+        OlderDeck(tmp_path / "deck.db").record_session_token("secret", "codex:main:a")
+        await asyncio.sleep(0.05)
+        assert "secret" not in state.session_tokens
+        runtime_feed.shared()._deliver([runtime_feed.RELATIONS])
+        await _until(lambda: state.session_tokens.get("secret") == "codex:main:a")
+
+
+@pytest.mark.parametrize("part", [ALONE, PAGES, BACKGROUND])
+async def test_j11_each_job_has_one_home_in_a_pair(deck, monkeypatch, tmp_path, part):
+    """#6911: what sends or starts something is the page program's, what notes and plans the
+    background program's, and one program alone does both."""
+    noted: Counter = Counter()
+    for service in NOTING:
+        monkeypatch.setattr(
+            service, "start", lambda _self, name=service.__name__: noted.update([name])
+        )
+
+    async def assistant(self):
+        noted[type(self).__name__] += 1
+
+    async def prune(_db):
+        noted["pruner"] += 1
+
+    async def watch(_self, _bus):
+        noted["move plans"] += 1
+
+    monkeypatch.setattr(AssistantService, "start", assistant)
+    monkeypatch.setattr(CopiedAssistant, "start", assistant)  # it has a start of its own
+    monkeypatch.setattr(work_status_log, "prune_forever", prune)
+    monkeypatch.setattr(MovePlanner, "watch", watch)
+    app = create_app(deck.app.state.config, part, tmp_path / "pair")
+    app.state.old_version = OldVersion(lambda: (), lambda name: False)
+    notes = {service.__name__: 1 for service in NOTING} | {"AssistantService": 1, "pruner": 1}
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0.02)
+        assert deck.started == ({} if part == BACKGROUND else ALL_ONCE)
+        if part == BACKGROUND:
+            notes["move plans"] = 1
+        # The page program's own assistant is what ends mutes (J8).
+        assert noted == ({"CopiedAssistant": 1} if part == PAGES else notes)

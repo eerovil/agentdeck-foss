@@ -114,7 +114,7 @@ class QuestionAnswerStore:
             self._conn.execute(
                 "DELETE FROM question_answer_claims WHERE claimed_at < ?"
                 " AND answer_digest NOT LIKE 'board-answer:%' AND answer_digest NOT LIKE"
-                " 'wc-standin:%'",
+                " 'wc-standin:%' AND source != 'pending_form'",
                 ((now - KEEP).isoformat(),),
             )
             written = {}
@@ -181,7 +181,8 @@ class QuestionAnswerStore:
         marks = ",".join("?" for _ in ids)
         rows = self._query_or_raise(
             "SELECT question_id, question, answer FROM question_answer_claims"
-            f" WHERE chat_id = ? AND question_id IN ({marks}) ORDER BY claimed_at, rowid",
+            f" WHERE source != 'pending_form' AND chat_id = ? AND question_id IN ({marks})"
+            " ORDER BY claimed_at, rowid",
             (chat_id, *ids),
         )
         newest = {(str(name), str(question)): str(answer) for name, question, answer in rows}
@@ -203,6 +204,42 @@ class QuestionAnswerStore:
                         " WHERE action_id=? AND outcome IS NULL",
                         (operation,),
                     )
+
+    def form_outcome(self, chat: str, keys: list[str]) -> str:
+        """A waiting answer excludes a second press but is not yet a choice."""
+        keys += [key.split(":")[1] for key in keys if key.startswith("v2:")]
+        marks = ",".join("?" for _ in keys)
+        rows = self._query_or_raise(
+            "SELECT source,answer FROM question_answer_claims WHERE chat_id=?"
+            f" AND question_key IN ({marks}) ORDER BY rowid",
+            (chat, *keys),
+        )
+        if any(source == "pending_form" for source, _ in rows):
+            return "An answer was submitted. Waiting for confirmation."
+        return " ".join("Answered: " + answer for _, answer in rows)
+
+    def pending_forms(self) -> list[str]:
+        return [
+            row[0]
+            for row in self._query_or_raise(
+                "SELECT DISTINCT answer_digest FROM question_answer_claims"
+                " WHERE source='pending_form' AND answer_digest LIKE 'answer:%'"
+            )
+        ]
+
+    def settle_form(self, press: str, delivered: bool) -> set[str]:
+        """A missing send or an uncertain result must never come here."""
+        change = (
+            "UPDATE question_answer_claims SET source='owner_form'"
+            if delivered
+            else "DELETE FROM question_answer_claims"
+        )
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                change + " WHERE source='pending_form' AND answer_digest=? RETURNING question_key",
+                (press,),
+            )
+            return {key for (key,) in rows}
 
     def put_question_advice(
         self,
@@ -236,3 +273,31 @@ class QuestionAnswerStore:
             (chat_id, *keys),
         )
         return {str(key): Advice(str(w), str(o), str(y)) for key, w, o, y in rows}
+
+
+def reserve_form(chat: str, press: str, claims: dict[str, NewClaim]):
+    """Statements for Door.answer. A collision, including an old key, rolls back the send."""
+    from .saving import Statement
+
+    now = datetime.now(UTC).isoformat()
+    return tuple(
+        Statement(
+            "INSERT INTO question_answer_claims"
+            " (chat_id,question_key,answer_digest,answer,claimed_at,question,question_id,source)"
+            " SELECT ?,?,?,?,?,?,?,'pending_form' WHERE NOT EXISTS"
+            " (SELECT 1 FROM question_answer_claims WHERE chat_id=? AND question_key=?)",
+            (
+                chat,
+                key,
+                press,
+                claim.answer,
+                now,
+                claim.question,
+                claim.question_id,
+                chat,
+                key.split(":")[1] if key.startswith("v2:") else key,
+            ),
+            1,
+        )
+        for key, claim in claims.items()
+    )

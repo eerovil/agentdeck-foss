@@ -16,8 +16,9 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
+from .chats import ChatReads
 from .work_drafts import OPEN, Refused, clients_in
-from .work_threads import ADDRESS, MATTER, OWNER, PLACE, ThreadLink
+from .work_threads import ADDRESS, MATTER, OWNER, PLACE, TOKEN, ThreadLink
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS matters (
@@ -43,11 +44,6 @@ CREATE TABLE IF NOT EXISTS matters (
 );
 """
 _COLUMNS = "id, client, asked, repository, press, start, reason, wanted, became, named"
-_CHAT = (
-    "SELECT l.chat_id, t.session_key FROM matters m"
-    " JOIN session_tokens t ON t.token = 'wc-new:' || m.press"
-    " JOIN chat_legs l ON l.session_key = t.session_key WHERE m.press != '' AND "
-)
 
 
 class Matter(NamedTuple):
@@ -92,10 +88,11 @@ def name_work(conn: sqlite3.Connection, place: str, work_id: str) -> bool:
 
 def matter_agent(conn: sqlite3.Connection, matter_id: str) -> tuple[str, bool, bool]:
     """Its chat, whether that may be woken, and whether the matter is over."""
-    chat = conn.execute(_CHAT + "m.id = ?", (matter_id,)).fetchone()
+    session = _session(conn, matter_id)
+    chat = ChatReads(conn).ids_of([session]).get(session, "")
     row = conn.execute("SELECT became FROM matters WHERE id = ?", (matter_id,)).fetchone()
     over = row is None or bool(row[0])
-    return str(chat[0]) if chat else "", bool(chat) and not over, over
+    return chat, bool(chat) and not over, over
 
 
 def let_go(conn: sqlite3.Connection, matter_id: str) -> None:
@@ -131,6 +128,12 @@ def _stored(clients: set[str]) -> str:
     return json.dumps(sorted(clients)) if len(clients) > 1 else "".join(clients)
 
 
+def _session(conn: sqlite3.Connection, matter_id: str) -> str:
+    """The session its agent started in, or empty."""
+    row = conn.execute("SELECT press FROM matters WHERE id = ?", (matter_id,)).fetchone()
+    return ChatReads(conn).session_of(TOKEN + row[0]) or "" if row and row[0] else ""
+
+
 class MatterStore:
     """The matters' reads and writes; ``db.Db`` supplies the lock and connection."""
 
@@ -148,15 +151,17 @@ class MatterStore:
     def matter_chat(self, matter_id: str) -> str:
         """The key its agent's chat had when it started, or empty."""
         with self._reading() as conn:
-            row = conn.execute(_CHAT + "m.id = ?", (matter_id,)).fetchone()
-        return str(row[1]) if row else ""
+            return _session(conn, matter_id)
 
     def matter_of_chat(self, chat_id: str) -> Matter | None:
         with self._reading() as conn:
+            chats = ChatReads(conn)
+            tokens = chats.tokens_of(chats.sessions_in(chat_id))
+            presses = [t.removeprefix(TOKEN) for t in tokens if t.startswith(TOKEN)]
             row = conn.execute(
-                _CHAT.replace("l.chat_id, t.session_key", _COLUMNS.replace("id", "m.id", 1), 1)
-                + "l.chat_id = ?",
-                (chat_id,),
+                f"SELECT {_COLUMNS} FROM matters"
+                " WHERE press != '' AND press IN (SELECT value FROM json_each(?))",
+                (json.dumps(presses),),
             ).fetchone()
         return Matter(*row) if row else None
 

@@ -41,7 +41,7 @@ import re
 import sys
 from pathlib import Path
 
-from ..instructions import LOCKED_SYSTEM_PROMPT
+from ..session_roles import LOCKED_SYSTEM_PROMPT
 
 LOCKED_ROLE = "locked"
 GUIDE_NAME = "CLAUDE.md"

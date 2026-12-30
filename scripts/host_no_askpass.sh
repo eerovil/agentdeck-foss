@@ -33,7 +33,7 @@
 #      deploy), a chat's or job's scope, and the unit this script runs inside keep
 #      their processes until they end. Git cannot prompt there either (step 2);
 #   6. warns about each of those until it ends, and about an open ksshaskpass box,
-#      once when the set changes, and says when the host is clean.
+#      once a day at most, and says when the host has been clean for a day.
 #
 # It prints one line per change or new warning and nothing when the host is already
 # right, so deploy-live.sh can log its output on every tick without noise.
@@ -289,24 +289,33 @@ while read -r unit _ _ sub _; do
 done < <(systemctl --user list-units 'agentdeck*' 'host-janitor-*' --type=service,scope \
   --state=active,activating,deactivating,reloading --no-legend --plain 2>/dev/null)
 if ((${#scopes[@]})); then
-  warnings+=("${#scopes[@]} chat or job scope(s) started before the fix can still open a password box, left to end on their own")
+  # No count: it changes all day, and each change read as a new warning (#6844).
+  warnings+=("chat or job scopes started before the fix can still open a password box, left to end on their own")
 fi
 
-# What is still wrong. Said once when it changes, not every tick.
+# What is still wrong. Said when it is new, not every tick.
 if ! grep -qs 'bashrc\.d' "$HOME/.bashrc"; then
   warnings+=("~/.bashrc does not read ~/.bashrc.d, so a login shell keeps SSH_ASKPASS from /etc/profile.d")
 fi
 if boxes="$(pgrep -x 'ksshaskpass|ssh-askpass' 2>/dev/null)"; then
   warnings+=("a password box is open (pid $(tr '\n' ' ' <<<"$boxes" | sed 's/ $//')): something still prompts")
 fi
-current="$(printf '%s\n' "${warnings[@]+"${warnings[@]}"}")"
-previous="$(cat "$WARNINGS_FILE" 2>/dev/null || true)"
-if [[ "$current" != "$previous" ]]; then
-  if [[ -n "$current" ]]; then
-    printf 'warning: %s\n' "${warnings[@]}"
-  else
-    echo "no deck process can open a password box, and none is open"
-  fi
-  mkdir -p "$STATE_DIR" 2>/dev/null && printf '%s' "$current" >"$WARNINGS_FILE"
+# WARNINGS_FILE holds "<when last seen> <warning>". One that went away and came back within
+# a day is the same trouble, so it is not said again; "clean" is said once all are that old.
+now="$(date +%s)"
+declare -A seen=()
+while read -r at text; do
+  if [[ "$at" =~ ^[0-9]+$ ]] && ((now - at < 86400)); then seen["$text"]="$at"; fi
+done < <(cat "$WARNINGS_FILE" 2>/dev/null)
+for warning in ${warnings[@]+"${warnings[@]}"}; do
+  [[ -v "seen[$warning]" ]] || printf 'warning: %s\n' "$warning"
+  seen["$warning"]="$now"
+done
+if ((${#seen[@]})); then
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  for warning in "${!seen[@]}"; do echo "${seen[$warning]} $warning"; done >"$WARNINGS_FILE"
+elif [[ -s "$WARNINGS_FILE" ]]; then
+  echo "no deck process can open a password box, and none is open"
+  : >"$WARNINGS_FILE"
 fi
 exit 0

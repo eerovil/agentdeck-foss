@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import json
 
-from agentdeck.providers.instructions import (
-    agentdeck_session_instructions,
-    file_presentation_instructions,
-)
+from told_texts import start_text
+
 from agentdeck.public_origin import (
     ORIGIN_FILE_ENV,
     PUBLIC_URL_ENV,
@@ -57,9 +55,6 @@ def test_a_stated_address_wins_over_an_observed_one(tmp_path, monkeypatch):
         record_public_origin("http://deck.example:6150/")
         assert public_origin() == "http://deck.example:6150"
 
-    for provider in ("claude_code", "codex"):
-        guide = agentdeck_session_instructions(role="work", provider=provider)
-        assert "https://stated.example/home/me/project/worker.py:42" in guide
     assert public_url("/file") == "https://stated.example/file"
     store.unlink()
     assert public_url("/file") == "https://stated.example/file"
@@ -79,37 +74,6 @@ def test_rewriting_the_same_address_does_not_rewrite_the_file(tmp_path):
     record_public_origin("https://deck.example", path=store)
 
     assert json.loads(store.read_text())["origin"] == "https://sentinel.example"
-
-
-def test_the_guide_names_the_address_when_the_deck_knows_it():
-    known = file_presentation_instructions("https://deck.example")
-
-    assert "https://deck.example/home/me/project/worker.py:42" in known
-    assert ":line[:column]" in known
-    # The session URL is exactly what a poller-started worker does not have.
-    assert "public session URL" not in known
-    assert "AGENTDECK_URL" in known
-
-
-def test_the_guide_falls_back_when_no_address_is_known():
-    unknown = file_presentation_instructions("")
-
-    assert "agentdeck.example" in unknown
-    assert "public session URL" in unknown
-
-
-def test_a_session_guide_carries_the_address(tmp_path, monkeypatch):
-    store = tmp_path / "origin.json"
-    monkeypatch.setenv(ORIGIN_FILE_ENV, str(store))
-    record_public_origin("https://deck.example", path=store)
-
-    resolved = agentdeck_session_instructions(role="work", provider="claude_code")
-    stated = agentdeck_session_instructions(
-        role="work", provider="claude_code", origin="https://other.example"
-    )
-
-    assert "https://deck.example/home/me/project/worker.py:42" in resolved
-    assert "https://other.example/home/me/project/worker.py:42" in stated
 
 
 async def test_a_request_teaches_the_deck_its_address_and_a_worker_reads_it(tmp_path, monkeypatch):
@@ -140,9 +104,9 @@ async def test_a_request_teaches_the_deck_its_address_and_a_worker_reads_it(tmp_
 
 def test_naming_the_address_does_not_grow_the_guide():
     """Keeping token cost down was the ask, so the known case must not cost more."""
-    known = agentdeck_session_instructions(
+    known = start_text(
         role="primary", provider="claude_code", origin="https://deck.example"
     )
-    unknown = agentdeck_session_instructions(role="primary", provider="claude_code", origin="")
+    unknown = start_text(role="primary", provider="claude_code", origin="")
 
     assert len(known) <= len(unknown)

@@ -17,7 +17,7 @@
     {% if q.box %}
     <div data-fr-box data-step-box="{{ q.target[-1] }}">
       {% with session_key=q.target[-1], interaction=q.box, advice=dict(q.picks), scoped=true, epic_target=q.target, epic_keys=q.keys %}
-      {% include "partials/pending_interaction.html" %}
+      {% include "partials/chat_questions.html" %}
       {% endwith %}
     </div>
     {% else %}<div role="status">{{ q.prompt }}</div>{% endif %}

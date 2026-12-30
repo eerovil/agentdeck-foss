@@ -344,8 +344,8 @@ def _startable(app, monkeypatch):
     "pick",
     [{"account_key": "claude_code:test"}, {"model": "opus"}, {"effort": "high"}],
 )
-def test_a_pick_files_nothing_while_no_work_is_started(tmp_path, monkeypatch, pick):
-    """#5829: nothing reads an account, model or effort pick, so it is refused, not dropped."""
+def test_a_pick_files_nothing_where_this_deck_starts_no_work(tmp_path, monkeypatch, pick):
+    """#5829: nothing there reads the pick, so it is refused, not dropped."""
     app, gh = _app(tmp_path, monkeypatch)
     client = _client(app)
     data = {
@@ -360,27 +360,6 @@ def test_a_pick_files_nothing_while_no_work_is_started(tmp_path, monkeypatch, pi
     assert response.status_code == 422 and "would be dropped" in response.text
     assert gh.calls == []
     assert app.state.control_db.work_action("press-0001") is None
-
-
-def test_an_open_form_asks_for_no_work_spare_while_no_work_is_started(
-    tmp_path, monkeypatch
-):
-    app, _gh = _app(tmp_path, monkeypatch)
-    app.state.work_router = _router()
-    wanted: list[str] = []
-    app.state.start_spares = SimpleNamespace(want_work=wanted.append)
-    client = _client(app)
-
-    for repository in ("eerovil/agentdeck", "eerovil/game-mod", "x/y"):
-        response = client.post("/works/new/warm", data={"repository": repository})
-        assert response.status_code == 204
-
-    # No Work is started from this deck while it is rewritten (#5829): no spare is warmed.
-    assert wanted == []
-    assert client.post(
-        "/works/new/warm", data={"repository": "eerovil/agentdeck"},
-        headers={"origin": "https://evil.example"},
-    ).status_code == 403
 
 
 def test_unticking_spec_only_leaves_its_label_off(tmp_path, monkeypatch):
@@ -743,9 +722,9 @@ def test_the_front_page_offers_a_closed_new_work_form(tmp_path, monkeypatch):
     assert 'data-agentdeck-action="new_work"' in page.text
     assert 'value="eerovil/agentdeck"' in page.text
     assert "the issue lists only their links and paths. Don't attach secrets." in page.text
-    # #4181: no Work here is started by the deck, so there is nothing to pick.
+    # #4181: no Work here is started by the deck, so there is nothing to pick, nor once
+    # chats may start.
     assert "new-work-advanced" not in page.text
-    # Nor once chats may start: no Work is started from this deck while it is rewritten (#5829).
     _startable(app, monkeypatch)
     assert "new-work-advanced" not in _client(app).get("/").text
     # A form with no default of its own starts on the deck's repository (#6082).
@@ -965,9 +944,15 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         assert await form.locator("[data-new-work-spec-only]").is_hidden()
         await repository.select_option("eerovil/agentdeck")
         await message.fill("Usage chart labels overlap on phone")
-        ticks = [form.locator(f'input[name="{name}"]') for name in ("draft_only", "show_first")]
-        for tick in ticks:
-            await tick.check()
+        # Draft only is the usual press, so it starts ticked and Spec only does not (#6838).
+        ticks = {
+            name: form.locator(f'input[name="{name}"]')
+            for name in ("spec_only", "draft_only", "show_first")
+        }
+        usual = {"spec_only": False, "draft_only": True, "show_first": False}
+        for name, tick in ticks.items():
+            assert await tick.is_checked() is usual[name]
+            await tick.set_checked(not usual[name])
 
         # A refusal answers in words and keeps what was typed.
         await form.locator('button[type="submit"]').click()
@@ -989,8 +974,8 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         await result.locator('[data-new-work-receipt="sent"]').wait_for()
         assert "Filed eerovil/agentdeck#77" in await result.inner_text()
         assert await message.input_value() == ""
-        for tick in ticks:  # each was for that Work alone (#6035, #6124)
-            assert not await tick.is_checked()
+        for name, tick in ticks.items():  # each was for that Work alone (#6035, #6124)
+            assert await tick.is_checked() is usual[name]
         assert await page.evaluate(
             "() => localStorage.getItem('agentdeck:new-work:last-repository')"
         ) == "eerovil/agentdeck"
@@ -1042,15 +1027,21 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         await page.unroute("**/works/new/guess-project")
         await message.fill("")
 
-        # "Guess for me" switched off: a named project moves nothing (#3367).
+        # "Guess for me" switched off: a project named in the words still decides, as it costs
+        # nothing, and no model is asked (#6838).
         app.state.db.record_guessing_enabled(False)
         await page.reload()
         await page.locator("[data-new-work-open]").first.click()
         assert await select.input_value() == "eerovil/agentdeck"
-        await message.fill("The Minecraft server forgets the world on restart")
+        await page.route("**/works/new/guess-project", haiku)
+        await message.fill("The checkout shows the wrong shipping price for Finland")
         await page.wait_for_timeout(1300)
-        assert await select.input_value() == "eerovil/agentdeck"
-        assert await guessed_note.is_hidden()
+        assert await select.input_value() == "eerovil/agentdeck" and len(asked) == 1
+        await message.fill("The Minecraft server forgets the world on restart")
+        await page.wait_for_function(
+            "document.querySelector('dialog#new-work select').value === 'eerovil/game-mod'"
+        )
+        await page.unroute("**/works/new/guess-project")
         await message.fill("")
         app.state.db.record_guessing_enabled(True)
         await page.reload()
@@ -1104,6 +1095,10 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         await fresh.wait_for_function(
             "document.querySelector('dialog#new-work select').value === 'Northwind/issues'"
         )
+        # The project's own tracker, also over the repository last filed to there (#6838).
+        await fresh.evaluate(
+            "localStorage.setItem('agentdeck:new-work:last-repository', 'Northwind/store')"
+        )
         await fresh.reload()
         await fresh.evaluate("""() => {
           const main = document.querySelector('.front-page main');
@@ -1130,12 +1125,6 @@ async def test_a_long_repository_list_is_folded_until_show_all(tmp_path, monkeyp
     from conftest import async_playwright
     from test_web import _live_server
 
-    from agentdeck.providers import PROVIDERS
-
-    # The chat can be branched, so its page has the reply's "Start new work from here" form.
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "fork_refusal", lambda account, session: None
-    )
     # One sorts first, so the browser picks it by itself; that alone does not list it.
     quiet = ("aaa/quiet", *(f"zeta/quiet-{n}" for n in range(1, 6)))
     board = BoardView(
@@ -1190,38 +1179,31 @@ async def test_a_long_repository_list_is_folded_until_show_all(tmp_path, monkeyp
         await page.locator("[data-new-work-open]").first.click()
         assert await box.locator("select[name=repository]").input_value() == "eerovil/agentdeck"
 
-        # A chat's own repository is offered in both its forms, however little used.
+        # A chat's own repository is offered in its form, however little used.
         await page.goto(base + f"/sessions/{key}")
-        for name in ("session-new-work", "fork"):
-            select = page.locator(f"#{name}-repository")
-            assert await select.input_value() == "zeta/quiet-5"
-            assert await select.locator("option").evaluate_all(listed) == [
-                "eerovil/agentdeck", "Northwind/store", "zeta/quiet-5"
-            ]
-        if shots:
-            dialog = page.locator("[data-fork-dialog]")
-            await dialog.evaluate("el => el.showModal()")
-            await dialog.screenshot(path=os.path.join(shots, "new-work-fork-short-list.png"))
+        select = page.locator("#session-new-work-repository")
+        assert await select.input_value() == "zeta/quiet-5"
+        assert await select.locator("option").evaluate_all(listed) == [
+            "eerovil/agentdeck", "Northwind/store", "zeta/quiet-5"
+        ]
         await browser.close()
 
 
 @pytest.mark.browser
 @pytest.mark.asyncio
-async def test_edit_advanced_hides_and_clears_its_picks_for_a_poller_repository(
-    tmp_path, monkeypatch
+async def test_edit_advanced_picks_for_one_work_and_only_where_the_deck_starts_it(
+    three_accounts, tmp_path
 ):
-    """#4181 review: in a form listing a deck-started and a Poller-started repository,
-    moving to the Poller's hides the whole box and sends none of its picks.
+    """#4181, #6838: the box offers the repository's accounts and the chosen one's models, is
+    hidden and sends nothing where this deck starts no Work, and is back on Auto once filed."""
+    import os
 
-    Since the Work rewrite (#5829) the deck starts no Work itself, so nothing reads a pick
-    and no repository is offered one: the box is gone for both, and the form sends no
-    account, model or effort whichever repository is chosen (the route refuses one,
-    ``test_a_pick_files_nothing_while_no_work_is_started``)."""
     from conftest import async_playwright
     from test_web import _live_server
 
-    app, _gh = _app(tmp_path, monkeypatch)
-    _startable(app, monkeypatch)
+    app, _use = three_accounts
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+    sent = "f => ['account_key', 'model', 'effort'].map(n => new FormData(f).get(n))"
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page(viewport={"width": 390, "height": 844},
@@ -1231,22 +1213,42 @@ async def test_edit_advanced_hides_and_clears_its_picks_for_a_poller_repository(
         form = page.locator("dialog#new-work form")
         box = form.locator("[data-new-work-advanced]")
         repository = form.locator('select[name="repository"]')
-        for chosen in ("eerovil/agentdeck", "Northwind/store", "eerovil/agentdeck"):
-            await repository.select_option(chosen)
-            assert await repository.input_value() == chosen
-            assert await box.count() == 0
-            sent = await form.evaluate(
-                "f => ['account_key', 'model', 'effort'].filter(n => new FormData(f).has(n))"
-            )
-            assert sent == []
+        await box.locator("summary").click()
+        account = box.locator("[data-new-work-account]")
+        model = box.locator("[data-new-work-model]")
+        assert await account.locator("option").evaluate_all("o => o.map(x => x.value)") == [
+            "",
+            MAIN,
+            ALT,
+            CODEX,
+        ]
+        await account.select_option(CODEX)
+        assert await model.locator('option[value="opus"]').count() == 0
+        await account.select_option(ALT)
+        await model.select_option("opus")
+        await box.locator("[data-new-work-effort]").select_option("high")
+        if shots:
+            await page.screenshot(path=os.path.join(shots, "new-work-picked.png"))
+        await repository.select_option("Northwind/store")
+        assert await box.is_hidden()
+        assert await form.evaluate(sent) == [None, None, None]
+        await repository.select_option("eerovil/agentdeck")
+        assert await form.evaluate(sent) == ["", "", ""]
+        await box.locator("summary").click()
+        await account.select_option(ALT)
+        await model.select_option("opus")
+        await form.locator('textarea[name="message"]').fill("Fix the chart")
+        await form.locator('button[type="submit"]').click()
+        await page.locator('dialog#new-work [data-new-work-receipt="sent"]').wait_for()
+        assert app.sent == [(ALT, "opus", None)]
+        assert await form.evaluate(sent) == ["", "", ""]
         await browser.close()
 
 
 @pytest.mark.parametrize("where", ["front", "chat"])
 def test_a_filing_carries_no_account_model_or_effort_pick(tmp_path, monkeypatch, where):
-    """#5717 reset the form's account, model and effort picks after each filing. Since the
-    Work rewrite (#5829) the deck starts no Work, so neither form offers a pick even where
-    chats may start, and a filing goes through without one (#5932)."""
+    """Where the Work Controller manages no repository the deck starts no Work, so neither form
+    offers a pick even where chats may start, and a filing goes through without one (#5932)."""
     app, gh = _app(tmp_path, monkeypatch)
     _startable(app, monkeypatch)
     key = "claude_code:test:sid1"
@@ -1362,11 +1364,12 @@ def _early(app, monkeypatch, tmp_path, outcome=None):
     )
     starts: list[tuple] = []
 
-    async def start_agent(request, repo, into, press, body):
+    async def start_agent(request, repo, into, press, body, *, chosen=None, choice=None):
         starts.append((press, body))
         return dict(outcome or {"early": "started"})
 
     monkeypatch.setattr(new_work_start, "start_agent", start_agent)
+    monkeypatch.setattr(new_work_start, "choose", lambda *_: ("claude_code:test", ""))
     return starts
 
 
@@ -1546,7 +1549,7 @@ async def test_a_press_whose_agent_started_stays_and_links_its_chat_on_a_phone(
     state.add_issue(key, IssueRef("eerovil/agentdeck", 2400))
     start_agent = new_work_start.start_agent
 
-    async def bind_later(request, repo, into, press, body):
+    async def bind_later(request, repo, into, press, body, **picked):
         answer = await start_agent(request, repo, into, press, body)
         await asyncio.sleep(0.5)  # the provider names the chat after the receipt is drawn
         state.bind_session_token(new_work_start.token_of(press), started)
@@ -1634,6 +1637,275 @@ def test_an_early_start_that_did_not_start_leaves_the_start_to_the_controller(
     assert (start.outcome, start.phase, start.result) == (None, "new", {"phase": "new"})
 
 
+MAIN, ALT, CODEX = "claude_code:test", "claude_code:alt", "codex:cx"
+
+
+@pytest.fixture
+def three_accounts(tmp_path, monkeypatch):
+    """The deck with two Claude accounts and a Codex one, the repository preferring the first,
+    their usage readable, and a runtime that records each start. Usage: ``use(account, pct)``."""
+    from test_work_controller import _usage
+
+    from agentdeck.config import WorkControllerConfig, WorkControllerRepository
+    from agentdeck.models import Account, InjectResult
+    from agentdeck.web import new_work_start
+
+    app, _gh = _app(tmp_path, monkeypatch)
+    _startable(app, monkeypatch)
+    app.state.accounts.insert(1, Account(ALT, "claude_code", "alt", tmp_path))
+    repo = WorkControllerRepository(
+        repository="eerovil/agentdeck", checkout=str(tmp_path / "co"), account=MAIN
+    )
+    app.state.config.work_controller = WorkControllerConfig(
+        enabled=True, dispatch=True, repositories=[repo]
+    )
+    cache = tmp_path / "usage"
+    cache.mkdir()
+    app.state.config.usage.shared_cache_dir = str(cache)
+    app.sent, app.answer = [], InjectResult(True, session_id="s")
+
+    async def prepare(repo, number, *, name="", branch=""):
+        return tmp_path
+
+    async def start_new(account, provider, cwd, text, **kwargs):
+        app.sent.append((account.key, kwargs["model"], kwargs["effort"]))
+        return InjectResult(True)
+
+    async def new_start_answer(account_key):
+        return app.answer
+
+    monkeypatch.setattr(new_work_start, "prepare_worktree", prepare)
+    monkeypatch.setattr(new_work_start, "refresh_for_start", lambda *args: None)
+    monkeypatch.setattr(app.state.injector, "start_new", start_new)
+    monkeypatch.setattr(app.state.injector, "new_start_answer", new_start_answer)
+    return app, lambda account, pct, hours=48.0: _usage(cache, account, pct, hours)
+
+
+@pytest.mark.parametrize(
+    ("usage", "pinned", "chosen"),
+    [
+        ({MAIN: 95.0, ALT: 60.0, CODEX: 20.0}, [], CODEX),
+        ({MAIN: 95.0, ALT: 20.0, CODEX: 60.0}, [], ALT),
+        ({MAIN: 40.0, ALT: 40.0, CODEX: 40.0}, [], MAIN),
+        ({}, [], MAIN),
+        ({MAIN: 95.0, ALT: 20.0, CODEX: 20.0}, [MAIN], MAIN),
+    ],
+    ids=["codex has most", "alt has most", "all equal", "nothing readable", "pinned"],
+)
+def test_a_press_starts_on_the_account_the_shared_ranking_names(
+    three_accounts, usage, pinned, chosen
+):
+    from agentdeck.web.routes_controller import controller_store
+
+    app, use = three_accounts
+    app.state.config.work_controller.repositories[0].accounts = pinned
+    for account, pct in usage.items():
+        use(account, pct)
+    client = _client(app)
+
+    assert _file(client).status_code == 200
+
+    assert [account for account, *_ in app.sent] == [chosen]
+    press = controller_store(SimpleNamespace(app=app)).new_work("press-0001")
+    assert press.result["account"] == _start_of(app, 77).result["account"] == chosen
+    # The same press again, after the usage turned round: the first answer, no second start.
+    for account in (MAIN, ALT, CODEX):
+        use(account, 1.0 if account != chosen else 99.0)
+    assert "Already filed" in _file(client).text and len(app.sent) == 1
+
+
+def test_a_press_still_starts_with_every_account_full(three_accounts):
+    app, use = three_accounts
+    for account, hours in ((MAIN, 48.0), (ALT, 10.0), (CODEX, 30.0)):
+        use(account, 100.0, hours)
+
+    _file(_client(app))
+
+    assert [account for account, *_ in app.sent] == [ALT]  # the one that clears first
+
+
+def test_a_press_whose_start_was_refused_leaves_the_account_to_the_controller(three_accounts):
+    from agentdeck.models import InjectResult
+
+    app, _use = three_accounts
+    app.answer = InjectResult(False, "at_capacity")
+
+    _file(_client(app))
+
+    assert _start_of(app, 77).result == {"phase": "new"}
+
+
+def test_a_press_with_no_account_to_start_on_still_files_its_issue(three_accounts, monkeypatch):
+    from agentdeck.providers import PROVIDERS
+
+    app, _use = three_accounts
+    for provider in ("claude_code", "codex"):
+        monkeypatch.setattr(PROVIDERS[provider], "can_start_session", lambda account: False)
+
+    filed = _file(_client(app))
+
+    assert filed.status_code == 200 and "its agent waits: no account may start it" in filed.text
+    assert "open the Work chat" not in filed.text
+    assert app.sent == [] and _start_of(app, 77) is None  # the Controller starts it
+
+
+def _picked(client, action_id="press-0001", **pick):
+    data = {"message": "Fix it", "repository": "eerovil/agentdeck", "client_action_id": action_id}
+    return client.post("/works/new", data=data | pick)
+
+
+def _choice_of(app):
+    from agentdeck.web.routes_controller import store_of
+
+    return store_of(app).start_choice("github_issue:eerovil/agentdeck#77")
+
+
+@pytest.mark.parametrize(
+    ("pick", "started"),
+    [
+        ({"account_key": ALT, "model": "opus", "effort": "high"}, (ALT, "opus", "high")),
+        ({"account_key": ALT}, (ALT, None, None)),
+        ({"account_key": CODEX}, (CODEX, None, None)),
+        # Claude's menu, so a Claude account, though Codex has the most room.
+        ({"model": "opus"}, (MAIN, "opus", None)),
+        ({"effort": "high"}, (MAIN, None, "high")),
+    ],
+)
+def test_a_job_runs_on_the_account_model_and_effort_picked_for_it(three_accounts, pick, started):
+    app, use = three_accounts
+    for account, pct in ((MAIN, 40.0), (ALT, 60.0), (CODEX, 10.0)):
+        use(account, pct)
+    client = _client(app)
+
+    assert _picked(client, **pick).status_code == 200
+
+    assert app.sent == [started]
+    assert {k: v for k, v in _choice_of(app)._asdict().items() if v} == pick
+    # For that one job: the next goes by the ranking again.
+    _picked(client, "press-0002")
+    assert app.sent[1:] == [(CODEX, None, None)]
+
+
+@pytest.mark.parametrize(
+    ("pick", "why"),
+    [
+        ({"account_key": "claude_code:gone"}, "claude_code:gone cannot start a job"),
+        ({"account_key": CODEX}, "codex:cx cannot start a job"),
+        ({"account_key": ALT, "model": "gpt-none"}, "does not offer the model"),
+        ({"effort": "sideways"}, "does not offer the effort"),
+    ],
+    ids=["unknown", "not the repository's", "model", "effort"],
+)
+def test_a_pick_that_cannot_be_followed_files_nothing_and_says_why(three_accounts, pick, why):
+    app, _use = three_accounts
+    app.state.config.work_controller.repositories[0].accounts = [MAIN, ALT]
+
+    answer = _picked(_client(app), **pick)
+
+    assert answer.status_code == 422 and why in answer.text
+    assert "X-AgentDeck-New-Work" not in answer.headers  # the form keeps the words
+    assert app.sent == [] and app.state.control_db.work_action("press-0001") is None
+
+
+def test_a_job_picked_onto_a_full_account_waits_for_it(three_accounts):
+    app, use = three_accounts
+    use(ALT, 100.0, 10.0)
+    client = _client(app)
+
+    for text in ("its agent waits: claude_code:alt is full", "Already filed"):
+        answer = _picked(client, account_key=ALT)
+        assert answer.status_code == 200 and text in answer.text
+        assert "open the Work chat" not in answer.text
+    assert app.sent == [] and _start_of(app, 77) is None
+    assert _choice_of(app).account_key == ALT  # what the Controller's start reads
+
+
+def test_a_waiting_job_whose_issue_was_not_filed_keeps_the_words(three_accounts, monkeypatch):
+    app, use = three_accounts
+    use(ALT, 100.0, 10.0)
+    monkeypatch.setattr(gh_cli, "run_once", _Gh((1, b"", b"HTTP 422: no")))
+    client = _client(app)
+
+    for _ in range(2):  # and the same press again
+        answer = _picked(client, account_key=ALT)
+        assert answer.status_code == 409 and "Not filed" in answer.text
+        assert "X-AgentDeck-New-Work" not in answer.headers
+        assert "open the Work chat" not in answer.text and "agent is starting" not in answer.text
+
+
+def test_a_refused_start_keeps_its_pick_for_the_controller(three_accounts):
+    from agentdeck.models import InjectResult
+
+    app, _use = three_accounts
+    app.answer = InjectResult(False, "at_capacity")
+
+    _picked(_client(app), account_key=ALT, model="opus")
+
+    assert _start_of(app, 77).result == {"phase": "new"}
+    assert _choice_of(app)[:2] == (ALT, "opus")
+
+
+def test_a_picked_works_chat_is_never_moved_and_an_unread_pick_is_not_no_pick(
+    three_accounts, monkeypatch
+):
+    import sqlite3
+
+    from agentdeck.chat_start import session_start_choice
+    from agentdeck.web.routes_controller import store_of
+
+    app, _use = three_accounts
+    _picked(_client(app), account_key=ALT)
+    store = store_of(app)
+    key = f"{ALT}:sid9"
+    work = "github_issue:eerovil/agentdeck#77"
+    assert store.record_started(work, f"wc-start:{work}", key)
+
+    assert session_start_choice(app, key).account_key == ALT
+    assert session_start_choice(app, f"{ALT}:a-helper") is None
+
+    def broken(*_args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "start_choice", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        session_start_choice(app, key)
+
+
+def test_every_start_and_move_reads_the_controllers_list_of_accounts(three_accounts):
+    from agentdeck.chat_start import work_accounts
+
+    app, _use = three_accounts
+
+    def listed(repository):
+        return [account.key for account in work_accounts(app, repository)]
+
+    assert listed("EeroVil/AgentDeck") == [MAIN, ALT, CODEX]
+    repo = app.state.config.work_controller.repositories[0]
+    repo.account = CODEX
+    assert listed("eerovil/agentdeck") == [CODEX, MAIN, ALT]
+    repo.accounts = [ALT]
+    assert listed("eerovil/agentdeck") == [ALT]
+    # One the Controller does not manage names no account: the deck's all.
+    assert listed("someone/else") == [MAIN, ALT, CODEX]
+
+
+def test_a_project_model_is_not_given_to_an_account_that_lacks_it(three_accounts, monkeypatch):
+    from agentdeck import poller_ops
+
+    app, use = three_accounts
+    monkeypatch.setattr(poller_ops, "work_models", lambda root: {"eerovil/agentdeck": "sonnet"})
+    client = _client(app)
+    _file(client)
+    use(MAIN, 95.0)
+    use(ALT, 95.0)
+    use(CODEX, 20.0)
+    _file(client, action_id="press-0002")
+
+    assert [(account, model) for account, model, _ in app.sent] == [
+        (MAIN, "sonnet"), (CODEX, None)
+    ]
+
+
 def test_the_early_agent_starts_on_its_own_branch_with_what_was_asked(tmp_path, monkeypatch):
     from agentdeck.config import WorkControllerRepository
     from agentdeck.models import InjectResult
@@ -1659,6 +1931,7 @@ def test_the_early_agent_starts_on_its_own_branch_with_what_was_asked(tmp_path, 
         return answers.pop(0)
 
     monkeypatch.setattr(new_work_start, "prepare_worktree", prepare)
+    _startable(app, monkeypatch)
     refreshed = []
     monkeypatch.setattr(
         new_work_start, "refresh_for_start", lambda config, repo: refreshed.append(repo)
@@ -1689,7 +1962,8 @@ def test_the_early_agent_starts_on_its_own_branch_with_what_was_asked(tmp_path, 
         got = asyncio.run(new_work_start.start_agent(request, repo, None, "press-0001", "x"))
         assert got["early"] == early
     # No such account on this deck: nothing starts, and the Controller starts it later.
-    other = repo.model_copy(update={"account": "codex:none"})
+    other = repo.model_copy(update={"accounts": ["codex:none"]})
+    app.state.config.work_controller.repositories = [other]
     none = asyncio.run(new_work_start.start_agent(request, other, None, "p", "x"))
     assert none["early"] == "none"
     # Only the start that began refreshes the project's shared checkouts (#6396).

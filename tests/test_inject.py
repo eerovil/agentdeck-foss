@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import contextlib
 import json
 import logging
@@ -15,10 +14,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import uvicorn
-from conftest import async_playwright, resized, wait_until
+from chat_rows import with_box
+from conftest import async_playwright, resized
 from deck_chat_guide import guide_holds
 from httpx import ASGITransport, AsyncClient
-from playwright.async_api import expect
 from starlette.datastructures import FormData, Headers, UploadFile
 
 from agentdeck import inject as inject_module
@@ -43,8 +42,6 @@ from agentdeck.models import (
     PendingInteraction,
     Session,
     SessionStatus,
-    TokenTotals,
-    TranscriptDetail,
     TranscriptEvent,
     UsageSnapshot,
     open_questions_id,
@@ -61,9 +58,7 @@ from agentdeck.providers.codex.inject import (
     start_session,
 )
 from agentdeck.providers.codex.transcripts import last_turn_complete
-from agentdeck.quota_retry import message_for
 from agentdeck.session_secrets import IssuedSecret
-from agentdeck.web.render import SESSION_FRAGMENTS_BY_NAME, SessionView, chat_time
 from agentdeck.web.static_files import stylesheet as compiled_css
 from agentdeck.web.uploads import (
     UploadError,
@@ -95,23 +90,6 @@ def started_token(response):
     match = re.search(r"/partials/starting-chat/([0-9a-f]+)", response.text)
     assert match is not None, response.text
     return match.group(1)
-
-
-def render_composer_controls(templates, session):
-    view = SessionView(current=session, effective=session)
-    return SESSION_FRAGMENTS_BY_NAME["composer-controls"].render(templates, view)
-
-
-def render_pending_interaction(templates, session_key, interaction):
-    account_key, session_id = session_key.rsplit(":", 1)
-    session = Session(
-        key=session_key,
-        account_key=account_key,
-        session_id=session_id,
-        status=SessionStatus.IDLE,
-    )
-    view = SessionView(current=session, effective=session, interaction=interaction)
-    return SESSION_FRAGMENTS_BY_NAME["interaction"].render(templates, view)
 
 
 def _line(type_, payload):
@@ -944,56 +922,6 @@ async def test_injection_keeps_image_until_durable_transcript_event(tmp_path):
     await service.stop()
 
 
-async def test_queued_message_remains_visible_after_navigation(tmp_path, monkeypatch):
-    app = _web_app(tmp_path)
-    app.state.app_state.sessions["codex:test:sid"].show_when_idle = True
-    release = asyncio.Event()
-
-    async def fake_inject(
-        account, session, message, *, timeout_s, allow_over_budget=False
-    ):
-        assert allow_over_budget is True
-        await release.wait()
-        return InjectResult(True)
-
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        response = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": "keep this queued"},
-            headers={"origin": "http://test"},
-        )
-        assert response.status_code == 202
-
-    # A new browser/page request sees the authoritative server-side queue on
-    # both the list card and reopened detail page. This load asks for the chat
-    # list — it is about the card, not about #1458's shut default.
-    async with AsyncClient(
-        transport=ASGITransport(app=app),
-        base_url="http://test",
-    ) as client:
-        dashboard = await client.get("/chats?chats=1")
-        detail = await client.get("/sessions/codex:test:sid")
-    assert 'class="card-pending" data-pending-count="1"' in dashboard.text
-    assert "keep this queued" in dashboard.text
-    assert "keep this queued" in detail.text
-    assert 'class="ev user pending-message"' in detail.text
-    assert detail.text.index('class="ev user pending-message"') < detail.text.index(
-        'id="tool-activity"'
-    )
-
-    release.set()
-    for _ in range(10):
-        await asyncio.sleep(0)
-        if not app.state.injector.can_queue("codex:test:sid"):
-            break
-    await app.state.injector.stop()
-
-
 def test_transcript_observation_matches_pending_turns_once_in_fifo_order():
     queued_at = datetime.now(UTC)
     first = QueuedMessage(1, "testing", state="accepted", created_at=queued_at)
@@ -1500,50 +1428,6 @@ async def test_delivery_without_transcript_reaches_terminal_state(tmp_path):
     await service.stop()
 
 
-async def test_session_page_observes_before_rendering_pending_messages(tmp_path, monkeypatch):
-    app = _web_app(tmp_path)
-    queued_at = datetime.now(UTC)
-    item = QueuedMessage(
-        17,
-        "render once",
-        client_action_id="action-17",
-        state="accepted",
-        created_at=queued_at,
-    )
-    app.state.injector._items["codex:test:sid"] = [item]
-    app.state.injector._snapshot("codex:test:sid")
-
-    async def fake_load_transcript(account, session, *, before_seq=None):
-        return TranscriptDetail(
-            events=[
-                TranscriptEvent(
-                    seq=9,
-                    role="user",
-                    text="render once",
-                    ts=queued_at + timedelta(seconds=1),
-                )
-            ],
-            tokens=TokenTotals(),
-            model=None,
-            todos=[],
-            total_events=1,
-            earliest_seq=1,
-        )
-
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "load_transcript", fake_load_transcript)
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    assert response.status_code == 200
-    assert 'data-observed-queue-id="17"' in response.text
-    assert 'data-observed-action-id="action-17"' in response.text
-    assert "data-pending-message" not in response.text
-
-
 async def test_agent_slash_command_clears_its_pending_message(tmp_path):
     service = InjectionService(InjectConfig(enabled=True))
     created_at = datetime(2026, 8, 12, 4, 11, 39, 682000, tzinfo=UTC)
@@ -1623,7 +1507,7 @@ async def test_agent_slash_command_reconciles_cli_separator_whitespace(tmp_path,
 
 async def test_session_sse_observes_before_rendering_transcript_event(tmp_path, monkeypatch):
     from agentdeck.providers import PROVIDERS
-    from agentdeck.web.routes_sse import _session_stream
+    from agentdeck.web.routes_sse import _tail_session
 
     app = _web_app(tmp_path)
     queued_at = datetime.now(UTC)
@@ -1667,15 +1551,15 @@ async def test_session_sse_observes_before_rendering_transcript_event(tmp_path, 
         async def is_disconnected(self):
             return False
 
-    stream = _session_stream(FakeRequest(app), "codex:test:sid", after_seq=9)
+    stream = _tail_session(FakeRequest(app), "codex:test:sid", after_seq=9)
     try:
         # usage and the chat's Deckhand section, then the transcript: no stream sends
         # the old Deckhand panel (#2256), a chat list (#2603) or the done bar (#2599).
-        chunks = [await asyncio.wait_for(stream.__anext__(), timeout=2) for _ in range(3)]
+        chunks = [await asyncio.wait_for(stream.__anext__(), timeout=2) for _ in range(2)]
     finally:
         await stream.aclose()
 
-    transcript = chunks[2]
+    transcript = chunks[1]
     assert "event: transcript" in transcript
     assert "id: 10" in transcript
     assert 'data-observed-queue-id="18"' in transcript
@@ -1694,7 +1578,7 @@ async def test_session_sse_honors_native_eventsource_resume_header(monkeypatch):
     class FakeRequest:
         headers = {"last-event-id": "42"}
 
-    monkeypatch.setattr(routes_sse, "_session_stream", fake_stream)
+    monkeypatch.setattr(routes_sse, "_tail_session", fake_stream)
     response = await routes_sse.session_events(
         FakeRequest(), "codex:test:sid", after_seq="9"
     )
@@ -1718,7 +1602,7 @@ async def test_a_resume_header_naming_a_later_leg_is_carried_through(monkeypatch
     class FakeRequest:
         headers = {"last-event-id": "1.7"}
 
-    monkeypatch.setattr(routes_sse, "_session_stream", fake_stream)
+    monkeypatch.setattr(routes_sse, "_tail_session", fake_stream)
     response = await routes_sse.session_events(
         FakeRequest(), "codex:test:sid", after_seq="3"
     )
@@ -1738,7 +1622,7 @@ async def test_an_unreadable_resume_header_falls_back_to_the_query_cursor(monkey
     class FakeRequest:
         headers = {"last-event-id": "not-a-cursor"}
 
-    monkeypatch.setattr(routes_sse, "_session_stream", fake_stream)
+    monkeypatch.setattr(routes_sse, "_tail_session", fake_stream)
     response = await routes_sse.session_events(
         FakeRequest(), "codex:test:sid", after_seq="3"
     )
@@ -1974,10 +1858,7 @@ async def test_only_a_browser_send_records_a_persons_message(tmp_path):
         said = [words for _, _, words in state.person_replies[chat_id]]
         assert said == ["from the page", "and more"]
         # Each way to take a request back does so on arrival, whatever it answers (#4643).
-        for path in (
-            "inject", "steer", "interrupt", "interaction", "continue", "rollback",
-            "held/none/cancel", "pending/1/dismiss", "pending/1/resend",
-        ):
+        for path in ("inject", "interaction", "continue"):
             state.person_message_arrived("codex:test:sid", f"send-before-{path}")
             state.person_message_accepted("codex:test:sid", f"send-before-{path}", "merge 5")
             assert chat_id in state.person_words
@@ -2104,7 +1985,6 @@ async def test_rejected_secret_delivery_revokes_the_runtime_ticket(tmp_path, mon
 @pytest.mark.parametrize(
     ("path", "extra"),
     [
-        ("/sessions/codex:test:sid/steer", {}),
         ("/sessions/new", {"account_key": "codex:test", "cwd": "/tmp"}),
     ],
 )
@@ -2122,246 +2002,6 @@ async def test_secret_command_is_reserved_outside_existing_session_inject(
 
     assert response.status_code == 422
     assert token not in response.text
-
-
-@pytest.mark.browser
-async def test_secret_command_never_enters_drafts_or_optimistic_transcript(
-    tmp_path, monkeypatch
-):
-    app = _web_app(tmp_path, max_message_chars=1000)
-    issue_release = asyncio.Event()
-    provider_release = asyncio.Event()
-    submitted = {}
-    delivered = []
-
-    async def issue(_socket, **kwargs):
-        submitted.update(kwargs)
-        await issue_release.wait()
-        return IssuedSecret(ticket="opaque-ticket", name=kwargs["name"])
-
-    async def inject(_account, _session, message, *, timeout_s, **_kwargs):
-        delivered.append(message)
-        await provider_release.wait()
-        return InjectResult(True)
-
-    monkeypatch.setattr("agentdeck.web.routes_actions.issue_runtime_secret", issue)
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", inject)
-    token = "browser-token-must-stay-private"
-
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
-        page = await browser.new_page(viewport={"width": 390, "height": 844})
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-        await page.locator("#inject-message").fill(f"/secret SERVICE_TOKEN {token}")
-        assert token not in await page.evaluate(
-            "JSON.stringify(Object.fromEntries(Object.keys(sessionStorage).map("
-            "key => [key, sessionStorage.getItem(key)])))"
-        )
-
-        async with page.expect_response(
-            lambda response: response.url.endswith("/sessions/codex:test:sid/inject")
-        ) as response_info:
-            await page.locator("#composer-controls button", has_text="Send").click()
-            await page.locator(".optimistic-message").wait_for()
-            optimistic = await page.locator(".optimistic-message").inner_text()
-            assert "Temporary secret SERVICE_TOKEN submitted securely" in optimistic
-            assert token not in optimistic
-            assert await page.evaluate(
-                "document.querySelector('.inject-form')._agentdeckSendRetryPayload == null"
-            )
-            issue_release.set()
-        response = await response_info.value
-        assert response.status == 202, await response.text()
-        await page.wait_for_function("document.querySelector('#inject-message').value === ''")
-        assert token not in await page.evaluate(
-            "JSON.stringify(Object.fromEntries(Object.keys(sessionStorage).map("
-            "key => [key, sessionStorage.getItem(key)])))"
-        )
-        assert token not in await page.locator("body").inner_text()
-        assert token not in await page.content()
-        assert submitted["value"] == token
-        assert len(delivered) == 1
-        assert token not in delivered[0]
-
-        screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
-        if screenshot_dir:
-            await page.screenshot(
-                path=str(Path(screenshot_dir) / "issue-1165-temporary-secret.png")
-            )
-        provider_release.set()
-        await browser.close()
-
-    await app.state.injector.stop()
-
-
-_PNG_1PX = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
-)
-
-
-@pytest.mark.browser
-async def test_composer_sends_an_image_alone_but_never_an_empty_box(tmp_path, monkeypatch):
-    app = _web_app(tmp_path, max_message_chars=1000)
-    delivered = []
-    release = asyncio.Event()
-
-    async def inject(_account, _session, message, *, timeout_s, images=None, **_kwargs):
-        delivered.append((message, len(images or [])))
-        await release.wait()
-        return InjectResult(True)
-
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", inject)
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
-        page = await browser.new_page(viewport={"width": 390, "height": 844})
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-        sends = []
-        page.on("request", lambda r: sends.append(r) if r.url.endswith("/inject") else None)
-        # Nothing typed and nothing attached sends nothing, as `required` did (#3790).
-        await page.locator("#inject-message").press("Enter")
-        await page.locator("#composer-controls button", has_text="Send").click()
-        assert sends == [] and await page.locator(".optimistic-message").count() == 0
-
-        await page.locator("#inject-images").set_input_files(
-            [{"name": "shot.png", "mimeType": "image/png", "buffer": base64.b64decode(_PNG_1PX)}]
-        )
-        async with page.expect_response(lambda r: r.url.endswith("/inject")) as answer:
-            await page.locator("#composer-controls button", has_text="Send").click()
-        assert (await answer.value).status == 202
-        row = page.locator(".optimistic-message, [data-pending-message]").first
-        await row.locator("img").first.wait_for()
-        assert "See the attached image." in await row.inner_text()
-        for _ in range(50):
-            if delivered:
-                break
-            await asyncio.sleep(0.02)
-        assert delivered == [("See the attached image.", 1)]
-        screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
-        if screenshot_dir:
-            await page.screenshot(path=str(Path(screenshot_dir) / "issue-3790-image-only.png"))
-        release.set()
-        await browser.close()
-
-    await app.state.injector.stop()
-
-
-@pytest.mark.browser
-async def test_a_refused_send_shows_why_it_was_refused(tmp_path, monkeypatch):
-    """#1171: a bare "Failed · retry" hid the sentence the server wrote for the person.
-
-    A refused `/secret` looked exactly like a dropped network request, and its
-    retry could never work, because the value is deliberately kept out of the
-    retry buffer and the saved draft.
-    """
-    app = _web_app(tmp_path, max_message_chars=1000)
-
-    async def reject(*_args, **_kwargs):
-        return InjectResult(False, "this session is not accepting messages right now")
-
-    app.state.injector.start = reject
-
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
-        page = await browser.new_page(viewport={"width": 390, "height": 844})
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-
-        await page.locator("#inject-message").fill("an ordinary message")
-        await page.locator("#composer-controls button", has_text="Send").click()
-        ordinary = page.locator(".optimistic-message.failed").first
-        await ordinary.wait_for()
-        ordinary_text = await ordinary.inner_text()
-        assert "this session is not accepting messages right now" in ordinary_text
-        assert "Failed · retry" in ordinary_text
-
-        await page.locator("#inject-message").fill("/secret SERVICE_TOKEN")
-        await page.locator("#composer-controls button", has_text="Send").click()
-        secret = page.locator(".optimistic-message.failed").last
-        await secret.wait_for()
-        await page.wait_for_function(
-            "document.querySelectorAll('.optimistic-message.failed').length === 2"
-        )
-        secret_text = await secret.inner_text()
-        assert "The secret value cannot be empty" in secret_text
-        assert "Failed · re-enter the secret" in secret_text
-        assert "Failed · retry" not in secret_text
-
-        screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
-        if screenshot_dir:
-            await page.screenshot(
-                path=str(Path(screenshot_dir) / "issue-1171-refusal-reason.png")
-            )
-        await browser.close()
-
-    await app.state.injector.stop()
-
-
-@pytest.mark.browser
-async def test_a_long_refused_send_shows_why_outside_the_collapsed_preview(
-    tmp_path, monkeypatch
-):
-    """#1802: message collapse swallowed the sentence #1171 put on the row.
-
-    ``prepare`` sweeps every non-head child of a message row into the body it
-    clamps to three lines, and the refusal note was one of those children. On a
-    message long enough to collapse, the reason went behind "Show more" and the
-    row read only "Failed · retry" — so the same conclusive refusal was retried
-    over and over.
-    """
-    app = _web_app(tmp_path, max_message_chars=1000)
-
-    async def reject(*_args, **_kwargs):
-        return InjectResult(False, "this session is not accepting messages right now")
-
-    app.state.injector.start = reject
-
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
-        page = await browser.new_page(viewport={"width": 390, "height": 844})
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-
-        await page.locator("#inject-message").fill(
-            "why is this in the \"other\" section? " * 12
-        )
-        await page.locator("#composer-controls button", has_text="Send").click()
-        row = page.locator(".optimistic-message.failed").first
-        await row.wait_for()
-        await page.wait_for_selector(".optimistic-message.failed .message-error")
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message.failed')"
-            ".classList.contains('message-collapsible')"
-        )
-        assert await row.locator(".message-collapse-toggle").inner_text() == "Show more"
-
-        placement = await page.evaluate(
-            """() => {
-              const row = document.querySelector('.optimistic-message.failed');
-              const body = row.querySelector('.ev-message-body');
-              const note = row.querySelector('.message-error');
-              return {
-                insideClamp: body.contains(note),
-                belowClamp:
-                  note.getBoundingClientRect().top >=
-                  body.getBoundingClientRect().bottom,
-                height: note.getBoundingClientRect().height,
-              };
-            }"""
-        )
-        assert placement["insideClamp"] is False
-        assert placement["belowClamp"] is True
-        assert placement["height"] > 0
-
-        screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
-        if screenshot_dir:
-            await page.screenshot(
-                path=str(Path(screenshot_dir) / "issue-1802-collapsed-refusal.png")
-            )
-        await browser.close()
-
-    await app.state.injector.stop()
 
 
 def _continue_app(tmp_path, session_cwd=None, max_message_chars=2000):
@@ -2389,13 +2029,6 @@ def _continue_app(tmp_path, session_cwd=None, max_message_chars=2000):
         )
     )
     return app
-
-
-def _merged_worker_worktree(tmp_path):
-    """The end state of every kanban card: repository kept, worktree cleaned up."""
-    repository = tmp_path / "project"
-    (repository / ".git").mkdir(parents=True)
-    return repository, repository / ".worktrees" / "issue-743"
 
 
 async def test_new_chat_cwd_options_hide_nested_home_directories_and_worktrees(
@@ -2539,278 +2172,6 @@ async def test_session_transcript_json_exposes_complete_normalized_history(
     await app.state.injector.stop()
 
 
-async def test_continue_chat_starts_cross_provider_with_transcript_fetch_prompt(
-    tmp_path, monkeypatch
-):
-    claude_root = tmp_path / "claude-alt"
-    claude_root.mkdir()
-    (claude_root / "settings.json").write_text(
-        json.dumps({"model": "opus", "effortLevel": "high"})
-    )
-    app = _continue_app(tmp_path)
-    received = {}
-    departure = {}
-    destination_key = "claude_code:alt:new-sid"
-
-    async def fake_inject(account, session, message, **kwargs):
-        departure.update(
-            account=account, session=session, message=message, kwargs=kwargs
-        )
-        return InjectResult(True)
-
-    async def fake_start(
-        account,
-        cwd,
-        message,
-        *,
-        timeout_s,
-        model=None,
-        allow_over_budget=False,
-        session_token=None,
-        past_cap=False,
-    ):
-        received.update(
-            account=account,
-            cwd=cwd,
-            message=message,
-            model=model,
-            allow_over_budget=allow_over_budget,
-            past_cap=past_cap,
-        )
-        return InjectResult(True, session_id="new-sid")
-
-    async def fake_scan(account, only=None):
-        return [
-            Session(
-                destination_key,
-                account.key,
-                "new-sid",
-                SessionStatus.IDLE,
-                cwd=tmp_path,
-                capabilities=frozenset({Capability.TRANSCRIPT, Capability.INJECT}),
-            )
-        ]
-
-    from agentdeck.providers import PROVIDERS
-
-    target_provider = PROVIDERS["claude_code"]
-    selected_model = target_provider.selectable_models[0].value
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
-    monkeypatch.setattr(target_provider, "can_start_session", lambda account: True)
-    monkeypatch.setattr(target_provider, "start_session", fake_start)
-    monkeypatch.setattr(target_provider, "scan_sessions", fake_scan)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        detail = await client.get("/sessions/codex:test:sid")
-        assert detail.status_code == 200
-        assert 'hx-post="/sessions/codex:test:sid/continue"' in detail.text
-        # One element holds both of its buttons while a press goes (#5592).
-        assert 'hx-disabled-elt="find .continue-actions"' in detail.text
-        assert '<fieldset class="continue-actions">' in detail.text
-        assert '<option value="claude_code:alt" data-provider="claude_code"' in detail.text
-        assert 'data-default-model="Opus"' in detail.text
-        assert (
-            'data-default-effort="High">alt · claude code</option>'
-            in detail.text
-        )
-        assert 'id="continue-chat-model"' in detail.text
-        # The source account is now an allowed continue target too.
-        assert '<option value="codex:test"' in detail.text.split(
-            '<div class="continue-chat">', 1
-        )[1].split("</div>", 1)[0]
-        assert "Continue in new chat" in detail.text
-
-        invalid_model = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "claude_code:alt", "model": "not-a-model"},
-            headers={"origin": "http://test"},
-        )
-        assert invalid_model.status_code == 422
-        # The refusal is a sentence in the control's own result slot, not a JSON
-        # detail htmx would drop on the floor (#746).
-        assert invalid_model.headers["content-type"].startswith("text/html")
-        assert 'id="continue-session-result"' in invalid_model.text
-        assert "does not offer the model" in invalid_model.text
-
-        response = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "claude_code:alt", "model": selected_model},
-            headers={"origin": "http://test"},
-        )
-        assert response.status_code == 202
-        assert 'id="continue-session-result"' in response.text
-        # Nothing navigates: the start is watched in the control's own result
-        # slot and the chat turns up in the chat list on its own (#1799).
-        assert "hx-redirect" not in response.headers
-        starting_token = started_token(response)
-        starting_url = f"/sessions/starting/{starting_token}"
-        for _ in range(10):
-            await asyncio.sleep(0)
-            status = app.state.injector.new_status("claude_code:alt")
-            if status and status.state == "complete":
-                break
-
-        assert received["account"].key == "claude_code:alt"
-        assert received["cwd"] == tmp_path
-        assert received["allow_over_budget"] is True
-        # No browser header here, as an agent's press has none: it passes the cap too (#5598).
-        assert received["past_cap"] is True
-        assert received["model"] == selected_model
-        # The new chat starts small and is told how to read the old one in parts,
-        # instead of being sent to read it all (#4169).
-        assert "transcript.json" not in received["message"]
-        assert "agentdeck chat-read codex:test:sid --outline" in received["message"]
-        assert "applies only to that old chat, not to this session" in received["message"]
-        # An idle source stays asleep: any message would pay for its whole context.
-        for _ in range(10):
-            await asyncio.sleep(0)
-        assert departure == {}
-
-        waiting = await client.get(
-            f"/partials/starting-chat/{starting_token}"
-            "?result_id=continue-session-result"
-        )
-        assert waiting.status_code == 200
-        assert 'id="continue-session-result"' in waiting.text
-        chat = app.state.budget_db.chat_for_session(destination_key)
-        assert chat is not None
-        assert chat.legs == ("codex:test:sid", destination_key)
-        assert f'data-session-url="/chats/{chat.chat_id}"' in waiting.text
-        assert 'data-starting-state="ready"' in waiting.text
-        assert app.state.app_state.sessions.get(destination_key) is not None
-
-        # The link the departure message left in the source chat outlives the
-        # page it used to open: it forwards to the chat the start became (#1799).
-        forwarded = await client.get(starting_url)
-        assert forwarded.status_code == 303
-        assert forwarded.headers["location"] == f"/chats/{chat.chat_id}"
-
-        # Pressing Continue again is not a fork and is not a dead end. The
-        # press resolves the leg the chat is now on, and the new leg joins the
-        # end of the chain — which is what the automatic switch paths have
-        # always done. This used to answer "this chat already has a successor.
-        # Open its current chat instead", on the page that already *is* its
-        # current chat (#1582).
-        again = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "codex:test"},
-            headers={"origin": "http://test"},
-        )
-        assert again.status_code == 202
-        assert "already has a successor" not in again.text
-    await app.state.injector.stop()
-
-
-async def test_continue_chat_steers_an_active_source_to_stop_immediately(
-    tmp_path, monkeypatch
-):
-    (tmp_path / "claude-alt").mkdir()
-    app = _continue_app(tmp_path)
-    source = app.state.app_state.sessions["codex:test:sid"]
-    app.state.app_state.update_session(
-        replace(
-            source,
-            thinking=True,
-            capabilities=frozenset(
-                {Capability.TRANSCRIPT, Capability.INJECT, Capability.STEER}
-            ),
-        )
-    )
-    steered = {}
-
-    async def fake_cursor(account, session):
-        return 0, 0
-
-    async def fake_steer(account, session, message, **kwargs):
-        steered.update(account=account, session=session, message=message, kwargs=kwargs)
-        return InjectResult(True)
-
-    async def fake_inject(*args, **kwargs):
-        raise AssertionError("an active source must be steered, not queued")
-
-    async def fake_start(account, cwd, message, **kwargs):
-        return InjectResult(True, session_id="continued-sid")
-
-    from agentdeck.providers import PROVIDERS
-
-    source_provider = PROVIDERS["codex"]
-    target_provider = PROVIDERS["claude_code"]
-    monkeypatch.setattr(source_provider, "transcript_cursor", fake_cursor)
-    monkeypatch.setattr(source_provider, "steer", fake_steer)
-    monkeypatch.setattr(source_provider, "inject", fake_inject)
-    monkeypatch.setattr(target_provider, "can_start_session", lambda account: True)
-    monkeypatch.setattr(target_provider, "start_session", fake_start)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "claude_code:alt"},
-            headers={"origin": "http://test"},
-        )
-
-    assert response.status_code == 202
-    assert steered["account"].key == "codex:test"
-    assert steered["session"].key == "codex:test:sid"
-    assert "[Continue in new chat](http://test/sessions/starting/" in steered["message"]
-    assert steered["message"].endswith("then stop.")
-    assert steered["kwargs"]["allow_over_budget"] is True
-    await app.state.injector.stop()
-
-
-async def test_continue_chat_does_not_wake_a_source_whose_turn_just_ended(
-    tmp_path, monkeypatch
-):
-    """A refused steer means the turn ended: queueing it would wake an idle chat (#4169)."""
-    (tmp_path / "claude-alt").mkdir()
-    app = _continue_app(tmp_path)
-    source = app.state.app_state.sessions["codex:test:sid"]
-    app.state.app_state.update_session(
-        replace(
-            source,
-            capabilities=frozenset(
-                {Capability.TRANSCRIPT, Capability.INJECT, Capability.STEER}
-            ),
-        )
-    )
-    steers = []
-
-    async def fake_cursor(account, session):
-        return 0, 0
-
-    async def fake_steer(account, session, message, **kwargs):
-        steers.append(message)
-        return InjectResult(False, "no active turn")
-
-    async def fake_inject(*args, **kwargs):
-        raise AssertionError("the source chat must stay asleep")
-
-    async def fake_start(account, cwd, message, **kwargs):
-        return InjectResult(True, session_id="continued-sid")
-
-    from agentdeck.providers import PROVIDERS
-
-    source_provider = PROVIDERS["codex"]
-    target_provider = PROVIDERS["claude_code"]
-    monkeypatch.setattr(source_provider, "transcript_cursor", fake_cursor)
-    monkeypatch.setattr(source_provider, "steer", fake_steer)
-    monkeypatch.setattr(source_provider, "inject", fake_inject)
-    monkeypatch.setattr(target_provider, "can_start_session", lambda account: True)
-    monkeypatch.setattr(target_provider, "start_session", fake_start)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "claude_code:alt"},
-            headers={"origin": "http://test"},
-        )
-        for _ in range(10):
-            await asyncio.sleep(0)
-
-    assert response.status_code == 202
-    assert len(steers) == 1
-    await app.state.injector.stop()
-
-
 def _cold_chat_app(tmp_path, **changes):
     """A costly codex chat whose cache went a minute ago (#4169)."""
     from agentdeck.chat_use import ChatUse
@@ -2824,18 +2185,28 @@ def _cold_chat_app(tmp_path, **changes):
     return app, gone
 
 
+def _phrases(app):
+    from agentdeck.composer_phrases import composer_phrases
+
+    return composer_phrases(app.state.db)
+
+
+def _asks_first(app):
+    """What the chat page and its send route ask of the chat."""
+    from types import SimpleNamespace
+
+    from agentdeck.web.deps import resolve_session
+    from agentdeck.web.routes_pages import _cold_chat
+
+    request = SimpleNamespace(app=app)
+    return _cold_chat(request, *resolve_session(request, "codex:test:sid"))
+
+
 async def test_a_costly_chat_whose_cache_has_gone_asks_before_a_message_wakes_it(tmp_path):
-    """The bar is rendered hidden, marked to ask, and its read says the same (#4169)."""
     app, gone = _cold_chat_app(tmp_path)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-        found = await client.get("/sessions/codex:test:sid/cold-chat")
-    bar = page.text.split("data-cold-chat", 1)[1].split("</div>\n</div>", 1)[0]
-    assert "data-ask" in bar and f'data-stamp="{gone.isoformat()}"' in bar
-    assert 'data-account-key="codex:test"' in bar
+    cold = _asks_first(app)
     # 200k tokens written to the cache again: 0.056 % of the week.
-    assert "<strong data-cold-cost>0.056 %</strong>" in bar
-    assert found.json() == {"ask": True, "cost": "0.056", "stamp": gone.isoformat()}
+    assert (cold.cost, cold.stamp) == ("0.056", gone.isoformat())
     await app.state.injector.stop()
 
 
@@ -2877,431 +2248,7 @@ async def test_a_chat_page_asks_nothing_when_waking_costs_little_or_cannot_be_av
     changes = {key: value() if callable(value) else value for key, value in changes.items()}
     app, _gone = _cold_chat_app(tmp_path, **changes)
     app.state.app_state.set_chat_use({"codex:test:sid": ChatUse(use, 200_000)})
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        found = await client.get("/sessions/codex:test:sid/cold-chat")
-    assert found.json() == {"ask": False}
-    await app.state.injector.stop()
-
-
-async def test_continue_puts_the_persons_message_first_and_watches_it_in_the_composer(
-    tmp_path, monkeypatch
-):
-    """The cold-chat bar's New chat: the old chat's account, its message, the note after."""
-    app = _continue_app(tmp_path)
-    received = []
-
-    async def fake_start(account, cwd, message, **kwargs):
-        received.append((account.key, message, kwargs.get("effort")))
-        return InjectResult(True, session_id="continued-sid")
-
-    async def fake_inject(*args, **kwargs):
-        raise AssertionError("the old chat must stay asleep")
-
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(provider, "inject", fake_inject)
-    monkeypatch.setattr(provider, "can_start_session", lambda account: True)
-    monkeypatch.setattr(provider, "start_session", fake_start)
-    form = {
-        "mode": "transcript",
-        "account_key": "codex:test",
-        "result_id": "inject-result",
-    }
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        monkeypatch.setattr(provider, "user_message_refusal", lambda text: "Not that word.")
-        refused = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data=form | {"message": "Stuck?"},
-            headers={"origin": "http://test"},
-        )
-        monkeypatch.setattr(provider, "user_message_refusal", lambda text: None)
-        secret = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data=form | {"message": "/secret TOKEN hunter2"},
-            headers={"origin": "http://test"},
-        )
-        too_long = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data=form | {"message": "x" * 2000},
-            headers={"origin": "http://test"},
-        )
-        state = app.state.app_state
-        chat_id = state.chat_identity_key("codex:test:sid")
-        assert state.person_message_at([chat_id]) is None, "refusals record nothing"
-        response = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data=form | {"message": "  Fix the button.  ", "effort": "high"},
-            headers={"origin": "http://test", "hx-request": "true"},
-        )
-        for _ in range(10):
-            await asyncio.sleep(0)
-    # #4562: the person's words start the chat's next leg, the same chat.
-    assert state.person_message_at([chat_id]) is not None
-    assert refused.status_code == 422 and "Not that word." in refused.text
-    assert 'id="inject-result"' in refused.text
-    assert secret.status_code == 422 and "existing session" in secret.text
-    assert "hunter2" not in secret.text
-    assert too_long.status_code == 422 and "too long" in too_long.text
-    assert response.status_code == 202 and 'id="inject-result"' in response.text
-    assert [(key, effort) for key, _, effort in received] == [("codex:test", "high")]
-    first, note = received[0][1].split("\n\n", 1)
-    assert first == "Fix the button."
-    assert "agentdeck chat-read codex:test:sid --outline" in note
-    await app.state.injector.stop()
-
-
-@pytest.mark.browser
-async def test_the_cold_chat_bar_asks_on_a_phone_and_starts_a_new_chat(tmp_path, monkeypatch):
-    """At 390 px: the bar stands in the composer's place; Wake it gives the composer back
-    and is remembered; New chat sends the typed text through Continue, refuses a file it
-    could not carry, and closes the box once the new chat runs (#4169)."""
-    from agentdeck import issue_post
-    from agentdeck.web import routes_actions
-
-    app, _gone = _cold_chat_app(tmp_path)
-    source = app.state.app_state.sessions["codex:test:sid"]
-    app.state.app_state.update_session(
-        replace(source, capabilities=frozenset({*source.capabilities, Capability.EFFORT}))
-    )
-    # The chat belongs to a Work, so its box offers to post to the issue.
-    chip = issue_post.shown_target("eerovil/agentdeck#4169")
-    monkeypatch.setattr(issue_post, "issue_post_target", lambda state, key: chip)
-    received = []
-    efforts = []
-
-    async def fake_start(account, cwd, message, **kwargs):
-        received.append(message)
-        efforts.append(kwargs.get("effort"))
-        return InjectResult(True, session_id="continued-sid")
-
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(provider, "can_start_session", lambda account: True)
-    monkeypatch.setattr(provider, "start_session", fake_start)
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 390, "height": 800}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-        bar = page.locator("[data-cold-chat]")
-        await expect(bar).to_be_visible()
-        await expect(page.locator("form.inject-form")).to_be_hidden()
-        box = await bar.bounding_box()
-        assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390
-        assert not await page.evaluate("document.documentElement.scrollWidth > innerWidth")
-
-        # Coming back to the tab asks again, with one read: here the chat woke elsewhere,
-        # then went cold on a new cache.
-        state = app.state.app_state
-        source = state.sessions["codex:test:sid"]
-        returned = "document.dispatchEvent(new Event('visibilitychange'))"
-        later = datetime.now(UTC) + timedelta(minutes=50)
-        state.update_session(replace(source, cache_expires_at=later))
-        await page.evaluate(returned)
-        await expect(page.locator("form.inject-form")).to_be_visible()
-        await expect(bar).to_be_hidden()
-        newer = datetime.now(UTC) - timedelta(seconds=5)
-        state.update_session(replace(source, cache_expires_at=newer))
-        await page.evaluate(returned)
-        await expect(bar).to_be_visible()
-        await expect(bar).to_have_attribute("data-stamp", newer.isoformat())
-
-        await bar.get_by_role("button", name="Wake it").click()
-        await expect(page.locator("form.inject-form")).to_be_visible()
-        await expect(bar).to_be_hidden()
-        await page.reload()
-        await expect(page.locator("form.inject-form")).to_be_visible()
-        await expect(bar).to_be_hidden()
-
-        await page.evaluate("localStorage.clear()")
-        await page.reload()
-        # A box ticked to post to the issue before New chat: a new chat posts nowhere.
-        await expect(bar).to_be_visible()
-        await page.wait_for_load_state("load")
-        await page.evaluate("document.querySelector('[data-issue-post-box]').checked = true")
-        assert await page.locator("[data-issue-post-box]").is_checked()
-        await bar.get_by_role("button", name="New chat").click()
-        await expect(page.locator("label[data-cold-label]")).to_have_text("This starts a new chat")
-        await expect(page.locator(".issue-post-menu")).to_be_hidden()
-        assert not await page.locator("[data-issue-post-box]").is_checked()
-        await expect(page.locator("#inject-message")).to_have_attribute(
-            "placeholder", "What should the new chat do?"
-        )
-        await expect(page.locator(".inject-form select[name=effort]")).to_have_count(0)
-        posts = []
-        page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
-        await page.locator("#inject-message").fill("Fix the button.")
-        # A refused start says why on a line inside the box, and the text stays (#6334).
-        with monkeypatch.context() as refused:
-            refused.setattr(
-                routes_actions, "_continue_refusal", lambda *_: (routes_actions._RUN_UNKNOWN, None)
-            )
-            await page.locator("#inject-message").press("Enter")
-            why = page.locator("#inject-result")
-            await expect(why).to_contain_text("Could not tell")
-        # htmx shows the new text with the old line's class for a moment (#6381).
-        await expect(why).to_have_class(re.compile(r"\bfailed\b"))
-        assert received == [] and len(posts) == 1
-        posts.clear()
-        await expect(page.locator("#inject-message")).to_have_value("Fix the button.")
-        line = await why.bounding_box()
-        typed = await page.locator("#inject-message").bounding_box()
-        assert line and typed and line["x"] >= 0 and line["x"] + line["width"] <= 390
-        assert line["width"] > 300 and line["y"] >= typed["y"] + typed["height"]
-        assert await why.evaluate("el => el.scrollWidth <= el.clientWidth")
-        # An attached file would not reach the new chat, so the start waits for its removal.
-        await page.locator("#inject-images").set_input_files(
-            files=[{"name": "shot.png", "mimeType": "image/png", "buffer": b"\x89PNG"}]
-        )
-        await page.locator("#inject-message").press("Enter")
-        await expect(page.locator("#inject-result")).to_contain_text("text only")
-        assert posts == [] and received == []
-        await page.locator(".paste-remove").click()
-        await page.locator("#inject-message").press("Enter")
-        await expect(page.locator("#inject-result")).to_contain_text("chat started")
-        for _ in range(200):
-            if received:
-                break
-            await asyncio.sleep(0.02)
-        assert received[0].startswith("Fix the button.\n\n") and efforts == [None]
-        # The box closes once the new chat runs: a second send starts nothing and wakes
-        # nothing.
-        await expect(page.locator("#inject-message")).to_be_hidden()
-        await expect(page.locator("#inject-message")).to_be_disabled()
-        await expect(page.locator(".inject-form .composer-actions")).to_be_hidden()
-        await page.evaluate("document.querySelector('form.inject-form').requestSubmit()")
-        await page.evaluate(returned)
-        await expect(bar).to_be_hidden()
-        await asyncio.sleep(0.2)
-        assert len(received) == 1 and len(posts) == 1
-
-        # A chat opened in place, as a phone opens a front-page row's chat, asks too.
-        other = await context.new_page()
-        await other.goto(f"{base_url}/")
-        await other.wait_for_function("window.AgentDeckSessionNavigation && window.htmx")
-        await other.evaluate("window.__samePage = true")
-        await other.evaluate("AgentDeckSessionNavigation.open('/sessions/codex:test:sid')")
-        await expect(other.locator("[data-cold-chat]")).to_be_visible()
-        await expect(other.locator("form.inject-form")).to_be_hidden()
-        assert await other.evaluate("window.__samePage") is True
-        await browser.close()
-    await app.state.injector.stop()
-
-
-async def test_continue_chat_keeps_the_destination_when_source_steering_is_uncertain(
-    tmp_path, monkeypatch
-):
-    (tmp_path / "claude-alt").mkdir()
-    app = _continue_app(tmp_path)
-    source = app.state.app_state.sessions["codex:test:sid"]
-    app.state.app_state.update_session(
-        replace(
-            source,
-            thinking=True,
-            capabilities=frozenset(
-                {Capability.TRANSCRIPT, Capability.INJECT, Capability.STEER}
-            ),
-        )
-    )
-
-    async def fake_cursor(account, session):
-        return 0, 0
-
-    async def fake_steer(account, session, message, **kwargs):
-        raise RuntimeError("connection lost after send")
-
-    async def fake_inject(*args, **kwargs):
-        raise AssertionError("an uncertain write must never be retried")
-
-    async def fake_start(account, cwd, message, **kwargs):
-        return InjectResult(True, session_id="continued-sid")
-
-    from agentdeck.providers import PROVIDERS
-
-    source_provider = PROVIDERS["codex"]
-    target_provider = PROVIDERS["claude_code"]
-    monkeypatch.setattr(source_provider, "transcript_cursor", fake_cursor)
-    monkeypatch.setattr(source_provider, "steer", fake_steer)
-    monkeypatch.setattr(source_provider, "inject", fake_inject)
-    monkeypatch.setattr(target_provider, "can_start_session", lambda account: True)
-    monkeypatch.setattr(target_provider, "start_session", fake_start)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "claude_code:alt"},
-            headers={"origin": "http://test"},
-        )
-
-    assert response.status_code == 202
-    assert "hx-redirect" not in response.headers
-    assert started_token(response)
-    await app.state.injector.stop()
-
-
-@pytest.mark.browser
-async def test_continue_chat_leaves_a_link_and_stop_reply_in_the_source_chat(
-    tmp_path, monkeypatch
-):
-    (tmp_path / "claude-alt").mkdir()
-    app = _continue_app(tmp_path)
-    # Only a chat with a turn running hears about the move; an idle one is left
-    # asleep (#4169), so the source here is mid-turn and is steered.
-    source = app.state.app_state.sessions["codex:test:sid"]
-    app.state.app_state.update_session(
-        replace(
-            source,
-            thinking=True,
-            capabilities=frozenset(
-                {Capability.TRANSCRIPT, Capability.INJECT, Capability.STEER}
-            ),
-        )
-    )
-    events = []
-
-    async def fake_cursor(account, session):
-        return 0, len(events)
-
-    async def fake_read(account, session, after_seq=0):
-        return [event for event in events if event.seq > after_seq]
-
-    async def fake_steer(account, session, message, **kwargs):
-        destination_url = message.split("](", 1)[1].split(")", 1)[0]
-        delivered_at = datetime.now(UTC)
-        events.extend(
-            [
-                TranscriptEvent(seq=1, role="user", text=message, ts=delivered_at),
-                TranscriptEvent(
-                    seq=2,
-                    role="assistant",
-                    text=(
-                        "[Continue in new chat]"
-                        f"({destination_url}). I have stopped work in this chat."
-                    ),
-                    ts=delivered_at,
-                ),
-            ]
-        )
-        return InjectResult(True)
-
-    async def fake_inject(*args, **kwargs):
-        raise AssertionError("an active source must be steered, not queued")
-
-    async def fake_start(account, cwd, message, **kwargs):
-        return InjectResult(True, session_id="continued-sid")
-
-    from agentdeck.providers import PROVIDERS
-
-    source_provider = PROVIDERS["codex"]
-    target_provider = PROVIDERS["claude_code"]
-    monkeypatch.setattr(source_provider, "transcript_cursor", fake_cursor)
-    monkeypatch.setattr(source_provider, "read_transcript", fake_read)
-    monkeypatch.setattr(source_provider, "steer", fake_steer)
-    monkeypatch.setattr(source_provider, "inject", fake_inject)
-    monkeypatch.setattr(target_provider, "can_start_session", lambda account: True)
-    monkeypatch.setattr(target_provider, "start_session", fake_start)
-
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 1100, "height": 900}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-        await page.click(".chat-more-open")
-        await page.locator("#continue-chat-account").select_option("claude_code:alt")
-        pressed_url = page.url
-        await page.get_by_role("button", name="Continue in new chat").click()
-        # The press stays where it was made: the start is watched in the
-        # control's own result slot, and nothing navigates (#1799).
-        await page.locator(
-            '#continue-session-result[data-starting-state="ready"]'
-        ).wait_for()
-        assert page.url == pressed_url
-
-        source_page = await context.new_page()
-        await source_page.goto(f"{base_url}/sessions/codex:test:sid")
-        link = source_page.locator('.ev.assistant a:has-text("Continue in new chat")')
-        await link.wait_for()
-        destination_url = await link.get_attribute("href")
-        assert destination_url is not None
-        assert re.search(r"/sessions/starting/[0-9a-f]{32}$", destination_url)
-        # The link outlives the waiting page it used to open: it forwards to
-        # whatever the start became.
-        destination_page = await context.new_page()
-        await destination_page.goto(destination_url)
-        await destination_page.wait_for_url(
-            re.compile(r"/(chats/[0-9a-f]+|sessions/claude_code:alt:continued-sid)$")
-        )
-        assert await source_page.locator("#event-1.ev.user").filter(
-            has_text="Do no more work in this chat"
-        ).is_visible()
-        assert await source_page.locator(".ev.assistant").filter(
-            has_text="I have stopped work in this chat"
-        ).is_visible()
-
-        screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
-        if screenshot_dir:
-            transcript = source_page.locator(".transcript")
-            await link.scroll_into_view_if_needed()
-            await transcript.screenshot(
-                path=str(Path(screenshot_dir) / "issue-942-continued-chat-link.png")
-            )
-        await context.close()
-        await browser.close()
-    await app.state.injector.stop()
-
-
-async def test_continue_chat_handoff_is_hidden_when_the_old_chat_cannot_write(
-    tmp_path, monkeypatch
-):
-    app = _continue_app(tmp_path)
-    source = app.state.app_state.sessions["codex:test:sid"]
-    app.state.app_state.update_session(
-        replace(source, capabilities=frozenset({Capability.TRANSCRIPT}))
-    )
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "can_start_session", lambda account: True
-    )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        detail = await client.get("/sessions/codex:test:sid")
-        refused = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "claude_code:alt", "mode": "handoff"},
-            headers={"origin": "http://test"},
-        )
-
-    assert "Continue in new chat" in detail.text
-    assert "Hand off to new chat" not in detail.text
-    assert refused.status_code == 422
-    assert "cannot write a handoff" in refused.text
-    await app.state.injector.stop()
-
-
-async def test_continue_chat_handoff_hides_read_only_codex_delegations(
-    tmp_path, monkeypatch
-):
-    app = _continue_app(tmp_path)
-    source = app.state.app_state.sessions["codex:test:sid"]
-    app.state.app_state.update_session(
-        replace(source, is_delegated=True, worker_type="you")
-    )
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "can_start_session", lambda account: True
-    )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        detail = await client.get("/sessions/codex:test:sid")
-
-    assert "Continue in new chat" in detail.text
-    assert "Hand off to new chat" not in detail.text
+    assert _asks_first(app) is None
     await app.state.injector.stop()
 
 
@@ -3369,7 +2316,12 @@ async def test_continue_chat_releases_linear_fence_after_definite_background_ref
     monkeypatch.setattr(target, "can_start_session", lambda account: True)
     monkeypatch.setattr(target, "start_session", fake_start)
     monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
-    data = {"account_key": "claude_code:alt"}
+    data = {
+        "account_key": "claude_code:alt",
+        "mode": "handoff-complete",
+        "handoff": "Where the work stands.",
+        "session_token": "c" * 32,
+    }
     headers = {"origin": "http://test"}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -3413,313 +2365,6 @@ async def test_continue_chat_control_respects_new_chat_kill_switch(
         detail = await client.get("/sessions/codex:test:sid")
 
     assert 'class="continue-chat"' not in detail.text
-    await app.state.injector.stop()
-
-
-@pytest.mark.browser
-async def test_deleted_worktree_send_stays_in_the_same_chat_in_the_browser(
-    tmp_path, monkeypatch
-):
-    """#2524, the real race: the page is open when cleanup removes the worktree.
-
-    The send goes to this same chat, whose runtime resumes it in the repository; no
-    new chat starts and nothing points anywhere else.
-    """
-    _repository, worktree = _merged_worker_worktree(tmp_path)
-    worktree.mkdir(parents=True)
-    app = _continue_app(tmp_path, session_cwd=worktree)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    app.state.app_state.update_session(
-        replace(
-            session,
-            capabilities=session.capabilities | {Capability.RESUME_ELSEWHERE},
-        )
-    )
-    delivered = []
-    starts = []
-
-    async def fake_inject(account, session, message, **kwargs):
-        delivered.append((session.key, message))
-        return InjectResult(True)
-
-    async def fake_start(account, cwd, message, **kwargs):
-        starts.append(cwd)
-        return InjectResult(True, session_id="new-sid")
-
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(provider, "can_start_session", lambda account: True)
-    monkeypatch.setattr(provider, "start_session", fake_start)
-    monkeypatch.setattr(provider, "inject", fake_inject)
-
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
-        page = await browser.new_page(viewport={"width": 390, "height": 844})
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-        worktree.rmdir()
-
-        await page.locator("#inject-message").fill("Hey — one more thing")
-        async with page.expect_response(
-            re.compile(r"/sessions/codex:test:sid/inject$")
-        ) as sent_info:
-            await page.locator("#composer-controls button", has_text="Send").click()
-        sent = await sent_info.value
-        assert sent.status == 202, await sent.text()
-
-        row = page.locator(".optimistic-message")
-        await row.wait_for(state="visible")
-        await page.wait_for_function(
-            "() => document.querySelector('.optimistic-message.accepted')"
-        )
-        assert "Hey — one more thing" in await row.inner_text()
-        assert await page.locator(".start-status").count() == 0
-        assert await page.get_by_text("no longer exists").count() == 0
-        assert "/sessions/starting/" not in page.url
-
-        screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
-        if screenshot_dir:
-            await page.screenshot(
-                path=str(Path(screenshot_dir) / "issue-2524-same-chat.png")
-            )
-        await browser.close()
-
-    assert delivered == [("codex:test:sid", "Hey — one more thing")]
-    assert starts == []
-    await app.state.injector.stop()
-
-
-async def test_continue_chat_asks_nothing_extra_while_its_directory_exists(
-    tmp_path, monkeypatch
-):
-    """The fallback control is the degraded case only: an ordinary chat must not
-    grow a directory picker, and must not pay for one in default height."""
-    app = _continue_app(tmp_path)
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "can_start_session", lambda account: True
-    )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        detail = await client.get("/sessions/codex:test:sid")
-
-    control = detail.text.split('<div class="continue-chat">', 1)[1].split(
-        '<div id="continue-session-result"', 1
-    )[0]
-    assert "no longer exists on this host" not in control
-    assert 'id="continue-chat-cwd"' not in control
-    assert 'value="transcript">Continue in new chat</button>' in control
-    assert 'value="handoff">Hand off to new chat</button>' in control
-    await app.state.injector.stop()
-
-
-@pytest.mark.browser
-async def test_a_refused_continue_shows_its_reason_instead_of_a_status_number(
-    tmp_path, monkeypatch
-):
-    """Regression for issue #746, in the browser and in its real order: the chat
-    page is open, the worker worktree is then cleaned up behind it, and Continue is
-    pressed. htmx drops a 4xx body by default, so the reason only reaches the person
-    if `refusal_swap.js` opts the rendered fragment into the control's own swap."""
-    removed_directory = tmp_path / "ordinary-directory"
-    removed_directory.mkdir()
-    app = _continue_app(tmp_path, session_cwd=removed_directory)
-    from agentdeck.providers import PROVIDERS
-    from agentdeck.web import routes_actions
-
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "can_start_session", lambda account: True
-    )
-    # The test host may itself place pytest below a repository checkout. This
-    # scenario is about the rendered refusal, so make the no-repository case
-    # explicit instead of depending on the host's temporary-directory layout.
-    monkeypatch.setattr(routes_actions, "continued_chat_cwd", lambda _cwd: None)
-
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        reported = []
-        for width in (1200, 390):
-            context = await browser.new_context(
-                viewport={"width": width, "height": 900}, service_workers="block"
-            )
-            page = await context.new_page()
-            await page.goto(f"{base_url}/sessions/codex:test:sid")
-            await page.click(".chat-more-open")
-            control = page.locator(".continue-chat")
-            await control.get_by_role("button", name="Continue in new chat").wait_for()
-            # The card merges and its worktree goes while the chat page is open.
-            removed_directory.rmdir()
-            async with page.expect_response(
-                re.compile(r"/sessions/codex:test:sid/continue$")
-            ) as response_info:
-                await control.get_by_role(
-                    "button", name="Continue in new chat"
-                ).click()
-            response = await response_info.value
-            assert response.status == 422
-            result = page.locator("#continue-session-result.failed")
-            await result.wait_for()
-            text = await result.inner_text()
-            box = await control.bounding_box()
-            reported.append(
-                {
-                    "reason": f"{removed_directory} no longer exists" in text,
-                    "no_repository": "no containing repository exists" in text,
-                    "raw_json": "{" in text,
-                    "fits": bool(box and box["x"] >= 0 and box["x"] + box["width"] <= width),
-                    "overflow": await page.evaluate(
-                        "document.documentElement.scrollWidth > innerWidth"
-                    ),
-                }
-            )
-            await context.close()
-            removed_directory.mkdir()
-        await browser.close()
-
-    assert reported == [
-        {"reason": True, "no_repository": True, "raw_json": False, "fits": True, "overflow": False},
-        {"reason": True, "no_repository": True, "raw_json": False, "fits": True, "overflow": False},
-    ]
-    await app.state.injector.stop()
-
-
-@pytest.mark.browser
-async def test_continue_chat_control_fits_desktop_and_mobile(tmp_path, monkeypatch):
-    app = _continue_app(tmp_path)
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "can_start_session", lambda account: True
-    )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        detail = await client.get("/sessions/codex:test:sid")
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    stylesheet = compiled_css(static_dir).decode()
-    stack_script = (static_dir / "mobile_session_stack.js").read_text()
-    layouts = []
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        for width in (1200, 320):
-            context = await browser.new_context(
-                viewport={"width": width, "height": 800}, service_workers="block"
-            )
-            page = await context.new_page()
-
-            async def serve(route, request):
-                path = request.url.split("?", 1)[0].removeprefix(
-                    "http://agentdeck.test"
-                )
-                if path == "/sessions/codex:test:sid":
-                    await route.fulfill(
-                        status=200, content_type="text/html", body=detail.text
-                    )
-                elif path == "/static/mobile_session_stack.js":
-                    await route.fulfill(
-                        status=200, content_type="text/javascript", body=stack_script
-                    )
-                elif path == "/static/model_picker.js":
-                    await route.fulfill(
-                        status=200,
-                        content_type="text/javascript",
-                        body=(static_dir / "model_picker.js").read_text(),
-                    )
-                elif path == "/static/app.css":
-                    await route.fulfill(
-                        status=200, content_type="text/css", body=stylesheet
-                    )
-                else:
-                    await route.fulfill(status=204, body="")
-
-            await page.route("http://agentdeck.test/**", serve)
-            await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-            if width < 1000:
-                await page.wait_for_function(
-                    "document.body.classList.contains('mobile-session-stack-ready')"
-                )
-            await page.click(".chat-more-open")
-            control = page.locator(".continue-chat")
-            box = await control.bounding_box()
-            layouts.append(
-                {
-                    "control": await control.is_visible(),
-                    "button": await control.get_by_role(
-                        "button", name="Continue in new chat"
-                    ).is_visible(),
-                    "handoff": await control.get_by_role(
-                        "button", name="Hand off to new chat"
-                    ).is_visible(),
-                    "accounts": await control.locator(
-                        "#continue-chat-account option"
-                    ).all_text_contents(),
-                    "model": await control.locator("#continue-chat-model").is_visible(),
-                    "fits": bool(box and box["x"] >= 0 and box["x"] + box["width"] <= width),
-                    "overflow": await page.evaluate(
-                        "document.documentElement.scrollWidth > innerWidth"
-                    ),
-                }
-            )
-            await context.close()
-        await browser.close()
-
-    assert layouts == [
-        {
-            "control": True,
-            "button": True,
-            "handoff": True,
-            "accounts": ["test · codex", "alt · claude code"],
-            "model": True,
-            "fits": True,
-            "overflow": False,
-        },
-        {
-            "control": True,
-            "button": True,
-            "handoff": True,
-            "accounts": ["test · codex", "alt · claude code"],
-            "model": True,
-            "fits": True,
-            "overflow": False,
-        },
-    ]
-    await app.state.injector.stop()
-
-
-@pytest.mark.browser
-async def test_handoff_button_posts_its_mode_and_swaps_status_at_both_widths(
-    tmp_path, monkeypatch
-):
-    app = _continue_app(tmp_path)
-    requests = []
-
-    async def fake_inject(account, session, message, **kwargs):
-        requests.append(message)
-        return InjectResult(True)
-
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "can_start_session", lambda account: True
-    )
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        for width in (1200, 390):
-            context = await browser.new_context(
-                viewport={"width": width, "height": 900}, service_workers="block"
-            )
-            page = await context.new_page()
-            await page.goto(f"{base_url}/sessions/codex:test:sid")
-            await page.click(".chat-more-open")
-            control = page.locator(".continue-chat")
-            await control.get_by_role("button", name="Hand off to new chat").click()
-            result = control.locator("#continue-session-result.running")
-            await result.wait_for()
-            assert "Preparing the handoff in this chat" in await result.inner_text()
-            assert "mode=handoff-complete" in requests[-1]
-            await context.close()
-        await browser.close()
-    assert len(requests) == 2
     await app.state.injector.stop()
 
 
@@ -3770,15 +2415,8 @@ async def test_inject_route_accepts_and_reports_status(tmp_path, monkeypatch):
         assert response.headers["x-agentdeck-action-state"] == "accepted"
         assert all(
             name in response.headers["server-timing"]
-            for name in ("form;dur=", "queue;dur=", "render;dur=", "total;dur=")
+            for name in ("form;dur=", "queue;dur=", "total;dur=")
         )
-        assert 'aria-label="Message queued: continue safely"' in response.text
-        assert 'hx-swap-oob="beforeend:.transcript"' in response.text
-        assert 'class="ev user pending-message"' in response.text
-        assert 'data-client-action-id="action-send-123"' in response.text
-        assert '<span class="ev-role">user</span>' in response.text
-        assert 'class="ev-time"' in response.text
-        assert "user · queued" not in response.text
         conflict = await client.post(
             "/sessions/codex:test:sid/inject",
             data={"message": "again"},
@@ -3786,16 +2424,12 @@ async def test_inject_route_accepts_and_reports_status(tmp_path, monkeypatch):
         )
         assert conflict.status_code == 202
         assert conflict.headers["x-agentdeck-action-state"] == "queued"
-        assert "again" in conflict.text
         release.set()
         for _ in range(10):
             await asyncio.sleep(0)
             if not provider.can_queue("codex:test:sid"):
                 break
         assert messages == ["continue safely", "again"]
-        status = await client.get("/partials/sessions/codex:test:sid/inject-status")
-        assert "Queue completed" not in status.text
-        assert "continue safely" not in status.text
     await provider.stop()
 
 
@@ -3847,8 +2481,6 @@ async def test_a_send_while_the_runtime_restarts_is_held_not_refused(tmp_path, m
         )
         assert response.status_code == 202, response.text
         assert response.headers["x-agentdeck-action-state"] == "held"
-        assert "Waiting for the runtime to restart" in response.text
-        assert "2 attachments kept with it" in response.text
         assert started == []
         (row,) = _held_rows(app)
         assert row.id == "held-action-123"
@@ -3871,56 +2503,6 @@ async def test_a_send_while_the_runtime_restarts_is_held_not_refused(tmp_path, m
         assert again.attachments == row.attachments
         # The replay saved its file at the held row's own path; it must survive (#2847 review).
         assert all(path.is_file() for path in kept)
-
-        # The page opened during the restart still offers the message box and the row.
-        page = await client.get("/sessions/codex:test:sid")
-        assert 'id="inject-message"' in page.text
-        assert "Remove the worker limits" in page.text
-        assert 'aria-label="Schedule message"' not in page.text
-
-        cancelled = await client.post(
-            "/sessions/codex:test:sid/held/held-action-123/cancel",
-            headers={"origin": "http://test"},
-        )
-        assert cancelled.status_code == 200
-        assert "Remove the worker limits" not in cancelled.text
-        assert not any(path.exists() for path in kept)
-
-
-async def test_a_quota_retry_row_names_its_reset_instead_of_a_runtime_restart(tmp_path):
-    app = _web_app(tmp_path)
-    state = app.state.app_state
-    session = state.sessions["codex:test:sid"]
-    reset = datetime.now(UTC) + timedelta(hours=1)
-    state.update_session(
-        replace(session, turn_failed=True, automatic_retry_at=reset)
-    )
-    retry = message_for(state.sessions[session.key])
-    assert retry is not None
-    assert app.state.scheduled_messages.schedule(retry) is not None
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-
-    assert "Retrying at" in page.text
-    assert "Usage limit" not in page.text
-    assert chat_time(reset) in page.text
-    assert "Waiting for the runtime to restart" not in page.text
-
-    # #4671: the chat carried on, so the retry will not be sent and its row goes.
-    state.update_session(
-        replace(
-            state.sessions[session.key],
-            turn_failed=False,
-            automatic_retry_at=None,
-        )
-    )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-
-    assert 'id="held-messages"' in page.text
-    assert "Retrying at" not in page.text
-    assert retry.id in app.state.scheduled_messages.pending_ids()
 
 
 def _restarting_box(app, monkeypatch, interaction):
@@ -3971,9 +2553,6 @@ async def test_an_answer_during_a_restart_is_held_and_leaves_the_box(tmp_path, m
     answered = await _answer(app, {"interaction_id": "tok-1", "other__q1": "yes"})
 
     assert answered.status_code == 200
-    assert 'id="held-messages"' in answered.text and 'hx-swap-oob="outerHTML"' in answered.text
-    assert "Waiting for the runtime to restart — answers by itself" in answered.text
-    assert "Cancel: the answer is not sent." in answered.text
     (row,) = _held_rows(app)
     assert row.text == "q1?: yes"
     assert row.interaction_answer.answers == {"q1": ["yes"]}
@@ -4226,17 +2805,7 @@ async def test_an_answer_whose_connection_breaks_is_held_not_refused(tmp_path, m
     assert answered.status_code == 200
     (row,) = _held_rows(app)
     assert row.text == "q1?: yes" and row.interaction_answer.attempted
-    assert "Cancel: the deck stops trying to send it." in answered.text
     assert forgotten == [{"q1"}]
-
-    from agentdeck.scheduled_messages import QUESTION_GONE_MID_SEND_REASON
-
-    app.state.scheduled_messages._give_up(row, "not used", QUESTION_GONE_MID_SEND_REASON)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-    assert "May have been sent" in page.text
-    assert "Check the chat before you answer again." in page.text
-    assert "Not sent" not in page.text
 
 
 async def test_a_refused_answer_is_not_held(tmp_path, monkeypatch):
@@ -4595,8 +3164,6 @@ async def test_inject_route_kill_switch_validation_and_origin(tmp_path):
     app = _web_app(tmp_path)
     app.state.config.inject.enabled = False
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-        assert "Continue this Codex session" not in page.text
         response = await client.post(
             "/sessions/codex:test:sid/inject",
             data={"message": "hello"},
@@ -4606,12 +3173,6 @@ async def test_inject_route_kill_switch_validation_and_origin(tmp_path):
 
     app.state.config.inject.enabled = True
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-        assert '>Message</label>' in page.text
-        assert 'maxlength="50"' in page.text
-        assert page.text.index('class="inject-form"') < page.text.index(
-            'id="inject-result"'
-        )
         cross_site = await client.post(
             "/sessions/codex:test:sid/inject",
             data={"message": "hello"},
@@ -4722,7 +3283,6 @@ async def test_inject_route_validates_images_and_cleans_up(tmp_path, monkeypatch
         assert saved.is_file()
         assert saved.name != "attacker-name.png"
         assert saved.suffix == ".png"
-        assert "/sessions/codex:test:sid/pending-images/1/0" in accepted.text
         pending_image = await client.get("/sessions/codex:test:sid/pending-images/1/0")
         assert pending_image.status_code == 200
         assert pending_image.content == png
@@ -5031,76 +3591,6 @@ async def test_effort_change_requires_owned_codex_capability(tmp_path):
     await app.state.injector.stop()
 
 
-async def test_steer_image_cleanup_waits_for_turn(tmp_path, monkeypatch):
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset({*session.capabilities, Capability.STEER})
-    turn_done = asyncio.Event()
-    cleanup_started = asyncio.Event()
-    received = []
-
-    async def fake_steer(
-        account, session, message, *, images=None, allow_over_budget=False
-    ):
-        assert allow_over_budget is True
-        received.extend(images or [])
-        return InjectResult(True)
-
-    async def fake_wait(account, session_id, *, timeout_s):
-        cleanup_started.set()
-        await turn_done.wait()
-        return InjectResult(True)
-
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(provider, "steer", fake_steer)
-    monkeypatch.setattr(provider, "wait_for_session", fake_wait)
-    png = b"\x89PNG\r\n\x1a\nsmall"
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            "/sessions/codex:test:sid/steer",
-            data={"message": "look now"},
-            files={"images": ("screen.png", png, "image/png")},
-            headers={
-                "origin": "http://test",
-                "x-agentdeck-action-id": "action-steer-1",
-            },
-        )
-        assert response.status_code == 200
-        await asyncio.wait_for(cleanup_started.wait(), timeout=1)
-        saved = received[0]
-        assert saved.exists()
-        tracked = app.state.injector.status("codex:test:sid").items[-1]
-        assert tracked.client_action_id == "action-steer-1"
-        assert tracked.state == "accepted"
-        pending_image = await client.get(
-            f"/sessions/codex:test:sid/pending-images/{tracked.id}/0"
-        )
-        assert pending_image.status_code == 200
-        observed = app.state.injector.observe_transcript(
-            "codex:test:sid",
-            [
-                TranscriptEvent(
-                    seq=11,
-                    role="user",
-                    text="look now",
-                    ts=tracked.created_at + timedelta(milliseconds=1),
-                    image_media_types=("image/png",),
-                )
-            ],
-        )
-        assert observed == {11: tracked}
-        assert tracked.state == "observed"
-        turn_done.set()
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if not saved.exists():
-                break
-        assert not saved.exists()
-    await app.state.injector.stop()
-
-
 async def test_new_session_route_and_enter_to_send_ui(tmp_path, monkeypatch):
     app = _web_app(tmp_path)
     release = asyncio.Event()
@@ -5134,16 +3624,8 @@ async def test_new_session_route_and_enter_to_send_ui(tmp_path, monkeypatch):
         # A chat page carries no New chat form of its own any more (#2603).
         detail = await client.get("/sessions/codex:test:sid")
         assert detail.text.count('data-agentdeck-action="new_session"') == 0
-        assert detail.text.count('data-agentdeck-action="send"') == 1
-        # Only the chat's own composer; New work's form appears only on a host with an
-        # issue board, so it is left out of the count (#2464).
-        outside_new_work = re.sub(
-            r'<(details|dialog) class="new-chat new-work.*?</\1>', "", detail.text, flags=re.S
-        )
-        assert outside_new_work.count("＋ Attach file") == 1
         assert 'accept="image/' not in detail.text
         assert "var drafts = document.querySelectorAll(" in detail.text
-        assert "Enter to send" in detail.text
         assert "requestSubmit" in detail.text
         response = await client.post(
             "/sessions/new",
@@ -5303,7 +3785,8 @@ async def test_start_status_reasks_without_adding_seconds(tmp_path, monkeypatch)
     await app.state.injector.stop()
 
 
-async def test_a_refused_start_explains_itself_where_it_was_pressed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answer", ["refused", "raised", "unsure"])
+async def test_a_refused_start_explains_itself_where_it_was_pressed(tmp_path, monkeypatch, answer):
     """The refusal lands where the press was made (#765, #1799).
 
     The press is answered before the provider is, so the refusal arrives seconds
@@ -5313,7 +3796,9 @@ async def test_a_refused_start_explains_itself_where_it_was_pressed(tmp_path, mo
     app = _web_app(tmp_path)
 
     async def fake_start(account, cwd, message, **kwargs):
-        return InjectResult(False, "at_capacity")
+        if answer == "raised":
+            raise TimeoutError("no answer in time")
+        return InjectResult(False, "at_capacity", write_uncertain=answer == "unsure")
 
     from agentdeck.providers import PROVIDERS
 
@@ -5339,8 +3824,11 @@ async def test_a_refused_start_explains_itself_where_it_was_pressed(tmp_path, mo
         assert 'id="new-session-result"' in refused.text
         assert 'data-starting-state="failed"' in refused.text
         assert "at_capacity" not in refused.text
-        assert "Every worker slot on this account is busy" in refused.text
-        assert "Nothing was sent." in refused.text
+        if answer != "raised":
+            assert "Every worker slot on this account is busy" in refused.text
+        # Said only when it is known; else the chat may run already (#6838).
+        assert ("Nothing was sent." in refused.text) is (answer == "refused")
+        assert ("may still have started" in refused.text) is (answer != "refused")
         # The draft is not released on a refusal, so the composer keeps the text.
         assert "data-draft-key" in refused.text
     await app.state.injector.stop()
@@ -6295,10 +4783,7 @@ async def test_a_delegation_has_no_length_limit_unless_one_is_configured(tmp_pat
             "/api/delegations",
             json={"account_key": "codex:test", "cwd": str(tmp_path), "message": brief},
         )
-        page = await c.get("/sessions/codex:test:sid")
     assert response.status_code == 202
-    composer = page.text.split('id="inject-message"', 1)[1].split(">", 1)[0]
-    assert "maxlength" not in composer
     await unlimited.state.injector.stop()
 
     capped = _web_app(tmp_path / "capped", max_message_chars=1000)
@@ -6931,82 +5416,6 @@ async def test_pending_interaction_requires_interact_capability(tmp_path, monkey
     assert answered is False
 
 
-async def test_only_secretary_can_use_steer_to_start_an_idle_turn(tmp_path):
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset({*session.capabilities, Capability.REVIVE})
-    assert Capability.INJECT in session.capabilities
-    assert Capability.STEER not in session.capabilities
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            "/sessions/codex:test:sid/steer",
-            data={"message": "Start another turn."},
-            headers={"origin": "http://test"},
-        )
-
-    assert response.status_code == 403
-    assert response.json()["detail"] == "active-turn steering unavailable"
-
-
-async def test_interaction_sse_uses_replaced_session_capabilities(tmp_path, monkeypatch):
-    from dataclasses import replace
-
-    from agentdeck.providers import PROVIDERS
-    from agentdeck.web.routes_sse import _session_stream
-
-    app = _web_app(tmp_path)
-    state = app.state.app_state
-    session = state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
-    )
-    interaction = _question_interaction(
-        "tok-current", "Database", "Which database?", "Postgres", "SQLite"
-    )
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(
-        provider,
-        "pending_interaction",
-        lambda account, candidate: (
-            interaction if Capability.INTERACT in candidate.capabilities else None
-        ),
-    )
-    monkeypatch.setattr(provider, "transcript_cursor", _async_return((0, 0)))
-    monkeypatch.setattr(provider, "tail_transcript", _async_return(([], 0, 0)))
-    monkeypatch.setattr(provider, "last_event", _async_return(None))
-
-    class FakeRequest:
-        def __init__(self, application):
-            self.app = application
-            # The deck's chat list open, as this test's deck always had it (#1458).
-            self.query_params = {"chats": "1"}
-
-        async def is_disconnected(self):
-            return False
-
-    stream = _session_stream(FakeRequest(app), session.key)
-    try:
-        for _ in range(3):  # usage, Deckhand section, scheduled (#2603, #2599)
-            await asyncio.wait_for(stream.__anext__(), timeout=2)
-        state.update_session(
-            replace(
-                session,
-                capabilities=frozenset({Capability.TRANSCRIPT, Capability.INJECT}),
-            )
-        )
-        chunks = []
-        for _ in range(8):
-            chunk = await asyncio.wait_for(stream.__anext__(), timeout=2)
-            chunks.append(chunk)
-            if "event: interaction" in chunk:
-                break
-    finally:
-        await stream.aclose()
-
-    interaction_chunk = next(chunk for chunk in chunks if "event: interaction" in chunk)
-    assert "Which database?" not in interaction_chunk
-
-
 def _question_interaction(token, header, prompt, opt_a, opt_b):
     return PendingInteraction(
         id=token,
@@ -7024,696 +5433,6 @@ def _question_interaction(token, header, prompt, opt_a, opt_b):
             ),
         ),
     )
-
-
-async def test_interaction_widget_is_sse_driven_not_polled(tmp_path, monkeypatch):
-    # Issue #28 regression (server contract): the pending-interaction widget must
-    # NOT self-poll. A 2s poll that re-renders the form wiped the user's selected
-    # radio/checkbox a second after they picked it. Instead it lives in an
-    # `sse-swap="interaction"` slot and is pushed only when the interaction changes.
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
-    )
-    interaction = _question_interaction(
-        "tok-1", "Database", "Which database should we use?", "Postgres", "SQLite"
-    )
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(
-        provider, "pending_interaction", lambda account, session: interaction
-    )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-        unchanged = await client.get(
-            "/partials/sessions/codex:test:sid/interaction",
-            params={"known_interaction_id": "tok-1"},
-        )
-        stale = await client.get(
-            "/partials/sessions/codex:test:sid/interaction",
-            params={"known_interaction_id": ""},
-        )
-    assert page.status_code == 200
-    assert unchanged.status_code == 204
-    assert stale.status_code == 200
-    assert "Which database should we use?" in stale.text
-    assert 'sse-swap="interaction"' in page.text
-    assert "Which database should we use?" in page.text
-    # No self-poll: the partial URL is inert until the PWA foreground handler
-    # requests one ID-keyed reconciliation.
-    assert 'hx-trigger="every 2s"' not in page.text
-    assert (
-        'data-refresh-url="/partials/sessions/codex:test:sid/interaction"' in page.text
-    )
-    assert 'hx-get="/partials/sessions/codex:test:sid/interaction"' not in page.text
-
-
-@pytest.mark.browser
-async def test_pwa_foreground_reconciles_question_without_wiping_answer(
-    tmp_path, monkeypatch
-):
-    # Issue #131: a question can appear while an installed PWA is backgrounded.
-    # Foregrounding must render it even though the reconnected SSE stream seeds
-    # its interaction ID from current server state. A later foreground with the
-    # same question must not replace the form and wipe the user's answer.
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
-    )
-    question = _question_interaction(
-        "tok-1", "Database", "Which database should we use?", "Postgres", "SQLite"
-    )
-    from agentdeck.providers import PROVIDERS
-
-    box = {"pending": None}
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(
-        provider, "pending_interaction", lambda account, candidate: box["pending"]
-    )
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = {
-        "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
-        "/static/sse.js": (static_dir / "sse.js").read_text(),
-        "/static/session_bottom_follow.js": (
-            static_dir / "session_bottom_follow.js"
-        ).read_text(),
-    }
-    requests: list[str] = []
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://agentdeck.test"
-    ) as client:
-        initial = await client.get("/sessions/codex:test:sid")
-
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch()
-            context = await browser.new_context(
-                viewport={"width": 320, "height": 800}, service_workers="block"
-            )
-            page = await context.new_page()
-            await page.add_init_script(
-                """
-                window.__agentdeckHidden = false;
-                Object.defineProperty(document, 'hidden', {
-                  configurable: true,
-                  get: () => window.__agentdeckHidden
-                });
-                Object.defineProperty(document, 'visibilityState', {
-                  configurable: true,
-                  get: () => window.__agentdeckHidden ? 'hidden' : 'visible'
-                });
-                window.__eventSources = [];
-                window.__scrolls = [];
-                Element.prototype.scrollIntoView = function (opts) {
-                  window.__scrolls.push({id: this.id, behavior: opts && opts.behavior});
-                };
-                class FakeEventSource extends EventTarget {
-                  static CONNECTING = 0;
-                  static OPEN = 1;
-                  static CLOSED = 2;
-                  constructor(url) {
-                    super();
-                    this.url = url;
-                    this.readyState = FakeEventSource.OPEN;
-                    window.__eventSources.push(this);
-                    queueMicrotask(() => { if (this.onopen) this.onopen(new Event('open')); });
-                  }
-                  close() { this.readyState = FakeEventSource.CLOSED; }
-                }
-                window.EventSource = FakeEventSource;
-                """
-            )
-
-            async def serve(route):
-                request = route.request
-                relative = request.url.removeprefix("http://agentdeck.test")
-                path = relative.split("?", 1)[0]
-                requests.append(relative)
-                if path == "/sessions/codex:test:sid":
-                    await route.fulfill(
-                        status=200, content_type="text/html", body=initial.text
-                    )
-                elif path in scripts:
-                    await route.fulfill(
-                        status=200, content_type="text/javascript", body=scripts[path]
-                    )
-                elif path == "/partials/sessions/codex:test:sid/interaction":
-                    response = await client.get(relative)
-                    await route.fulfill(
-                        status=response.status_code,
-                        content_type="text/html",
-                        body=response.text,
-                    )
-                else:
-                    await route.fulfill(status=204, body="")
-
-            await page.route("http://agentdeck.test/**", serve)
-            await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-            await page.wait_for_function("window.__eventSources.length === 1")
-            assert await page.locator("#pending-interaction").count() == 1
-            assert await page.locator("#pending-interaction form").count() == 0
-
-            await page.evaluate(
-                "window.__agentdeckHidden = true; "
-                "document.dispatchEvent(new Event('visibilitychange'))"
-            )
-            box["pending"] = question
-            await page.evaluate(
-                "window.__agentdeckHidden = false; "
-                "document.dispatchEvent(new Event('visibilitychange'))"
-            )
-            # Two separate things have to happen here, and when this used to be
-            # one wait a failure could not tell them apart: the foreground has
-            # to reopen the SSE stream, and the reopened stream has to re-render
-            # the question. Wait on the reconnect first so "the reconnect never
-            # fired" reports as that, not as a missing bit of text (#1308).
-            await page.wait_for_function(
-                "window.__eventSources.length === 2",
-                timeout=QUESTION_RENDER_TIMEOUT_MS,
-            )
-            await page.wait_for_selector(
-                "text=Which database should we use?",
-                timeout=QUESTION_RENDER_TIMEOUT_MS,
-            )
-            await page.wait_for_function(
-                "window.__scrolls.some(item => item.id === 'pending-interaction')"
-            )
-
-            radio = page.locator('input[name="answer__database"][value="Postgres"]')
-            other = page.locator('input[name="other__database"]')
-            await radio.check()
-            await other.fill("Keep this typed answer")
-
-            await page.evaluate(
-                "window.__agentdeckHidden = true; "
-                "document.dispatchEvent(new Event('visibilitychange')); "
-                "window.__agentdeckHidden = false; "
-                "document.dispatchEvent(new Event('visibilitychange'))"
-            )
-            await page.wait_for_function(
-                "window.__eventSources.length === 3",
-                timeout=QUESTION_RENDER_TIMEOUT_MS,
-            )
-            assert await radio.is_checked()
-            assert await other.input_value() == "Keep this typed answer"
-            assert any("known_interaction_id=" in request for request in requests)
-            assert any("known_interaction_id=tok-1" in request for request in requests)
-            await browser.close()
-
-
-@pytest.mark.browser
-async def test_interaction_selection_survives_live_updates_e2e(tmp_path, monkeypatch):
-    # Issue #28 (the real browser lifecycle): a user picks a multiple-choice answer;
-    # the constant SSE traffic of a live turn (status/tools/…) must not re-render the
-    # widget and wipe the selection. A genuinely new question (a fresh `interaction`
-    # event) does replace it — so several questions in a row work.
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {
-            Capability.TRANSCRIPT,
-            Capability.INJECT,
-            Capability.INTERACT,
-            Capability.INTERRUPT,
-        }
-    )
-    q1 = _question_interaction(
-        "tok-1", "Database", "Which database should we use?", "Postgres", "SQLite"
-    )
-    q2 = _question_interaction(
-        "tok-2", "Cache", "Which cache layer should we use?", "Redis", "Memcached"
-    )
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(provider, "pending_interaction", lambda account, session: q1)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-    q2_fragment = render_pending_interaction(app.state.templates, "codex:test:sid", q2)
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = {
-        "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
-        "/static/sse.js": (static_dir / "sse.js").read_text(),
-        "/static/question_drafts.js": (static_dir / "question_drafts.js").read_text(),
-    }
-    requests: list[str] = []
-    interaction_asks: list[str] = []
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 1200, "height": 800}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.add_init_script(
-            """
-            window.__eventSources = [];
-            class FakeEventSource extends EventTarget {
-              static CONNECTING = 0;
-              static OPEN = 1;
-              static CLOSED = 2;
-              constructor(url) {
-                super();
-                this.url = url;
-                this.readyState = FakeEventSource.OPEN;
-                this.listenerNames = [];
-                window.__eventSources.push(this);
-                queueMicrotask(() => { if (this.onopen) this.onopen(new Event('open')); });
-              }
-              addEventListener(name, listener, options) {
-                this.listenerNames.push(name);
-                super.addEventListener(name, listener, options);
-              }
-              close() { this.readyState = FakeEventSource.CLOSED; }
-              emit(name, data) { this.dispatchEvent(new MessageEvent(name, {data: data})); }
-            }
-            window.EventSource = FakeEventSource;
-            """
-        )
-
-        async def serve(route):
-            request = route.request
-            path = request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            requests.append(path)
-            if path == "/partials/sessions/codex:test:sid/interaction":
-                interaction_asks.append(request.url)
-            if path == "/sessions/codex:test:sid":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path in scripts:
-                await route.fulfill(
-                    status=200, content_type="text/javascript", body=scripts[path]
-                )
-            else:
-                await route.fulfill(status=204, body="")
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        # The widget is wired to the `interaction` SSE topic (proves sse-swap).
-        await page.wait_for_function(
-            "window.__eventSources.length === 1 && "
-            "window.__eventSources[0].listenerNames.includes('interaction')"
-        )
-
-        radio = page.locator('input[name="answer__database"][value="Postgres"]')
-        await radio.check()
-        assert await radio.is_checked()
-
-        async def emit(name, data=""):
-            await page.evaluate(
-                "([n, d]) => window.__eventSources[0].emit(n, d)", [name, data]
-            )
-
-        # The steady drip of a live turn must leave the selection alone.
-        await emit("tools", '<div id="tool-activity">Working…</div>')
-        await emit("status", '<div id="session-status">live</div>')
-        await page.wait_for_timeout(2500)  # well past the old 2s poll interval
-        await emit("tools", '<div id="tool-activity">Still working…</div>')
-        assert await radio.is_checked(), "live SSE updates wiped the selected answer"
-        # And the widget was never polled (the old clobbering GET is gone). The
-        # one ask allowed is the catch-up when the stream opened, and it names
-        # the question on screen, so an unchanged one is left alone (#2611).
-        assert len(interaction_asks) <= 1, interaction_asks
-        assert all("known_interaction_id=tok-1" in url for url in interaction_asks)
-
-        # A real next question arrives over SSE → the widget swaps to it.
-        await emit("interaction", q2_fragment)
-        await page.wait_for_selector("text=Which cache layer should we use?")
-        slot = await page.locator("#pending-interaction-slot").inner_html()
-        assert "Which cache layer should we use?" in slot
-        assert "Which database should we use?" not in slot
-
-        # Enter in an open-questions box's text field answers it (#3749). The browser
-        # presses the form's first submit button, a question's Dismiss, which threw
-        # the typed answer away.
-        from urllib.parse import parse_qs
-
-        from agentdeck.models import open_questions_id
-
-        asked = InteractionQuestion(
-            id="r1.0", header="H", prompt="Ship it?",
-            options=(InteractionOption("Yes"), InteractionOption("None of these")),
-            allow_other=True,
-        )
-        box = PendingInteraction(
-            id=open_questions_id(["r1.0"]), kind="question", thread_id="sid", turn_id=None,
-            title="Claude is asking", questions=(asked,), dismissible=True,
-        )
-        await emit(
-            "interaction", render_pending_interaction(app.state.templates, "codex:test:sid", box)
-        )
-        await page.wait_for_selector("text=Ship it?")
-        await page.locator('input[name="answer__r1.0"][value="None of these"]').check()
-        other = page.locator('input[name="other__r1.0"]')
-        await other.fill("Wait for the review")
-        async with page.expect_request(
-            lambda request: request.method == "POST" and "/interaction" in request.url
-        ) as posted:
-            await other.press("Enter")
-        sent = parse_qs((await posted.value).post_data or "")
-        assert sent["decision"] == ["accept"]
-        assert sent["answer__r1.0"] == ["None of these"]
-        assert sent["other__r1.0"] == ["Wait for the review"]
-        # Enter in an empty field of an unanswered question never dismisses it.
-        await emit(
-            "interaction",
-            render_pending_interaction(
-                app.state.templates, "codex:test:sid",
-                replace(box, id=open_questions_id(["r2.0"]),
-                        questions=(replace(asked, id="r2.0", prompt="Merge it?"),)),
-            ),
-        )
-        await page.wait_for_selector("text=Merge it?")
-        async with page.expect_request(
-            lambda request: request.method == "POST" and "/interaction" in request.url
-        ) as posted:
-            await page.locator('input[name="other__r2.0"]').press("Enter")
-        sent = parse_qs((await posted.value).post_data or "")
-        assert sent["decision"] == ["accept"]
-        assert await page.locator("text=Merge it?").is_visible()
-        # A secret typed as an answer is never saved, and one an older page saved is dropped
-        # when the box is drawn again, keeping the other answers (#4610).
-        await page.wait_for_function("() => !document.querySelector('.htmx-request')")
-        merge = page.locator('input[name="other__r2.0"]')
-        stored = "sessionStorage.getItem('agentdeck:question-draft:codex:test:sid')"
-        await merge.fill("ordinary words")
-        assert "ordinary words" in await page.evaluate(stored)
-        await merge.fill("  /secret TOKEN hunter2")
-        assert "hunter2" not in (await page.evaluate(stored) or "")
-        await merge.blur()  # a focused field saves the box again as it is removed
-        await page.evaluate(
-            """() => sessionStorage.setItem('agentdeck:question-draft:codex:test:sid',
-              JSON.stringify({'other__r2.0': ' /secret TOKEN hunter2',
-                              'other__r3.0': 'kept words'}))"""
-        )
-        await emit(
-            "interaction",
-            render_pending_interaction(
-                app.state.templates, "codex:test:sid",
-                replace(box, id=open_questions_id(["r2.0", "r3.0"]), questions=(
-                    replace(asked, id="r2.0", prompt="Merge it now?"),
-                    replace(asked, id="r3.0", prompt="Tag it?"),
-                )),
-            ),
-        )
-        await page.wait_for_selector("text=Merge it now?")
-        await page.wait_for_function(
-            "() => document.querySelector('input[name=\"other__r3.0\"]').value === 'kept words'"
-        )
-        assert await merge.input_value() == ""
-        assert "hunter2" not in await page.evaluate(stored)
-        assert "kept words" in await page.evaluate(stored)
-        await browser.close()
-
-
-@pytest.mark.browser
-async def test_new_question_scrolls_into_view_e2e(tmp_path, monkeypatch):
-    # Issue follow-up: when a question (or approval) arrives, the reader must be
-    # scrolled to it — even if they had scrolled up into history. The cleared
-    # state must NOT scroll. Driven off the same `interaction` SSE topic.
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
-    )
-    q1 = _question_interaction(
-        "tok-1", "Database", "Which database should we use?", "Postgres", "SQLite"
-    )
-    q2 = _question_interaction(
-        "tok-2", "Cache", "Which cache layer should we use?", "Redis", "Memcached"
-    )
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    # No prompt at load, so the slot starts empty and only SSE drives it.
-    monkeypatch.setattr(provider, "pending_interaction", lambda account, session: None)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-    templates = app.state.templates
-    q1_fragment = render_pending_interaction(templates, "codex:test:sid", q1)
-    q2_fragment = render_pending_interaction(templates, "codex:test:sid", q2)
-    cleared_fragment = render_pending_interaction(templates, "codex:test:sid", None)
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = {
-        "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
-        "/static/sse.js": (static_dir / "sse.js").read_text(),
-        "/static/session_bottom_follow.js": (
-            static_dir / "session_bottom_follow.js"
-        ).read_text(),
-    }
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 1200, "height": 800}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.add_init_script(
-            """
-            window.__eventSources = [];
-            window.__scrolls = [];
-            Element.prototype.scrollIntoView = function (opts) {
-              window.__scrolls.push({id: this.id, behavior: opts && opts.behavior});
-            };
-            class FakeEventSource extends EventTarget {
-              static CONNECTING = 0;
-              static OPEN = 1;
-              static CLOSED = 2;
-              constructor(url) {
-                super();
-                this.url = url;
-                this.readyState = FakeEventSource.OPEN;
-                this.listenerNames = [];
-                window.__eventSources.push(this);
-                queueMicrotask(() => { if (this.onopen) this.onopen(new Event('open')); });
-              }
-              addEventListener(name, listener, options) {
-                this.listenerNames.push(name);
-                super.addEventListener(name, listener, options);
-              }
-              close() { this.readyState = FakeEventSource.CLOSED; }
-              emit(name, data) { this.dispatchEvent(new MessageEvent(name, {data: data})); }
-            }
-            window.EventSource = FakeEventSource;
-            """
-        )
-
-        async def serve(route):
-            request = route.request
-            path = request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if path == "/sessions/codex:test:sid":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path in scripts:
-                await route.fulfill(
-                    status=200, content_type="text/javascript", body=scripts[path]
-                )
-            else:
-                await route.fulfill(status=204, body="")
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        await page.wait_for_function(
-            "window.__eventSources.length === 1 && "
-            "window.__eventSources[0].listenerNames.includes('interaction')"
-        )
-
-        async def emit(data):
-            await page.evaluate(
-                "d => window.__eventSources[0].emit('interaction', d)", data
-            )
-
-        # A real question scrolls the widget into view, smoothly.
-        await emit(q1_fragment)
-        await page.wait_for_function(
-            "window.__scrolls.some(s => s.id === 'pending-interaction' "
-            "&& s.behavior === 'smooth')"
-        )
-        after_q1 = await page.evaluate("window.__scrolls.length")
-
-        # Clearing the prompt (answered/cancelled) must NOT scroll.
-        await emit(cleared_fragment)
-        await page.wait_for_timeout(200)
-        assert await page.evaluate("window.__scrolls.length") == after_q1
-
-        # The next question scrolls again — several in a row each get revealed.
-        await emit(q2_fragment)
-        await page.wait_for_function(f"window.__scrolls.length > {after_q1}")
-        await browser.close()
-
-
-@pytest.mark.browser
-async def test_question_while_mobile_list_open_keeps_the_list_usable_e2e(
-    tmp_path, monkeypatch
-):
-    # Issue #545: on a phone the chat stays mounted behind the session list,
-    # translated a full viewport to the right inside overflow:hidden ancestors.
-    # A question arriving while the reader is on the list must not drag those
-    # ancestors sideways to chase the off-screen widget — that used to slide the
-    # list away and leave an inert, pointer-events:none chat covering the screen
-    # with no scrollbar and no gesture to get back: a frozen UI.
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
-    )
-    # Live, so the chats list shows it to open from (an idle chat is off the list).
-    app.state.app_state.update_session(replace(session, status=SessionStatus.LIVE))
-    question = _question_interaction(
-        "tok-1", "Database", "Which database should we use?", "Postgres", "SQLite"
-    )
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(provider, "pending_interaction", lambda account, session: None)
-
-    # On a phone the list sits under a chat only when the chat was opened from it: a chat
-    # page loaded on its own carries no list (#2603).
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        chats = await client.get("/chats")
-        response = await client.get(
-            "/sessions/codex:test:sid", headers={"X-AgentDeck-Session-Navigation": "detail"}
-        )
-    fragment = render_pending_interaction(app.state.templates, "codex:test:sid", question)
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    stylesheet = compiled_css(static_dir).decode()
-    scripts = {
-        "/static/" + name: (static_dir / name).read_text()
-        for name in (
-            "htmx.min.js",
-            "sse.js",
-            "session_bottom_follow.js",
-            "work_dock.js",
-            "mobile_session_stack.js",
-            "session_navigation.js",
-        )
-    }
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 320, "height": 480}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.add_init_script(
-            """
-            window.__eventSources = [];
-            class FakeEventSource extends EventTarget {
-              static CONNECTING = 0;
-              static OPEN = 1;
-              static CLOSED = 2;
-              constructor(url) {
-                super();
-                this.url = url;
-                this.readyState = FakeEventSource.OPEN;
-                window.__eventSources.push(this);
-                queueMicrotask(() => { if (this.onopen) this.onopen(new Event('open')); });
-              }
-              close() { this.readyState = FakeEventSource.CLOSED; }
-              emit(name, data) { this.dispatchEvent(new MessageEvent(name, {data: data})); }
-            }
-            window.EventSource = FakeEventSource;
-            """
-        )
-
-        async def serve(route):
-            path = route.request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if path == "/chats":
-                await route.fulfill(status=200, content_type="text/html", body=chats.text)
-            elif path.startswith(("/sessions/", "/chats/")):
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path in scripts:
-                await route.fulfill(
-                    status=200, content_type="text/javascript", body=scripts[path]
-                )
-            elif path == "/static/app.css":
-                await route.fulfill(status=200, content_type="text/css", body=stylesheet)
-            else:
-                await route.fulfill(status=204, body="")
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/chats")
-        await page.locator('a.session[data-session-key="codex:test:sid"]').click()
-        await page.wait_for_function(
-            "document.body.classList.contains('mobile-session-stack-ready')"
-        )
-
-        # Back to the deck: the chat layer slides off, the list is what the
-        # reader is looking at.
-        await page.locator("a.back").click()
-        await page.wait_for_function(
-            "location.pathname === '/chats' && "
-            "document.body.classList.contains('mobile-list-open')"
-        )
-
-        snapshot = """() => {
-          const sidebar = document.querySelector('.session-sidebar');
-          const layout = document.querySelector('.session-layout');
-          const main = document.querySelector('main');
-          return {
-            sidebarLeft: Math.round(sidebar.getBoundingClientRect().left),
-            layoutScroll: layout.scrollLeft,
-            mainScroll: main.scrollLeft,
-            documentScroll: document.documentElement.scrollLeft,
-            listOpen: document.body.classList.contains('mobile-list-open'),
-          };
-        }"""
-        before = await page.evaluate(snapshot)
-
-        await page.evaluate(
-            "d => window.__eventSources.at(-1).emit('interaction', d)", fragment
-        )
-        await page.wait_for_selector("text=Which database should we use?", state="attached")
-        # Give the reveal's rAF + smooth scrolling time to land anywhere it would.
-        await page.wait_for_timeout(600)
-        after = await page.evaluate(snapshot)
-
-        # And the widget is still queued up for the reader: the chat pane's own
-        # scroll box moved to it, so returning to the chat shows the question.
-        # The reveal is a scroll, so wait for it rather than sample it (#1826).
-        await wait_until(
-            page,
-            "the chat pane scrolled the question into its own box",
-            "() => {"
-            " const detail = document.querySelector('.session-detail');"
-            " const section = document.querySelector('#pending-interaction');"
-            " if (!detail || !section) return false;"
-            " const pane = detail.getBoundingClientRect();"
-            " const box = section.getBoundingClientRect();"
-            " return detail.scrollTop > 0"
-            "   && box.top >= pane.top - 1 && box.bottom <= pane.bottom + 1;"
-            "}",
-        )
-        revealed = await page.evaluate(
-            """() => {
-              const detail = document.querySelector('.session-detail');
-              const section = document.querySelector('#pending-interaction');
-              const pane = detail.getBoundingClientRect();
-              const box = section.getBoundingClientRect();
-              return {
-                paneScrolled: detail.scrollTop > 0,
-                withinPane: box.top >= pane.top - 1 && box.bottom <= pane.bottom + 1,
-              };
-            }"""
-        )
-        await browser.close()
-
-    assert before == {
-        "sidebarLeft": 0,
-        "layoutScroll": 0,
-        "mainScroll": 0,
-        "documentScroll": 0,
-        "listOpen": True,
-    }
-    assert after == before
-    assert revealed == {"paneScrolled": True, "withinPane": True}
 
 
 def _async_return(value):
@@ -7747,154 +5466,6 @@ async def _live_server(app):
         server.should_exit = True
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(task, timeout=5)
-
-
-@pytest.mark.browser
-async def test_full_question_lifecycle_e2e_with_mock_llm(tmp_path, monkeypatch):
-    # Full stack, real browser: a (mocked) LLM asks a multiple-choice question,
-    # it streams to the page over the REAL SSE channel, scrolls into view, the
-    # user's selection survives the live turn, and submitting delivers the answer
-    # back through the real route. Only the provider (the "LLM") is faked.
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
-    )
-    question = _question_interaction(
-        "tok-1", "Database", "Which database should we use?", "Postgres", "SQLite"
-    )
-    # The "LLM" backend: a flippable pending interaction + an answer sink.
-    box = {"pending": None}
-    captured = {}
-
-    async def answer_interaction(account, session, interaction_id, *, answers, decision):
-        captured.update(interaction_id=interaction_id, answers=answers, decision=decision)
-        box["pending"] = None  # answered → cleared, like the real runtime
-        return InjectResult(True)
-
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(
-        provider, "pending_interaction", lambda account, session: box["pending"]
-    )
-    monkeypatch.setattr(provider, "answer_interaction", answer_interaction)
-    # Keep the SSE tail loop cheap and quiet — no real transcript backend.
-    monkeypatch.setattr(provider, "transcript_cursor", _async_return((0, 0)))
-    monkeypatch.setattr(provider, "tail_transcript", _async_return(([], 0, 0)))
-    monkeypatch.setattr(provider, "last_event", _async_return(None))
-
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 1024, "height": 720}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.add_init_script(
-            """
-            // The reveal must move the chat pane's own scroll box and nothing
-            // above it: an ancestor scroll chases the off-screen mobile chat
-            // layer and strands the reader (#545).
-            window.__ancestorScrolls = [];
-            const orig = Element.prototype.scrollIntoView;
-            Element.prototype.scrollIntoView = function (opts) {
-              window.__ancestorScrolls.push({id: this.id});
-              return orig.apply(this, arguments);
-            };
-            // Two separate things have to happen once the question is asked,
-            // and while this was one wait a failure could not tell them apart:
-            // the server has to notice the new interaction and push an
-            // `interaction` event,
-            // and htmx has to swap the fragment that event carries. Record the
-            // events so the first half can be waited on by itself — the same
-            // split #1308 asked for and the fake-EventSource tests above already
-            // get from `window.__eventSources` (#1826). Recorded from the start,
-            // so the stream's own first update can be waited on too.
-            window.__sseEvents = [];
-            document.addEventListener('DOMContentLoaded', () => {
-              document.body.addEventListener('htmx:sseMessage', (event) => {
-                window.__sseEvents.push(event.detail && event.detail.type);
-              });
-            });
-            """
-        )
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-        # The slot is present but empty/hidden (no question).
-        await page.wait_for_selector("#pending-interaction-slot", state="attached")
-        # And the live chat is actually live before the question is asked. The
-        # slot exists the moment the page is parsed, but the stream connects
-        # later — seconds later on a loaded runner — and its first update
-        # re-pushes every fragment of the chat. A question asked before then is
-        # not the mid-turn question this test is about: it arrives with that
-        # burst, or is caught up by the page's ask on connect rather than pushed
-        # (#2611). That case has its own test below.
-        await wait_until(
-            page,
-            "the live stream connected and sent its first update",
-            "() => window.__sseEvents.includes('status')",
-            timeout=QUESTION_RENDER_TIMEOUT_MS,
-        )
-
-        # The mocked LLM asks its question and the real SSE stream pushes it —
-        # see QUESTION_RENDER_TIMEOUT_MS for why 10s was not enough.
-        box["pending"] = question
-        # What the runtime's change reaching the provider announces (#2865): the
-        # stream waits on the chat's own topic, not on a tick.
-        app.state.app_state.sessions_changed(("codex:test:sid",))
-        await wait_until(
-            page,
-            "the server pushed the new question over the real SSE stream",
-            "() => window.__sseEvents.includes('interaction')",
-            timeout=QUESTION_RENDER_TIMEOUT_MS,
-        )
-        await page.wait_for_selector(
-            "text=Which database should we use?", timeout=QUESTION_RENDER_TIMEOUT_MS
-        )
-
-        # It is revealed inside the chat pane — which is a scroll, so it lands a
-        # frame or two after the swap and must be waited for, not sampled.
-        await wait_until(
-            page,
-            "the question was revealed inside the chat pane",
-            """() => {
-              const paneEl = document.querySelector('.session-detail');
-              const boxEl = document.querySelector('#pending-interaction');
-              if (!paneEl || !boxEl) return false;
-              const pane = paneEl.getBoundingClientRect();
-              const box = boxEl.getBoundingClientRect();
-              return box.top >= pane.top - 1 && box.bottom <= pane.bottom + 1;
-            }""",
-        )
-        # And the reveal never reached for scrollIntoView, which scrolls every
-        # ancestor scroll box (#545). Checked after the reveal has settled: a
-        # sample taken before it would pass without having watched anything.
-        assert await page.evaluate("window.__ancestorScrolls") == []
-        await expect(page.locator("#pending-interaction")).to_be_in_viewport()
-
-        # Pick an answer, let the live turn keep streaming, and confirm it survives.
-        radio = page.locator('input[name="answer__database"][value="Postgres"]')
-        await radio.check()
-        await page.wait_for_timeout(2500)
-        assert await radio.is_checked(), "selection did not survive the live SSE turn"
-
-        # Submit → the answer must reach the (mock) LLM through the real route.
-        await page.locator('#pending-interaction button[type="submit"]').click()
-        await page.wait_for_selector(
-            "text=Which database should we use?",
-            state="detached",
-            timeout=QUESTION_RENDER_TIMEOUT_MS,
-        )
-        await browser.close()
-
-    # The selected answer AND the submit button's decision reached the (mock) LLM
-    # through the real route. The decision rides a hidden carrier field that
-    # interaction_feedback.js adds before disabling the button, so disabling the
-    # submitter no longer drops `decision` from the serialized form.
-    assert captured == {
-        "interaction_id": "tok-1",
-        "answers": {"database": ["Postgres"]},
-        "decision": "accept",
-    }
 
 
 @pytest.mark.browser
@@ -8037,295 +5608,6 @@ async def test_question_prompt_renders_markdown_e2e(tmp_path, monkeypatch):
 
 
 @pytest.mark.browser
-async def test_approval_decision_survives_button_disable_e2e(tmp_path, monkeypatch):
-    # Regression for the decision-drop: for a permission approval the chosen
-    # decision (accept/decline/cancel) IS the answer. Disabling the submit button
-    # on submit used to strip it from the serialized form. Clicking "Decline"
-    # must still POST decision=decline.
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
-    )
-    approval = PendingInteraction(
-        id="perm-1",
-        kind="command_approval",
-        thread_id="sid",
-        turn_id="turn-1",
-        title="Approve command?",
-        message="Run a shell command",
-        command="rm -rf build",
-        decisions=("accept", "acceptForSession", "decline", "cancel"),
-    )
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(provider, "pending_interaction", lambda account, session: approval)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = {
-        name: (static_dir / name.split("/")[-1]).read_text()
-        for name in (
-            "/static/htmx.min.js",
-            "/static/sse.js",
-            "/static/action_timing.js",
-            "/static/interaction_feedback.js",
-        )
-    }
-    posted = {}
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(service_workers="block")
-        page = await context.new_page()
-        await page.add_init_script(
-            """
-            class FakeEventSource extends EventTarget {
-              constructor(url) {
-                super(); this.url = url; this.readyState = 1;
-                queueMicrotask(() => { if (this.onopen) this.onopen(new Event('open')); });
-              }
-              close() { this.readyState = 2; }
-            }
-            window.EventSource = FakeEventSource;
-            """
-        )
-
-        async def serve(route):
-            request = route.request
-            path = request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if request.method == "POST" and path.endswith("/interaction"):
-                posted["body"] = request.post_data
-                await route.fulfill(
-                    status=200,
-                    content_type="text/html",
-                    body='<section id="pending-interaction" class="pending-interaction"></section>',
-                )
-            elif path == "/sessions/codex:test:sid":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path in scripts:
-                await route.fulfill(
-                    status=200, content_type="text/javascript", body=scripts[path]
-                )
-            else:
-                await route.fulfill(status=204, body="")
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        await page.wait_for_selector("text=Approve command?")
-        await page.locator('#pending-interaction button:has-text("Decline")').click()
-        # The POST response clears the widget, so the prompt text detaches.
-        await page.wait_for_selector("text=Approve command?", state="detached", timeout=10_000)
-        await browser.close()
-
-    assert posted.get("body") is not None, "no interaction POST was captured"
-    assert "interaction_id=perm-1" in posted["body"]
-    assert "decision=decline" in posted["body"]
-
-
-async def test_idle_composer_hides_stop_button(tmp_path):
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset({Capability.TRANSCRIPT, Capability.INJECT})
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-
-    assert 'id="composer-controls"' in page.text
-    assert ">Send</button>" in page.text
-    assert 'aria-label="Stop active turn"' not in page.text
-
-
-@pytest.mark.browser
-async def test_composer_buttons_keep_textarea_focus(tmp_path):
-    # Issue #17: pressing Send/Stop must not blur the message textarea. On mobile
-    # a blur drops the keyboard and the afterRequest refocus re-shows it — a jump.
-    # Enter stays smooth because it never blurs; the buttons must match.
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERRUPT}
-    )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-    assert ">Stop</button>" in response.text  # both buttons present
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    assets = {
-        "/static/app.css": ("text/css", compiled_css(static_dir).decode()),
-        "/static/htmx.min.js": (
-            "text/javascript",
-            (static_dir / "htmx.min.js").read_text(),
-        ),
-        "/static/sse.js": ("text/javascript", (static_dir / "sse.js").read_text()),
-    }
-
-    async def press_and_check_focus(page, label):
-        prompt = page.locator("#inject-message")
-        await prompt.focus()
-        assert await page.evaluate("document.activeElement.id") == "inject-message"
-        btn = page.locator("#composer-controls button", has_text=label)
-        await btn.hover()  # scroll into view and wait until the button can receive events
-        await page.mouse.down()  # native mousedown — the moment focus would be stolen
-        focused = await page.evaluate("document.activeElement.id")
-        await page.mouse.up()
-        return focused
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 320, "height": 800}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.add_init_script(
-            "window.EventSource = class extends EventTarget "
-            "{ constructor(){ super(); } close(){} };"
-        )
-
-        async def serve(route, request):
-            path = request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if request.method == "POST":
-                await route.fulfill(
-                    status=202,
-                    content_type="text/html",
-                    body='<div id="inject-result" class="inject-result"></div>',
-                )
-            elif path == "/sessions/codex:test:sid":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path in assets:
-                content_type, body = assets[path]
-                await route.fulfill(
-                    status=200, content_type=content_type, body=body
-                )
-            else:
-                await route.fulfill(status=204, body="")
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        await page.locator("#inject-message").fill("hello")
-
-        assert await press_and_check_focus(page, "Send") == "inject-message"
-        assert await press_and_check_focus(page, "Stop") == "inject-message"
-
-        # #4354: a send made for the person (voice mode presses Send itself) brings
-        # the caret back to the box only with voice mode off; with it on, the
-        # phone keyboard must stay shut.
-        sent_for_them = """(voiceOn) => new Promise(resolve => {
-          document.documentElement.classList.toggle('voice-on', voiceOn);
-          const box = document.getElementById('inject-message');
-          box.value = 'said aloud';
-          box.blur();
-          const done = (event) => {
-            if (event.detail.elt !== box.form) return;
-            document.body.removeEventListener('htmx:afterRequest', done);
-            setTimeout(() => resolve(document.activeElement.id), 0);
-          };
-          document.body.addEventListener('htmx:afterRequest', done);
-          document.querySelector(
-            '#composer-controls button[type="submit"]:not(.stop-button)').click();
-        })"""
-        assert await page.evaluate(sent_for_them, True) != "inject-message"
-        assert await page.evaluate(sent_for_them, False) == "inject-message"
-        await browser.close()
-
-
-@pytest.mark.browser
-async def test_a_held_send_shows_its_waiting_bubble_at_mobile_width(
-    tmp_path, monkeypatch
-):
-    # #2847: a send while the runtime restarts is kept and shown as a waiting
-    # bubble below the transcript, instead of "Failed · retry".
-    app = _web_app(tmp_path)
-    _restarting_runtime(app, monkeypatch)
-    headers = {
-        "origin": "http://test",
-        "x-agentdeck-action-id": "held-browser-action",
-    }
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        page_response = await client.get("/sessions/codex:test:sid")
-        receipt = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": "Check the overnight build"},
-            headers=headers,
-        )
-    assert receipt.status_code == 202
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    assets = {
-        "/static/app.css": ("text/css", compiled_css(static_dir).decode()),
-        "/static/htmx.min.js": (
-            "text/javascript",
-            (static_dir / "htmx.min.js").read_text(),
-        ),
-        "/static/sse.js": ("text/javascript", (static_dir / "sse.js").read_text()),
-        "/static/action_timing.js": (
-            "text/javascript",
-            (static_dir / "action_timing.js").read_text(),
-        ),
-        "/static/interaction_feedback.js": (
-            "text/javascript",
-            (static_dir / "interaction_feedback.js").read_text(),
-        ),
-    }
-    posted = {}
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 320, "height": 800}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.add_init_script(
-            "window.EventSource = class extends EventTarget "
-            "{ constructor(){ super(); } close(){} };"
-        )
-
-        async def serve(route, request):
-            path = request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if request.method == "POST":
-                posted["body"] = request.post_data or ""
-                await route.fulfill(
-                    status=202,
-                    headers={"X-AgentDeck-Action-State": "held"},
-                    content_type="text/html",
-                    body=receipt.text,
-                )
-            elif path == "/sessions/codex:test:sid":
-                await route.fulfill(
-                    status=200, content_type="text/html", body=page_response.text
-                )
-            elif path in assets:
-                content_type, body = assets[path]
-                await route.fulfill(
-                    status=200, content_type=content_type, body=body
-                )
-            else:
-                await route.fulfill(status=204, body="")
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        await page.locator("#inject-message").fill("Check the overnight build")
-        await page.locator("#composer-controls button", has_text="Send").click()
-
-        held = page.locator(".held-message")
-        await held.wait_for()
-        assert "Check the overnight build" in await held.inner_text()
-        assert "Waiting for the runtime to restart" in await held.inner_text()
-        assert await page.locator("#inject-message").input_value() == ""
-        assert await page.locator(".optimistic-message").count() == 0
-        assert "Check the overnight build" in posted["body"]
-        assert await page.locator(".delay-menu").count() == 0
-        assert await page.evaluate(
-            "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
-        )
-        await browser.close()
-
-
-@pytest.mark.browser
 async def test_mobile_chat_height_tracks_the_visual_viewport(tmp_path):
     # Issue #17: the mobile chat height follows the *visual* viewport so the
     # sticky composer floats above the on-screen keyboard instead of behind it
@@ -8389,367 +5671,11 @@ async def test_mobile_chat_height_tracks_the_visual_viewport(tmp_path):
 
 
 @pytest.mark.browser
-async def test_mobile_composer_hides_without_a_jump_while_another_box_is_typed_in(
-    tmp_path,
-):
-    # Issue #2513: on a phone, typing into any other box on the chat page hides
-    # the pinned chat box, but it keeps its space so the chat does not move.
-    app = _web_app(tmp_path)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    assets = {
-        "/static/app.css": ("text/css", compiled_css(static_dir).decode()),
-        "/static/mobile_session_stack.js": (
-            "text/javascript",
-            (static_dir / "mobile_session_stack.js").read_text(),
-        ),
-    }
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        results = {}
-        for width in (390, 1280):
-            context = await browser.new_context(
-                viewport={"width": width, "height": 800}, service_workers="block"
-            )
-            page = await context.new_page()
-            await page.add_init_script(
-                "window.EventSource = class extends EventTarget"
-                " { constructor(){ super(); } close(){} };"
-            )
-
-            async def serve(route, request):
-                path = request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-                if path == "/sessions/codex:test:sid":
-                    await route.fulfill(
-                        status=200, content_type="text/html", body=response.text
-                    )
-                elif path in assets:
-                    content_type, body = assets[path]
-                    await route.fulfill(status=200, content_type=content_type, body=body)
-                else:
-                    await route.fulfill(status=204, body="")
-
-            await page.route("http://agentdeck.test/**", serve)
-            await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-            # A long transcript, a box typed into inside it, a checkbox, and the
-            # real title editor opened so its input can take focus.
-            await page.evaluate(
-                """() => {
-                  const form = document.querySelector('.session-detail .inject-form');
-                  const filler = document.createElement('div');
-                  filler.style.height = '2400px';
-                  const other = document.createElement('input');
-                  other.type = 'text'; other.id = 'other-box';
-                  const tick = document.createElement('input');
-                  tick.type = 'checkbox'; tick.id = 'tick';
-                  form.before(filler, other, tick);
-                  document.getElementById('chat-more').showPopover();
-                  document.getElementById('session-title-editor').open = true;
-                }"""
-            )
-
-            def composer(page=page):
-                return page.evaluate(
-                    """() => {
-                      const form = document.querySelector('.session-detail .inject-form');
-                      const style = getComputedStyle(form);
-                      return [style.position, style.visibility];
-                    }"""
-                )
-
-            def layout(page=page):
-                return page.evaluate(
-                    """() => {
-                      const pane = document.querySelector('.session-detail');
-                      return [pane.scrollTop, pane.scrollHeight,
-                              document.getElementById('other-box')
-                                .getBoundingClientRect().top];
-                    }"""
-                )
-
-            shown = await composer()
-            await page.locator("#inject-message").fill("half-typed draft")
-            await page.evaluate(
-                "document.getElementById('inject-message').focus({preventScroll: true})"
-            )
-            while_composing = await composer()
-            await page.evaluate(
-                "document.querySelector('.session-detail').scrollTop = 1e6"
-            )
-            before = await layout()
-            await page.evaluate(
-                "document.getElementById('other-box').focus({preventScroll: true})"
-            )
-            other_box = await composer()
-            during = await layout()
-            await page.evaluate(
-                "document.getElementById('tick').focus({preventScroll: true})"
-            )
-            checkbox = await composer()
-            await page.evaluate(
-                "document.getElementById('session-title-input')"
-                ".focus({preventScroll: true})"
-            )
-            title = await composer()
-            await page.evaluate("document.activeElement.blur()")
-            after = await layout()
-            results[width] = {
-                "shown": shown,
-                "composing": while_composing,
-                "other": other_box,
-                "checkbox": checkbox,
-                "title": title,
-                "blurred": await composer(),
-                "layout": (before, during, after),
-                "draft": await page.locator("#inject-message").input_value(),
-            }
-            await context.close()
-        await browser.close()
-
-    pinned = ["sticky", "visible"]
-    hidden = ["static", "hidden"]
-    phone = results[390]
-    assert phone["shown"] == pinned
-    assert phone["composing"] == pinned
-    assert phone["other"] == hidden
-    assert phone["checkbox"] == pinned
-    assert phone["title"] == hidden
-    assert phone["blurred"] == pinned
-    before, during, after = phone["layout"]
-    assert before[0] > 0
-    assert before == during == after
-    assert phone["draft"] == "half-typed draft"
-    desktop = results[1280]
-    assert desktop["other"] == pinned
-    assert desktop["title"] == pinned
-
-
-@pytest.mark.browser
-async def test_browser_action_timing_covers_htmx_response_and_sse_reconciliation(tmp_path):
-    app = _web_app(tmp_path)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = {
-        "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
-        "/static/sse.js": (static_dir / "sse.js").read_text(),
-        "/static/action_timing.js": (static_dir / "action_timing.js").read_text(),
-        "/static/interaction_feedback.js": (
-            static_dir / "interaction_feedback.js"
-        ).read_text(),
-        "/static/session_bottom_follow.js": (
-            static_dir / "session_bottom_follow.js"
-        ).read_text(),
-    }
-    measured = []
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-
-        async def measure(width):
-            context = await browser.new_context(
-                viewport={"width": width, "height": 800}, service_workers="block"
-            )
-            page = await context.new_page()
-            await page.add_init_script(
-                """
-                window.__eventSources = [];
-                class FakeEventSource extends EventTarget {
-                  static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
-                  constructor(url) {
-                    super(); this.url = url; this.readyState = FakeEventSource.OPEN;
-                    window.__eventSources.push(this);
-                    queueMicrotask(() => { if (this.onopen) this.onopen(new Event('open')); });
-                  }
-                  close() { this.readyState = FakeEventSource.CLOSED; }
-                  emit(name, data, lastEventId) {
-                    this.dispatchEvent(new MessageEvent(name, {
-                      data: data, lastEventId: lastEventId || ''
-                    }));
-                  }
-                }
-                window.EventSource = FakeEventSource;
-                """
-            )
-            captured = {}
-
-            async def serve(route, request, captured=captured):
-                path = request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-                if path == "/api/presence":
-                    await route.fulfill(
-                        status=200,
-                        content_type="application/json",
-                        body='{"status":"present"}',
-                    )
-                elif request.method == "POST":
-                    captured["action_id"] = request.headers["x-agentdeck-action-id"]
-                    captured["body"] = request.post_data
-                    await asyncio.sleep(0.15)
-                    action_id = captured["action_id"]
-                    await route.fulfill(
-                        status=202,
-                        content_type="text/html",
-                        headers={
-                            "Server-Timing": "form;dur=2.0, queue;dur=3.0, total;dur=55.0",
-                            "X-AgentDeck-Action-ID": action_id,
-                            "X-AgentDeck-Action-State": "accepted",
-                        },
-                        body=(
-                            '<div id="inject-result" class="inject-result running"></div>'
-                            '<template hx-swap-oob="beforeend:.transcript">'
-                            '<div class="ev user pending-message" data-pending-message '
-                            f'data-client-action-id="{action_id}">'
-                            '<div class="ev-text">measured send</div></div></template>'
-                        ),
-                    )
-                elif path == "/sessions/codex:test:sid":
-                    await route.fulfill(status=200, content_type="text/html", body=response.text)
-                elif path in scripts:
-                    await route.fulfill(
-                        status=200, content_type="text/javascript", body=scripts[path]
-                    )
-                else:
-                    await route.fulfill(status=204, body="")
-
-            await page.route("http://agentdeck.test/**", serve)
-            await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-            action = "send" if width == 1200 else "steer"
-            await page.evaluate(
-                "action => document.querySelector('.inject-form').dataset.agentdeckAction = action",
-                action,
-            )
-            await page.locator("#inject-message").fill("measured send")
-            await page.locator("#composer-controls button", has_text="Send").click()
-            await page.wait_for_function(
-                "document.querySelector('.optimistic-message .message-state')?.textContent "
-                "=== 'Sending'"
-            )
-            if width == 320:
-                # Exercise the reverse race: the durable SSE event arrives while
-                # the POST is still in flight, then its OOB pending row arrives.
-                await page.evaluate(
-                    """() => {
-                      const source = window.__eventSources[0];
-                      const actionId = window.AgentDeckActionTiming.snapshot()[0].id;
-                      source.emit('transcript',
-                        '<div class="ev user" data-observed-action-id="' + actionId + '">' +
-                        '<div class="ev-text">measured send</div></div>', '42');
-                    }"""
-                )
-            await page.wait_for_function(
-                "window.AgentDeckActionTiming && "
-                "window.AgentDeckActionTiming.snapshot()[0]?.marks.response !== undefined"
-            )
-            await page.evaluate(
-                """(emitTranscript) => {
-                  const source = window.__eventSources[0];
-                  const actionId = window.AgentDeckActionTiming.snapshot()[0].id;
-                  if (!document.querySelector('[data-pending-message]')) {
-                    document.querySelector('.transcript').insertAdjacentHTML(
-                      'beforeend',
-                      '<div class="ev user pending-message" data-pending-message ' +
-                      'data-client-action-id="' + actionId + '">' +
-                      '<div class="ev-text">measured send</div></div>'
-                    );
-                  }
-                  source.emit('composer-controls', '<button type="submit">Send</button>');
-                  if (emitTranscript) {
-                    source.emit('transcript',
-                      '<div class="ev user" data-observed-action-id="' + actionId + '">' +
-                      '<div class="ev-text">measured send</div></div>', '42');
-                  }
-                }""",
-                width == 1200,
-            )
-            await page.wait_for_function(
-                "window.AgentDeckActionTiming.snapshot()[0]?.marks.first_transcript !== undefined"
-            )
-            await page.wait_for_function(
-                "document.querySelectorAll('[data-pending-message]').length === 0"
-            )
-            await page.evaluate("window.htmx.reconnectSSE(document.body)")
-            await page.wait_for_function("window.__eventSources.length === 2")
-            record = await page.evaluate("window.AgentDeckActionTiming.snapshot()[0]")
-            summary = await page.evaluate(
-                "action => window.AgentDeckActionTiming.summary()[action]", action
-            )
-            item = {
-                "width": width,
-                "action": action,
-                "record": record,
-                "action_id": captured["action_id"],
-                "body": captured["body"],
-                "summary": summary,
-                "resume_url": await page.evaluate("window.__eventSources[1].url"),
-                "overflow": await page.evaluate(
-                    "document.documentElement.scrollWidth > "
-                    "document.documentElement.clientWidth"
-                ),
-            }
-            await context.close()
-            return item
-
-        # The 16ms acknowledgement budget misses under host load even with the
-        # browser-slot cap (#794): min-of-k with the threshold unchanged — up
-        # to three fresh runs per width, the best sample must pass, and every
-        # functional invariant still holds on every run.
-        for width in (1200, 320):
-            attempts = []
-            for _attempt in range(3):
-                attempts.append(await measure(width))
-                if attempts[-1]["summary"]["acknowledgement_ms"]["p95"] < 16:
-                    break
-            measured.append(attempts)
-        await browser.close()
-
-    for item in [attempt for attempts in measured for attempt in attempts]:
-        record = item["record"]
-        assert record["id"] == item["action_id"]
-        assert record["action"] == item["action"]
-        assert item["resume_url"].endswith("?after_seq=42")
-        assert record["serverTiming"] == (
-            "form;dur=2.0, queue;dur=3.0, total;dur=55.0"
-        )
-        assert record["marks"]["response"] - record["marks"]["request_start"] >= 100
-        assert {
-            "interaction",
-            "acknowledged",
-            "request_start",
-            "response",
-            "first_sse_state",
-            "first_transcript",
-            "settled",
-        } <= set(record["marks"])
-        assert item["action_id"] in item["body"]
-        assert item["summary"]["samples"] == 1
-        assert item["summary"]["http_ms"]["p50"] >= 100
-        assert item["summary"]["sse_ms"] is not None
-        assert item["summary"]["transcript_ms"] is not None
-        assert item["overflow"] is False
-
-    for attempts in measured:
-        best = min(a["summary"]["acknowledgement_ms"]["p95"] for a in attempts)
-        assert best < 16
-
-
-@pytest.mark.browser
 async def test_immediate_feedback_is_specific_and_recovers_failed_inputs():
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     action_script = (static_dir / "action_timing.js").read_text()
     feedback_script = (static_dir / "interaction_feedback.js").read_text()
     html = """
-      <div class="transcript"></div>
-      <form id="send" data-agentdeck-action="send" hx-post="/sessions/test/inject">
-        <textarea name="message">keep this draft</textarea>
-        <input type="file" name="images"><button type="submit">Send</button>
-      </form>
-      <form id="stop" data-agentdeck-action="stop" hx-post="/sessions/test/interrupt">
-        <button class="stop-button" type="submit">Stop</button>
-      </form>
       <section id="pending-interaction">
         <form id="interaction" data-agentdeck-action="interaction"
               hx-post="/sessions/test/interaction">
@@ -8781,33 +5707,19 @@ async def test_immediate_feedback_is_specific_and_recovers_failed_inputs():
                     }));
                     return form;
                   }
-                  const transfer = new DataTransfer();
-                  transfer.items.add(new File(['image'], 'screenshot.png', {type: 'image/png'}));
-                  const imageInput = document.querySelector('#send input[name="images"]');
-                  imageInput.files = transfer.files;
-                  const send = submit('#send');
-                  const sendRecord = send._agentdeckActionTiming;
-                  const stop = submit('#stop');
                   const interaction = submit('#interaction');
                   const fresh = submit('#new');
+                  const marks = interaction._agentdeckActionTiming.marks;
                   const immediate = {
-                    sendState: document.querySelector(
-                      '.optimistic-message .message-state'
-                    ).textContent,
-                    sendImages: document.querySelectorAll('.optimistic-message .ev-image').length,
-                    sendImageAlt: document.querySelector('.optimistic-message .ev-image').alt,
-                    stopText: stop.querySelector('button').textContent,
-                    stopDisabled: stop.querySelector('button').disabled,
                     interactionStatus: interaction.querySelector(
                       '.interaction-submitting'
                     ).textContent,
                     interactionDisabled: interaction.querySelector('button').disabled,
                     answerPreserved: interaction.querySelector('input').checked,
                     newStatus: document.querySelector('#new-session-result').textContent,
-                    acknowledgementMs:
-                      sendRecord.marks.acknowledged - sendRecord.marks.interaction,
+                    acknowledgementMs: marks.acknowledged - marks.interaction,
                   };
-                  [send, stop, interaction, fresh].forEach(form => {
+                  [interaction, fresh].forEach(form => {
                     form.dispatchEvent(new CustomEvent('htmx:afterRequest', {
                       bubbles: true,
                       detail: {elt: form, successful: false, xhr: {status: 503}}
@@ -8815,12 +5727,6 @@ async def test_immediate_feedback_is_specific_and_recovers_failed_inputs():
                   });
                   return {
                     immediate,
-                    failedSend: document.querySelector(
-                      '.optimistic-message .message-state'
-                    ).textContent,
-                    draft: send.querySelector('textarea').value,
-                    stopText: stop.querySelector('button').textContent,
-                    stopDisabled: stop.querySelector('button').disabled,
                     interactionStatus: Boolean(
                       interaction.querySelector('.interaction-submitting')
                     ),
@@ -8845,11 +5751,6 @@ async def test_immediate_feedback_is_specific_and_recovers_failed_inputs():
 
     for result in attempts:
         assert result["immediate"] == {
-            "sendState": "Sending",
-            "sendImages": 1,
-            "sendImageAlt": "Attached image 1",
-            "stopText": "Stop…",
-            "stopDisabled": True,
             "interactionStatus": "Submitting…",
             "interactionDisabled": True,
             "answerPreserved": True,
@@ -8858,689 +5759,12 @@ async def test_immediate_feedback_is_specific_and_recovers_failed_inputs():
         }
         assert result | {"immediate": None} == {
             "immediate": None,
-            "failedSend": "Failed · retry",
-            "draft": "keep this draft",
-            "stopText": "Stop",
-            "stopDisabled": False,
             "interactionStatus": False,
             "interactionDisabled": False,
             "answerPreserved": True,
             "newStatus": "Failed to start chat. Retry.",
         }
     assert min(a["immediate"]["acknowledgementMs"] for a in attempts) < 16
-
-
-@pytest.mark.browser
-@pytest.mark.parametrize("viewport_width", [1200, 320])
-async def test_message_send_retries_a_frontend_restart_with_the_same_action_id(
-    viewport_width,
-):
-    """#1070: a dropped send retries itself without becoming a second message."""
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = [
-        (static_dir / "htmx.min.js").read_text(),
-        (static_dir / "action_timing.js").read_text(),
-        (static_dir / "interaction_feedback.js").read_text().replace(
-            "var SEND_RETRY_DELAYS = [800, 1600, 3200];",
-            "var SEND_RETRY_DELAYS = [2000, 3200, 5000];",
-        ),
-    ]
-    html = """
-      <main>
-        <div class="transcript"></div>
-        <form class="inject-form" data-agentdeck-action="send"
-              hx-post="/sessions/test/inject" hx-target="#inject-result"
-              hx-swap="outerHTML" hx-encoding="multipart/form-data">
-          <textarea name="message" required>survive the restart</textarea>
-          <input type="file" name="images">
-          <button type="submit">Send</button>
-          <div id="inject-result"></div>
-        </form>
-      </main>
-    """
-    requests = []
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(viewport={"width": viewport_width, "height": 844})
-
-        async def serve(route):
-            if route.request.url.endswith("/screen"):
-                await route.fulfill(status=200, content_type="text/html", body=html)
-                return
-            if not route.request.url.endswith("/sessions/test/inject"):
-                await route.fulfill(status=404)
-                return
-            requests.append({
-                "action_id": route.request.headers.get("x-agentdeck-action-id"),
-                "body": route.request.post_data,
-            })
-            if len(requests) == 1:
-                await route.fulfill(status=502, body="Bad Gateway")
-            else:
-                await route.fulfill(
-                    status=200,
-                    content_type="text/html",
-                    body='<div id="inject-result"></div>',
-                    headers={"X-AgentDeck-Action-State": "accepted"},
-                )
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/screen")
-        for script in scripts:
-            await page.add_script_tag(content=script)
-
-        await page.locator('input[name="images"]').set_input_files({
-            "name": "before.png", "mimeType": "image/png", "buffer": b"before"
-        })
-        await page.locator("button", has_text="Send").click()
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Auto-retrying…'"
-        )
-        await page.locator("form").evaluate(
-            """form => {
-              form.querySelector('textarea').value = 'newer draft';
-              const transfer = new DataTransfer();
-              transfer.items.add(new File(['after'], 'after.png', {type: 'image/png'}));
-              form.querySelector('input[name=images]').files = transfer.files;
-              form.requestSubmit();
-            }"""
-        )
-        await page.wait_for_timeout(100)
-        assert len(requests) == 1
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Accepted'",
-            timeout=10000,
-        )
-        result = {
-            "requests": requests,
-            "rows": await page.locator(".optimistic-message").count(),
-            "message": await page.locator("textarea[name=message]").input_value(),
-            "image": await page.locator('input[name="images"]').evaluate(
-                "input => input.files[0]?.name"
-            ),
-            "overflow": await page.evaluate(
-                "document.documentElement.scrollWidth > "
-                "document.documentElement.clientWidth"
-            ),
-        }
-        await browser.close()
-
-    assert len(result["requests"]) == 2
-    assert result["requests"][0]["action_id"] == result["requests"][1]["action_id"]
-    for request in result["requests"]:
-        assert "survive the restart" in request["body"]
-        assert 'filename="before.png"' in request["body"]
-        assert "newer draft" not in request["body"]
-        assert 'filename="after.png"' not in request["body"]
-    assert result["rows"] == 1
-    assert result["message"] == "newer draft"
-    assert result["image"] == "after.png"
-    assert result["overflow"] is False
-
-
-@pytest.mark.browser
-@pytest.mark.parametrize(
-    "case",
-    [
-        "lost",
-        "confirmed_first",
-        "newer_secret_draft",
-        "secret",
-        "fresh_send",
-        "prepared_then_retry",
-        "work_box",
-    ],
-)
-async def test_message_send_does_not_retry_an_uncertain_connection_reset(case):
-    """A reset may hide an accepted write, so it remains a manual retry."""
-    confirmed_first = case == "confirmed_first"
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    first = "/secret TOKEN hunter2" if case == "secret" else "already landed"
-    form_html = f"""
-      <form data-clear-on-send data-agentdeck-action="send" hx-post="/sessions/test/inject"
-            {"data-work-message" if case == "work_box" else ""}>
-        <textarea name="message">{first}</textarea>
-        <button type="submit">Send</button>
-      </form>
-    """
-    html = '<div class="transcript"></div>' + form_html
-    actions = []
-    received = asyncio.Event()
-    release = asyncio.Event()
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page()
-
-        async def serve(route):
-            if route.request.url.endswith("/screen"):
-                await route.fulfill(status=200, content_type="text/html", body=html)
-            elif route.request.url.endswith("/sessions/test/inject"):
-                actions.append(route.request.headers["x-agentdeck-action-id"])
-                if len(actions) == 1:
-                    received.set()
-                    await release.wait()
-                    await route.abort("connectionreset")
-                else:
-                    await route.fulfill(status=200, body="ok")
-            else:
-                await route.fulfill(status=404)
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/screen")
-        for name in (
-            "htmx.min.js",
-            "action_timing.js",
-            "interaction_feedback.js",
-            "session_bottom_follow.js",
-        ):
-            await page.add_script_tag(content=(static_dir / name).read_text())
-
-        async def confirm(action):
-            await page.locator(".transcript").evaluate(
-                """(transcript, action) => {
-                    const row = document.createElement('div');
-                    row.dataset.observedActionId = action;
-                    transcript.appendChild(row);
-                    transcript.dispatchEvent(new CustomEvent('htmx:sseMessage', {bubbles:true}));
-                }""", action,
-            )
-
-        send = page.locator("button", has_text="Send")
-        await send.click()
-        await asyncio.wait_for(received.wait(), 5)
-        if case == "newer_secret_draft":
-            # A newer draft is not the send that was lost: it must not decide its fate.
-            await page.locator("textarea").fill("/secret OTHER value")
-        if case == "work_box":
-            # The Work page's box keeps its own retry (work_list.js); no second hold here.
-            release.set()
-            await expect(page.locator(".message-state")).to_contain_text("Failed")
-            await expect(page.locator(".send-retry")).to_have_count(0)
-            assert await page.evaluate("!document.querySelector('form')._agentdeckUncertain")
-            await browser.close()
-            assert len(actions) == 1
-            return
-        if case == "secret":
-            release.set()
-            state = page.locator(".message-state")
-            await expect(state).to_contain_text("check the transcript before re-entering")
-            await expect(page.locator(".send-retry")).to_have_count(0)
-            # The secret's value was never kept, so there is nothing to replay.
-            assert await page.evaluate("!document.querySelector('form')._agentdeckUncertain")
-            await browser.close()
-            assert len(actions) == 1
-            return
-        if case == "prepared_then_retry":
-            release.set()
-            await expect(page.locator(".send-retry")).to_be_visible()
-            # An Enter that submits nothing (an autocomplete pick swallows it) and a pointerdown
-            # left off the button must not take the Retry's record.
-            await page.evaluate(
-                """() => {
-                    const box = document.querySelector('textarea');
-                    box.addEventListener('keydown', e => e.preventDefault(), {once: true});
-                    box.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
-                    document.querySelector('form button').dispatchEvent(
-                        new PointerEvent('pointerdown', {bubbles: true}));
-                }"""
-            )
-            await page.locator(".send-retry").click()
-            await expect(page.locator(".message-state")).to_have_text("Accepted")
-            await browser.close()
-            assert actions == [actions[0], actions[0]]
-            return
-        if case == "fresh_send":
-            release.set()
-            await expect(page.locator(".send-retry")).to_be_visible()
-            # Sending something new is allowed: the lost row keeps its warning, not its Retry.
-            await page.locator("textarea").fill("a fresh message")
-            await send.click()
-            rows = page.locator(".optimistic-message .message-state")
-            await expect(rows.nth(1)).to_have_text("Accepted")
-            await expect(rows.nth(0)).to_contain_text("Delivery unknown")
-            await expect(page.locator(".send-retry")).to_have_count(0)
-            await browser.close()
-            assert len(actions) == 2 and actions[0] != actions[1]
-            return
-        if not confirmed_first:
-            release.set()
-            await expect(page.locator(".message-state")).to_contain_text("Delivery unknown")
-            await confirm("some-other-action")
-            await expect(page.locator(".send-retry")).to_be_visible()
-            await page.wait_for_timeout(1000)
-        assert len(actions) == 1
-        await confirm(actions[0])
-        release.set()
-        await page.wait_for_function(
-            "document.querySelector('form')._agentdeckActionTiming.marks.response !== undefined"
-        )
-        await expect(page.locator(".optimistic-message, .send-retry")).to_have_count(0)
-        await page.locator("textarea").fill("next message")
-        await send.click()
-        await expect(page.locator(".message-state")).to_have_text("Accepted")
-        await browser.close()
-
-    assert len(actions) == 2 and actions[0] != actions[1]
-
-
-@pytest.mark.browser
-@pytest.mark.parametrize("manual", [False, True])
-async def test_rendered_composer_retry_preserves_a_newer_draft_and_attachment(tmp_path, manual):
-    """The real composer replays its snapshot while keeping later operator work."""
-    app = _web_app(tmp_path)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = {
-        "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
-        "/static/action_timing.js": (static_dir / "action_timing.js").read_text(),
-        "/static/interaction_feedback.js": (
-            static_dir / "interaction_feedback.js"
-        ).read_text().replace(
-            "var SEND_RETRY_DELAYS = [800, 1600, 3200];",
-            "var SEND_RETRY_DELAYS = [2000, 3200, 5000];",
-        ),
-    }
-    requests = []
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        await page.add_init_script(
-            """class FakeEventSource extends EventTarget {
-              static OPEN = 1; constructor() { super(); this.readyState = 1; }
-              close() { this.readyState = 2; }
-            } window.EventSource = FakeEventSource;"""
-        )
-
-        async def serve(route):
-            path = route.request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if path == "/sessions/codex:test:sid" and route.request.method == "GET":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path in scripts:
-                await route.fulfill(
-                    status=200, content_type="text/javascript", body=scripts[path]
-                )
-            elif path == "/sessions/codex:test:sid/inject":
-                requests.append({
-                    "action_id": route.request.headers["x-agentdeck-action-id"],
-                    "body": route.request.post_data,
-                })
-                if len(requests) == 1:
-                    if manual:
-                        await route.abort("connectionreset")
-                        return
-                    await route.fulfill(status=502, body="Bad Gateway")
-                elif manual and len(requests) == 2:
-                    # A refusal of the replay cannot settle the original request.
-                    await route.fulfill(status=403, json={"detail": "Sending disabled"})
-                else:
-                    await route.fulfill(
-                        status=200,
-                        content_type="text/html",
-                        headers={"X-AgentDeck-Action-State": "accepted"},
-                        body='<div id="inject-result"></div>',
-                    )
-            else:
-                await route.fulfill(status=204)
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        composer = page.locator("#inject-message")
-        images = page.locator('#inject-images')
-        await composer.fill("original message")
-        await images.set_input_files(
-            {"name": "original.pdf", "mimeType": "application/pdf", "buffer": b"original"}
-        )
-        assert await page.locator(".attached-file-name").text_content() == "original.pdf"
-        assert await page.locator(".paste-count").text_content() == "1 file attached"
-        await page.locator("#composer-controls button", has_text="Send").click()
-        state = page.locator(".optimistic-message .message-state")
-        await expect(state).to_contain_text("Delivery unknown" if manual else "Auto-retrying…")
-        if manual:
-            await page.wait_for_function("!document.querySelector('form[data-sending]')")
-            assert await composer.input_value() == ""
-            assert "original message" not in await page.evaluate("JSON.stringify(sessionStorage)")
-        await composer.fill("newer draft")
-        await images.set_input_files(
-            {"name": "newer.zip", "mimeType": "application/zip", "buffer": b"newer"}
-        )
-        if not manual:
-            # An automatic retry still owns the box: Enter sends nothing new.
-            await composer.press("Enter")
-        await page.wait_for_timeout(100)
-        assert len(requests) == 1
-        if manual:
-            retry = page.locator(".send-retry")
-            async with page.expect_response("**/inject"):
-                await retry.evaluate("button => { button.click(); button.click(); }")
-            await expect(retry).to_be_enabled()
-            await expect(state).to_contain_text("Delivery unknown")
-            note = page.locator(".optimistic-message .message-error")
-            await expect(note).to_contain_text("The retry was not accepted")
-            assert len(requests) == 2
-            await retry.click()
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Accepted'",
-            timeout=10000,
-        )
-        result = {
-            "draft": await composer.input_value(),
-            "image": await images.evaluate("input => input.files[0]?.name"),
-            "rows": await page.locator(".optimistic-message").count(),
-        }
-        await browser.close()
-
-    assert len(requests) == (3 if manual else 2)
-    assert len({request["action_id"] for request in requests}) == 1
-    for request in requests:
-        assert "original message" in request["body"]
-        assert 'filename="original.pdf"' in request["body"]
-        assert "newer draft" not in request["body"]
-        assert 'filename="newer.zip"' not in request["body"]
-    assert result == {"draft": "newer draft", "image": "newer.zip", "rows": 1}
-
-
-@pytest.mark.browser
-async def test_composer_controls_survive_repeated_sse_updates_on_desktop_and_mobile(
-    tmp_path, monkeypatch
-):
-    from agentdeck import issue_post
-
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    # The fullest phone row (#3545): 🎤 and 🎧 from the host's speech service and an
-    # issue chip, all left of Stop and Send.
-    app.state.templates.env.globals["host_speech"] = True
-    chip = issue_post.shown_target("eerovil/agentdeck#3545")
-    monkeypatch.setattr(issue_post, "issue_post_target", lambda state, key: chip)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    idle_controls = render_composer_controls(app.state.templates, session)
-    session.capabilities = frozenset({*session.capabilities, Capability.INTERRUPT})
-    live_controls = render_composer_controls(app.state.templates, session)
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = {
-        "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
-        "/static/sse.js": (static_dir / "sse.js").read_text(),
-        "/static/app.css": compiled_css(static_dir).decode(),
-    }
-    requests = []
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 1200, "height": 800}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.add_init_script(
-            """
-            window.__eventSources = [];
-            class FakeEventSource extends EventTarget {
-              static CONNECTING = 0;
-              static OPEN = 1;
-              static CLOSED = 2;
-              constructor(url) {
-                super();
-                this.url = url;
-                this.readyState = FakeEventSource.OPEN;
-                this.listenerNames = [];
-                window.__eventSources.push(this);
-                queueMicrotask(() => {
-                  if (this.onopen) this.onopen(new Event('open'));
-                });
-              }
-              addEventListener(name, listener, options) {
-                this.listenerNames.push(name);
-                super.addEventListener(name, listener, options);
-              }
-              close() { this.readyState = FakeEventSource.CLOSED; }
-              emit(name, data) {
-                this.dispatchEvent(new MessageEvent(name, {data: data}));
-              }
-            }
-            window.EventSource = FakeEventSource;
-            """
-        )
-
-        async def serve(route):
-            request = route.request
-            path = request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if request.method == "POST":
-                requests.append(path)
-                await route.fulfill(
-                    status=200,
-                    content_type="text/html",
-                    body='<div id="inject-result" class="inject-result">ok</div>',
-                )
-            elif path == "/sessions/codex:test:sid":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path in scripts:
-                kind = "text/css" if path.endswith(".css") else "text/javascript"
-                await route.fulfill(status=200, content_type=kind, body=scripts[path])
-            else:
-                await route.fulfill(status=204, body="")
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        await page.wait_for_function(
-            "window.__eventSources.length === 1 && "
-            "window.__eventSources[0].listenerNames.includes('composer-controls')"
-        )
-
-        async def emit_controls(fragment):
-            await page.evaluate(
-                "fragment => window.__eventSources[0].emit('composer-controls', fragment)",
-                fragment,
-            )
-
-        # Repeated state notifications must replace the stable target's children,
-        # never nest a second target or duplicate its forms and buttons.
-        await emit_controls(live_controls)
-        await emit_controls(live_controls)
-        assert "Stop active turn" in await page.locator("#composer-controls").inner_html()
-        await page.evaluate(
-            """() => {
-              window.__submits = {send: 0, stop: 0};
-              document.querySelector('form.inject-form').addEventListener('submit', event => {
-                window.__submits.send += 1;
-                event.preventDefault();
-                event.stopImmediatePropagation();
-              }, {capture: true});
-              document.querySelector('form#interrupt-form').addEventListener('submit', event => {
-                window.__submits.stop += 1;
-                event.preventDefault();
-                event.stopImmediatePropagation();
-              }, {capture: true});
-            }"""
-        )
-        await page.locator("#inject-message").fill("send exactly once")
-        await page.locator("#composer-controls .stop-button").click()
-        await page.locator("#composer-controls button", has_text="Send").click()
-        submits = await page.evaluate("window.__submits")
-
-        await emit_controls(idle_controls)
-        await emit_controls(idle_controls)
-        idle = await page.evaluate(
-            """() => ({
-              targets: document.querySelectorAll('#composer-controls').length,
-              sends: document.querySelectorAll('#composer-controls button[type="submit"]').length,
-              stops: document.querySelectorAll('#composer-controls .stop-button').length,
-              injectForms: document.querySelectorAll('form.inject-form').length,
-              interruptForms: document.querySelectorAll('form#interrupt-form').length,
-            })"""
-        )
-
-        # Stop coming and going must not move the tools, such as 🎤 and 🎧, which sit
-        # on the left of the row since #4313, and nothing in the row may run over
-        # another however wide Stop is (#3545).
-        await page.evaluate(
-            "document.documentElement.classList.add('speech-recordable', 'voice-recordable')"
-        )
-        shifts, fits, overlaps = [], [], []
-        for width in (1200, 390, 360, 320):
-            await resized(page, width, 800)
-            lefts = []
-            # Idle, a turn running, and Stop pressed (interaction_feedback's "Stop…").
-            for fragment, stopping in ((idle_controls, False), (live_controls, False),
-                                       (live_controls, True)):
-                await emit_controls(fragment)
-                if stopping:
-                    fits.append(
-                        await page.evaluate(
-                            """() => { const stop = document.querySelector('.stop-button');
-                                stop.textContent = 'Stop…';
-                                return stop.scrollWidth <= stop.clientWidth; }"""
-                        )
-                    )
-                lefts.append(
-                    await page.evaluate(
-                        """() => [...document.querySelectorAll(
-                            'form.inject-form .composer-actions > :not(.composer-controls)')]
-                            .map(el => el.getBoundingClientRect().left)"""
-                    )
-                )
-                # At 320 px this full row overlaps ＋ mid-turn, as it did before #3545;
-                # phones that narrow are rare, so the check starts at 360.
-                overlaps.extend(
-                    [] if width < 360 else await page.evaluate(
-                        """() => {
-                          const form = document.querySelector('form.inject-form');
-                          const row = [
-                            ...form.querySelectorAll('.composer-actions > :not(.composer-hint)')]
-                            .map(el => [el.className, el.getBoundingClientRect()])
-                            .filter(([, box]) => box.width > 0);
-                          const hits = [];
-                          for (let i = 1; i < row.length; i++) {
-                            if (row[i][1].left < row[i - 1][1].right - 0.5) {
-                              hits.push(`${innerWidth}: ${row[i][0]} over ${row[i - 1][0]}`);
-                            }
-                          }
-                          return hits;
-                        }"""
-                    )
-                )
-            shifts.append([left == lefts[0] for left in lefts[1:]])
-        # While typing on a phone mid-turn, only Send sits inside the box, clear of its text;
-        # Stop waits in the tools row (#4313, #4336). An empty attachment row left after a
-        # send with a file must not push Send off the box, and Send's tap area reaches past
-        # its visible edge.
-        await resized(page, 390, 800)
-        await emit_controls(live_controls)
-        typing_clear = await page.evaluate(
-            """() => {
-              const detail = document.querySelector('.session-detail');
-              const form = document.querySelector('form.inject-form');
-              const box = document.querySelector('#inject-message');
-              const frame = document.querySelector('.composer-box');
-              const send = document.querySelector('#composer-controls button:not(.stop-button)');
-              const measure = () => {
-                const text = box.getBoundingClientRect().right
-                  - parseFloat(getComputedStyle(box).paddingRight);
-                const outer = frame.getBoundingClientRect();
-                const buttons = [...document.querySelectorAll('#composer-controls button')]
-                  .map(el => el.getBoundingClientRect()).filter(r => r.width > 0);
-                const r = send.getBoundingClientRect();
-                const beside = document.elementFromPoint(r.right + 4, r.top + r.height / 2);
-                return [buttons.length,
-                  buttons.every(b => b.left >= text && b.top >= outer.top
-                    && b.bottom <= outer.bottom && b.right <= outer.right),
-                  send.contains(beside), Math.round(form.getBoundingClientRect().height)];
-              };
-              detail.classList.add('keyboard-up');
-              const plain = measure();
-              const row = document.createElement('div');
-              row.className = 'paste-previews';
-              document.querySelector('#inject-images').insertAdjacentElement('afterend', row);
-              const emptied = measure();
-              row.remove();
-              detail.classList.remove('keyboard-up');
-              return [plain, emptied];
-            }"""
-        )
-        # Stop draws ■ and Send ↑, though both are submit buttons (#4336).
-        glyphs = await page.evaluate(
-            """() => ['.stop-button', 'button:not(.stop-button)'].map(sel => getComputedStyle(
-                document.querySelector('#composer-controls ' + sel), '::after').content)"""
-        )
-        await emit_controls(idle_controls)
-        # No blank spot holds Stop's place any more (#4313).
-        placeholder = await page.evaluate(
-            "document.querySelectorAll('#composer-controls button').length"
-        )
-
-        await emit_controls(live_controls)
-        layouts = []
-        for width in (1200, 320):
-            await resized(page, width, 800)
-            layouts.append(
-                await page.evaluate(
-                    """() => {
-                      const controls = document.querySelector('#composer-controls');
-                      const form = document.querySelector('form.inject-form');
-                      const send = controls.querySelector('button:not(.stop-button)');
-                      const stop = controls.querySelector('.stop-button');
-                      return {
-                        targets: document.querySelectorAll('#composer-controls').length,
-                        buttons: controls.querySelectorAll('button').length,
-                        sendUsesMessageForm: send.form === form,
-                        stopUsesInterruptForm: stop.form.id === 'interrupt-form',
-                        controlsInsideForm:
-                          controls.getBoundingClientRect().right <=
-                          form.getBoundingClientRect().right,
-                        horizontalOverflow:
-                          document.documentElement.scrollWidth >
-                          document.documentElement.clientWidth,
-
-                      };
-                    }"""
-                )
-            )
-        await browser.close()
-
-    assert requests == []
-    assert submits == {"send": 1, "stop": 1}
-    assert idle == {
-        "targets": 1,
-        "sends": 1,
-        "stops": 0,
-        "injectForms": 1,
-        "interruptForms": 1,
-    }
-    assert shifts == [[True, True]] * 4
-    assert typing_clear[0][:3] == [1, True, True]
-    assert typing_clear[1] == typing_clear[0]
-    assert glyphs == ['"■"', '"↑"']
-    assert fits == [True] * 4
-    assert overlaps == []
-    assert placeholder == 1
-    assert layouts == [
-        {
-            "targets": 1,
-            "buttons": 2,
-            "sendUsesMessageForm": True,
-            "stopUsesInterruptForm": True,
-            "controlsInsideForm": True,
-            "horizontalOverflow": False,
-        },
-        {
-            "targets": 1,
-            "buttons": 2,
-            "sendUsesMessageForm": True,
-            "stopUsesInterruptForm": True,
-            "controlsInsideForm": True,
-            "horizontalOverflow": False,
-        },
-    ]
 
 
 def test_queued_message_is_pending_predicate():
@@ -9855,132 +6079,6 @@ async def test_delegated_session_can_resolve_its_own_key_from_its_token(tmp_path
     await app.state.injector.stop()
 
 
-@pytest.mark.browser
-async def test_quick_phrases_send_in_one_tap_and_never_eat_a_draft(tmp_path):
-    """#734: the ⚡ menu adds no composer height while closed, one tap sends the
-    verbose phrase, and a phrase lands in an existing draft instead of sending."""
-    app = _web_app(tmp_path)
-    async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        page = await context.new_page()
-        await page.goto(f"{base_url}/sessions/codex:test:sid")
-        await page.wait_for_selector("form.inject-form [data-quick-phrases]")
-
-        # Closed, the control costs the composer nothing: removing it from layout
-        # must not change the form's height, and the panel must not be rendered.
-        closed = await page.evaluate(
-            """() => {
-              const form = document.querySelector('form.inject-form');
-              const menu = form.querySelector('[data-quick-phrases]');
-              const withControl = form.getBoundingClientRect().height;
-              menu.style.display = 'none';
-              const without = form.getBoundingClientRect().height;
-              menu.style.display = '';
-              return {
-                addedHeight: Math.round(withControl - without),
-                panelHeight: Math.round(
-                  menu.querySelector('.phrase-menu-panel').getBoundingClientRect().height
-                ),
-                overflow: document.documentElement.scrollWidth >
-                  document.documentElement.clientWidth,
-              };
-            }"""
-        )
-
-        # Hold the send in the browser: this asserts the module's contract, not
-        # the injection backend, which has its own coverage.
-        await page.evaluate(
-            """() => {
-              window.__submits = 0;
-              document.querySelector('form.inject-form').addEventListener('submit', event => {
-                window.__submits += 1;
-                event.preventDefault();
-                event.stopImmediatePropagation();
-              }, {capture: true});
-            }"""
-        )
-
-        await page.locator("form.inject-form [data-quick-phrases] summary").click()
-        # Wait for the panel to be laid out before measuring it; opening it and
-        # placing it are different frames (#1826).
-        await wait_until(
-            page,
-            "the quick-phrase panel opened inside the viewport",
-            "() => {"
-            " const panel = document.querySelector("
-            "   'form.inject-form .phrase-menu-panel');"
-            " if (!panel) return false;"
-            " const box = panel.getBoundingClientRect();"
-            " return box.height > 0 && box.left >= 0 && box.right <= window.innerWidth;"
-            "}",
-        )
-        opened = await page.evaluate(
-            """() => {
-              const form = document.querySelector('form.inject-form');
-              const panel = form.querySelector('.phrase-menu-panel');
-              const box = panel.getBoundingClientRect();
-              return {
-                visible: box.height > 0,
-                labels: Array.from(panel.querySelectorAll('.phrase-chip'))
-                  .map(chip => chip.textContent.trim()),
-                withinViewport: box.left >= 0 && box.right <= window.innerWidth,
-              };
-            }"""
-        )
-
-        await page.locator(".phrase-chip", has_text="Status").click()
-        sent = {
-            "message": await page.locator("#inject-message").input_value(),
-            "submits": await page.evaluate("window.__submits"),
-            "menuOpen": await page.evaluate(
-                "!!document.querySelector('[data-quick-phrases][open]')"
-            ),
-        }
-
-        # A phrase chosen mid-sentence appends and waits; unsent text survives.
-        await page.locator("#inject-message").fill("also please")
-        await page.locator("form.inject-form [data-quick-phrases] summary").click()
-        await page.locator(".phrase-chip", has_text="Progress").click()
-        kept = {
-            "message": await page.locator("#inject-message").input_value(),
-            "submits": await page.evaluate("window.__submits"),
-            "drafted": await page.evaluate(
-                """() => Object.keys(sessionStorage)
-                     .filter(key => key.startsWith('agentdeck:message-draft:'))
-                     .map(key => sessionStorage.getItem(key))"""
-            ),
-        }
-
-        await resized(page, 1200, 800)
-        desktop = await page.evaluate(
-            """() => {
-              const panel = document.querySelector('.phrase-menu-panel');
-              const box = panel.getBoundingClientRect();
-              return {
-                withinViewport: box.left >= 0 && box.right <= window.innerWidth,
-                overflow: document.documentElement.scrollWidth >
-                  document.documentElement.clientWidth,
-              };
-            }"""
-        )
-        await browser.close()
-
-    assert closed == {"addedHeight": 0, "panelHeight": 0, "overflow": False}
-    assert opened["visible"] and opened["withinViewport"]
-    assert opened["labels"][:2] == ["Status", "Progress"]
-    # The button label is terse; what it sends spells the intent out.
-    assert sent["submits"] == 1
-    assert not sent["menuOpen"]
-    assert sent["message"] == "Status check"
-    assert kept["submits"] == 1
-    assert kept["message"].startswith("also please Can we make this progress?")
-    assert kept["drafted"] == [kept["message"]]
-    assert desktop == {"withinViewport": True, "overflow": False}
-
-
 def test_quick_phrases_are_terse_buttons():
     from agentdeck.composer_phrases import DEFAULT_COMPOSER_PHRASES
 
@@ -10030,13 +6128,10 @@ async def test_quick_phrases_are_editable_on_the_settings_page(tmp_path):
         assert "Saved · 2 phrases" in saved.text
         assert "Reset to defaults" in saved.text
 
-        chips_pattern = (
-            r'class="phrase-chip" data-quick-phrase="([^"]*)"[^>]*>([^<]*)<'
-        )
-        session_page = await client.get("/sessions/codex:test:sid")
-        chips = re.findall(chips_pattern, session_page.text)
-        assert [label for _, label in chips] == ["Ship it", "Hold"]
-        assert chips[0][0] == "Merge the branch and deploy it."
+        assert [(phrase.label, phrase.text) for phrase in _phrases(app)] == [
+            ("Ship it", "Merge the branch and deploy it."),
+            ("Hold", "Stop where you are and wait for me."),
+        ]
 
         refused = await client.post(
             "/settings/composer-phrases",
@@ -10046,8 +6141,7 @@ async def test_quick_phrases_are_editable_on_the_settings_page(tmp_path):
         assert "Give every phrase a short button label." in refused.text
         # The refused text comes back in the form rather than being swallowed.
         assert "no label for this one" in refused.text
-        still = await client.get("/sessions/codex:test:sid")
-        assert len(re.findall(chips_pattern, still.text)) == 2
+        assert len(_phrases(app)) == 2
 
         empty = await client.post(
             "/settings/composer-phrases",
@@ -10059,10 +6153,7 @@ async def test_quick_phrases_are_editable_on_the_settings_page(tmp_path):
             "/settings/composer-phrases", data={"action": "reset"}
         )
         assert "the built-in phrases are back" in reset.text
-        back = await client.get("/sessions/codex:test:sid")
-        assert len(re.findall(chips_pattern, back.text)) == len(
-            DEFAULT_COMPOSER_PHRASES
-        )
+        assert len(_phrases(app)) == len(DEFAULT_COMPOSER_PHRASES)
 
 
 @pytest.mark.asyncio
@@ -10071,7 +6162,7 @@ async def test_editing_a_quick_phrase_changes_the_chip_it_sends(tmp_path):
     """#743 end to end on the real pages: the editor saves through HTMX without
     leaving /settings, the row fits a phone, and the chip the chat offers is the
     edited one — sending the edited message in one tap."""
-    app = _web_app(tmp_path)
+    app = with_box(_web_app(tmp_path), "codex:test:sid")
     async with _live_server(app) as base_url, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         context = await browser.new_context(
@@ -10136,22 +6227,14 @@ async def test_editing_a_quick_phrase_changes_the_chip_it_sends(tmp_path):
         # The send is held in the browser: this asserts what the chip puts in the
         # composer, which the injection backend covers separately.
         await page.goto(f"{base_url}/sessions/codex:test:sid")
-        await page.wait_for_selector("form.inject-form [data-quick-phrases]")
-        await page.evaluate(
-            """() => {
-              document.querySelector('form.inject-form').addEventListener('submit', event => {
-                window.__sent = document.querySelector('#inject-message').value;
-                event.preventDefault();
-                event.stopImmediatePropagation();
-              }, {capture: true});
-            }"""
-        )
-        await page.click("form.inject-form [data-quick-phrases] > summary")
+        await page.route("**/messages", lambda route: route.abort())
+        await page.click("[data-chat-menu] > summary")
         labels = await page.eval_on_selector_all(
-            ".phrase-chip[data-quick-phrase]", "els => els.map(e => e.textContent.trim())"
+            "[data-chat-menu] [data-chat-phrase]", "els => els.map(e => e.textContent.trim())"
         )
-        await page.click('.phrase-chip[data-quick-phrase^="Merge the branch"]')
-        sent = await page.evaluate("window.__sent")
+        async with page.expect_request("**/messages") as asked:
+            await page.click('[data-chat-phrase^="Merge the branch"]')
+        sent = (await asked.value).post_data_json["text"]
 
         await resized(page, 1200, 900)
         await page.goto(f"{base_url}/settings")
@@ -10210,8 +6293,7 @@ async def test_a_quick_phrase_save_that_beats_htmx_still_lands(tmp_path):
         )
         assert fragment.text.lstrip().startswith("<form")
 
-        session_page = await client.get("/sessions/codex:test:sid")
-        assert session_page.text.count('class="phrase-chip"') == 1
+        assert [phrase.label for phrase in _phrases(app)] == ["Ship"]
 
 
 async def test_a_lost_start_keeps_watching_for_the_token_binding(tmp_path):
@@ -10287,7 +6369,7 @@ async def test_a_delegated_child_never_starts_before_the_cutover_is_durable(
     assert "cutover" in (result.reason or "")
     assert calls == []
     control = first.state.app_state.budget_db
-    assert control.load_delegated_sessions() == set()
+    assert control.chats.facts().helpers == {}
     assert control.session_work_bindings() == []
     await first.state.injector.stop()
 
@@ -10361,300 +6443,6 @@ async def test_a_store_that_keeps_no_cutover_still_starts_delegated_children(tmp
     assert calls == ["review this"]
     assert "codex:test:child-thread" in state.delegated_session_keys
     await service.stop()
-
-
-@pytest.mark.browser
-async def test_rendered_composer_empties_on_send_and_refills_on_failure(tmp_path):
-    """The box clears as the message leaves, not when the server answers (#2843)."""
-    app = _web_app(tmp_path)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    requests = []
-    release = [asyncio.Event(), asyncio.Event()]
-    # Only a refusal gives the text back; after a 5xx it may have arrived (#6688).
-    statuses = [200, 409]
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        await page.add_init_script(
-            """class FakeEventSource extends EventTarget {
-              static OPEN = 1; constructor() { super(); this.readyState = 1; }
-              close() { this.readyState = 2; }
-            } window.EventSource = FakeEventSource;"""
-        )
-
-        async def serve(route):
-            path = route.request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if path == "/sessions/codex:test:sid" and route.request.method == "GET":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path.startswith("/static/") and path.endswith(".js"):
-                await route.fulfill(
-                    status=200,
-                    content_type="text/javascript",
-                    body=(static_dir / path.removeprefix("/static/")).read_text(),
-                )
-            elif path == "/sessions/codex:test:sid/inject":
-                index = len(requests)
-                requests.append(route.request.post_data)
-                await release[index].wait()
-                await route.fulfill(
-                    status=statuses[index],
-                    content_type="application/json" if index else "text/html",
-                    headers={"X-AgentDeck-Action-State": "accepted"},
-                    body='{"detail": "busy"}' if index else '<div id="inject-result"></div>',
-                )
-            else:
-                await route.fulfill(status=204)
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        composer = page.locator("#inject-message")
-
-        await composer.fill("first message")
-        await composer.press("Enter")
-        await page.wait_for_function("document.querySelector('#inject-message').value === ''")
-        in_flight = await page.locator(".optimistic-message .message-state").text_content()
-        release[0].set()
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Accepted'"
-        )
-        after_success = await composer.input_value()
-
-        await composer.fill("second message")
-        await composer.press("Enter")
-        await page.wait_for_function("document.querySelector('#inject-message').value === ''")
-        release[1].set()
-        await page.wait_for_function(
-            "document.querySelector('#inject-message').value === 'second message'"
-        )
-        failed_state = await page.locator(
-            ".optimistic-message.failed .message-state"
-        ).text_content()
-        await browser.close()
-
-    assert len(requests) == 2
-    assert "first message" in requests[0]
-    assert "second message" in requests[1]
-    assert in_flight != "Accepted"
-    assert after_success == ""
-    assert failed_state == "Failed · retry"
-
-
-@pytest.mark.browser
-async def test_rendered_composer_holds_reloads_and_second_sends_while_one_is_in_flight(
-    tmp_path,
-):
-    """An emptied box still counts as unsent work, and takes no second send (#2843)."""
-    app = _web_app(tmp_path)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    origin = "http://localhost:8765"  # a secure context, so the reload guard is armed
-    requests = []
-    release = asyncio.Event()
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        await page.add_init_script(
-            """class FakeEventSource extends EventTarget {
-              static OPEN = 1; constructor() { super(); this.readyState = 1; }
-              close() { this.readyState = 2; }
-            } window.EventSource = FakeEventSource;"""
-        )
-
-        async def serve(route):
-            path = route.request.url.split("?", 1)[0].removeprefix(origin)
-            if path == "/sessions/codex:test:sid" and route.request.method == "GET":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path.startswith("/static/") and path.endswith(".js"):
-                await route.fulfill(
-                    status=200,
-                    content_type="text/javascript",
-                    body=(static_dir / path.removeprefix("/static/")).read_text(),
-                )
-            elif path == "/sessions/codex:test:sid/inject":
-                requests.append(route.request.post_data)
-                await release.wait()
-                await route.fulfill(
-                    status=200,
-                    content_type="text/html",
-                    headers={"X-AgentDeck-Action-State": "accepted"},
-                    body='<div id="inject-result"></div>',
-                )
-            else:
-                await route.fulfill(status=204)
-
-        await page.route(f"{origin}/**", serve)
-        await page.goto(f"{origin}/sessions/codex:test:sid")
-        assert await page.evaluate("typeof window.AgentDeckWorkInProgress") == "function"
-        composer = page.locator("#inject-message")
-
-        await composer.fill("first message")
-        await composer.press("Enter")
-        await page.wait_for_function("document.querySelector('#inject-message').value === ''")
-        await page.evaluate("document.activeElement.blur()")
-        held_while_sending = await page.evaluate("window.AgentDeckWorkInProgress()")
-
-        await composer.fill("first message")
-        await composer.press("Enter")
-        await page.wait_for_timeout(300)
-        second_enter = {
-            "requests": len(requests),
-            "box": await composer.input_value(),
-            "rows": await page.locator(".optimistic-message").count(),
-        }
-
-        # The in-form status poll finishes while the send is still on its way:
-        # htmx re-homes that completion to the form, carrying its own request.
-        await page.evaluate(
-            """() => {
-              const form = document.querySelector('#inject-message').form;
-              form.dispatchEvent(new CustomEvent('htmx:afterRequest', {
-                bubbles: true,
-                detail: {elt: form, successful: true, xhr: new XMLHttpRequest()}
-              }));
-            }"""
-        )
-        await composer.press("Enter")
-        await page.wait_for_timeout(300)
-        after_stray_poll = {
-            "requests": len(requests),
-            "box": await composer.input_value(),
-            "sending": await page.locator("form[data-sending]").count(),
-        }
-
-        release.set()
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Accepted'"
-        )
-        await page.wait_for_timeout(300)
-        after = {
-            "requests": len(requests),
-            "box": await composer.input_value(),
-            "sending": await page.locator("form[data-sending]").count(),
-        }
-        await composer.fill("")
-        await page.evaluate("document.activeElement.blur()")
-        held_after = await page.evaluate("window.AgentDeckWorkInProgress()")
-        await browser.close()
-
-    assert held_while_sending is True
-    # The same text typed again is a new draft, not the in-flight message.
-    assert second_enter == {"requests": 1, "box": "first message", "rows": 1}
-    assert after_stray_poll == {"requests": 1, "box": "first message", "sending": 1}
-    assert after == {"requests": 1, "box": "first message", "sending": 0}
-    assert held_after is False
-
-
-@pytest.mark.browser
-async def test_rendered_composer_never_rewrites_a_draft_typed_during_a_send(tmp_path):
-    """Retries and failures leave a newer draft alone, same text or /secret (#2843)."""
-    app = _web_app(tmp_path)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/sessions/codex:test:sid")
-
-    static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    scripts = {
-        "/static/interaction_feedback.js": (
-            static_dir / "interaction_feedback.js"
-        ).read_text().replace(
-            "var SEND_RETRY_DELAYS = [800, 1600, 3200];",
-            "var SEND_RETRY_DELAYS = [1500, 3200, 5000];",
-        ),
-    }
-    statuses = [502, 200, 500]
-    requests = []
-    hold_failure = asyncio.Event()
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        await page.add_init_script(
-            """class FakeEventSource extends EventTarget {
-              static OPEN = 1; constructor() { super(); this.readyState = 1; }
-              close() { this.readyState = 2; }
-            } window.EventSource = FakeEventSource;"""
-        )
-
-        async def serve(route):
-            path = route.request.url.split("?", 1)[0].removeprefix("http://agentdeck.test")
-            if path == "/sessions/codex:test:sid" and route.request.method == "GET":
-                await route.fulfill(status=200, content_type="text/html", body=response.text)
-            elif path in scripts:
-                await route.fulfill(
-                    status=200, content_type="text/javascript", body=scripts[path]
-                )
-            elif path.startswith("/static/") and path.endswith(".js"):
-                await route.fulfill(
-                    status=200,
-                    content_type="text/javascript",
-                    body=(static_dir / path.removeprefix("/static/")).read_text(),
-                )
-            elif path == "/sessions/codex:test:sid/inject":
-                index = len(requests)
-                requests.append(route.request.post_data)
-                if index == 2:
-                    await hold_failure.wait()
-                await route.fulfill(
-                    status=statuses[index],
-                    content_type="text/html",
-                    headers={"X-AgentDeck-Action-State": "accepted"},
-                    body='<div id="inject-result"></div>',
-                )
-            else:
-                await route.fulfill(status=204)
-
-        await page.route("http://agentdeck.test/**", serve)
-        await page.goto("http://agentdeck.test/sessions/codex:test:sid")
-        composer = page.locator("#inject-message")
-
-        # 1. The same words typed again while a 502 waits for its automatic retry.
-        await composer.fill("same words")
-        await composer.press("Enter")
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Auto-retrying…'"
-        )
-        await composer.fill("same words")
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Accepted'",
-            timeout=10000,
-        )
-        after_retry = await composer.input_value()
-
-        # 2. A /secret typed while an ordinary send is on its way to failing.
-        await composer.fill("ordinary message")
-        await composer.press("Enter")
-        await page.wait_for_function("document.querySelector('#inject-message').value === ''")
-        await composer.fill("/secret hunter2")
-        hold_failure.set()
-        await page.wait_for_selector(".optimistic-message.failed")
-        await page.wait_for_timeout(200)
-        after_failure = await composer.input_value()
-        stored = await page.evaluate(
-            "Object.keys(sessionStorage).map(key => sessionStorage.getItem(key))"
-        )
-        await browser.close()
-
-    assert len(requests) == 3
-    assert "same words" in requests[1]
-    assert after_retry == "same words"
-    assert after_failure == "/secret hunter2"
-    assert not any("hunter2" in value or "ordinary message" in value for value in stored)
 
 
 async def test_new_chat_takes_the_spare_cli_booted_for_exactly_that_start(
@@ -10740,12 +6528,11 @@ async def test_new_chat_takes_the_spare_cli_booted_for_exactly_that_start(
     latest = [entry for entry in asked if entry[0] == start_spares.NEW_CHAT][-1]
     # The next spare boots where New chat now remembers, under a new key.
     assert latest[3] == str(other_dir) and latest[1] != spare_key
-    # No New work form asked for a Work spare (#3590), so only that one is stopped.
-    assert {shape for _key, shape in dropped} <= {start_spares.WORK}
+    assert dropped == []
     # With New chat switched off, nothing asks for either start: the runtime stops both.
     monkeypatch.setattr(app.state.config.inject, "enabled", False)
     await spares.refresh()
-    assert {entry for entry in dropped if entry[1] != start_spares.WORK} == {
+    assert set(dropped) == {
         ("claude_code:main", start_spares.DECK_CHAT),
         ("claude_code:main", start_spares.NEW_CHAT),
     }

@@ -4,7 +4,8 @@ import os
 import socket
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -12,7 +13,7 @@ from agentdeck import worker_chat as chat
 from agentdeck.db import Db
 from agentdeck.models import Account, UsageSnapshot
 from agentdeck.providers.claude_code.usage import ClaudeUsagePoller, UsageRateLimited, parse_usage
-from agentdeck.providers.usage import write_shared_cache
+from agentdeck.providers.usage import clear_shared_cache, write_shared_cache
 
 
 @pytest.fixture
@@ -74,6 +75,22 @@ def test_exclusion_settlement_and_reset(slot):
     assert slot.acquire()
     slot.release()
     assert slot.path.stat().st_mtime == old
+
+
+async def test_a_refused_begin_says_whether_waiting_a_moment_helps(slot):
+    full = Mock(why="no_room", acquire=lambda: False)
+    other = chat.Slot(slot.account, slot.cache, slot.cache, slot.history)
+    begin = dict(role="begin")
+    assert slot.acquire()
+    refused = {"ready": False, "restart": True}
+    for slots in ([full, other], [other, full]):
+        reply = await chat.Session(slots).handle(begin)
+        assert reply == dict(refused, reason="account_busy")
+    slot.before_call()
+    slot.release()  # its own call is newer than the last reading
+    reply = await chat.Session([full, other]).handle(begin)
+    assert reply == dict(refused, reason="usage_not_renewed")
+    assert await chat.Session([full]).handle(begin) == dict(refused, reason="no_room")
 
 
 @pytest.mark.parametrize(
@@ -241,3 +258,116 @@ def test_vanished_five_hour_window_refuses(slot):
     publish(slot, {"utilization": 3, "resets_at": None}, age=timedelta(days=6), db=db)
     publish(slot, None, db=db)
     assert not slot.acquire()
+
+
+@pytest.mark.parametrize(
+    ("spoil", "reason"),
+    [
+        (lambda s, r: clear_shared_cache(s.account, s.cache), "usage_missing"),
+        (lambda s, r: r(fetched_at=datetime.now(UTC) - timedelta(seconds=361)), "usage_old"),
+        (lambda s, r: r(seven_day_pct=99), "no_room"),
+        (
+            lambda s, r: r(five_hour_resets_at=datetime.now(UTC) + timedelta(hours=4)),
+            "limit_window_changed",
+        ),
+        (
+            lambda s, r: r(five_hour_resets_at=datetime.now(UTC) - timedelta(seconds=5)),
+            "limit_window_ended",
+        ),
+        (lambda s, r: (clear_shared_cache(s.account, s.cache), _touch(s)), "usage_read_failed"),
+        (
+            lambda s, r: os.utime(_touch(s), (2**31, 2**31)),
+            "usage_read_failed",
+        ),
+    ],
+)
+async def test_a_refused_call_names_its_reason(slot, spoil, reason):
+    before = slot.snapshot()
+    session = chat.Session([slot])
+    assert (await chat.handle(session, dict(role="begin")))["ready"]
+    spoil(slot, lambda **c: write_shared_cache(replace(before, **c), slot.account, slot.cache))
+    reply = await chat.handle(session, dict(role="controller", turn=1, parts=["page"]))
+    assert reply == {"error": True, "reason": reason}
+    await session.close()
+
+
+def _touch(slot):
+    marker = chat.usage_cache_path(slot.account, slot.cache).with_suffix(".failed")
+    marker.touch()
+    return marker
+
+
+CUT = {
+    "type": "assistant",
+    "error": "max_output_tokens",
+    "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "API Error: x"}]},
+}
+DONE = {"type": "result", "subtype": "success", "is_error": True, "result": "API Error: x"}
+
+
+@pytest.mark.parametrize(
+    ("events", "reason"),
+    [
+        ([CUT, DONE], "max_output_tokens"),
+        ([dict(CUT, error="Secret page text!"), DONE], "unknown"),
+        ([dict(CUT, error=None), dict(DONE, is_error=False)], "claude_error"),
+        ([DONE], "claude_error"),
+        ([dict(DONE, subtype="error_during_execution")], "error_during_execution"),
+        ([dict(DONE, is_error=False, stop_reason="max_tokens")], "max_output_tokens"),
+        ([dict(DONE, is_error=False, result="")], "answer_empty_or_too_long"),
+        ([], "claude_exited"),
+    ],
+)
+async def test_a_failed_answer_names_its_reason_without_text(slot, monkeypatch, events, reason):
+    """The events are the shapes Claude Code 2.1.358 gave on 30 December."""
+    out = asyncio.StreamReader()
+    out.feed_data(b"".join(json.dumps(e).encode() + b"\n" for e in events))
+    out.feed_eof()
+
+    async def start(self):
+        self.proc = Mock(stdout=out, stdin=Mock(drain=AsyncMock()), wait=AsyncMock(), pid=0)
+
+    monkeypatch.setattr(chat.Conversation, "start", start)
+    monkeypatch.setattr(chat.os, "killpg", Mock())
+    session = chat.Session([slot])
+    await chat.handle(session, dict(role="begin"))
+    reply = await chat.handle(session, dict(role="controller", turn=1, parts=["page"]))
+    assert reply == {"error": True, "reason": reason}
+    await session.close()
+
+
+@pytest.mark.parametrize(
+    ("budget", "seconds"),
+    [(None, 85), ("60", 85), (90, 85), (60, 55), (5.05, 0.05), (5, 0), (1, 0)],
+)
+def test_an_answer_ends_before_the_robot_stops_listening(budget, seconds):
+    assert chat.answer_s({"budget_s": budget}) == pytest.approx(seconds)
+    summary = chat.answer_s({"budget_s": budget, "role": "summary"})
+    assert summary == pytest.approx(min(seconds, 55))
+
+
+async def test_a_slow_answer_is_named_and_the_next_job_can_begin(slot, monkeypatch):
+    async def hang(self, parts):
+        await asyncio.Future()
+
+    monkeypatch.setattr(chat.Conversation, "ask", hang)
+    host, client = socket.socketpair()
+    task = asyncio.create_task(chat.serve(host, [slot]))
+    r, w = await asyncio.open_unix_connection(sock=client)
+
+    async def send(**request):
+        w.write(json.dumps(dict(version=1, **request)).encode() + b"\n")
+        return json.loads(await asyncio.wait_for(r.readline(), 2))
+
+    for seq in (1, 3):
+        assert (await send(seq=seq, role="begin"))["ready"]
+        late = await send(seq=seq + 1, role="summary", turn=1, parts=["x"], budget_s=5.05)
+        assert late == {"error": True, "reason": "timeouterror", "seq": seq + 1}
+        assert not slot.lock
+    w.close()
+    await asyncio.wait_for(task, 2)
+
+
+def test_the_usage_folder_outlives_its_service():
+    unit = Path(__file__).parents[1] / "systemd/agentdeck-codex.service"
+    assert "\nRuntimeDirectoryPreserve=yes\n" in unit.read_text()

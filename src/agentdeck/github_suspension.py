@@ -18,7 +18,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 
 from .poller_engine import github_authority
@@ -127,6 +127,25 @@ def add_listener(listener: Callable[[], None]) -> Callable[[], None]:
             _listeners.remove(listener)
 
     return remove
+
+
+def held() -> tuple[Suspension, ...]:
+    with _lock:
+        return tuple(_suspended.values())
+
+
+def take(found: Iterable[Suspension], before: Iterable[Suspension]) -> None:
+    """What the background program of a pair holds now, and held before (#6911): it makes the
+    regular reads, beside which this program sees the calls of its own."""
+    now = {one.authority: one for one in found}
+    with _lock:
+        for one in before:
+            if one.authority not in now:
+                _suspended.pop(one.authority, None)
+        _suspended.update(now)
+        listeners = tuple(_listeners)
+    for listener in listeners:
+        listener()
 
 
 def _still_speaks(authority: str, owner: str) -> bool:

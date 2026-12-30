@@ -15,13 +15,23 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, NamedTuple
 
-from .providers.instructions import MESSAGES_COMMAND
 from .work import WorkRef
 from .work_threads import ADDRESS, MATTER, PLACE, NotReached, ThreadLink, Unavailable, ask, give
 
 log = logging.getLogger(__name__)
+
+# The command that reads the person's Google Chat, Slack and Gmail; empty means there is none.
+# Offered only where it is installed: elsewhere the rule would name a program that is not there.
+MESSAGES_COMMAND = ""
+
+
+def messages_offered() -> bool:
+    """Whether this host has the command that reads the person's messages."""
+    return bool(MESSAGES_COMMAND) and Path(MESSAGES_COMMAND).expanduser().exists()
+
 
 SCHEMA = """
 -- One message an agent wrote for a conversation (#6479). ``work_id`` tells only for which Work

@@ -37,6 +37,8 @@ CAUSE_LOGIN_EXPIRED = "login_expired"
 # A turn the provider refused because the account cannot use the chat's model (#5358): a
 # person restarts it on another model, so it is not counted with AgentDeck's failures either.
 CAUSE_MODEL_REFUSED = "model_refused"
+# The agent rests and has not read a message for five minutes (the new core, #6694).
+CAUSE_UNREAD = "unread"
 
 CAUSES = frozenset(
     {
@@ -50,6 +52,7 @@ CAUSES = frozenset(
         CAUSE_TURN_FAILED,
         CAUSE_LOGIN_EXPIRED,
         CAUSE_MODEL_REFUSED,
+        CAUSE_UNREAD,
     }
 )
 

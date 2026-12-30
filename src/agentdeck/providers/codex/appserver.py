@@ -15,7 +15,7 @@ import tomllib
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -41,10 +41,9 @@ from ...models import (
 from ...public_origin import PUBLIC_URL_ENV, public_origin
 from ...rule_shelf import EMERGENCY, Shelf
 from ...rule_text import COPIED, entries, lacking, marked, start_block
-from ..instructions import (
-    OWN_GUIDE_NOTICE,
+from .. import account_health
+from ..session_roles import (
     SessionRole,
-    agentdeck_session_instructions,
     relocation_notice,
     resolve_session_role,
     stored_session_role,
@@ -58,7 +57,7 @@ from . import (
     WRITABLE_ROOTS_CONFIG_OVERRIDE,
 )
 from .diagnostics import redact_diagnostic
-from .guide_context import context_lost_guide, holds_guide, is_side_chat, started_role
+from .guide_context import is_side_chat, started_role
 from .open_questions import OpenQuestions, answer_message, asked_questions
 from .rules_in_log import read_rules, role_in_log
 from .service_socket import connect as connect_service
@@ -187,6 +186,8 @@ MODEL_UNCONFIRMED = "Codex did not confirm the switch; sending it again is safe"
 #: Sent with every message put into a running turn, so its own item can be told from
 #: the message that started the turn (#6026).
 STEERED_CLIENT_ID = "agentdeck-steer"
+#: The running turn takes no message now; it has a compaction, or is being stopped.
+BUSY = "Codex is already working on this thread"
 
 
 class AppServerError(RuntimeError):
@@ -433,6 +434,25 @@ def _mcp_questions(params: dict[str, Any]) -> tuple[InteractionQuestion, ...]:
     return tuple(result)
 
 
+def own_session_meta(path: Path) -> dict[str, Any] | None:
+    """The head of a rollout, when AgentDeck started its thread."""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            first = json.loads(handle.readline())
+    except (OSError, ValueError):
+        return None
+    payload = first.get("payload") if isinstance(first, dict) else None
+    source = payload.get("source") if isinstance(payload, dict) else None
+    ours = (
+        first.get("type") == "session_meta"
+        and isinstance(payload, dict)
+        and payload.get("originator") == "agentdeck"
+        and payload.get("thread_source") != "subagent"
+        and not (isinstance(source, dict) and "subagent" in source)
+    )
+    return payload if ours else None
+
+
 def _role_in_log(rollout: Path | None) -> SessionRole | None:
     """The role a chat with no saved one was started in, by its first lines."""
     if rollout is None:
@@ -459,9 +479,14 @@ class CodexAppServer:
         artifact_root: Path | None = None,
         open_questions_path: Path | None = None,
         deliver_answer: AnswerDelivery | None = None,
-        shelf: Shelf | None = None,
+        shelf: Shelf,
+        on_reconnected: Callable[[], None] | None = None,
+        usage_cache_dir: Path | None = None,
     ) -> None:
         self.account = account
+        self._usage_cache_dir = usage_cache_dir  # where a refusal is made known (#6894)
+        # Who has this also has a Codex child that died on its own started again.
+        self._on_reconnected = on_reconnected
         # Loopback base for AgentDeck's HTTP API, injected as AGENTDECK_URL so
         # threads hosted by this app-server can reach their own transcript
         # without guessing a host. One process hosts many threads, so a
@@ -479,14 +504,11 @@ class CodexAppServer:
         self._web_only_on = web_only or (lambda _thread_id: False)
         # A thread's saved session token and role, from the runtime's DB (#5703).
         self._identity = identity
-        # Where start texts and today's rules come from (#6675). None for a client made
-        # without one, which composes them from ``instructions`` as before.
+        # Where start texts and today's rules come from (#6675).
         self._shelf = shelf
         # Threads made here whose first turn is not sent: Codex writes their start text to
         # their log only then, and their token may not be saved yet.
         self._new_threads: set[str] = set()
-        # Threads known to hold their own guide since their last compaction (#5703).
-        self._guide_held: set[str] = set()
         # Web-only threads started by this process, until their row is surely written,
         # and those of them whose one turn has not been sent yet.
         self._web_only_started: set[str] = set()
@@ -525,6 +547,8 @@ class CodexAppServer:
         # The turn a steered message was written into, until the agent acts after it, and
         # the turn a person stopped (#6026).
         self._unread_steers: dict[str, str] = {}
+        # The id of the message each thread's last turn was opened with.
+        self._opened_with: dict[str, str | None] = {}
         self._person_stops: dict[str, str] = {}
         self._unread_tasks: set[asyncio.Task] = set()
         self._started_here: set[str] = set()
@@ -989,6 +1013,8 @@ class CodexAppServer:
         while True:
             try:
                 await self.start()
+                if self._on_reconnected is not None:
+                    self._on_reconnected()
                 return
             except Exception as exc:  # noqa: BLE001 - tried until the service answers
                 log.warning("the Codex service of %s is still away: %s", self.account.key, exc)
@@ -1071,7 +1097,7 @@ class CodexAppServer:
                 # updates or a new turn.
                 self._loaded.clear()
                 self._idle_since.clear()
-                if self._persistent_backend:
+                if self._persistent_backend or self._on_reconnected is not None:
                     self._service_lost()
 
     async def _stderr_loop(self) -> None:
@@ -1262,7 +1288,8 @@ class CodexAppServer:
 
         A turn that was cut off is left out: the restart's own scan wakes that chat.
         """
-        if not self._persistent_backend or self.active_turn(thread_id) is not None:
+        rejoins = self._persistent_backend or self._on_reconnected is not None
+        if not rejoins or self.active_turn(thread_id) is not None:
             return
         turn = await self.read_turn(thread_id)
         ended = turn.get("completedAt") if turn is not None else None
@@ -1277,8 +1304,23 @@ class CodexAppServer:
         self._last_results[thread_id] = (
             max(float(ended), since),
             turn["status"],
-            usage_limit_refusal(turn),
+            self._keep_refusal(turn, float(ended)),
         )
+
+    def _keep_refusal(self, turn: dict[str, Any], ended: float) -> str:
+        """``usage_limit_refusal``, told to everyone who picks an account, as Claude's is (#6894).
+
+        Codex names no reset time, so the next usage reading with room in it clears this."""
+        refusal = usage_limit_refusal(turn)
+        if refusal:
+            account_health.trip_hard_quota(
+                self._usage_cache_dir,
+                self.account.key,
+                reason="Codex account usage limit reached",
+                evidence=refusal,
+                now=datetime.fromtimestamp(ended, UTC),
+            )
+        return refusal
 
     def _is_web_only(self, thread_id: str) -> bool:
         """Whether this thread is locked to web search; a failed read says yes (#4381)."""
@@ -1326,19 +1368,9 @@ class CodexAppServer:
             path = Path(raw_path).resolve()
             sessions_root = (self.account.root / "sessions").resolve()
             path.relative_to(sessions_root)
-            with path.open(encoding="utf-8") as handle:
-                first = json.loads(handle.readline())
-        except (OSError, ValueError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return False
-        payload = first.get("payload") if isinstance(first, dict) else None
-        source = payload.get("source") if isinstance(payload, dict) else None
-        return (
-            first.get("type") == "session_meta"
-            and isinstance(payload, dict)
-            and payload.get("originator") == "agentdeck"
-            and payload.get("thread_source") != "subagent"
-            and not (isinstance(source, dict) and "subagent" in source)
-        )
+        return own_session_meta(path) is not None
 
     def _notification(self, method: str, params: dict[str, Any]) -> None:
         thread_id = params.get("threadId")
@@ -1391,7 +1423,7 @@ class CodexAppServer:
                 self._last_results[thread_id] = (
                     time.time(),
                     str(turn.get("status") or "unknown"),
-                    usage_limit_refusal(turn),
+                    self._keep_refusal(turn, time.time()),
                 )
                 waiter = self._turn_waiters.pop(turn_id, None)
                 if waiter is not None and not waiter.done():
@@ -1404,8 +1436,6 @@ class CodexAppServer:
         elif method == "item/completed" and isinstance(thread_id, str):
             item = params.get("item")
             self._note_async_questions(thread_id, item)
-            if isinstance(item, dict) and item.get("type") == "contextCompaction":
-                self._guide_held.discard(thread_id)
         elif method == "serverRequest/resolved":
             resolved = params.get("requestId")
             for token, request in list(self._interactions.items()):
@@ -1421,7 +1451,8 @@ class CodexAppServer:
         if not isinstance(item, dict) or not isinstance(turn_id, str):
             return
         if item.get("type") == "userMessage":
-            if item.get("clientId") == STEERED_CLIENT_ID:
+            given = item.get("clientId")
+            if given and given != self._opened_with.get(thread_id):
                 self._unread_steers[thread_id] = turn_id
         elif item.get("type") != "contextCompaction":
             self._unread_steers.pop(thread_id, None)
@@ -1647,6 +1678,16 @@ class CodexAppServer:
         except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
             return False
 
+    @property
+    def connected(self) -> bool:
+        """Joined to Codex, with the threads' turns read."""
+        process = self._process
+        return process is not None and process.returncode is None and not self._start_lock.locked()
+
+    def was_stopped(self, thread_id: str, turn_id: str) -> bool:
+        """Whether this process asked for the end of that turn."""
+        return self._stop_requested.get(thread_id) == turn_id
+
     def active_turn(self, thread_id: str) -> str | None:
         return self._active_turn.get(thread_id)
 
@@ -1731,16 +1772,8 @@ class CodexAppServer:
                 "could not read the role of Codex thread %s; its guide is not resent", thread_id
             )
             return None
-        if self._shelf is not None:
-            text = self._todays_rules(role, token, EMERGENCY)
-            return start_block(role, text, copied=is_side_chat(rollout))
-        guide = agentdeck_session_instructions(role=role, provider="codex", session_token=token)
-        return f"{guide}\n\n{OWN_GUIDE_NOTICE}"
-
-    @property
-    def tells_rules(self) -> bool:
-        """Whether each turn is preceded by the rules its thread lacks (#6675)."""
-        return self._shelf is not None
+        text = self._todays_rules(role, token, EMERGENCY)
+        return start_block(role, text, copied=is_side_chat(rollout))
 
     def _todays_rules(self, role: SessionRole, token: str | None, otherwise: str = "") -> str:
         return self._shelf.start(
@@ -1783,24 +1816,6 @@ class CodexAppServer:
             # The kind alone: the error's own text could hold the token.
             log.warning("no rules told to Codex thread %s: %s", thread_id, type(exc).__name__)
 
-    async def _lost_guide(self, thread_id: str) -> str | None:
-        """The guide to give a thread whose context lacks its own, else ``None``."""
-        if thread_id in self._guide_held:
-            return None
-        rollout = self._rollout(thread_id)
-        identity = self._saved_identity(thread_id) if rollout is not None else None
-        if rollout is None or identity is None:
-            return None
-        # Marked before the read, so a compaction that ends meanwhile still clears it.
-        self._guide_held.add(thread_id)
-        lost = None
-        try:
-            lost = await asyncio.to_thread(context_lost_guide, rollout, identity[0])
-        finally:
-            if lost is not False:  # lost, or not known: the next turn asks again
-                self._guide_held.discard(thread_id)
-        return self._session_guide(thread_id, *identity) if lost else None
-
     async def _add_guide(self, thread_id: str, guide: str) -> bool:
         """Put a thread's own guide after its history; ``False`` when Codex did not take it.
 
@@ -1816,7 +1831,6 @@ class CodexAppServer:
             # The chat alone: the error's own text could hold the token.
             log.warning("Codex did not take the guide of thread %s", thread_id)
             return False
-        self._guide_held.add(thread_id)
         return True
 
     def _record_approval_policy(self, thread_id: str, payload: dict[str, Any]) -> None:
@@ -1896,24 +1910,15 @@ class CodexAppServer:
                     return InjectResult(False, "Codex did not report its configuration")
                 thread_config = web_only_config(mcp_server_names(thread_config, loaded))
                 sandbox, approval_policy = "read-only", "never"
-            rules = (
-                self._todays_rules(resolved_role, session_token, EMERGENCY)
-                if self._shelf is not None and not web_only
-                else ""
-            )
             guide = (
                 WEB_ONLY_INSTRUCTIONS
                 if web_only
-                else start_block(resolved_role, rules, copied=fork_from is not None)
-                if rules
-                else agentdeck_session_instructions(
-                    role=resolved_role,
-                    provider="codex",
-                    session_token=session_token,
+                else start_block(
+                    resolved_role,
+                    self._todays_rules(resolved_role, session_token, EMERGENCY),
+                    copied=fork_from is not None,
                 )
             )
-            if fork_from is not None and not rules:
-                guide = f"{guide}\n\n{OWN_GUIDE_NOTICE}"
             params = {
                 "cwd": str(cwd),
                 "developerInstructions": guide,
@@ -1958,7 +1963,6 @@ class CodexAppServer:
                 self._web_only_first_turn.add(thread_id)
             self._owned.add(thread_id)
             self._loaded.add(thread_id)
-            self._guide_held.add(thread_id)
             self._new_threads.add(thread_id)
             self._threads[thread_id] = thread
             self._record_approval_policy(thread_id, result)
@@ -2376,6 +2380,8 @@ class CodexAppServer:
         wait: bool = True,
         on_started: Callable[[str], None] | None = None,
         still_current: Callable[[], bool] | None = None,
+        client_id: str | None = None,
+        before_write: Callable[[], None] | None = None,
     ) -> InjectResult:
         async with self._backend_lifecycle_lock:
             # An old service that is busy still takes new work (#6670).
@@ -2394,23 +2400,13 @@ class CodexAppServer:
                 thread_id, cwd=relocated[1] if relocated is not None else None
             )
             if self.active_turn(thread_id) is not None:
-                return InjectResult(False, "Codex is already working on this thread")
-            # Asked before anything else is wrapped around the message.
-            carries_guide = holds_guide(message)
+                return InjectResult(False, BUSY)
             if relocated is not None:
                 # Told once, in the guide block the transcript reader strips, so the
                 # turn still reads as the person's own message (#2524).
                 message = wrap_session_guide(relocation_notice(*relocated), message)
-            if self._shelf is not None:
-                await self._tell_rules(thread_id)
-            lost_guide = (
-                None
-                if carries_guide or self._shelf is not None
-                else await self._lost_guide(thread_id)
-            )
-            if lost_guide is not None:
-                # Not taken, the turn still goes ahead and the next one tries again.
-                await self._add_guide(thread_id, lost_guide)
+            # A message of their own, whose outcome says nothing about the one below.
+            await self._tell_rules(thread_id)
             params = {"threadId": thread_id, "input": _turn_input(message, images)}
             if relocated is not None:
                 params["cwd"] = relocated[1]
@@ -2421,6 +2417,11 @@ class CodexAppServer:
                 params["effort"] = effort
             if still_current is not None and not still_current():
                 return InjectResult(False, "shutdown turn superseded")
+            self._opened_with[thread_id] = client_id
+            if client_id is not None:
+                params["clientUserMessageId"] = client_id
+            if before_write is not None:
+                before_write()
             # The reader can finish this turn before the response resumes us.
             # Another waiter may already have taken that result.
             early = self._starting[thread_id] = {}
@@ -2563,8 +2564,41 @@ class CodexAppServer:
                 on_started=on_started,
             )
 
+    async def hand_over(
+        self, thread_id: str, message: str, *, client_id: str, before_write: Callable[[], None],
+        images: list[Path] | None = None, effort: str | None = None,
+    ) -> InjectResult:  # fmt: skip
+        """Give a message to the running turn, or start one with it, and never wait for a turn
+        to end (#6693). Codex writes ``client_id`` with the message into the thread's log.
+
+        A failure before ``before_write`` was called wrote nothing, nor did one that Codex
+        itself answered (``AppServerError.rpc_error``). ``BUSY``: the turn takes no message.
+        """
+        await self.start()
+        if self._is_web_only(thread_id) and thread_id not in self._web_only_first_turn:
+            return InjectResult(False, WEB_ONLY_TURN_REFUSAL)
+        async with self._thread_operation_lock(thread_id):
+            active = self.active_turn(thread_id)
+            if active is None:
+                return await self._start_turn_unlocked(
+                    thread_id, message, images=images, effort=effort, wait=False,
+                    client_id=client_id, before_write=before_write,
+                )  # fmt: skip
+            if self._stop_requested.get(thread_id) == active:
+                return InjectResult(False, BUSY)
+            before_write()
+            if await self._steer_queued(thread_id, active, message, images, client_id=client_id):
+                return InjectResult(True)
+            return InjectResult(False, BUSY)
+
     async def _steer_queued(
-        self, thread_id: str, turn_id: str, message: str, images: list[Path] | None
+        self,
+        thread_id: str,
+        turn_id: str,
+        message: str,
+        images: list[Path] | None,
+        *,
+        client_id: str = STEERED_CLIENT_ID,
     ) -> bool:
         """Whether the running turn took the message. False: Codex wrote nothing.
 
@@ -2572,7 +2606,7 @@ class CodexAppServer:
         answer at all raises, as the message may be in the thread.
         """
         try:
-            result = await self._steer_unlocked(thread_id, turn_id, message, images)
+            result = await self._steer_unlocked(thread_id, turn_id, message, images, client_id)
         except AppServerError as exc:
             if exc.rpc_error is None:
                 raise
@@ -2653,6 +2687,7 @@ class CodexAppServer:
         target_turn_id: str | None,
         message: str,
         images: list[Path] | None = None,
+        client_id: str = STEERED_CLIENT_ID,
     ) -> InjectResult:
         turn_id = self.active_turn(thread_id)
         if thread_id not in self._owned or target_turn_id is None or turn_id != target_turn_id:
@@ -2663,7 +2698,7 @@ class CodexAppServer:
                 "threadId": thread_id,
                 "expectedTurnId": turn_id,
                 "input": _turn_input(message, images),
-                "clientUserMessageId": STEERED_CLIENT_ID,
+                "clientUserMessageId": client_id,
             },
         )
         return InjectResult(True)

@@ -11,15 +11,30 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import logging
 import os
 import pickle
-import shutil
 import stat
+import sys
 import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable
 from pathlib import Path
+from subprocess import CalledProcessError, run
+
+log = logging.getLogger(__name__)
+
+_tidying = threading.Lock()  # one pass at a time in this process
+
+
+def _run_tidy(command: list[str]) -> None:
+    with _tidying:
+        try:
+            run(command, check=True, capture_output=True, text=True)
+        except (OSError, CalledProcessError) as exc:
+            said = getattr(exc, "stderr", "")
+            log.warning("tidying the transcript cache failed: %s %s", exc, said)
 
 
 def mtime_sig(path: Path) -> Hashable:
@@ -248,74 +263,46 @@ class SharedFileCache[T]:
                 cache_file.flush()
             os.replace(temporary_path, record_path)
             record_bytes = record_path.stat().st_size
-            self._writes_since_prune += 1
-            # The first write of a process prunes, so a restart always collects
-            # what the previous one left; after that it is every Nth write. The
-            # old spelling reset the counter to zero and then re-fired its own
-            # `== 1` first-write branch, so every single write paid a full
-            # directory walk — invisible at 1024 records, crippling at 3482.
-            if (
-                not self._pruned_once
-                or self._writes_since_prune >= self._PRUNE_EVERY_WRITES
-            ):
-                self._prune()
-                self._pruned_once = True
-                self._writes_since_prune = 0
+            with self._store_lock:
+                self._writes_since_prune += 1
             return record_bytes
         finally:
             temporary_path.unlink(missing_ok=True)
 
-    def _prune(self) -> None:
-        """Bound each parser namespace without adding work to cache hits."""
-        assert self._cache_dir is not None
-        records: list[tuple[int, int, Path]] = []
-        for path in self._cache_dir.glob("*.pickle"):
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            records.append((stat.st_mtime_ns, stat.st_size, path))
-        records.sort(reverse=True)
-        total = 0
-        for index, (_mtime_ns, size, path) in enumerate(records):
-            total += size
-            if index >= self._max_entries or total > self._max_bytes:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-        # The cross-namespace sweep stats every record in every version
-        # directory, so it is far more expensive than pruning this one. It only
-        # collects directories left by superseded parser code, which nothing
-        # produces mid-run, so it runs once per process and rarely after.
-        if self._prunes_since_version_sweep % self._VERSION_SWEEP_EVERY_PRUNES == 0:
-            self._prune_versions()
-        self._prunes_since_version_sweep += 1
+    def _tidy_if_due(self) -> None:
+        """Start a tidying pass on a process's first write and every Nth after it.
 
-    def _prune_versions(self) -> None:
-        """Bound parser-version directories across long-running deployments."""
-        versions: list[tuple[int, int, Path]] = []
-        for directory in self._cache_dir.parent.iterdir():
-            if not directory.is_dir():
-                continue
-            try:
-                mtime_ns = directory.stat().st_mtime_ns
-                size = sum(
-                    path.stat().st_size
-                    for path in directory.glob("*.pickle")
-                    if path.is_file()
-                )
-            except OSError:
-                continue
-            versions.append((mtime_ns, size, directory))
-        versions.sort(reverse=True)
-        total = 0
-        for index, (_mtime_ns, size, directory) in enumerate(versions):
-            total += size
-            if directory == self._cache_dir:
-                continue
-            if index >= self._MAX_VERSION_DIRS or total > self._MAX_ROOT_BYTES:
-                shutil.rmtree(directory, ignore_errors=True)
+        Called with no file lock held: a pass that ran under one kept the web program's main
+        loop waiting for 7 and 14 s on 30 Dec 2026 (#6753). It is counted as done before it
+        starts, or every write made during a slow first pass starts another.
+        """
+        with self._store_lock:
+            if not self._writes_since_prune or (
+                self._pruned_once and self._writes_since_prune < self._PRUNE_EVERY_WRITES
+            ):
+                return
+            self._pruned_once = True
+            self._writes_since_prune = 0
+            # The sweep over every version directory costs far more than this one's pass, and
+            # only superseded parser code leaves anything for it, so it runs rarely.
+            versions = self._prunes_since_version_sweep % self._VERSION_SWEEP_EVERY_PRUNES == 0
+            self._prunes_since_version_sweep += 1
+        self._start_tidy(versions)
+
+    def _start_tidy(self, versions: bool) -> None:
+        limits = [self._max_entries, self._max_bytes]
+        if versions:
+            limits += [self._MAX_VERSION_DIRS, self._MAX_ROOT_BYTES]
+        command = [
+            sys.executable,
+            "-I",
+            str(Path(__file__).with_name("_filecache_tidy.py")),
+            str(self._cache_dir),
+            *map(str, limits),
+        ]
+        threading.Thread(
+            target=_run_tidy, args=(command,), name="filecache-tidy", daemon=True
+        ).start()
 
     def get(self, path: Path, compute: Callable[[Path], T], default: T) -> T:
         """Return one coherent parsed value for the file's current signature."""
@@ -371,6 +358,8 @@ class SharedFileCache[T]:
             # A cache-directory or lock failure must not make transcripts
             # unreadable. The ordinary parse remains the safe fallback.
             return compute(path)
+        finally:
+            self._tidy_if_due()
 
     def refresh(self, path: Path, compute: Callable[[Path], T], default: T) -> T:
         """Recompute and publish a value even when its coarse signature is unchanged."""
@@ -407,4 +396,5 @@ class SharedFileCache[T]:
                 self._remember(key, signature, value, record_bytes)
         except OSError:
             pass
+        self._tidy_if_due()
         return value

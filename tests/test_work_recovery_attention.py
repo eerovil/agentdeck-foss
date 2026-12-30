@@ -10,9 +10,10 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from scan_state import from_scan, retry_for
 
+from agentdeck.chat_door import drawn
 from agentdeck.models import Session, SessionStatus
-from agentdeck.quota_retry import message_for
 from agentdeck.web.work_view import _attention
 from agentdeck.work import WorkRef
 from agentdeck.work_overview import WorkAttention, build_work_card
@@ -23,6 +24,16 @@ WORK = WorkRef("eerovil/agentdeck", 5)
 
 def _work(*, attention=()):
     return build_work_card(WORK, issue=None, title="Work", attention=attention)
+
+
+class _Shown:
+    """The one drawing of the page, with each chat's state told."""
+
+    @staticmethod
+    def own(session):
+        return drawn(session, from_scan(session))
+
+    display = own
 
 
 def test_a_side_chat_waiting_for_its_quota_reset_is_not_needs_you():
@@ -45,13 +56,13 @@ def test_a_pending_provider_retry_marks_the_chat_as_recovering():
         turn_failed=True,
         automatic_retry_at=datetime(2026, 10, 12, 17, 50, tzinfo=UTC),
     )
-    retry = message_for(session)
+    retry = retry_for(session)
     assert retry is not None
     state = SimpleNamespace(sessions={key: session})
     app = SimpleNamespace(state=SimpleNamespace(app_state=state, assistant=None))
     insight = SimpleNamespace(session_key=key, kind="waiting", cause="turn_failed")
 
-    (item,) = _attention(app, (insight,), None, {}, {retry.id})
+    (item,) = _attention(app, (insight,), _Shown, {}, {retry.id})
 
     assert item.recovering is True
 
@@ -66,13 +77,13 @@ def test_a_quota_retry_that_is_no_longer_pending_needs_attention():
         turn_failed=True,
         automatic_retry_at=datetime(2026, 10, 12, 17, 50, tzinfo=UTC),
     )
-    retry = message_for(session)
+    retry = retry_for(session)
     assert retry is not None
     state = SimpleNamespace(sessions={key: session})
     app = SimpleNamespace(state=SimpleNamespace(app_state=state, assistant=None))
     insight = SimpleNamespace(session_key=key, kind="waiting", cause="turn_failed")
 
-    (item,) = _attention(app, (insight,), None, {}, frozenset())
+    (item,) = _attention(app, (insight,), _Shown, {}, frozenset())
 
     assert item.recovering is False
 

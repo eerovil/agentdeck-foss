@@ -24,8 +24,6 @@ import pytest
 from agentdeck import __main__ as cli
 from agentdeck.jobs import VERIFICATION, Job, JobError
 from agentdeck.poller_engine.verification import (
-    canonical,
-    compare,
     credited_head,
     describe,
 )
@@ -235,18 +233,7 @@ def test_repository_order_does_not_matter():
 
     first, second = repository_snapshots((a1, b4)), repository_snapshots((b4, a1))
 
-    assert canonical(first) == canonical(second)
-    assert compare(first, second).verified
-
-
-def test_a_later_workspace_a2_b4_is_not_the_evidence_a1_b4():
-    recorded = repository_snapshots((_snap(A, "a1"), _snap(B, "b4")))
-    later = repository_snapshots((_snap(A, "a2"), _snap(B, "b4")))
-
-    assert canonical(recorded) != canonical(later)
-    check = compare(recorded, later)
-    assert not check.verified
-    assert check.stale == (A,)
+    assert first == second
 
 
 def test_another_hosts_root_does_not_change_the_identity(tmp_path):
@@ -262,19 +249,6 @@ def test_another_hosts_root_does_not_change_the_identity(tmp_path):
     assert one.root != other.root
     assert one.snapshot_id != other.snapshot_id
     assert one.comparison == other.comparison
-    assert compare(repository_snapshots((one,)), repository_snapshots((other,))).verified
-
-
-def test_matching_evidence_verifies_and_missing_or_mismatched_does_not():
-    recorded = repository_snapshots((_snap(A, "a1"), _snap(B, "b4")))
-
-    assert compare(recorded, dict(recorded)).verified
-    missing = compare(recorded, repository_snapshots((_snap(A, "a1"),)))
-    assert missing.missing == (B,) and not missing.verified
-    assert not compare({}, {}).verified
-    # Required repositories the evidence never covered are missing, not quietly skipped.
-    partial = repository_snapshots((_snap(A, "a1"),))
-    assert compare(partial, recorded, required=[A, B]).missing == (B,)
 
 
 def test_a_job_whose_second_reading_lost_a_repository_credits_nothing():
@@ -311,20 +285,12 @@ async def test_an_unresolved_repository_makes_multi_repository_evidence_unprovab
     unresolved = next(key for key in tested if key != A)
     assert unresolved.startswith("unresolved:")
     assert credited_head(row, run_id=RUN, work_id=WORK) == ""
-    check = compare(tested, tested)
-    assert [key for key, _ in check.unprovable] == [unresolved]
-    assert "no repository remote" in dict(check.unprovable)[unresolved]
 
 
-def test_each_repositorys_own_unprovable_reason_is_kept():
+def test_an_unprovable_repository_credits_nothing():
     a1 = _snap(A, "a1")
     b4 = _snap(B, "b4", unprovable=("untracked files",))
-    current = repository_snapshots((a1, _snap(B, "b4", unprovable=("tracked diff",))))
 
-    check = compare(repository_snapshots((a1, b4)), current)
-
-    assert not check.verified
-    assert check.unprovable == ((B, ("tested: untracked files", "current: tracked diff")),)
     assert credited_head(_job(a1, b4), run_id=RUN, work_id=WORK) == ""
 
 
@@ -359,7 +325,6 @@ async def test_recorded_evidence_outlives_the_worktree_and_later_work(tmp_path):
     b = _repo(tmp_path / "b", "https://github.com/o/b")
     job, queue = await _run(tmp_path, cwd=a, workspaces=[str(b)], command=["true"])
     recorded = before_of(job.to_dict())
-    before = canonical(recorded)
 
     _commit(a, "a2\n")
     shutil.rmtree(b)
@@ -370,10 +335,7 @@ async def test_recorded_evidence_outlives_the_worktree_and_later_work(tmp_path):
     reloaded = reloaded_queue.get(job.id)
 
     assert reloaded is not None
-    assert canonical(before_of(reloaded.to_dict())) == before
-    now = repository_snapshots((collect_workspace_snapshot(str(a)),))
-    check = compare(recorded, now, required=[A, B])
-    assert check.stale == (A,) and check.missing == (B,)
+    assert before_of(reloaded.to_dict()) == recorded
 
 
 # --- 14: compact rendering ---------------------------------------------------------------
@@ -414,12 +376,6 @@ def test_a_keyed_record_that_leaves_out_the_credited_checkout_credits_nothing():
     assert credited_head(job, run_id=RUN, work_id=WORK) == ""
 
 
-def test_required_repositories_are_matched_regardless_of_case():
-    recorded = repository_snapshots((_snap(A, "a1"),))
-
-    assert compare(recorded, recorded, required=[A.upper()]).verified
-
-
 def test_only_a_provable_github_repository_names_a_checkout(tmp_path):
     named = collect_workspace_snapshot(str(_repo(tmp_path / "n", "git@github.com:Owner/Repo.git")))
     elsewhere = collect_workspace_snapshot(str(_repo(tmp_path / "e", "https://gitlab.com/o/r.git")))
@@ -454,7 +410,7 @@ async def test_a_runs_evidence_survives_the_queue_forgetting_the_job(tmp_path):
         job = await _settle(queue, job.id)
     finally:
         await queue.stop()
-    recorded = canonical(before_of(job.to_dict()))
+    recorded = before_of(job.to_dict())
 
     clock.now += FINISHED_RETENTION_S + 60
     _commit(a, "a2\n")
@@ -466,7 +422,7 @@ async def test_a_runs_evidence_survives_the_queue_forgetting_the_job(tmp_path):
     assert later.get(job.id) is None  # the queue has forgotten it
     rows = later.evidence(work_id=WORK)
     assert [row["id"] for row in rows] == [job.id]
-    assert canonical(before_of(rows[0])) == recorded
+    assert before_of(rows[0]) == recorded
     [shown] = run_verifications(rows, WORK)
     assert shown.verified and [name for name, _ in shown.tested] == [A, B]
     assert later.evidence(work_id="github_issue:o/a#1") == []

@@ -32,7 +32,8 @@ for dir in "$instances"/*/; do
     if ! "$python" "$engine" reap-worktrees \
         --manifest "$dir/poller.toml" --overlay "$dir/overlay.toml" --apply --size \
         --save-after-days 30 --leftovers "$leftovers"; then
-        echo "reap-worktrees failed for ${dir##*/}" >&2
+        # host-janitor.py --disk reads this line and tells the failure once (#6860).
+        echo "failed: ${dir##*/}: reap-worktrees ended with an error" >&2
         status=1
     fi
 done

@@ -31,7 +31,6 @@ from ..models import (
     Account,
     Capability,
     IssueRef,
-    PendingInteraction,
     Session,
     TranscriptEvent,
     detailed_activity_label,
@@ -86,43 +85,20 @@ def _now() -> datetime:
 
 def resolve_activity_label(
     *,
-    has_question: bool,
-    live: bool,
-    streaming: bool,
+    working: bool,
     last_event: TranscriptEvent | None,
-    age_s: float,
-    has_working_subagent: bool,
-    lifecycle_active: bool | None = None,
     recent_events: Sequence[TranscriptEvent] = (),
 ) -> str | None:
     """The session's activity badge text, or None when it should show nothing.
 
-    One home for the pipeline the initial page render and the live SSE tail must
-    agree on: a surfaced question suppresses the badge, then the open-turn label
-    is derived and refined, and a still-blank label finally falls back to
-    "Working" when a nested subagent is active. Each caller supplies its own
-    ``streaming``/``age_s`` because they read different clocks (the sweep's
-    ``thinking`` flag at page load, the SSE write-clock while tailing), and its
-    own ``recent_events`` tail ending at ``last_event`` so a tail sitting on a
-    tool result can still name the tool (#1457); only the combination logic is
-    shared, so the two paths cannot drift apart.
+    The chat's state says whether it works. The events only tell what at: ``recent_events``
+    ends at ``last_event``, so a tail sitting on a tool result can still name the tool (#1457).
+    One home for the first page and the live tail, so that the two cannot drift apart.
     """
-    if has_question:
+    if not working:
         return None
-    label = detailed_activity_label(
-        activity_label(
-            live,
-            streaming,
-            last_event,
-            age_s,
-            lifecycle_active=lifecycle_active,
-        ),
-        last_event,
-        recent_events,
-    )
-    if label is None and has_working_subagent:
-        return "Working"
-    return label
+    label = activity_label(True, True, last_event, lifecycle_active=True)
+    return detailed_activity_label(label, last_event, recent_events) or "Working"
 
 
 def reltime(value: datetime | None) -> str:
@@ -599,13 +575,6 @@ def assistant_insight_states(assistant) -> dict[str, str]:
             issue_closed=bool(session is not None and issue_is_closed(session)),
         )
     return states
-
-
-def render_assistant_session(templates: Jinja2Templates, assistant, session_key: str) -> str:
-    """The chat page's Deckhand line: the repository, branch and dirty state."""
-    return templates.get_template("partials/assistant_session_details.html").render(
-        git_context=assistant.contexts.get(session_key),
-    )
 
 
 def session_labels(accounts: list[Account]) -> dict[str, str]:
@@ -1087,15 +1056,6 @@ def render_chat_transcript_leg(
     return html + render_leg_switch(templates, leg.switch)
 
 
-def render_load_earlier(templates: Jinja2Templates, session_key: str, before) -> str:
-    """The "load earlier" button, or nothing when the chat starts on screen."""
-    if not before:
-        return ""
-    return templates.get_template("partials/load_earlier.html").render(
-        session_key=session_key, before=before
-    )
-
-
 def render_chat_transcript(
     templates: Jinja2Templates,
     transcript,
@@ -1104,14 +1064,8 @@ def render_chat_transcript(
     store=None,
     chat_id: str | None = None,
 ) -> str:
-    """The whole on-screen window of a chat: every loaded leg, oldest first.
-
-    One renderer for the full page and for the "load earlier" fragment, so the
-    two cannot drift on what a message's identity is.
-    """
-    html = render_load_earlier(
-        templates, transcript.current.session_key, transcript.earlier_before
-    )
+    """The whole on-screen window of a chat: every loaded leg, oldest first."""
+    html = ""
     for leg in transcript.legs:
         html += render_chat_transcript_leg(
             templates,
@@ -1174,16 +1128,11 @@ class SessionView:
     label: str | None = None
     age: float = 0.0
     active_child_sessions: tuple[Session, ...] = ()
-    interaction: PendingInteraction | None = None
     issues: tuple[IssueChip, ...] = ()
     # Resolved GitHub state for this session's registered PRs. Deckhand owns the
     # lookup; the view carries only the result, so the chips stay a plain
     # signature-gated fragment like every other live piece of the page.
     pull_requests: tuple[PullRequestContext, ...] = ()
-    # The epic's pick for each question of ``interaction``, as (question id, Advice) (#4980).
-    advice: tuple = ()
-    # On an epic's chat: its parts' open questions, each answered in its part (#4980, #5092).
-    step_questions: tuple = ()
     # A memory wake of the chat's current death waits to be sent (#5204).
     memory_waking: bool = False
     # Something of the chat waits or runs in the background (``has_background``, #6137).
@@ -1251,6 +1200,9 @@ SESSION_FRAGMENTS = (
         signature=lambda view: (
             view.current.status,
             view.busy,
+            # With the new state a chat can turn to these, and back, with nothing else moving.
+            view.effective.turn_failed,
+            view.effective.state_unknown,
             view.background_only,
             view.current.subagent_count,
             # A rename changes nothing else about the chat, so without this the
@@ -1275,17 +1227,6 @@ SESSION_FRAGMENTS = (
         context=lambda view: {
             "s": view.current,
             "active_subagent_sessions": view.active_child_sessions,
-        },
-    ),
-    LiveFragment(
-        name="composer-controls",
-        template="partials/composer_controls.html",
-        signature=lambda view: (
-            Capability.INTERRUPT in view.current.capabilities,
-        ),
-        context=lambda view: {
-            "session_key": view.current.key,
-            "can_interrupt": Capability.INTERRUPT in view.current.capabilities,
         },
     ),
     LiveFragment(
@@ -1325,19 +1266,6 @@ SESSION_FRAGMENTS = (
         signature=lambda view: (view.model,),
         context=lambda view: {"model": view.model},
     ),
-    LiveFragment(
-        name="interaction",
-        template="partials/pending_interaction.html",
-        signature=lambda view: (
-            view.interaction.id if view.interaction is not None else None,
-            view.advice,
-        ),
-        context=lambda view: {
-            "session_key": view.current.key,
-            "interaction": view.interaction,
-            "advice": dict(view.advice),
-        },
-    ),
     # Live, as it asks for a message or says none is needed: that flips when the planned
     # wake is cancelled, fails or starts the chat again (#5204).
     LiveFragment(
@@ -1345,12 +1273,6 @@ SESSION_FRAGMENTS = (
         template="partials/worker_exit_notice.html",
         signature=lambda view: (view.worker_exit_message,),
         context=lambda view: {"worker_exit_message": view.worker_exit_message},
-    ),
-    LiveFragment(
-        name="step-questions",
-        template="partials/step_questions.html",
-        signature=lambda view: (view.step_questions,),
-        context=lambda view: {"step_questions": view.step_questions},
     ),
 )
 
@@ -1397,15 +1319,6 @@ def fold_pull_requests(
     return shown, PullRequestFold(finished, status)
 
 
-def render_session_fragments(
-    templates: Jinja2Templates, view: SessionView
-) -> dict[str, str]:
-    return {
-        fragment.name: fragment.render(templates, view)
-        for fragment in SESSION_FRAGMENTS
-    }
-
-
 def board_strip_context(request, state: AppState) -> dict:
     """The front page's board strip, from cached reads only (#1007).
 
@@ -1419,7 +1332,7 @@ def board_strip_context(request, state: AppState) -> dict:
     backlog = request.app.state.issues.cached()
     view = issue_context.join_pending(
         backlog,
-        state.all_sessions(),
+        state.all_shown(),
         request.app.state.assistant.contexts,
         attention_report_for=state.attention_report_for,
     )
@@ -1480,57 +1393,6 @@ def poller_context(
             else getattr(request.app.state, "poller_shared_changes", None) or {}
         ),
         "poller_root": root,
-        # The Builder launch offers the operator's own accounts, in their order (#181).
+        # The accounts the editor offers, in the operator's order.
         "accounts": list(request.app.state.accounts or []),
-        # Builder runs in flight, and whether each can be handed on right now (#268).
-        "builder_runs": builder_run_views(request, root),
     }
-
-
-@dataclass(frozen=True)
-class BuilderRunView:
-    """One Builder run as the operator sees it: who holds it, and what a press would do."""
-
-    run: object
-    label: str                # the account holding it, in the operator's own words
-    session_key: str = ""     # the leg's chat, once the provider has answered
-    working: bool = False     # its turn is still running, so handover would preempt it
-    successor: str = ""       # who a press would hand it to, or nothing when none is left
-
-    @property
-    def can_hand_over(self) -> bool:
-        return bool(self.successor) and not self.working
-
-
-def builder_run_views(request, root: str) -> list[BuilderRunView]:
-    """Resolve each recorded run against what the deck can see right now (#268).
-
-    Nothing here is stored: which chat a leg became, whether it is mid-turn, and who has usage
-    left are all live facts, and a run that cached them would go stale the moment it was written.
-    """
-    from .. import poller_builder
-
-    state = getattr(request.app.state, "app_state", None)
-    accounts = {account.key: account.label for account in (request.app.state.accounts or [])}
-    views = []
-    for run in poller_builder.read_runs(root):
-        leg = run.leg
-        token = leg.session_token if leg else ""
-        session_key = ""
-        working = False
-        successor = ""
-        if state is not None:
-            session_key = (state.session_key_for_token(token) or "") if token else ""
-            session = state.sessions.get(session_key) if session_key else None
-            working = bool(session is not None and session.thinking)
-            successor = run.next_account({key: state.usage.get(key) for key in run.order})
-        views.append(
-            BuilderRunView(
-                run=run,
-                label=accounts.get(run.account_key, run.account_key),
-                session_key=session_key,
-                working=working,
-                successor=successor,
-            )
-        )
-    return views

@@ -136,8 +136,8 @@ class Gate:
                 del _locks[key]
 
 
-async def admit(db: Any, chat_id: str, claims: dict[str, NewClaim], *, board_id: str = "") -> Gate:
-    """Wait for these questions' locks, then claim them; call ``done()`` after the send."""
+async def lock_questions(db: Any, chat_id: str, claims: dict[str, NewClaim]) -> Gate:
+    """Wait for these questions' locks; call ``done()`` after the send."""
     gate = Gate(db, chat_id, tuple((chat_id, key) for key in sorted(claims)))
     taken: list[tuple[str, str]] = []
     try:
@@ -156,6 +156,11 @@ async def admit(db: Any, chat_id: str, claims: dict[str, NewClaim], *, board_id:
             if held[1] == 0:
                 del _locks[key]
         raise
+    return gate
+
+
+async def admit(db: Any, chat_id: str, claims: dict[str, NewClaim], *, board_id: str = "") -> Gate:
+    gate = await lock_questions(db, chat_id, claims)
     if claims:
         try:
             gate.first, gate.written = db.claim_answers(
@@ -208,7 +213,8 @@ class StepQuestion:
         return question_keys(self.box) if self.box else {}
 
 
-def eligible(app, target, box):
+def eligible(app, target, box, projection=None):
+    """``projection`` is the Work grouping of a caller that asks for several."""
     from .chat_owners import current_leg, issue_open, open_parent, owner_chat
     from .work import WorkRef
 
@@ -220,8 +226,8 @@ def eligible(app, target, box):
         and epic
         and issue_open(issues, step)
         and open_parent(issues, step.repository, step.number) == parent
-        and owner_chat(state, epic) == keeper
-        and owner_chat(state, step) == chat
+        and owner_chat(state, epic, projection) == keeper
+        and owner_chat(state, step, projection) == chat
         and getattr(current_leg(state, chat), "key", None) == session
         and box
         and box.kind == "question"
@@ -291,23 +297,24 @@ def for_keeper(app: Any, session: Any, watch=None) -> tuple[StepQuestion, ...]:
         # Only an open epic: a closed or unread one has no parts to pick for.
         if not issue_open(issues, ref):
             continue
-        out.extend(_open_questions(app, state, db, accounts, ref, watch))
+        out.extend(_open_questions(app, state, db, accounts, ref, watch, projection))
     return tuple(out)
 
 
 def _open_questions(
-    app: Any, state: Any, db: Any, accounts: Any, ref: Any, watch
+    app: Any, state: Any, db: Any, accounts: Any, ref: Any, watch, projection: Any
 ) -> list[StepQuestion]:
     from .chat_owners import held_steps, issue_open, open_parent, owner_chat, owner_of_issue
     from .providers import chat_target_for
     from .work import WorkRef
 
     out: list[StepQuestion] = []
+    keeper = owner_chat(state, ref, projection)
     for sub in held_steps(app, ref):
         if str(sub.get("state") or "").lower() == "closed":
             continue
         step = WorkRef(str(sub["repository"]).lower(), int(sub["number"]))
-        owner = owner_of_issue(state, step.repository, step.number)
+        owner = owner_of_issue(state, step.repository, step.number, projection)
         chat = state.chat_by_id(owner[0]) if owner is not None else None
         leg = state.current_session_for_chat(chat) if chat is not None else None
         leg = leg or (state.sessions.get(owner[0]) if owner is not None else None)
@@ -320,7 +327,7 @@ def _open_questions(
         )
         title = str(sub.get("title") or "")
         href = getattr(leg, "detail_path", "") or f"/sessions/{leg.key}"
-        target = (ref.work_id, owner_chat(state, ref), step.work_id, owner[0], leg.key)
+        target = (ref.work_id, keeper, step.work_id, owner[0], leg.key)
         if watch is not None:
             watch.update((owner[0], leg.key))
         try:
@@ -343,7 +350,7 @@ def _open_questions(
         if interaction is not None and interaction.kind == "question":
             if any(q.secret for q in interaction.questions):
                 out.append(StepQuestion(name, title, href, SECRET_PROMPT))
-            elif eligible(app, target, interaction):
+            elif eligible(app, target, interaction, projection):
                 picks = advice_for(db, state.chat_identity_key(leg.key), interaction, leg=leg.key)
                 out.append(
                     StepQuestion(

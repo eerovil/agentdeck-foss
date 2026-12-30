@@ -5,15 +5,8 @@ read the first message. The runtime can keep a CLI booted ahead of a start
 (``ClaudeWorkerHost.prepare_spare``), but only one spawned exactly as that start's
 chat would be: same worker key, session token, directory, model and effort. This
 module decides those ahead of time for the starts worth it -- the New chat form's
-preselected account in its remembered directory, the deck chat, and a deck-started Work
-while a New work form is open (#3590) -- and hands them to a press that asks for exactly
-that. Any other press starts cold, as before.
-
-A Work's spare is booted with the ``work`` role in a worktree made for it
-(``.worktrees/work-spare-<hex>``, detached at a freshly fetched base), on the account a
-Work start of that repository would pick now. Its agent is handed the person's text the
-moment New work is pressed, before the issue exists; the Work's claim adopts the worktree
-once GitHub answers (``work_start``). It is kept only while a form asked for it lately.
+preselected account in its remembered directory, and the deck chat -- and hands them to a
+press that asks for exactly that. Any other press starts cold, as before.
 """
 
 from __future__ import annotations
@@ -21,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
 import uuid
 from collections.abc import Awaitable
 from dataclasses import dataclass
@@ -36,14 +28,10 @@ log = logging.getLogger(__name__)
 
 NEW_CHAT = "new_chat"
 DECK_CHAT = "deck_chat"
-WORK = "work"
-SHAPES = (NEW_CHAT, DECK_CHAT, WORK)
+SHAPES = (NEW_CHAT, DECK_CHAT)
 # The role a kind of start is booted and claimed with (#4831): its spare is booted with the
 # guide that role gets, so a claim compares the same role or the press would never match.
 ROLES = {DECK_CHAT: "deck"}
-# How long a New work form's ask keeps a Work spare (#3590): opening the form or picking
-# another repository asks again.
-WORK_WANTED_S = 600.0
 # Asked again this often, so a runtime restart (which drops every spare) or a spare
 # taken by a start the web did not see is replaced within a minute. Asking for the
 # spare already waiting costs the runtime nothing.
@@ -59,10 +47,7 @@ class Shape:
     cwd: str
     model: str | None
     effort: str | None
-    # A Work spare's (#3590) or the deck chat's (#4831) role, and a Work spare's repository
-    # whose main checkout ``cwd`` is.
-    role: str | None = None
-    repository: str = ""
+    role: str | None = None  # the deck chat's (#4831)
 
 
 @dataclass(frozen=True)
@@ -70,12 +55,6 @@ class _Offer:
     shape: Shape
     token: str
     key: str
-    # Where the spare runs: the shape's own directory, or a Work spare's worktree.
-    folder: str = ""
-
-    @property
-    def cwd(self) -> str:
-        return self.folder or self.shape.cwd
 
 
 def _resolved(path: str) -> str | None:
@@ -136,9 +115,6 @@ class StartSpares:
         self._followers: set[asyncio.Task] = set()
         self._task: asyncio.Task | None = None
         self._wake = asyncio.Event()
-        # The repository a New work form asked a Work spare for, and until when (#3590).
-        self._work_wanted: tuple[str, float] | None = None
-
     def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name="start-spares")
 
@@ -155,44 +131,6 @@ class StartSpares:
         """Ask again now: a spare was taken, or what New chat would send changed."""
         self._wake.set()
 
-    def want_work(self, repository: str) -> None:
-        """A New work form is open on ``repository``: keep a Work spare for it a while."""
-        self._work_wanted = (repository, time.monotonic() + WORK_WANTED_S)
-        self.nudge()
-
-    async def _work_shape(self) -> Shape | None:
-        """The Work spare a New work form asked for lately, or None (#3590)."""
-        from .. import chat_start
-        from ..work_workspace import local_repository_checkout
-
-        wanted = self._work_wanted
-        if wanted is None or time.monotonic() > wanted[1]:
-            self._work_wanted = None
-            return None
-        repository = wanted[0]
-        if chat_start.codex_policy(self._app, repository) is not False:
-            return None
-        account = chat_start.start_account(self._app, repository)
-        if account is None:
-            return None
-        main = await asyncio.to_thread(
-            local_repository_checkout, repository, chat_start.checkout_candidates(self._app)
-        )
-        if not main:
-            return None
-        # What a press that picks nothing sends: the project's model, else the saved default.
-        options = chat_start.chosen_options(
-            self._app, account, chat_start.with_project_model(self._app, repository)
-        )
-        return Shape(WORK, account.key, main, **options, role="work", repository=repository)
-
-    async def _forget(self, offer: _Offer) -> None:
-        """An offer nothing will take: a Work spare's worktree goes with it."""
-        from .. import chat_start
-
-        if offer.folder:
-            await asyncio.to_thread(chat_start.remove_spare_worktree, offer.folder)
-
     async def _run(self) -> None:
         while True:
             self._wake.clear()
@@ -204,15 +142,10 @@ class StartSpares:
                 await asyncio.wait_for(self._wake.wait(), REFRESH_S)
 
     async def refresh(self) -> None:
-        from .. import chat_start
-
         accounts = {account.key: account for account in self._app.state.accounts or []}
         shapes = desired_shapes(self._app)
-        work = await self._work_shape()
-        if work is not None:
-            shapes.append(work)
         for name in set(self._offers) - {shape.name for shape in shapes}:
-            await self._forget(self._offers.pop(name))
+            del self._offers[name]
         # A spare nothing asks for any more -- its start gone, or moved to another
         # account -- is stopped, or the runtime would keep it booted forever. Asked of
         # every account each time, so one a previous web process left is stopped too.
@@ -229,15 +162,7 @@ class StartSpares:
                 continue
             offer = self._offers.get(shape.name)
             if offer is None or offer.shape != shape:
-                if offer is not None:
-                    await self._forget(offer)
-                    del self._offers[shape.name]
-                folder = ""
-                if shape.name == WORK:
-                    folder = await asyncio.to_thread(chat_start.make_spare_worktree, shape.cwd)
-                    if not folder:
-                        continue
-                offer = _Offer(shape, uuid.uuid4().hex, f"chat-{uuid.uuid4().hex[:12]}", folder)
+                offer = _Offer(shape, uuid.uuid4().hex, f"chat-{uuid.uuid4().hex[:12]}")
                 self._offers[shape.name] = offer
             account = accounts.get(shape.account_key)
             if account is None:
@@ -250,7 +175,7 @@ class StartSpares:
                 shape.name,
                 offer.key,
                 session_token=offer.token,
-                cwd=offer.cwd,
+                cwd=shape.cwd,
                 model=shape.model,
                 effort=shape.effort,
                 **({"role": shape.role} if shape.role else {}),
@@ -293,34 +218,6 @@ class StartSpares:
         del self._offers[name]
         self._taken.add(name)
         return offer.token, offer.key
-
-    def claim_work(
-        self,
-        repository: str,
-        *,
-        account_key: str,
-        model: str | None = None,
-        effort: str | None = None,
-    ) -> tuple[str, str, str] | None:
-        """The ``(session token, worker key, worktree)`` of the Work spare a New work press
-        takes (#3590), or None for a cold start. A spare is booted with the model and
-        effort a press that picks nothing gets, so one that picked others (#4181) starts cold.
-
-        No resend can reach it: the press is reserved before it starts anything, and a
-        replay is answered from that reservation.
-        """
-        offer = self._offers.get(WORK)
-        if (
-            offer is None
-            or offer.shape.account_key != account_key
-            or offer.shape.repository.lower() != repository.lower()
-            or (offer.shape.model or None) != (model or None)
-            or (offer.shape.effort or None) != (effort or None)
-        ):
-            return None
-        del self._offers[WORK]
-        self._taken.add(WORK)
-        return offer.token, offer.key, offer.cwd
 
     def release(self, name: str) -> None:
         """The press that took ``name``'s spare started nothing: ask for one again now."""

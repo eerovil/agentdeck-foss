@@ -59,7 +59,7 @@ def asked(deck, program, monkeypatch):  # noqa: F811
     deck.starts = []
     deck.outcome = {"early": "started"}
 
-    async def start_agent(request, repo, into, press, body, *, brief=""):
+    async def start_agent(request, repo, into, press, body, *, brief="", chosen=None):
         deck.starts.append((press, brief))
         return dict(deck.outcome)
 
@@ -365,6 +365,8 @@ def test_it_becomes_a_work_with_the_same_agent(asked, program, monkeypatch):  # 
     assert work_drafts._agent(db._conn, NEW)[0] == _chat(asked, AGENT)
     start = controller_store(SimpleNamespace(app=asked)).new_work(asked.starts[0][0])
     assert start.outcome == "done"
+    # The account its chat runs on, which the start chose itself (#6838).
+    assert start.result["account"] == "claude_code:test"
     assert _rows(_tab(client)) == [f"place:{CAKE}"]
     assert client.get(page.removesuffix("/threads"), follow_redirects=False).headers[
         "location"

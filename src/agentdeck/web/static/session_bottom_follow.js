@@ -21,8 +21,6 @@
     transcript.dataset.bottomFollowReady = 'true';
 
     var detail = document.querySelector('.session-detail');
-    var followingSend = false;
-    var cancelledSendFollow = false;
     var followingInitial = false;
     var ownScrollTop = null;
     var ownScrollHeight = null;
@@ -70,7 +68,7 @@
     }
 
     function following() {
-      return followingSend || followingInitial;
+      return followingInitial;
     }
 
     activeCancelFollow = cancelFollow;
@@ -79,20 +77,10 @@
       followingInitial = false;
       ownScrollTop = null;
       scrollGeneration += 1;
-      if (followingSend) cancelledSendFollow = true;
-      followingSend = false;
     }
 
     function onScroll() {
-      if (atBottom()) {
-        // Once the reader deliberately returns to the end, resume following
-        // the queued turn and its eventual assistant response.
-        if (cancelledSendFollow) {
-          followingSend = true;
-          cancelledSendFollow = false;
-        }
-        return;
-      }
+      if (atBottom()) return;
 
       // Our own scroll to the end, reported back. The event is delivered a
       // frame later, by which time content added below it (a loading image, an
@@ -116,8 +104,6 @@
       // wheel or touch events.
       scrollGeneration += 1;
       ownScrollTop = null;
-      if (followingSend) cancelledSendFollow = true;
-      followingSend = false;
       followingInitial = false;
     }
 
@@ -157,7 +143,7 @@
     // picture that lands afterwards. Anything else is a timer pretending to be
     // a signal.
     document.body.addEventListener('focusin', function (event) {
-      if (event.target.closest('.inject-form')) followingInitial = false;
+      if (event.target.closest('.chat-box')) followingInitial = false;
     }, {signal: signal});
 
     function reconcilePendingMessages() {
@@ -205,7 +191,7 @@
       delete event.target._agentdeckFollowSwap;
       if (!followsSwap(event.target)) return;
       var composerFocused = document.activeElement &&
-        document.activeElement.closest('.inject-form');
+        document.activeElement.closest('.chat-box');
       event.target._agentdeckFollowSwap = {
         generation: scrollGeneration,
         enabled: following() || (atBottom() && !composerFocused),
@@ -219,68 +205,14 @@
       if (swap && swap.enabled) scheduleToBottom(swap.generation);
     }
 
-    // Reveal by scrolling the chat's own scroll box, never through
-    // scrollIntoView. On mobile the chat is a layer inside overflow:hidden
-    // ancestors and is translated a full viewport to the right while the session
-    // list is open, so scrollIntoView would scroll those ancestors sideways to
-    // chase it — sliding the list away and leaving an inert, pointer-events:none
-    // chat over the screen with no scrollbar and no gesture back (issue #545).
-    // Scrolling the pane instead still queues the question up for whenever the
-    // reader returns to it. Mirrors `block: 'nearest'`: align the nearest edge,
-    // and prefer the top when the widget is taller than the pane.
-    function revealInPane(section) {
-      var root = scrollRoot();
-      if (root === window) {
-        section.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
-        return;
-      }
-      var pane = root.getBoundingClientRect();
-      var box = section.getBoundingClientRect();
-      var delta = 0;
-      // Down to the chat's end, so the message box does not cover the widget and the final
-      // review under it (#5683) stays in view.
-      var form = root.querySelector('.inject-form');
-      var floor = form ? Math.min(pane.bottom, form.getBoundingClientRect().top) : pane.bottom;
-      if (box.bottom > floor) delta = root.scrollHeight - root.scrollTop - root.clientHeight;
-      if (box.top - delta < pane.top) delta = box.top - pane.top;
-      if (!delta) return;
-      // This scroll is meant to leave the end, so it ends the follow as a reader's would.
-      ownScrollHeight = scrollHeight();
-      root.scrollTo({ top: root.scrollTop + delta, behavior: 'smooth' });
-    }
-
-    function revealInteraction(event) {
-      // The pending-interaction widget arrives over its own `interaction` SSE
-      // topic or through a one-shot PWA foreground reconciliation. When a real
-      // prompt appears — a question or an approval, both carry the answer form —
-      // bring it into view so the reader sees what needs answering, even if they
-      // had scrolled up into history. The cleared state is an empty section with
-      // no form, and must not scroll.
-      if (!event.target || event.target.id !== 'pending-interaction-slot') return;
-      var section = event.target.querySelector('#pending-interaction');
-      if (!section || !section.querySelector('form[data-agentdeck-action="interaction"]')) {
-        return;
-      }
-      // One rAF so the swapped-in widget has laid out before we measure/scroll.
-      requestAnimationFrame(function () { revealInPane(section); });
-    }
-
     document.body.addEventListener('htmx:beforeSwap', beforeTranscriptSwap, {signal: signal});
     document.body.addEventListener('htmx:afterSwap', afterTranscriptSwap, {signal: signal});
-    document.body.addEventListener('htmx:afterSwap', revealInteraction, {signal: signal});
     // The SSE extension uses its own lifecycle events instead of the ordinary
     // before/afterSwap pair.
     document.body.addEventListener(
       'htmx:sseBeforeMessage', beforeTranscriptSwap, {signal: signal}
     );
     document.body.addEventListener('htmx:sseMessage', afterTranscriptSwap, {signal: signal});
-    document.body.addEventListener('htmx:sseMessage', revealInteraction, {signal: signal});
-    document.body.addEventListener('agentdeck:optimistic-send', function () {
-      followingSend = true;
-      cancelledSendFollow = false;
-      scrollGeneration += 1;
-      scheduleToBottom(scrollGeneration);
-    }, {signal: signal});
     reconcilePendingMessages();
 
     if (window.visualViewport) {

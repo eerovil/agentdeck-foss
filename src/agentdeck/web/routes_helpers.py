@@ -148,12 +148,9 @@ def _uncounted(app, chat: str | None, since: datetime) -> int:
     if not chat:
         return 0
     provider = {account.key: PROVIDERS[account.provider_id] for account in app.state.accounts}
-    legs = app.state.control_db._query_or_raise(
-        "SELECT session_key FROM chat_legs WHERE added_at>=? AND chat_id="
-        "(SELECT chat_id FROM chat_legs WHERE session_key=?)",
-        (since.isoformat(), chat),
-    )
-    keys = (key.rpartition(":")[0] for (key,) in legs)
+    found = app.state.control_db.chats.chat_of(chat)
+    sessions = found.sessions if found is not None else ()
+    keys = (s.key.rpartition(":")[0] for s in sessions if s.added_at >= since)
     return sum(key in provider and not provider[key].fitted_weights for key in keys)
 
 

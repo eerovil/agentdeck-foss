@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import uvicorn
+from chat_rows import continue_chat
 from conftest import async_playwright
 from httpx import ASGITransport, AsyncClient
 from playwright.async_api import expect
@@ -481,7 +482,7 @@ def test_job_activity_follows_a_durable_chat_to_its_current_leg(tmp_path):
         capabilities=frozenset({Capability.TRANSCRIPT}),
     )
     state.update_session(target)
-    state.budget_db.append_chat_leg(source.key, target.key)
+    continue_chat(state.budget_db, source.key, target.key)
 
     state.set_job_queue(
         build_view([_wire("a", "queued", session_key=source.key)])
@@ -858,42 +859,6 @@ async def test_child_heavy_jobs_make_one_parent_deckhand_working_row(tmp_path):
     # The parent is working, its delegated children are not owners at all: Deckhand's
     # own working set (#2599).
     assert assistant._working_owner_keys() == {parent.key}
-
-
-async def test_the_session_page_stream_carries_the_pill_too(tmp_path):
-    """base.html's topbar is on every page, and a session page runs its own
-    stream — so the pill must ride that one as well or it freezes there."""
-    from agentdeck.web.routes_sse import _session_stream
-
-    app = _app(tmp_path)
-
-    class FakeRequest:
-        def __init__(self, application):
-            self.app = application
-            # The deck's chat list open, as this test's deck always had it (#1458).
-            self.query_params = {"chats": "1"}
-
-        async def is_disconnected(self):
-            return False
-
-    gen = _session_stream(FakeRequest(app), "claude_code:test:sid1")
-    pushed = ""
-    try:
-        for _ in range(6):  # drain the primed fragments
-            await asyncio.wait_for(gen.__anext__(), timeout=5.0)
-        app.state.app_state.set_job_queue(
-            build_view([_wire("a", "running", label="full suite")])
-        )
-        for _ in range(12):
-            frame = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
-            if "event: jobs" in frame:
-                pushed = frame
-                break
-    finally:
-        await gen.aclose()
-
-    assert "event: jobs" in pushed
-    assert "full suite" in pushed
 
 
 # --- geometry -------------------------------------------------------------

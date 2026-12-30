@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
 import httpx
@@ -30,6 +31,7 @@ from agentdeck.models import (
 )
 from agentdeck.providers.codex.runtime_client import CodexRuntimeClient
 from agentdeck.providers.delivery import SessionDeliveryFence
+from agentdeck.providers.usage import shared_cache_dir
 from agentdeck.restart_nudge import RestartNudgeRegistry
 from agentdeck.runtime import (
     CodexRuntime,
@@ -1063,16 +1065,20 @@ def test_a_runtime_that_fails_to_start_exits_non_zero(tmp_path, monkeypatch):
         await send({"type": "lifespan.startup.failed", "message": "no codex"})
 
     monkeypatch.setattr(entry, "initialize_error_reporting", lambda _name: None)
-    monkeypatch.setattr(entry, "_install_redaction_filter", lambda: None)
+    monkeypatch.setattr(entry, "install_redaction_filter", lambda: None)
     monkeypatch.setattr("agentdeck.github_accounts.check_at_start", lambda _name: None)
     monkeypatch.setattr(entry, "runtime_socket_path", lambda: tmp_path / "rt.sock")
     monkeypatch.setattr(entry.os, "umask", lambda _mask: 0o022)
     monkeypatch.setattr(entry, "load_config", lambda _path: AppConfig())
-    monkeypatch.setattr("agentdeck.runtime.create_runtime_app", lambda _config: app)
+    monkeypatch.setattr("agentdeck.runtime.create_runtime_app", lambda _config, _door: app)
 
+    (tmp_path / "uploads/main/left").mkdir(parents=True)
+    (tmp_path / "usage-main.json").touch()
     with pytest.raises(SystemExit) as exited:
         entry._codex_runtime([])
     assert exited.value.code == 3
+    assert (tmp_path / "usage-main.json").exists()
+    assert not (tmp_path / "uploads").exists()
 
 
 def test_services_put_local_bin_on_a_bare_boot_path(tmp_path, monkeypatch):
@@ -1174,6 +1180,8 @@ async def test_runtime_defaults_to_stdio_codex_backend(tmp_path, monkeypatch):
     monkeypatch.setattr("agentdeck.runtime.CodexAppServer", FakeClient)
     await runtime.start()
     assert captured["kwargs"]["persistent_backend"] is False
+    # Where a Codex refusal is made known (#6894): the folder every account pick reads.
+    assert captured["kwargs"]["usage_cache_dir"] == shared_cache_dir(config.usage.shared_cache_dir)
     # Box answers a stopped runtime left unsent go again once the client runs (#5400),
     # through the runtime's own delivery fence, staged until the write may begin.
     assert calls == ["start", "resume_answers"]
@@ -1367,3 +1375,28 @@ async def test_mac_retry_reads_prepared_then_refused_under_the_same_session_lock
     path.write_text("{")
     with pytest.raises(ValueError):
         SessionDeliveryFence(path).receipt(*identity)
+
+
+@pytest.mark.parametrize("own_service", [True, False])
+def test_the_core_programs_codex_connection_follows_the_settings(
+    tmp_path, monkeypatch, own_service
+):
+    """#6894: a refusal seen there must reach every account pick, as the runtime's does.
+    #6849: without a service of its own Codex is the runner's child, not left out."""
+    from agentdeck.core import connect
+
+    made = {}
+
+    def chats(account, client, **kwargs):
+        assert kwargs["own_service"] is own_service
+        made[account.key] = client()
+
+    monkeypatch.setattr(connect, "CodexChats", chats)
+    config = AppConfig(
+        accounts=[AccountConfig(provider="codex", label="local", config_dir=str(tmp_path))],
+        keyed_workers={"persistent_backend": own_service, "state_dir": str(tmp_path / "state")},
+        usage={"shared_cache_dir": str(tmp_path / "usage")},
+    )
+    connect.codex_hosts(config, SimpleNamespace(read=lambda *_: []))["codex:local"]()
+    assert made["codex:local"]._usage_cache_dir == tmp_path / "usage"
+    assert made["codex:local"]._persistent_backend is own_service

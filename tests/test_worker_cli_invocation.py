@@ -10,15 +10,14 @@ import re
 from pathlib import Path
 
 from public_copy import shipped
-
-from agentdeck.providers.instructions import agentdeck_session_instructions
+from told_texts import start_text
 
 ROOT = Path(__file__).resolve().parents[1]
 VENV_CLI = "~/agentdeck/.venv/bin/agentdeck"
 
 
 def test_the_primary_session_guide_spells_out_the_delegate_binary():
-    guide = agentdeck_session_instructions(provider="claude_code", role="primary")
+    guide = start_text(provider="claude_code", role="primary")
 
     assert f"{VENV_CLI} delegate --account <provider:label>" in guide
     assert "the installed `agentdeck delegate" not in guide

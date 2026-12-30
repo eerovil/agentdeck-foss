@@ -664,22 +664,22 @@ class RunExecutions:
         What cannot be read is uncertain, never "nobody continued it": a store error, or a
         chain longer than ``MAX_CONTINUATIONS``.
         """
-        read = getattr(self.db, "chat_successor", None)
+        chats = getattr(self.db, "chats", None)
         session_id = str(row.get("run_session_id") or row.get("session_id") or "")
-        if read is None or not session_id:
+        if chats is None or not session_id:
             return None
         source = f"{route.provider}:{route.account}:{session_id}"
         found: tuple[_Route, dict | None, tuple[str, str, float | None, float | None]] | None
         found = None
         for hop in range(MAX_CONTINUATIONS + 1):
             try:
-                successor = read(source, excluding=own_token)
+                successor = chats.start_of(source=source)
             except Exception:  # noqa: BLE001 -- unreadable is not "nobody continued it"
                 log.exception("continuations of %s could not be read", source)
                 return route, row, (UNCERTAIN, "continuation_unreadable", None, None)
-            if successor is None:
+            if successor is None or successor.token == own_token:
                 break
-            target, reserved_at = successor
+            target, reserved_at = successor.session, successor.at
             if hop == 0 and after is not None and reserved_at.timestamp() <= after:
                 break
             if hop == MAX_CONTINUATIONS:

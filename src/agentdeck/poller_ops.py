@@ -25,14 +25,14 @@ import logging
 import os
 import time
 import tomllib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from .poller_engine import health as engine_health
-from .poller_engine.config import AUTO_RELEASE, DEFAULT_OWNERSHIP_LABEL
+from .poller_engine.config import DEFAULT_OWNERSHIP_LABEL
 from .poller_engine.state import EnginePaths, StateStore
 
 DEFAULT_INTERVAL_S = engine_health.DEFAULT_INTERVAL_S
@@ -402,15 +402,6 @@ class _ManifestFacts:
     issue_repos: tuple[str, ...] = ()
     artifact_repos: tuple[str, ...] = ()
     borrowed: tuple[tuple[str, str], ...] = ()
-    # The engine merges a passed review itself (``auto_release``, #2101). Without it a pass
-    # waits for a person's ``/merge``, never for the deck (#2399).
-    releases_itself: bool = False
-    # The repositories that merge on their own in a project that does not (``[[repos]]
-    # auto_release = true``, #4172), as the manifest names them.
-    releasing_repos: tuple[str, ...] = ()
-    # The repositories whose pre-review-done also checks the tests (``[[repos]] check_tests =
-    # true``, #4326), as the manifest names them.
-    tests_checked_repos: tuple[str, ...] = ()
     # The repositories with lighter review outside their guarded code (``[[repos]]
     # light_review = "guarded.json"``, ``light_review_limit``, #4399): ``(id, path, limit)``.
     light_review_repos: tuple[tuple[str, str, int], ...] = ()
@@ -426,23 +417,10 @@ class _ManifestFacts:
     # The repositories whose review pass is the verification (``verification =
     # "review_only"``, #2729, #2832), as the manifest names them.
     review_only_repos: tuple[str, ...] = ()
-    # The repositories that deploy what merges (``auto_deploys``, #2760).
-    deploy_repos: tuple[str, ...] = ()
-    # ``(repo id, deploy_name)`` of the deploying repositories that name their production
-    # deploy (#4445): the deck's deploy wait on a merge there is named by it.
-    deploy_names: tuple[tuple[str, str], ...] = ()
-    # ``(repo id, published_label)`` of the issue repositories whose Works' issues carry a
-    # label once their registered pull requests all merged (#4794).
-    published_labels: tuple[tuple[str, str], ...] = ()
     # Every ``[[repos]]`` id, issue repository or not, as the manifest names it.
     repos: tuple[str, ...] = ()
     # The ``[[repos]]`` ids that hold code (``holds_code = true``, #4233).
     code_repos: tuple[str, ...] = ()
-    # ``[policy] merge_method``: how a release merges (#2895 step 2 merges in the deck).
-    merge_method: str = "merge"
-    # The ``[authorization]`` slot as the engine parses it (``authorization.parse_policy``):
-    # who holds each tier, for the deck's own release (#2895). ``None`` when absent.
-    authorization: Any = None
     # ``[staging]`` (#3180): the project's branch staging copies, and which of its
     # repositories deploy into them. ``None`` when the manifest declares none.
     staging: Any = None
@@ -481,11 +459,6 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
         if isinstance(item, str) and item.strip()
     ) or (DEFAULT_OWNERSHIP_LABEL,)
     spec_only = board.get("spec_only_label")
-    capabilities = raw.get("capabilities")
-    capabilities = capabilities if isinstance(capabilities, dict) else {}
-    policy = raw.get("policy")
-    merge_method = policy.get("merge_method") if isinstance(policy, dict) else None
-    authorization = raw.get("authorization")
     repos = raw.get("repos")
     issue_repos = tuple(
         str(entry.get("id")).strip()
@@ -507,9 +480,6 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
         ownership_labels=ownership_labels,
         spec_only_label=spec_only.strip() if isinstance(spec_only, str) else "",
         issue_repos=issue_repos,
-        releases_itself=bool(capabilities.get(AUTO_RELEASE)),
-        merge_method=(merge_method if merge_method in {"merge", "squash", "rebase"} else "merge"),
-        authorization=_authorization(authorization),
         **_staging(raw.get("staging")),
         ci_repos=tuple(
             str(entry.get("id")).strip()
@@ -536,40 +506,6 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
             str(entry.get("id")).strip()
             for entry in (repos if isinstance(repos, list) else [])
             if isinstance(entry, dict) and entry.get("holds_artifacts") and entry.get("id")
-        ),
-        deploy_repos=tuple(
-            str(entry.get("id")).strip()
-            for entry in (repos if isinstance(repos, list) else [])
-            if isinstance(entry, dict) and entry.get("auto_deploys") is True and entry.get("id")
-        ),
-        deploy_names=tuple(
-            (str(entry.get("id")).strip(), entry["deploy_name"].strip())
-            for entry in (repos if isinstance(repos, list) else [])
-            if isinstance(entry, dict)
-            and entry.get("id")
-            and entry.get("auto_deploys") is True
-            and isinstance(entry.get("deploy_name"), str)
-            and entry["deploy_name"].strip()
-        ),
-        published_labels=tuple(
-            (str(entry.get("id")).strip(), entry["published_label"].strip())
-            for entry in (repos if isinstance(repos, list) else [])
-            if isinstance(entry, dict)
-            and entry.get("id")
-            and entry.get("holds_issues") is True
-            and isinstance(entry.get("published_label"), str)
-            and entry["published_label"].strip()
-            and len(entry["published_label"].strip()) <= 50
-        ),
-        releasing_repos=tuple(
-            str(entry.get("id")).strip()
-            for entry in (repos if isinstance(repos, list) else [])
-            if isinstance(entry, dict) and entry.get("auto_release") is True and entry.get("id")
-        ),
-        tests_checked_repos=tuple(
-            str(entry.get("id")).strip()
-            for entry in (repos if isinstance(repos, list) else [])
-            if isinstance(entry, dict) and entry.get("check_tests") is True and entry.get("id")
         ),
         light_review_repos=tuple(
             (
@@ -667,38 +603,6 @@ def work_repositories(root: str | Path) -> frozenset[str]:
     return frozenset(found)
 
 
-def work_code_repositories(root: str | Path) -> frozenset[str]:
-    """Lowercased ``owner/repo`` of every repository a project's manifest says ``holds_code``
-    (#5098). Manifest-only, as ``work_repositories`` is: whether a Work's own repository
-    holds code never depends on which clones this host's overlay names."""
-    base_root = Path(root).expanduser() / "instances"
-    found: set[str] = set()
-    for instance in _instance_names(root):
-        facts = _manifest(base_root / instance / "poller.toml")
-        if facts.readable and facts.org:
-            found.update(_qualified(facts.org, repo).lower() for repo in facts.code_repos)
-    return frozenset(found)
-
-
-def work_start_labels(root: str | Path) -> dict[str, frozenset[str]]:
-    """The ownership labels that start a Work, by issue repository.
-
-    Lowercased ``owner/repo`` to lowercased labels (#2895 step 5b): the deck starts a
-    project's Work when one of these lands on an issue no chat owns yet.
-    Manifest-only, as ``work_repositories`` is.
-    """
-    base_root = Path(root).expanduser() / "instances"
-    found: dict[str, frozenset[str]] = {}
-    for instance in _instance_names(root):
-        facts = _manifest(base_root / instance / "poller.toml")
-        if not (facts.readable and facts.org):
-            continue
-        labels = frozenset(label.lower() for label in facts.ownership_labels)
-        for repo in facts.issue_repos:
-            found.setdefault(_qualified(facts.org, repo).lower(), labels)
-    return found
-
-
 def work_unassigned_elsewhere(root: str | Path) -> frozenset[str]:
     """The issue repositories whose unassigned issues another deck takes.
 
@@ -725,25 +629,6 @@ def work_unassigned_elsewhere(root: str | Path) -> frozenset[str]:
         if isinstance(claims, dict) and claims.get("unassigned") is False:
             found.update(_qualified(facts.org, repo).lower() for repo in facts.issue_repos)
     return frozenset(found)
-
-
-def work_evidence_repositories(root: str | Path) -> dict[str, str]:
-    """Each project's evidence repository, by lowercased issue repository (#3098).
-
-    The ``owner/repo`` its manifest declares ``holds_artifacts`` (#1791), where a Work agent
-    commits its screenshots; a project that declares none is left out. Manifest-only, as
-    ``work_start_labels`` is.
-    """
-    base_root = Path(root).expanduser() / "instances"
-    found: dict[str, str] = {}
-    for instance in _instance_names(root):
-        facts = _manifest(base_root / instance / "poller.toml")
-        if not (facts.readable and facts.org and facts.artifact_repos):
-            continue
-        evidence = _qualified(facts.org, facts.artifact_repos[0])
-        for repo in facts.issue_repos:
-            found.setdefault(_qualified(facts.org, repo).lower(), evidence)
-    return found
 
 
 def _light_limit(value: object) -> int:
@@ -871,11 +756,6 @@ def work_epic_layout(root: str | Path, *, strict: bool = False):
     return Layout(code=code, trackers=trackers)
 
 
-def codex_work(root: str | Path, repository: str) -> bool | None:
-    """Explicit project opt-in. An unreadable policy must never select a billing account."""
-    return project_accounts(root, repository)[1]
-
-
 def project_accounts(
     root: str | Path, repository: str
 ) -> tuple[tuple[str, ...] | None, bool | None]:
@@ -888,10 +768,6 @@ def project_accounts(
     if switches.get(key, False if complete else None) is None:
         return None, None
     return accounts.get(key, ()), switches.get(key, False)
-
-
-def work_accounts(root: str | Path) -> dict[str, tuple[str, ...] | None]:
-    return _worker_inventory(root, strict=False)[0]
 
 
 def _worker_inventory(root: str | Path, *, strict: bool):
@@ -1036,13 +912,6 @@ def _staging(raw: object) -> dict[str, Any]:
     }
 
 
-def _authorization(raw: object) -> Any:
-    """The manifest's ``[authorization]`` slot parsed as the engine parses it."""
-    from .poller_engine.authorization import parse_policy
-
-    return parse_policy(raw if isinstance(raw, dict) else {})
-
-
 #: The light path's command where a repository names none (#4399).
 LIGHT_SCRIPT = ("bin/test.sh",)
 
@@ -1051,42 +920,17 @@ LIGHT_SCRIPT = ("bin/test.sh",)
 class Policy:
     """What a project's manifest says about merging (``release_policies``)."""
 
-    auto_release: bool = False
-    merge_method: str = "merge"
     review_only: frozenset[str] = frozenset()  # lowercased owner/repo
     github_checks: frozenset[str] = frozenset()
     #: Verification-job repositories whose GitHub checks must also be present and green
     #: (``github_checks_required``, #3919): no reported check is not a pass there.
     checks_required: frozenset[str] = frozenset()
-    #: The manifest's ``[authorization]`` slot (``authorization.parse_policy``): who holds
-    #: Release, by allowlist or by GitHub permission at the tier's role bar. ``None`` admits no
-    #: login, only the deck's own reviewer.
-    authorization: object | None = None
     #: The manifest's ``spec_only_label``: a Work carrying it is a spec, never merged (D12).
     spec_only_label: str = ""
-    #: The repositories whose merges deploy by themselves (``auto_deploys``), lowercased
-    #: ``owner/repo``: the message after a merge says how to wait for that deploy (#3141).
-    deploys: frozenset[str] = frozenset()
-    #: The production deploy's name in each of ``deploys`` that gives one (``[[repos]]
-    #: deploy_name``, #4445), by lowercased ``owner/repo``: the deck's deploy wait on a merge
-    #: there is named by it, so it reads commit statuses and counts a later deploy containing
-    #: the merge.
-    deploy_names: tuple[tuple[str, str], ...] = ()
     #: The manifest's ``[staging]`` (#3180): its branch copies (``StagingSite``), and the
     #: repositories, lowercased ``owner/repo``, that deploy into them.
     staging: object | None = None
     staging_repos: frozenset[str] = frozenset()
-    #: The repositories that merge on their own (``[[repos]] auto_release = true``, #4172),
-    #: lowercased ``owner/repo``, in a project whose own ``auto_release`` is off: a pass there
-    #: merges with nobody pressing Merge, while the project's other repositories still wait.
-    auto_release_repos: frozenset[str] = frozenset()
-    #: The repositories whose pre-review-done also checks the tests (``[[repos]] check_tests
-    #: = true``, #4326), lowercased ``owner/repo``: read by the router, not the release.
-    tests_checked: frozenset[str] = frozenset()
-    #: The label kept on a Work's issue while every pull request registered for it has
-    #: merged (``[[repos]] published_label``, #4794), by lowercased ``owner/repo`` of the
-    #: issue: read by the router's ``work_published``, not the release.
-    published_labels: tuple[tuple[str, str], ...] = ()
     #: The repositories with lighter review outside their guarded code (#4399): ``(lowercased
     #: owner/repo, guarded list's path, review point limit, checkout on this host or "")``.
     light_review: tuple[tuple[str, str, int, str], ...] = ()
@@ -1121,31 +965,12 @@ class Policy:
                 return path, limit, checkout
         return None
 
-    def merges_itself(self, pulls: Iterable[str]) -> bool:
-        """Do these pull requests (``owner/repo#n``) merge with nobody pressing Merge (#4172)?
-
-        Yes on a project that merges on its own; otherwise only when there is at least one and
-        every one is in a repository that does. A press is per Work, so one pull request that
-        needs it holds the Work's others too.
-        """
-        if self.auto_release:
-            return True
-        repositories = {str(pull).partition("#")[0].lower() for pull in pulls}
-        return bool(repositories) and repositories <= self.auto_release_repos
-
-    def for_pulls(self, pulls: Iterable[str]) -> Policy:
-        """This policy with ``auto_release`` as it holds for these pull requests (#4172)."""
-        merges = self.merges_itself(pulls)
-        return self if merges == self.auto_release else replace(self, auto_release=merges)
-
-
 def release_policies(root: str | Path) -> dict[str, object]:
     """Each project repository's merge policy, by lowercased ``owner/repo`` (#2895).
 
-    What the deck's merge release read in place of the engine's loaded
-    manifest: ``auto_release`` (the project's, and each repository's own, #4172), the merge
-    method, and which of the project's repositories are proven by their review alone or by
-    their GitHub checks. Manifest-only, as
+    Which of the project's repositories are proven by their review alone or by their GitHub
+    checks, their test commands, the staging copies and the spec-only label. The Work
+    Controller's own settings (``config.toml``) say what merges. Manifest-only, as
     ``work_repositories`` is; a repository two projects declare takes the
     first one's policy. Its test rule is the first one's too, unless the projects declare it
     differently (#5258 review): then no reader may pick the weaker one, so it reads as proven
@@ -1162,8 +987,6 @@ def release_policies(root: str | Path) -> dict[str, object]:
         if not (facts.readable and facts.org):
             continue
         policy = Policy(
-            auto_release=facts.releases_itself,
-            merge_method=facts.merge_method,
             review_only=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.review_only_repos
             ),
@@ -1171,25 +994,10 @@ def release_policies(root: str | Path) -> dict[str, object]:
             checks_required=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.checks_required_repos
             ),
-            authorization=facts.authorization,
             spec_only_label=facts.spec_only_label,
-            deploys=frozenset(_qualified(facts.org, repo).lower() for repo in facts.deploy_repos),
-            deploy_names=tuple(
-                (_qualified(facts.org, repo).lower(), name) for repo, name in facts.deploy_names
-            ),
             staging=facts.staging,
             staging_repos=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.staging_repos
-            ),
-            auto_release_repos=frozenset(
-                _qualified(facts.org, repo).lower() for repo in facts.releasing_repos
-            ),
-            tests_checked=frozenset(
-                _qualified(facts.org, repo).lower() for repo in facts.tests_checked_repos
-            ),
-            published_labels=tuple(
-                (_qualified(facts.org, repo).lower(), label)
-                for repo, label in facts.published_labels
             ),
             light_review=tuple(
                 (
@@ -1223,7 +1031,6 @@ def release_policies(root: str | Path) -> dict[str, object]:
 
 def _uncontested(found: dict, rules: dict, declared: dict) -> dict:
     """``found`` with each contested repository's rules dropped from every policy."""
-    from dataclasses import replace
 
     contested = frozenset(name for name, seen in rules.items() if len(seen) > 1)
     if not contested:

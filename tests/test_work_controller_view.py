@@ -16,16 +16,25 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from chat_rows import continue_chat
 from test_work_actions import _client, _post, _route_app
 from test_work_attention import PR, WORK, _ask, _row
 
 from agentdeck import work_chats, work_tree, work_waits
+from agentdeck.agent_guide.first_message import write
 from agentdeck.wake_on import KIND_PULL_REQUEST, KIND_TIME, WakeRequest
 from agentdeck.web import routes_works, work_view
 from agentdeck.web.routes_works import _controller_json
 from agentdeck.web.work_view import WorkDetail, _linked_output, _with_controller
 from agentdeck.work import WorkRef
-from agentdeck.work_actions import LABELS, MERGE, RETIRED_ACTIONS, TRIED_OK, buttons
+from agentdeck.work_actions import (
+    LABELS,
+    MERGE,
+    RETIRED_ACTIONS,
+    START_AGAIN,
+    TRIED_OK,
+    buttons,
+)
 from agentdeck.work_attention import (
     NEEDS_ANSWER,
     READY_FOR_MERGE,
@@ -34,6 +43,7 @@ from agentdeck.work_attention import (
     operator_attention,
 )
 from agentdeck.work_controller import view as cv
+from agentdeck.work_controller.policy import START_FAILED
 from agentdeck.work_date import WorkDate, waiting_text
 from agentdeck.work_facts import Registration, work_facts
 from agentdeck.work_overview import WorkChat, _card_waits, build_work_card
@@ -59,6 +69,12 @@ from agentdeck.work_waits import Wait
 LINK = f"{WORK.repository}#7"
 _NOW = datetime(2026, 12, 19, tzinfo=UTC)
 PARKED = Wait(work_waits.NOBODY, work_waits.PARKED, "Parked until you write")
+
+
+def _flat(text: str) -> str:
+    """Its paragraphs, each on one line."""
+    return "\n\n".join(" ".join(part.split()) for part in text.split("\n\n"))
+
 
 
 def _of(wait):
@@ -112,6 +128,13 @@ UNREAD = ("pull request unreadable", LINK, "deck", "read again")
 CASES = [
     ("unreadable", _view("blocked", UNREAD, pulls=((LINK, ""),)), IN_PROGRESS, None, ()),
     ("starting", _view("starting"), IN_PROGRESS, None, ()),
+    (
+        "start-refused",
+        _view("blocked", (START_FAILED, WORK.work_id, "owner", "no folder. Try the start again")),
+        NEEDS_YOU,
+        RELEASE_BLOCKED,
+        ((START_AGAIN, ""),),
+    ),
     (
         "working",
         _view("working", ("needs Ready", WORK.work_id, "agent", "report Ready")),
@@ -249,8 +272,8 @@ def test_every_screen_shows_the_controllers_status(view, section, category, show
         section="status", detail=detail, status=status
     )
     for action, confirmed in shown:
+        assert action not in (MERGE, START_AGAIN) or f'data-front-action="{action}"' in html
         if action == MERGE:
-            assert f'data-front-action="{action}"' in html
             assert f'name="confirmed" value="{confirmed}"' in html
     if not any(action == MERGE for action, _ in shown):
         assert 'data-front-action="merge"' not in html
@@ -736,12 +759,14 @@ async def test_a_stopped_agent_is_asked_once_before_its_work_reads_as_stopped(
 def test_one_chat_with_several_stopped_works_gets_one_message():
     """#6346: named in one ask; none when something came to the chat after the pass read it."""
     last = datetime.now(UTC)
-    session = SimpleNamespace(key="k", thinking=False, last_message_at=last)
+    session = SimpleNamespace(key="k", thinking=False, state_unknown=False, last_message_at=last)
     sent = {}
     outbox = SimpleNamespace(
         exists=lambda found: found in sent, schedule=lambda m: sent.update({m.id: m})
     )
-    state = SimpleNamespace(sessions={"k": session}, chat_identity_key=lambda key: "chat")
+    state = SimpleNamespace(
+        sessions={"k": session}, chat_identity_key=lambda key: "chat", told=lambda found: found
+    )
     app = SimpleNamespace(state=SimpleNamespace(app_state=state, scheduled_messages=outbox))
     cards = [
         SimpleNamespace(ask_stopped=last, main_chat=("k",), source_label=f"o/r#{n}")
@@ -1030,12 +1055,11 @@ def test_spec_approval_question_takes_priority_over_opening_a_pull(tmp_path, mon
     from agentdeck.config import WorkControllerRepository
     from agentdeck.models import TranscriptEvent
     from agentdeck.web.work_view import _attention
-    from agentdeck.work_controller.controller import agent_brief
 
     repo = WorkControllerRepository(repository=WORK.repository)
     question = "Do you approve this spec for implementation?"
     for issue in (WORK.work_id, ""):
-        brief = agent_brief(issue, repo, branch="agent/example")
+        brief = _flat(write(issue, repo, branch="agent/example"))
         assert "Only after publication" in brief and "Only explicit approval" in brief
         assert question in brief
         # #6042: the spec opens with a part the owner can decide from.
@@ -1190,24 +1214,21 @@ def test_its_pull_requests_are_the_controllers_links():
     # The cache still adds its details to a link it has; the link alone has none.
     assert card.outputs[0].additions is not None and card.outputs[1].additions is None
     assert card.outputs[1].url == f"https://github.com/{WORK.repository}/pull/9"
-    # The Controller's own facts win over the cache; a merge answer for another head goes,
-    # one for the same head stays.
-    cached = replace(card.outputs[0], merge_state="CLEAN", mergeable="MERGEABLE")
+    # The Controller's own facts win over the cache; a size read at another head goes.
+    cached = card.outputs[0]
     merged = _linked_output(cv.Pull(LINK, "MERGED", False, "f" * 40, "main"), cached)
     assert (merged.state, merged.head, merged.base) == ("merged", "f" * 40, "main")
-    assert merged.merge_state == "" and merged.mergeable == ""
     assert merged.additions is None and merged.files is None and not merged.file_list
     same = _linked_output(cv.Pull(LINK, "OPEN", True, cached.head, "master"), cached)
-    assert (same.state, same.draft, same.merge_state) == ("open", True, "CLEAN")
+    assert (same.state, same.draft) == ("open", True)
     assert same.additions == cached.additions
-    # Same head, but retargeted, or settled: the merge answer goes, the size stays.
+    # Same head, but retargeted, or settled: the size stays.
     for pull in (
         cv.Pull(LINK, "OPEN", False, cached.head, "release"),
         cv.Pull(LINK, "MERGED", False, cached.head, "master"),
         cv.Pull(LINK, "CLOSED", False, cached.head, "master"),
     ):
         kept = _linked_output(pull, cached)
-        assert (kept.merge_state, kept.mergeable) == ("", "")
         assert kept.additions == cached.additions
     said = asyncio.run(_controller_json(SimpleNamespace(app=None), WORK, card))
     assert [(p["ref"], p["read"]) for p in said["pull_requests"]] == [
@@ -1223,7 +1244,6 @@ def test_its_pull_requests_are_the_controllers_links():
         work_facts(WORK, rows=rows, registered=registered),
         _view("completed", pulls=((LINK, "MERGED"), ten)),
         {**rows, tenth.lower(): _row("merged", title="Ten")},
-        {},
     )
     last = sized.outputs[-1]
     assert (last.number, last.state, last.title) == (10, "merged", "Ten")
@@ -1352,7 +1372,7 @@ async def test_the_works_chat_is_the_one_the_controller_started_on_its_current_l
 
     # A Continue: the same chat on a new leg, under a new session key.
     write("alt", "sid2", [("user", "asked on alt")])
-    app.state.budget_db.append_chat_leg(old_key, new_key)
+    continue_chat(app.state.budget_db, old_key, new_key)
     assert controller_chat_link(state, WORK.repository, WORK.number) == (
         new_key,
         f"/chats/{chat.chat_id}",

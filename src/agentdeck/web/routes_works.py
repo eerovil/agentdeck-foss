@@ -12,7 +12,6 @@ presentation only: an Archived Work keeps its page and all its history.
 from __future__ import annotations
 
 import asyncio
-import collections
 import hashlib
 import json
 import logging
@@ -28,7 +27,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from markupsafe import Markup, escape
 from pydantic import BaseModel, Field
@@ -38,6 +37,7 @@ from .. import meta_chat, wayfinder_map, work_actions, work_counter, work_finder
 from ..board_watch import BOARD_TOPIC
 from ..chat_owners import controller_chat_link
 from ..chat_start import release_closed_work_worktrees, release_work_worktrees, start_action_id
+from ..db import StartChoice
 from ..models import IssueRef
 from ..note_text import with_notes
 from ..state import REVIEWS_TOPIC
@@ -93,6 +93,7 @@ from .work_view import (
     WORKS_TOPIC,
     RowRenders,
     StepTimes,
+    WorkDetail,
     WorkOverview,
     WorkOverviewService,
     _cached_issues,
@@ -1345,9 +1346,9 @@ async def work_inbox_panel(request: Request, work_id: str) -> HTMLResponse:
     """A Needs you row opened in place on the front page (#5341): fetched when it opens.
 
     What the Work is (its summary), the agent's last message cut short, the question in full,
-    and its answer: each open question box as the chat page draws it, sent to the same
-    ``/sessions/<key>/interaction``, and for a question asked in the chat a reply bound to that
-    chat and question, sent to ``/works/<id>/message``. Reads only; nothing here sends.
+    and its answer: each open question box as the chat page draws and sends it, and for a
+    question asked in the chat the chat's own message box, bound to that chat and question
+    (``chat_compact.html``). Reads only; nothing here sends.
     """
     from .. import step_questions
 
@@ -1424,6 +1425,20 @@ async def work_inbox_panel(request: Request, work_id: str) -> HTMLResponse:
     return response
 
 
+def _device_issue(request: Request, detail: WorkDetail, shared: str) -> str:
+    """A Work build is shared by all readers. Its message box needs the request, so it is drawn
+    on the way out."""
+    if not detail.message_target:
+        return shared
+    return (
+        get_templates(request)
+        .get_template("partials/work_detail.html")
+        .render(
+            section="issue", detail=detail, status=detail.line, request=request, writing_box=True
+        )
+    )
+
+
 async def work_page_view(
     request: Request, ref: WorkRef, *, times: StepTimes | None = None
 ) -> dict[str, Any] | None:
@@ -1432,6 +1447,7 @@ async def work_page_view(
     # Read before the build, so a change landing during it moves the key past it (#3228).
     before = work_page_key(request.app, ref, ())
     revisions = _revision_reader(request.app.state.app_state)
+    inputs = request.app.state.app_state.bus.revision(WORK_INPUTS_TOPIC)
     # Drawn at once from the last front-page pass where one holds the Work (#5785); the stream
     # then builds it afresh and sends what moved. A whole build of a busy deck takes seconds.
     detail = await load_held_detail(request.app, ref, times=times)
@@ -1457,7 +1473,12 @@ async def work_page_view(
             revisions,
             detail,
             {name: (SECTION_INPUTS[name](detail, line), html) for name, html in sections},
+            inputs,
         )
+    sections = [
+        (name, _device_issue(request, detail, html) if name == "issue" else html)
+        for name, html in sections
+    ]
     signature = _section_signature(sections)
     return {
         "detail": detail,
@@ -1599,6 +1620,8 @@ def _own_records(app, ref: WorkRef, card: Any = None) -> tuple:
         # And its finished test runs, kept in a file beside the job queue (#5950).
         run_evidence_mark(app, ref.work_id),
         control.work_threads_mark(ref.work_id),
+        # A new name is drawn at once, never the old one again by a build that began before it.
+        control.work_titles().get(ref.work_id),
     )
 
 
@@ -1631,6 +1654,13 @@ def work_page_key(app, ref: WorkRef, chat_keys: tuple[str, ...]) -> tuple:
         tuple(revision(key) for key in chat_keys) if revision is not None else (),
         _own_records(app, ref, card),
     )
+
+
+def _only_pass_moved(old: tuple, new: tuple) -> bool:
+    """Whether a new pass over all Works is all that moved the page's key, so what that pass
+    read will do for the page (#6910). A Work the overview does not list has no part of it in
+    its key, and one asked again for its silent Controller has not moved."""
+    return old[1:] == new[1:] and old[0] != new[0] and not isinstance(new[0][0], tuple)
 
 
 def _revision_reader(state) -> Any:
@@ -1666,6 +1696,9 @@ class WorkPageBuild:
     # The chat a desktop opens beside the page, ``(session key, path)``, or None.
     open_chat: tuple[str, str] | None = None
     built_s: float = field(default_factory=time.monotonic, compare=False)
+    detail: WorkDetail | None = field(default=None, compare=False)
+    # How often anything had been pressed or saved for a Work before it was read.
+    pressed: Any = field(default=None, compare=False)
 
     def stands(self, key: tuple) -> bool:
         """Whether it is still the page at ``key``. One built while the Work Controller did not
@@ -1689,7 +1722,9 @@ class WorkPageBuilds:
         self._builds: OrderedDict[str, WorkPageBuild] = OrderedDict()
         self._locks: dict[str, asyncio.Lock] = {}
 
-    def store(self, ref: WorkRef, before: tuple, revisions, detail, rendered) -> WorkPageBuild:
+    def store(
+        self, ref: WorkRef, before: tuple, revisions, detail, rendered, pressed: Any = None
+    ) -> WorkPageBuild:
         """Keep a build, keyed by what was read *before* it (``before``, ``revisions``), so a
         change landing during the build moves the key past it. ``rendered`` is
         ``render_changed_sections``' ``name -> (inputs, html)``: the next build re-renders
@@ -1706,6 +1741,8 @@ class WorkPageBuilds:
             inputs=dict(rendered),
             card=detail.card,
             open_chat=detail.open_chat,
+            detail=detail,
+            pressed=pressed,
         )
         self._builds[ref.work_id] = build
         self._builds.move_to_end(ref.work_id)
@@ -1721,9 +1758,21 @@ class WorkPageBuilds:
             if build is not None and build.stands(work_page_key(app, ref, build.chat_keys)):
                 self._builds.move_to_end(ref.work_id)
                 return build
-            before = work_page_key(app, ref, ())
-            revisions = _revision_reader(app.state.app_state)
-            detail = await load_work_detail(app, ref, wait_for_issue=False)
+            how = {}
+            if (
+                build is not None
+                and build.pressed == app.state.app_state.bus.revision(WORK_INPUTS_TOPIC)
+                and _only_pass_moved(build.key, work_page_key(app, ref, build.chat_keys))
+            ):
+                how["pass_since"] = build.detail.read_s
+            for _ in range(2):
+                pressed = app.state.app_state.bus.revision(WORK_INPUTS_TOPIC)
+                before = work_page_key(app, ref, ())
+                revisions = _revision_reader(app.state.app_state)
+                detail = await load_work_detail(app, ref, wait_for_issue=False, **how)
+                if work_page_key(app, ref, ())[2] == before[2]:
+                    break
+                how = {}  # a press landed meanwhile: what was read may show it undone
             if detail is None:
                 return None
             work_counter.count(work_counter.WORK_PAGE_BUILD)
@@ -1733,7 +1782,7 @@ class WorkPageBuilds:
                 names=sorted(LIVE_SECTIONS, key=WORK_SECTIONS.index),
                 previous=build.inputs if build is not None else {},
             )
-            return self.store(ref, before, revisions, detail, rendered)
+            return self.store(ref, before, revisions, detail, rendered, pressed)
 
 
 def work_page_builds(app) -> WorkPageBuilds:
@@ -1786,6 +1835,9 @@ async def _work_stream(
                 build = await builds.current(request.app, ref, templates)
                 asked_at = loop.time()
                 for name, (digest, html) in (build.sections if build is not None else {}).items():
+                    if name == "issue" and build.detail is not None:
+                        html = _device_issue(request, build.detail, html)
+                        digest = _digest(html)
                     if sent.get(name) != digest:
                         sent[name] = digest
                         sent_at = loop.time()
@@ -1913,7 +1965,6 @@ def _message_receipt(
     target=None,
     state: str,
     status_code: int = 200,
-    issue_post=None,
     finished: Sequence[str] = (),
 ) -> HTMLResponse:
     response = get_templates(request).TemplateResponse(
@@ -1923,7 +1974,6 @@ def _message_receipt(
             "text": text,
             "target": target,
             "state": state,
-            "issue_post": issue_post,
             "finished": list(finished),
         },
     )
@@ -1971,20 +2021,6 @@ def _row_question(detail: Any) -> _RowQuestion | None:
     return None
 
 
-#: How many row answers ``_answers_shown_question`` remembers passing, so a Retry of one whose
-#: reply was lost reaches the send's own replay fence instead of being refused (#5341).
-ROW_ANSWERS_KEPT = 500
-
-
-def _passed_row_answers(app: Any) -> collections.OrderedDict[str, str]:
-    """Row answers that passed, by action id, with the chat each was sent to."""
-    passed = getattr(app.state, "row_answers_passed", None)
-    if passed is None:
-        passed = collections.OrderedDict()
-        app.state.row_answers_passed = passed
-    return passed
-
-
 def _answers_shown_question(detail: Any, form: Any) -> bool:
     """Whether a row's answer still goes to the chat and question its panel showed (#5341).
 
@@ -2003,100 +2039,28 @@ def _answers_shown_question(detail: Any, form: Any) -> bool:
     return _same_chat(detail, shown.session_key, expect_chat)
 
 
-@router.post("/works/{work_id:path}/message", response_class=HTMLResponse)
-async def work_message(request: Request, work_id: str) -> HTMLResponse:
-    """Message this Work (#2218): the deck, not the operator, picks the chat it goes to.
+async def work_message(request: Request, work_id: str) -> Response:
+    """Send the request's message to this Work's chat, for the stand-in's correction (#2218).
 
-    The target is chosen when the message is sent (``work_story.message_target``), then the
-    send is the chat's own: the same route, the same refusals, the same queue behind a
-    running turn. A refusal comes back in words and keeps what was typed.
-    """
+    The deck picks the chat when the message is sent (``work_story.message_target``), then the
+    send is the chat's own. The answer's state header says what became of it, and ``refused``
+    is said only when nothing was sent."""
     from . import routes_actions
 
-    routes_actions._require_same_origin(request)
+    def answer(state: str, status: int) -> Response:
+        return Response(status_code=status, headers={"X-AgentDeck-Action-State": state})
+
     ref, _ = _resolve(work_id)
-    if ref is None:
-        raise HTTPException(status_code=404, detail="not a Work id")
-    detail = await load_work_detail(request.app, ref)
-    if detail is None:
-        raise HTTPException(status_code=404, detail="nothing on this deck names this Work")
-    target = detail.message_target
-    if target is None:
-        return _message_receipt(
-            request,
-            text="No chat in this Work can take a message right now.",
-            state="refused",
-            status_code=409,
-        )
-    form = await request.form()
-    if "expect_chat" in form:
-        # A front-page row's answer (#5341) is for the question it showed: one that changed,
-        # was answered elsewhere or moved to another chat refuses, before anything is sent,
-        # so a "Yes" never reaches a different question. A Retry of an answer the chat already
-        # took goes on: the send's own fence by action id says it was taken, rather than
-        # "changed" saying it was not. Only an answer the chat took counts (recorded below,
-        # after the send), and only to the same chat: that fence is the chat's own.
-        row_action = str(form.get("client_action_id") or "")
-        passed = _passed_row_answers(request.app)
-        first = passed.get(row_action, "") if row_action else ""
-        if not (first and _same_chat(detail, first, target.session_key)):
-            if not _answers_shown_question(detail, form):
-                response = _message_receipt(
-                    request,
-                    text=(
-                        "Not sent: the question changed. Tap the row to shut it, then open "
-                        "it again to see the new one."
-                    ),
-                    target=target,
-                    state="refused",
-                    status_code=409,
-                )
-                # The row's field, and only it, may then shut without its text (#5341).
-                response.headers["X-AgentDeck-Question-Changed"] = "1"
-                return response
-    if str(form.get("post_to_issue") or "").strip():
-        # A ticked box here posts to this Work's issue, whichever chat takes the message; the
-        # chat route checks that chat is still one of the Work's (#2416).
-        request.state.issue_post_work = ref
+    detail = await load_work_detail(request.app, ref) if ref is not None else None
+    if detail is None or detail.message_target is None:
+        return answer("refused", 409)
     try:
-        sent = await routes_actions.inject_message(request, target.session_key)
+        sent = await routes_actions.inject_message(request, detail.message_target.session_key)
     except HTTPException as exc:
-        if exc.status_code == 504:
-            # It may have arrived (#6688): the page says so, and never "Not sent".
-            return _message_receipt(
-                request, text=exc.detail, target=target, state="uncertain", status_code=504
-            )
-        return _message_receipt(
-            request,
-            text=f"Not sent: {exc.detail}",
-            target=target,
-            state="refused",
-            status_code=exc.status_code if 400 <= exc.status_code < 500 else 409,
-        )
+        # A 504 may have arrived (#6688).
+        return answer("uncertain", 504) if exc.status_code == 504 else answer("refused", 409)
     action = sent.headers.get("X-AgentDeck-Action-State", "")
-    if sent.status_code != 202 or not action:
-        # An answer that is not a send is never reported as one. A chat whose folder is
-        # gone now resumes in its repository (#2524), so nothing answers this way today.
-        return _message_receipt(
-            request,
-            text="Not sent.",
-            target=target,
-            state="refused",
-            status_code=409,
-        )
-    if "expect_chat" in form and row_action:
-        passed[row_action] = target.session_key
-        while len(passed) > ROW_ANSWERS_KEPT:
-            passed.popitem(last=False)
-    text = "Queued behind the current turn" if action == "queued" else "Sent"
-    return _message_receipt(
-        request,
-        text=text,
-        target=target,
-        state=action,
-        status_code=202,
-        issue_post=getattr(request.state, "issue_post_outcome", None),
-    )
+    return answer(action, 202) if sent.status_code == 202 and action else answer("refused", 409)
 
 
 # A press's client action id: what the page's action timing generates (``action_timing.js``).
@@ -2296,11 +2260,30 @@ async def _controller_merge(request: Request, ref: WorkRef, confirmed: str) -> P
     return PressAnswer("Merge pressed: the deck merges once review and tests pass.", "sent", 200)
 
 
+async def _controller_start_again(request: Request, ref: WorkRef) -> PressAnswer:
+    """The owner's "Try the start again" (#6887): the Controller sends the refused start once
+    more, under the same ticket, so a second press can start no second agent."""
+    from .routes_controller import controller_call
+
+    try:
+        await controller_call(request, "start_again", work_id=ref.work_id)
+    except HTTPException as exc:
+        if exc.status_code == 504:
+            return PressAnswer(
+                f"The start may be on its way ({exc.detail}); open the Work page again.",
+                "uncertain",
+                202,
+            )
+        return PressAnswer(f"The start was not tried: {exc.detail}", "refused", exc.status_code)
+    return PressAnswer("The deck is trying the start again.", "sent", 200)
+
+
 async def _controller_press(
     request: Request, ref: WorkRef, action: str, action_id: str, confirmed: str
 ) -> PressAnswer:
-    """A Controller Work's Merge (#5826), under the press's own action id like
-    every Work action: a replay answers with what that press did and writes nothing again."""
+    """A Controller Work's Merge (#5826) or second start (#6887), under the press's own
+    action id like every Work action: a replay answers with what that press did and writes
+    nothing again."""
     db = get_control_db(request)
     earlier = db.work_action(action_id)
     if earlier is None:
@@ -2316,7 +2299,10 @@ async def _controller_press(
                 "That action ID was already used for something else; nothing was sent."
             )
         return _pressed_answer(earlier)
-    answer = await _controller_merge(request, ref, confirmed)
+    if action == work_actions.MERGE:
+        answer = await _controller_merge(request, ref, confirmed)
+    else:
+        answer = await _controller_start_again(request, ref)
     if answer.state != "uncertain":
         # Uncertain stays unsettled: it may have landed, so a replay says so (#2237).
         db.settle_work_action(
@@ -2351,6 +2337,8 @@ async def _press(
         )
     db = get_control_db(request)
     if action == work_actions.MERGE and spoken_by is None and _controller_runs(request, ref):
+        return await _controller_press(request, ref, action, action_id, confirmed)
+    if action == work_actions.START_AGAIN:
         return await _controller_press(request, ref, action, action_id, confirmed)
     if action in work_actions.RETIRED_ACTIONS:
         # Its executor was removed for the Work rewrite (#5829): refused before the reservation,
@@ -2485,22 +2473,29 @@ def new_work_form(
 def _new_work_start_options(request: Request, targets) -> dict:
     """What the form's Edit advanced offers for the Work's agent (#4181): each account any
     target's Work may start on, with the repositories it serves and its provider, and each
-    offered provider's models and efforts. Auto is the deck's own choice, a Claude account
-    (``work_start.work_accounts``); a pick may also name a Codex account the project names.
+    offered provider's models and efforts, Claude's for Auto (``accounts.candidates``).
 
-    Only a repository whose Work the deck starts itself is offered: there the pick is read
-    by every start, while a Poller worker never reads it."""
-    from ..chat_start import AUTO_PROVIDERS, PICK_PROVIDERS, work_accounts
+    Only a repository whose Work the Work Controller starts is offered: there the pick is
+    read by every start. Elsewhere this deck starts nothing."""
+    from ..chat_start import AUTO_PROVIDERS, listed_accounts
     from ..providers import PROVIDERS
+    from .new_work_start import controller_repo
 
+    config = get_config(request)
+    # Drawn once for the page, so an account whose runtime is just restarting stays.
+    open_now = {
+        account.key
+        for account in request.app.state.accounts
+        if config.inject.enabled and PROVIDERS[account.provider_id].offers_new_session(account)
+    }
     accounts: dict[str, dict] = {}
     repositories: list[str] = []
-    # Only a Work the deck starts itself reads a pick, and since the Work rewrite (#5829) the
-    # deck starts none: no account is offered until the replacement starts Works again.
-    for target in ():
-        for account in (
-            work_accounts(request.app, target.repository, providers=PICK_PROVIDERS) or ()
-        ):
+    for target in targets:
+        if controller_repo(config, target.repository) is None:
+            continue
+        for account in listed_accounts(request.app, target.repository):
+            if account.key not in open_now:
+                continue
             entry = accounts.setdefault(
                 account.key,
                 {
@@ -2541,19 +2536,6 @@ def _new_work_chat_url(request: Request, session_key: str) -> str:
     if not session_key or session_key not in state.sessions:
         return ""
     return public_url(state.chat_path_for_session(session_key))
-
-
-@router.post("/works/new/warm", status_code=204)
-async def warm_new_work(request: Request) -> None:
-    """A New work form is open on this repository: keep a Work spare booted for it (#3590)."""
-    from .. import new_work
-    from . import routes_actions
-
-    routes_actions._require_same_origin(request)
-    form = await request.form()
-    target = new_work.target_for(_new_work_targets(request), form.get("repository"))
-    # Only the Work router's start used a Work spare; it was removed (#5829).
-    del target
 
 
 @router.post("/works/new/guess-project")
@@ -2650,14 +2632,7 @@ async def file_new_work(request: Request) -> HTMLResponse:
         return refuse(f"{exc}.")
     work_id = f"new-work:{target.repository}"
     spec_only = form.get("spec_only") == "1"
-    if any(str(form.get(name) or "").strip() for name in ("account_key", "model", "effort")):
-        # Nothing reads a pick while no Work is started (#5829): refused, not dropped.
-        return refuse(
-            "no Work is started from this deck now, so its pick of account, model or effort"
-            " would be dropped; file it without one."
-        )
-    # The deck's own start of a filed Work was removed with the Work router (#5829): the
-    # filing is the whole press, and a Poller (or the replacement) picks the issue up.
+    choice = StartChoice(*(str(form.get(name) or "").strip() for name in StartChoice._fields))
     # Where the Work Controller runs the repository, the agent starts beside the create (#5868).
     early = new_work_start.controller_repo(get_config(request), target.repository)
     store = controller_store(request) if early is not None else None
@@ -2667,6 +2642,10 @@ async def file_new_work(request: Request) -> HTMLResponse:
         if earlier.work_id != work_id or earlier.action != work_actions.NEW_WORK:
             return refuse("that action ID was already used for something else.", 409)
         return _new_work_replay(request, earlier, store)
+    if any(choice) and (
+        why := new_work_start.pick_refusal(request, early, target.repository, choice)
+    ):
+        return refuse(f"{why}.")
     reserved = db.reserve_work_action(action_id, work_id, work_actions.NEW_WORK)
     if reserved is None:
         return refuse("the deck could not record this press.", 409)
@@ -2695,6 +2674,7 @@ async def file_new_work(request: Request) -> HTMLResponse:
             fields,
             body,
             spec_only=bool(spec_only and target.spec_only_label),
+            choice=choice,
         )
 
     outcome = await new_work.file(
@@ -2752,12 +2732,19 @@ def _early_receipt(request, store, press: str, holder: str, outcome, issues_url:
 
     db = get_control_db(request)
     chat_url = starting_chat_path(new_work_start.token_of(press))
+    # Nothing was started beside the create: the Controller starts it, with this pick (#6838).
+    found = store.new_work(press)
+    waits = str(found.result.get("waits") or "") if found else ""
+    if waits:
+        chat_url = ""
     try:
         if outcome.state == "done":
             why = new_work_start.link(store, press, outcome.url)
             db.settle_work_action(press, "done", outcome.url)
             logger.info("new work filed with its agent starting: %s", outcome.url)
             text = f"{outcome.text} — its agent is starting"
+            if waits:
+                text = f"{outcome.text} — its agent waits: {waits}"
             if why:
                 text += f"; it may run beside another agent ({why})"
             return _new_work_receipt(
@@ -2765,9 +2752,24 @@ def _early_receipt(request, store, press: str, holder: str, outcome, issues_url:
             )
     finally:
         new_work_start.end_filing(store, press, holder)
-    logger.warning("new work %s: agent starting, issue %s: %s", press, outcome.state, outcome.text)
+    logger.warning("new work %s: issue %s: %s", press, outcome.state, outcome.text)
     if outcome.state == "failed":
         db.settle_work_action(press, "failed", outcome.text)
+    if waits:
+        # No agent has the words: they stay in the form. Looked for first, one that may have
+        # landed is linked to its pick.
+        failed = outcome.state == "failed"
+        return _new_work_receipt(
+            request,
+            text=f"Not filed: {outcome.text.rstrip('.')}."
+            if failed
+            else f"May have been filed ({outcome.text}); filing it again here looks for it first",
+            state="refused" if failed else "uncertain",
+            url=issues_url,
+            status_code=409 if failed else 202,
+            retry="" if failed else press,
+        )
+    if outcome.state == "failed":
         text = f"Its agent is starting, but the issue was not filed: {outcome.text.rstrip('.')}."
     else:
         text = (
@@ -2802,11 +2804,15 @@ async def retry_new_work(request: Request) -> HTMLResponse:
         )
     store = controller_store(request)
     outcome, why = await new_work_start.retry(store, press)
-    chat_url = starting_chat_path(new_work_start.token_of(press))
+    found = store.new_work(press)
+    waits = str(found.result.get("waits") or "") if found else ""
+    chat_url = "" if waits else starting_chat_path(new_work_start.token_of(press))
     if outcome.state == "done":
         get_control_db(request).settle_work_action(press, "done", outcome.url)
         # The Controller may have started its own agent for the issue meanwhile.
-        told = f"it may run beside another agent ({why})" if why else "its agent is told"
+        told = f"its agent waits: {waits}" if waits else "its agent is told"
+        if why:
+            told = f"it may run beside another agent ({why})"
         return _new_work_receipt(
             request,
             text=f"{outcome.text} — {told}",
@@ -2814,7 +2820,6 @@ async def retry_new_work(request: Request) -> HTMLResponse:
             url=outcome.url,
             chat_url=chat_url,
         )
-    found = store.new_work(press)
     repository = str(found.result.get("repository") or "") if found else ""
     return _new_work_receipt(
         request,
@@ -2835,11 +2840,12 @@ def _new_work_replay(request: Request, press: WorkActionPress, store=None) -> HT
     """The answer to a New work press whose action id was already used. A press whose agent
     started early (#5868) answers from its own record: a retry may have filed it since."""
     early = store.new_work(press.action_id) if store is not None else None
-    if early is not None:
+    waits = str(early.result.get("waits") or "") if early is not None else ""
+    if early is not None and not (waits and press.state == "failed"):
         from . import new_work_start
         from .routes_actions import starting_chat_path
 
-        chat_url = starting_chat_path(new_work_start.token_of(press.action_id))
+        chat_url = "" if waits else starting_chat_path(new_work_start.token_of(press.action_id))
         issue = str(early.result.get("issue") or "")
         if early.outcome == "done" and issue:
             repository, _, number = issue.partition("#")
@@ -2850,7 +2856,9 @@ def _new_work_replay(request: Request, press: WorkActionPress, store=None) -> HT
         repository = str(early.result.get("repository") or "")
         return _new_work_receipt(
             request,
-            text="Its agent is starting, but the issue is not known to be filed",
+            text="The issue is not known to be filed"
+            if waits
+            else "Its agent is starting, but the issue is not known to be filed",
             state="uncertain",
             url=f"https://github.com/{repository}/issues",
             status_code=202,
@@ -3914,7 +3922,6 @@ async def get_work_status(request: Request, owner: str, repo: str, number: int) 
                     "state": output.state,
                     "draft": output.draft,
                     "head": output.head[:12],
-                    "merge_state": output.merge_state,
                 }
                 for output in (card.outputs if card is not None else ())
             ],

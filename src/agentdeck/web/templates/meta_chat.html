@@ -14,23 +14,7 @@
   <p class="muted">One always-on chat for steering the deck. After an hour without a
     message it carries on with a clean context.</p>
   {% if account %}
-  <form class="inject-form" hx-post="/meta/new" hx-target="#new-session-result" hx-swap="outerHTML"
-        hx-disabled-elt="find button" hx-encoding="multipart/form-data" data-clear-on-send
-        data-agentdeck-action="new_session">
-    <label for="meta-chat-message">Message</label>
-    <textarea id="meta-chat-message" class="send-on-enter" name="message" rows="3" required
-              placeholder="Ask the deck something…" autocomplete="off"></textarea>
-    <div class="composer-actions">
-      <button type="submit">Start</button>
-    </div>
-    {% if starting_token %}
-    <div id="new-session-result" class="inject-result"
-         hx-get="/partials/starting-chat/{{ starting_token }}?result_id=new-session-result"
-         hx-trigger="load" hx-swap="outerHTML"></div>
-    {% else %}
-    <div id="new-session-result" class="inject-result"></div>
-    {% endif %}
-  </form>
+  {% with key="deck" %}{% include "partials/chat_compact.html" %}{% endwith %}
   {% else %}
   <p role="alert">No account for the deck chat: set <code>[meta_chat] account</code> to a
     configured account label.</p>

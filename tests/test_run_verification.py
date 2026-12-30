@@ -15,6 +15,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
+from chat_rows import continue_chat, reserve_next
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck import __main__ as cli
@@ -22,7 +23,7 @@ from agentdeck.app import create_app
 from agentdeck.config import AppConfig, HistoryConfig
 from agentdeck.job_client import JobClientError
 from agentdeck.jobs import VERIFICATION, JobError, JobQueue
-from agentdeck.poller_engine.verification import credited_head, unfinished_jobs
+from agentdeck.poller_engine.verification import credited_head
 
 WORK = "github_issue:eerovil/agentdeck#2154"
 
@@ -409,7 +410,7 @@ def test_an_ordinary_job_keeps_its_run_but_stays_ordinary(tmp_path):
     assert reloaded is not None and (reloaded.purpose, reloaded.run_id) == ("", "gen-1")
 
 
-def test_a_finished_ordinary_job_of_a_run_is_credited_nothing_and_cancelled_never():
+def test_a_finished_ordinary_job_of_a_run_is_credited_nothing():
     row = {
         "id": "job-1", "purpose": "", "run_id": "gen-1", "work_id": WORK,
         "state": "done", "result_class": "success",
@@ -418,7 +419,6 @@ def test_a_finished_ordinary_job_of_a_run_is_credited_nothing_and_cancelled_neve
     }
 
     assert credited_head(row, run_id="gen-1", work_id=WORK) == ""
-    assert unfinished_jobs([{**row, "state": "running"}], run_id="gen-1") == []
 
 
 # --- the rule, on its own ------------------------------------------------------
@@ -653,7 +653,7 @@ def _check_breaks(job):
         ("print('ok')", {"purpose": VERIFICATION, "work_id": WORK}, True, _check_breaks),
         (_EDIT, {"purpose": VERIFICATION, "work_id": WORK}, True, _never_waits),
         ("raise SystemExit(1)", {"purpose": VERIFICATION, "work_id": WORK}, True, _never_waits),
-        # The poller holds its card until this message is delivered (``awaited_run_job``).
+        # A poller Run's job always tells its chat.
         (
             "print('ok')",
             {"purpose": VERIFICATION, "work_id": WORK, "run_id": "gen-1"},
@@ -779,7 +779,7 @@ def test_a_jobs_notice_follows_its_chat_to_a_leg_added_after_it(tmp_path):
 
     db = Db(tmp_path / "control.db")
     first, second, third = (f"claude_code:main:{name}" for name in ("a", "b", "c"))
-    db.append_chat_leg(first, second)
+    continue_chat(db, first, second)
 
     def job(session_key: str | None, at: float) -> Job:
         return Job(
@@ -797,7 +797,7 @@ def test_a_jobs_notice_follows_its_chat_to_a_leg_added_after_it(tmp_path):
     assert job_chat_leg(db, job(second, now)) == second
     # Queued before the chat moved on: the notice follows it.
     assert job_chat_leg(db, job(first, now - 60)) == second
-    db.append_chat_leg(second, third)
+    continue_chat(db, second, third)
     assert job_chat_leg(db, job(first, now - 60)) == third
     # A session no chat names, and a job with no chat at all.
     assert job_chat_leg(db, job("claude_code:main:lone", 0.0)) == "claude_code:main:lone"
@@ -896,7 +896,7 @@ def test_continuing_a_leg_linked_before_2881_copies_the_chats_run(tmp_path):
 
     def continue_to(index: int) -> None:
         token = f"{index:032d}"
-        assert db.reserve_chat_successor(token, f"codex:main:leg{index - 1}") == "new"
+        assert reserve_next(db, token, f"codex:main:leg{index - 1}") == "new"
         db.record_session_token(token, f"codex:main:leg{index}")
 
     def forget_copies() -> None:  # what legs linked before #2881 look like

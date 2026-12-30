@@ -101,10 +101,32 @@ everything that is there, adds what a newer version needs and restarts the dashb
 services. Do this also on a deck where **New work** files an issue but no agent starts: decks set
 up before 22 December 2026 have no `[work_controller]` settings, and this adds them.
 
-- On Linux the runtime, which holds the chats, keeps running its old code. When no chat is
-  working, restart it with `systemctl --user restart agentdeck-codex`.
-- On a Mac the setup command restarts the runtime too, which stops the chats it holds, so run it
-  when none is working.
+- The first update to a version from 30 December 2026 or later also moves the deck to its new core,
+  the program `agentdeck-runner` that hands messages to the agents. The chats and the waiting
+  messages come along, and the deck is away for a few seconds. Run this one from a terminal, not
+  from a chat in the deck: it stops the program that such a chat runs under, so there it refuses
+  and says so. Run it when no chat is working. If the move fails, the command says why and the
+  deck goes on as it was.
+- On Linux the runtime, which runs the queued commands, keeps running its old code. When no
+  command is running, restart it with `systemctl --user restart agentdeck-codex`.
+- On a Mac the setup command restarts everything, so always run it from a terminal outside the
+  deck; in a deck chat it refuses. It cuts the chats that are working; they are woken
+  and go on, but it is kinder to run it when none is.
+- A deck on Linux whose services were linked by hand, without this command, is moved like this, in a
+  terminal outside the deck. If `core use new` refuses, it says why, and the last line starts the
+  deck as it was.
+
+  ```sh
+  cd ~/agentdeck
+  systemctl --user link ~/agentdeck/systemd/agentdeck-runner.service
+  systemctl --user stop agentdeck.socket agentdeck agentdeck-services agentdeck-codex agentdeck-runner
+  uv run agentdeck core use new
+  systemctl --user enable --now agentdeck-codex agentdeck-runner agentdeck.socket agentdeck
+  systemctl --user start agentdeck-services   # only if you use it
+  ```
+
+  Settings of your own in `agentdeck-codex.service.d` (an address, a proxy) are needed in
+  `agentdeck-runner.service.d` too: link or copy the files there first.
 
 ## Do not
 

@@ -95,8 +95,8 @@ def week_starts(
     """When each of an account's weeks began, oldest first, back to the one running at
     ``since``; ``None`` with no reset time (#5710).
 
-    The history keeps no reset times, so they are read back from the newest one and the
-    moments the meter went to zero (``zeroed``, oldest first). A week before a known start
+    They are read back from the newest reset time and the moments a new week was seen to
+    begin (``Db.week_usage_zeroed``, oldest first). A week before a known start
     there was a reset, unless the meter went to zero in between with none there: then the
     provider moved the reset (Codex does), and the week began at that zero. A zero with the
     usual reset still in place a week back did not move it (Claude's early resets).

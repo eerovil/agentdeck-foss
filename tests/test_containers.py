@@ -11,8 +11,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from chat_rows import give_chats, register, save
 
 from agentdeck import containers
+from agentdeck.chat_state import Word
 from agentdeck.containers import ChatFacts, Container, Owner
 from agentdeck.web import container_sweep
 from agentdeck.web.container_sweep import ContainerSweep
@@ -22,6 +24,11 @@ NOW = datetime(2026, 11, 30, 12, tzinfo=UTC)
 DECK = "deck00000001"
 # Resolved, as the code resolves it: /srv is a link on some hosts.
 WT = os.path.join(os.path.realpath("/srv"), "repo", ".worktrees", "issue-7")
+
+
+def _doing(session):
+    word = Word.WORKING if session.thinking else Word.RESTING
+    return SimpleNamespace(word=word, confirmed=True)
 
 
 def _box(name="proto", *, days=3, annotations=None, labels=None, mounts=(), running=True):
@@ -531,8 +538,9 @@ def _sweep(
     state = SimpleNamespace(
         all_sessions=lambda: sessions,
         session_tokens=tokens or {},
-        budget_db=SimpleNamespace(load_session_tokens=lambda: dict(db_tokens or {})),
-        db=SimpleNamespace(load_session_cwds=lambda: dict(cwds or {})),
+        chats=SimpleNamespace(
+            tokens=lambda: dict(db_tokens or {}), folders=lambda: dict(cwds or {})
+        ),
         session_sent_at={},
         chat_snapshot=lambda: "chats",
         work_link_rows=lambda: ("links",),
@@ -540,7 +548,9 @@ def _sweep(
         work_projection=lambda chats=None, links=None, extra_legs=(): projection,
         container_report=None,
     )
-    app = SimpleNamespace(state=SimpleNamespace(app_state=state))
+    app = SimpleNamespace(
+        state=SimpleNamespace(app_state=state, chat_door=SimpleNamespace(of=_doing))
+    )
     sweep = ContainerSweep(app, container_sweep.ContainersConfig(enabled=enabled), tmp_path)
     sweep.deck = DECK
     return sweep, state
@@ -762,6 +772,7 @@ async def test_a_restart_or_a_let_go_keeps_owners_and_lists_an_open_works_contai
     Review of 03572351f and its design: a second chat in the same worktree that a scan
     holds lists the container only while it is idle past a day and not working, and no
     owning chat's Work may be verifying (an unread job queue counts as verifying)."""
+    from agentdeck.chats import Seen
     from agentdeck.db import Db
     from agentdeck.live_window import LiveWindow
     from agentdeck.models import IssueRef, Session, SessionStatus
@@ -771,10 +782,10 @@ async def test_a_restart_or_a_let_go_keeps_owners_and_lists_an_open_works_contai
     done, open_, newer, side = "codex:a:done", "codex:a:open", "codex:a:newer", "codex:a:side"
     root = os.path.realpath(tmp_path)
     folders = {done: f"{root}/.worktrees/issue-1", open_: f"{root}/.worktrees/issue-2"}
-    db.ensure_session_chats((done, open_, newer, side))
-    db.record_session_issue(done, IssueRef("o/r", 1))
-    db.record_session_issue(open_, IssueRef("o/r", 2))
-    db.record_session_issue(side, IssueRef("o/r", 2))
+    give_chats(db, (done, open_, newer, side))
+    register(db, done, issues=[IssueRef("o/r", 1)])
+    register(db, open_, issues=[IssueRef("o/r", 2)])
+    register(db, side, issues=[IssueRef("o/r", 2)])
     db.record_session_token("tok-done", done)
     db.record_session_token("tok-open", open_)
     closed = NOW - timedelta(days=1)
@@ -789,7 +800,9 @@ async def test_a_restart_or_a_let_go_keeps_owners_and_lists_an_open_works_contai
             **fields,
         )
 
-    db.upsert_sessions_seen([leg(k, c) for k, c in folders.items()] + [leg(side, folders[open_])])
+    for key, folder in [*folders.items(), (side, folders[open_])]:
+        seen = Seen(key, "codex:a", None, folder, None)
+        save(db, lambda chats, seen=seen: chats.saw([seen]))
 
     def box(n, key=None, mount=None):
         notes = {containers.DECK_ANNOTATION: DECK}
@@ -821,7 +834,9 @@ async def test_a_restart_or_a_let_go_keeps_owners_and_lists_an_open_works_contai
     def deck(state):
         app = SimpleNamespace(
             state=SimpleNamespace(
-                app_state=state, collector=SimpleNamespace(initial_scans_finished=lambda: True)
+                app_state=state,
+                chat_door=SimpleNamespace(of=_doing),
+                collector=SimpleNamespace(initial_scans_finished=lambda: True),
             )
         )
         sweep = ContainerSweep(app, container_sweep.ContainersConfig(enabled=True), tmp_path)
@@ -887,7 +902,7 @@ async def test_a_restart_or_a_let_go_keeps_owners_and_lists_an_open_works_contai
     assert await sweep.stop_unowned("3" * 64) == {"stopped": True}
     assert asked[-1] == ("3", "person", [open_])
     # The saved folders unreadable: the pass is skipped and a press refused, never guessed.
-    monkeypatch.setattr(db, "load_session_cwds", lambda: 1 / 0)
+    monkeypatch.setattr(db.chats, "folders", lambda: 1 / 0)
     assert (await sweep.sweep()).error.startswith("chats:")
     running[:] = list(boxes)
     assert "could not read the chats" in (await sweep.stop_unowned("4" * 64))["reason"]

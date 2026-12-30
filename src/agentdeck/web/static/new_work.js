@@ -55,11 +55,10 @@
     var spec = form.querySelector('[data-new-work-spec-only]');
     if (spec) spec.hidden = !option.getAttribute('data-spec-only');
     syncAccounts(form, option.value.toLowerCase());
-    warm(form);
   }
 
   // Edit advanced (#4181): only the accounts this repository's Work may run on are offered;
-  // a pick the new repository cannot take goes back to Auto. Where a Poller starts the Work
+  // a pick the new repository cannot take goes back to Auto. Where this deck starts no Work
   // nothing reads a pick, so the box is hidden and every pick in it cleared and not sent.
   function syncAccounts(form, repository) {
     var box = form.querySelector('[data-new-work-advanced]');
@@ -108,8 +107,8 @@
         if (select) select.value = '';
       });
     syncProvider(form);
-    form.querySelectorAll('input[name="draft_only"], input[name="show_first"]')
-      .forEach(function (box) { box.checked = false; });
+    form.querySelectorAll('.new-work-check input')
+      .forEach(function (box) { box.checked = box.defaultChecked; });
   }
 
   // Leaves only the options ``wanted`` keeps. They are taken out, not hidden: mobile Safari
@@ -145,25 +144,6 @@
     line.textContent = parts.join(' · ');
   }
 
-  // While the form is open, the deck keeps a Work's agent booted for the chosen repository
-  // (#3590), so pressing File starts it at once. Asked again on another repository, and every
-  // few minutes while the form stays open; the deck forgets it ten minutes after the last ask.
-  var WARM_AGAIN_MS = 5 * 60 * 1000;
-
-  function warm(form) {
-    var box = form.closest('.new-work');
-    var select = form.querySelector('[data-new-work-repository]');
-    if ((box && !box.open) || !select || !select.value) return;
-    var now = Date.now();
-    if (form._warmed === select.value && now - (form._warmedAt || 0) < WARM_AGAIN_MS) return;
-    form._warmed = select.value;
-    form._warmedAt = now;
-    var body = new FormData();
-    body.append('repository', select.value);
-    fetch('/works/new/warm', { method: 'POST', body: body, credentials: 'same-origin' })
-      .catch(function () {});
-  }
-
   // The default is chosen when the control is first opened and again after each filing, never
   // over a choice the person already made: a chat's own repository, else the deck's (#6082),
   // else, where this deck has no such repository, the one last filed to on this device.
@@ -172,11 +152,13 @@
     form._newWorkDefaulted = true;
     var select = form.querySelector('[data-new-work-repository]');
     if (!select) return;
-    var wanted = form.getAttribute('data-new-work-default')
-      || form.getAttribute('data-new-work-home') || lastRepository();
+    var set = form.getAttribute('data-new-work-default')
+      || form.getAttribute('data-new-work-home');
+    var wanted = set || lastRepository();
     if (wanted && everyOption(select).some(function (o) { return o.value === wanted; })) {
       pick(select, wanted);
-      form._newWorkChosen = true;
+      // The last one filed to is no one's choice: a project still lands on its own (#6838).
+      form._newWorkChosen = !!set;
     }
     followFilter(form);
     sync(form);
@@ -209,12 +191,12 @@
     return form && (form._newWorkPicked || form._newWorkChosen) ? select.selectedOptions[0] : null;
   }
 
-  // Within one project's options: the one last filed to, else the project's own default
-  // (its issue tracker, #3882), else its first.
+  // Within one project's options: the project's own default (its issue tracker, #3882),
+  // else the one last filed to, else its first.
   function projectPick(options) {
     var last = lastRepository();
-    return options.filter(function (o) { return o.value === last; })[0]
-      || options.filter(function (o) { return o.hasAttribute('data-project-default'); })[0]
+    return options.filter(function (o) { return o.hasAttribute('data-project-default'); })[0]
+      || options.filter(function (o) { return o.value === last; })[0]
       || options[0];
   }
 
@@ -299,8 +281,6 @@
   function guess(form) {
     var select = form.querySelector('[data-new-work-repository]');
     var input = form.querySelector('textarea[name="message"]');
-    // Switched off on /settings ("Guess for me"), the picker is never moved for you.
-    if (!form.hasAttribute('data-guess-project')) return;
     if (!select || !input || everyOption(select).length < 2 || !guessable(form)) return;
     var text = input.value.trim();
     var option = named(select, text);
@@ -308,7 +288,8 @@
       choose(form, option.value);
       return;
     }
-    if (text.length < GUESS_MIN_CHARS) return;
+    // Switched off on /settings ("Guess for me"), only a name in the text moves the picker.
+    if (!form.hasAttribute('data-guess-project') || text.length < GUESS_MIN_CHARS) return;
     if (text === form._guessAsked || (form._guessAsks || 0) >= GUESS_MAX_ASKS) return;
     form._guessAsked = text;
     form._guessAsks = (form._guessAsks || 0) + 1;
@@ -427,9 +408,7 @@
     dialog.showModal();
     init(dialog);
     followFilters();
-    var form = dialog.querySelector('form[data-new-work]');
-    warm(form);
-    form.querySelector('textarea[name="message"]').focus();
+    dialog.querySelector('textarea[name="message"]').focus();
   }
 
   function closeDialog() {
@@ -455,11 +434,7 @@
   document.addEventListener('toggle', function (event) {
     if (!event.target.matches || !event.target.matches('details.new-work')) return;
     init(event.target);
-    if (event.target.open) {
-      followFilters();
-      var form = event.target.querySelector('form[data-new-work]');
-      if (form) warm(form);
-    }
+    if (event.target.open) followFilters();
   }, true);
   document.addEventListener('agentdeck:front-projects', followFilters);
   document.body.addEventListener('htmx:load', function (event) { init(event.target); });

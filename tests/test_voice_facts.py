@@ -28,6 +28,7 @@ async def test_facts_say_what_is_known_apart_from_how_much_there_is():
     full = await voice_facts.read(get, lambda: True, merges)
     assert full.known == {"waiting", "running", "merged"}
     assert ("waiting", "- acme/games#1 Nappi: Eka vai toka?") in full.rows
+    assert [text for kind, text in full.rows if kind == "asks"] == ["acme/games#1: Eka vai toka?"]
     assert "RUNNING: known and complete, 0" in full.lines
     assert "- acme/games#1 problem: Se on pieni" in full.lines
     # A running Work's name and a merge may be told, so a change in either counts.

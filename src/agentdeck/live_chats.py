@@ -14,9 +14,11 @@ import logging
 import re
 import time
 from collections.abc import Iterable
+from contextlib import suppress
 from typing import Any
 from urllib.parse import unquote
 
+from .pair_link import NotLive
 from .work import WorkEvidence, WorkRef
 
 log = logging.getLogger(__name__)
@@ -126,7 +128,8 @@ async def load_leg(state: Any, collector: Any, leg: str) -> None:
     Asked about the one leg: an older leg of its chat may be held while this one is not.
     """
     if _due(state, (leg,))[1]:
-        await load(state, collector, (leg,))
+        with suppress(NotLive):  # not known now: the message waits, and asks again
+            await load(state, collector, (leg,))
 
 
 async def load(state: Any, collector: Any, legs: Iterable[str]) -> bool:

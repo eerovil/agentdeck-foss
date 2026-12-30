@@ -19,6 +19,9 @@ Environment=AGENTDECK_CONFIG=%h/.config/agentdeck/config.toml
 #Environment=AGENTDECK_SENTRY_DSN=
 RuntimeDirectory=agentdeck
 RuntimeDirectoryMode=0700
+# The usage readings live here too. Without this each restart deleted them, and every robot
+# mid-job lost its AI until the next reading. Readers check a reading's age themselves.
+RuntimeDirectoryPreserve=yes
 KillMode=control-group
 
 [Install]

@@ -19,6 +19,9 @@ REPO = Path(__file__).resolve().parent.parent
 REFERENCE = REPO / "poller" / "reference"
 MANIFEST = REFERENCE / "poller.toml"
 OVERLAY_TEMPLATE = REFERENCE / "overlay.example.toml"
+# Backlog and these two are optional columns; a board has every other one.
+_OPTIONAL = (Role.BACKLOG, Role.READY_TO_MERGE, Role.HUMAN_REVIEW_PENDING)
+REQUIRED_ROLES = tuple(role for role in Role if role not in _OPTIONAL)
 
 
 def _raw(path: Path) -> dict:
@@ -69,7 +72,7 @@ def test_the_board_is_named_semantically_and_by_role():
     assert board["org"] == "eerovil"
     roles = set(board["statuses"])
     # Every role the engine requires is named; Backlog is optional and absent here.
-    for role in config.REQUIRED_ROLES:
+    for role in REQUIRED_ROLES:
         assert role.value.lower().replace(" ", "_") in roles, role
     assert "backlog" not in roles
 
@@ -105,7 +108,6 @@ def test_the_repo_states_every_role_it_plays(tmp_path):
     }).manifest
     repo = parsed.repo("agentdeck")
     assert repo.holds_issues and repo.holds_code and repo.auto_deploys
-    assert parsed.auto_deploy_repos() == frozenset({"agentdeck"})
 
 
 def test_the_full_preset_is_enabled_because_that_is_what_the_example_demonstrates():
@@ -183,7 +185,7 @@ def _board_script():
 def test_the_board_helper_asks_for_every_status_role_the_engine_moves_through():
     module = _board_script()
     wanted = {name.casefold() for name in module.REQUIRED_OPTIONS}
-    for role in config.REQUIRED_ROLES:
+    for role in REQUIRED_ROLES:
         assert role.value.casefold() in wanted, role
     # Backlog is optional, because a board without an intake column still works.
     assert Role.BACKLOG.value in module.OPTIONAL_OPTIONS

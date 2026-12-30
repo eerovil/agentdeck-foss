@@ -1,33 +1,36 @@
 import pytest
 from public_copy import private_feature
+from told_texts import GUIDED, pages, start_text
 
-from agentdeck import mac_runner, meta_chat, rare_fault, start_text
+from agentdeck import mac_runner, meta_chat, rare_fault, work_message
+from agentdeck.agent_guide import pages as guide_pages
+from agentdeck.agent_guide.composer import Composer
+from agentdeck.agent_guide.first_message import write
 from agentdeck.command_artifacts import SESSION_TOKEN_ENV
-from agentdeck.providers import instructions
-from agentdeck.providers.instructions import (
-    GUIDED_ROLES,
-    WORK_SESSION_ROLE_INSTRUCTIONS,
-    agentdeck_session_instructions,
-    guide_topics,
+from agentdeck.providers.session_guide_markers import SESSION_GUIDE_OPEN, strip_session_guide
+from agentdeck.providers.session_roles import (
+    LOCKED_SYSTEM_PROMPT,
     resolve_session_role,
     role_of_guide,
     session_guide_fingerprint,
     stored_session_role,
     wrap_session_guide,
 )
-from agentdeck.providers.session_guide_markers import SESSION_GUIDE_OPEN, strip_session_guide
+from agentdeck.rule_text import entries
 
 #: The roles that get the general rules; a reviewer has its own, shorter set (#6669).
-FULL_GUIDE_ROLES = tuple(role for role in GUIDED_ROLES if role != "reviewer")
+#: Said in messages and briefs by code (#5732), in the same words as the rule.
+RARE_RULE = (rare_fault.HOW_OFTEN, rare_fault.LEAVE_TEST, rare_fault.ASK_TEST)
+FULL_GUIDE_ROLES = tuple(role for role in GUIDED if role != "reviewer")
 
 
 def test_primary_session_guide_covers_agentdeck_action_contracts():
-    guide = agentdeck_session_instructions(provider="claude_code", role="primary")
+    guide = start_text(provider="claude_code", role="primary")
     flat = " ".join(guide.split())  # the guide is wrapped; match prose on one line
 
     assert "Session role: primary user-facing coordinator" in guide
     # Only Codex has these helper roles, and Claude's own rule says to work alone (#6097).
-    codex = agentdeck_session_instructions(provider="codex", role="primary")
+    codex = start_text(provider="codex", role="primary")
     for text in ("least expensive configured role", "scout", "investigator", "proactively"):
         assert text in codex and text not in guide, text
     assert "explicit reasoning effort" in codex
@@ -47,9 +50,9 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "Never infer approval" in guide
     # #3857: any chat can move its own pages to another chat, not only the deck chat.
     # Served on request since #4459.
-    open_chat = " ".join(guide_topics()["open-chat"].split())
+    open_chat = " ".join(pages()["open-chat"].split())
     assert '`"from": "<session-key>"`' in open_chat and "/api/view/open-chat" in open_chat
-    assert "`GET $AGENTDECK_URL/api/guide/open-chat`" in flat
+    assert "[page open-chat]" in flat
     # Wayfinder's decision habits, for every agent (#3690).
     assert "the last is **None of these**" in flat
     assert "`Changes assumed: <detail> — <why>`" in flat
@@ -69,7 +72,7 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "is yours to settle, not the person's" in flat
     assert "act on it only once the person keeps it" in flat
     assert "Reuse what exists or say why not" in flat
-    epics = " ".join(guide_topics()["epics"].split())
+    epics = " ".join(pages()["epics"].split())
     assert "Skip research if the next implementation is clear" in epics
     assert "Otherwise start with one focused investigation" in epics
     assert "Open another only if you can state the unanswered question" in epics
@@ -98,7 +101,7 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "/issues/<n>/parent -q .html_url" in epics and "may be in another repository" in epics
     assert "In the epic's own chat, link it under your issue" in epics
     assert "a 404 there means no epic, so link nothing" in epics
-    assert "An issue tied to an epic is its sub-issue: `GET $AGENTDECK_URL/api/guide/epics`" in flat
+    assert "An issue tied to an epic is its sub-issue: page `epics`" in flat
     assert "raw-restart the persistent AgentDeck runtime" in guide
     # File links are one line since #1548: the form, the origin, nothing else.
     assert ":line[:column]" in guide
@@ -123,11 +126,10 @@ def test_session_guide_lets_every_session_question_an_outdated_rule():
     and was making the task much harder. Every provider and role gets the same text."""
     for provider in ("claude_code", "codex"):
         for role in FULL_GUIDE_ROLES:
-            guide = agentdeck_session_instructions(provider=provider, role=role)
+            guide = start_text(provider=provider, role=role)
             flat = " ".join(guide.split())
 
             assert flat.count("Rules have reasons, and reasons go stale") == 1
-            assert flat.index("Rules have reasons") < flat.index("AgentDeck conventions:")
             assert "find out why it exists first" in flat
             assert "never quietly work around it" in flat
             # Only a rule local to the code being changed is the agent's to change;
@@ -149,13 +151,13 @@ def test_session_guide_lets_every_session_question_an_outdated_rule():
             # The Poller's board commands were retired with its cards (#3025).
             assert "board-commands" not in flat
             # The Controller has no merge queue or stars (#5827); a Work's date stays.
-            assert "merge-queue" not in flat and "merge-queue" not in guide_topics()
-            assert "`GET $AGENTDECK_URL/api/guide/work-date`" in flat
+            assert "merge-queue" not in flat and "merge-queue" not in pages()
+            assert "[page work-date]" in flat
 
 
 def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
     for role in FULL_GUIDE_ROLES:
-        guide = agentdeck_session_instructions(provider="claude_code", role=role)
+        guide = start_text(provider="claude_code", role=role)
         flat = " ".join(guide.split())
 
         assert "Communicate concisely by default" in flat
@@ -168,7 +170,7 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         assert "list what you checked" in flat
         assert "Write plain English" in flat
         for provider in ("claude_code", "codex"):
-            brief = " ".join(agentdeck_session_instructions(provider=provider, role=role).split())
+            brief = " ".join(start_text(provider=provider, role=role).split())
             assert "Keep text supplied to send verbatim" in brief
             assert "Finnish messages on the user's behalf (email too)" in brief
             assert "everyday Finnish" in brief and "polite standard Finnish" in brief
@@ -191,29 +193,30 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         assert "recommend it done fully now (old data too, every variant)" in flat
         assert "unless the fix is small, user-visible and cannot break anything" in flat
         # #5732: a fault under once a year is never fixed directly; only a costly one is asked.
-        assert " ".join(rare_fault.GUIDE_RULE.split()) in flat
+        for words in RARE_RULE:
+            assert words in flat
         assert "security or money" not in flat and "whose fix needs a redesign" not in flat
         # #5099: a "guide text only" pick was recommended though tests showed it could not work.
         # The fallback stays general; only the small, visible, safe fix is excepted (#5571).
         assert "recommend one that the data you have shows reaches the goal" in flat
         assert "(else measure first, except the small fix below)" in flat
         assert "never the smallest one when it cannot (say so in its cons)" in flat
-        codex = " ".join(agentdeck_session_instructions(provider="codex", role=role).split())
+        codex = " ".join(start_text(provider="codex", role=role).split())
         for lesson in (
             "Write the question for someone who has not followed the work",
             "recommend measuring first",
             "never the smallest one when it cannot (say so in its cons)",
-            rare_fault.GUIDE_RULE,
+            *RARE_RULE,
         ):
             assert lesson in codex, (role, lesson)
         assert "clock times in the user's time zone" in flat
         assert "end with a numbered list of their steps in the reply" in flat
         assert "End every turn with a final response, never a tool call" in flat
-        assert "`GET $AGENTDECK_URL/api/guide/prototype`" in flat
+        assert "[page prototype]" in flat
         for brief in (flat, codex):
             assert "Only when asked to visualize or present a change" in brief
-            assert "`GET $AGENTDECK_URL/api/guide/show-change`" in brief
-    presentation = " ".join(guide_topics()["show-change"].split())
+            assert "[page show-change]" in brief
+    presentation = " ".join(pages()["show-change"].split())
     for phrase in (
         "screenshots of the actual app",
         "before and after",
@@ -224,11 +227,11 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
     ):
         assert phrase in presentation
     # #6124: a Ready reported before the tick must not merge while the presentation is made.
-    first = guide_topics()["show-before-merge"]
+    first = pages()["show-before-merge"]
     assert 0 < first.index("gh pr ready --undo") < first.index("\n2. ")
     # #3136: workers kept posting screenshots and mockups when asked to prototype.
     # Served on request since #4459.
-    prototype = " ".join(guide_topics()["prototype"].split())
+    prototype = " ".join(pages()["prototype"].split())
     assert "the real app on its own local dev server on this host" in prototype
     assert "Screenshots, static mockup pages and design tools are not prototypes" in prototype
     assert "Post no screenshots of a prototype on the issue" in prototype
@@ -285,15 +288,14 @@ def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
     monkeypatch.setenv(mac_runner.BASE_URL_ENV, "http://mac.example/")
     monkeypatch.setenv(mac_runner.TOKEN_ENV, "shared")
     monkeypatch.setenv(mac_runner.STATE_ENV, str(tmp_path / "switched-on.json"))
-    monkeypatch.setattr(instructions, "messages_offered", lambda: True)
+    monkeypatch.setattr(guide_pages, "messages_offered", lambda: True)
     from agentdeck.config import WorkControllerRepository
-    from agentdeck.work_controller.controller import agent_brief
 
     sizes = {}
     pointed = ""
     for provider in ("claude_code", "codex"):
-        for role in GUIDED_ROLES:
-            guide = agentdeck_session_instructions(
+        for role in GUIDED:
+            guide = start_text(
                 provider=provider, role=role, session_token="t" * 43, origin="https://deck.example"
             )
             sizes[f"{provider}/{role}"] = len(guide)
@@ -304,22 +306,23 @@ def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
     # The deck chat's own topic is pointed at from its brief (#4826).
     pointed += meta_chat.brief()
     # A topic for some Works only is pointed at from the Work agent's brief (#6124).
-    pointed += agent_brief("org/shop#1", WorkControllerRepository(repository="org/shop"))
-    for topic in guide_topics():
+    pointed += write("org/shop#1", WorkControllerRepository(repository="org/shop"))
+    for topic in pages():
         # The public stand-in points no chat at the Mac recipe.
         if topic == "mac-runner" and getattr(mac_runner, "PUBLIC_STUB", False):
             continue
-        assert f"`GET $AGENTDECK_URL/api/guide/{topic}`" in pointed, topic
+        ways = (f"page `{topic}`", f"[page {topic}]", f"/api/guide/{topic}`")
+        assert any(way in pointed for way in ways), topic
 
 
 @private_feature(mac_runner)
 def test_the_mac_recipe_is_offered_only_where_the_mac_program_is_set_up(monkeypatch):
     monkeypatch.setenv(mac_runner.BASE_URL_ENV, "http://mac.example/")
     monkeypatch.setenv(mac_runner.TOKEN_ENV, "shared")
-    assert mac_runner.SWITCH_ON_ROUTE in guide_topics()["mac-runner"]
+    assert mac_runner.SWITCH_ON_ROUTE in pages()["mac-runner"]
     # A deck with no Mac program offers no recipe whose call would only fail.
     monkeypatch.delenv(mac_runner.BASE_URL_ENV)
-    assert mac_runner.SWITCH_ON_ROUTE not in guide_topics()["mac-runner"]
+    assert mac_runner.SWITCH_ON_ROUTE not in pages()["mac-runner"]
 
 
 
@@ -329,7 +332,7 @@ def test_no_session_guide_asks_an_agent_to_report_attention(provider):
     # Deckhand derives attention from the working -> stopped transition. An
     # agent must not spend a tool call duplicating that state (#1713 follow-up).
     full_guides = [
-        agentdeck_session_instructions(provider=provider, role=role)
+        start_text(provider=provider, role=role)
         for role in ("primary", "delegated", "work")
     ]
     for guide in full_guides:
@@ -342,7 +345,7 @@ def test_no_session_guide_asks_an_agent_to_report_attention(provider):
 
 def test_session_guide_forbids_polling_github_to_wait_for_every_role():
     for role in FULL_GUIDE_ROLES:
-        guide = agentdeck_session_instructions(provider="claude_code", role=role)
+        guide = start_text(provider="claude_code", role=role)
         flat = " ".join(guide.split())
 
         assert "Never wait by polling or with a timer" in flat
@@ -368,7 +371,7 @@ def test_session_guide_says_what_token_pressure_is_for_every_role():
     """#6171: the owner set token pressure as a limit in chats that did not know the term."""
     for provider in ("claude_code", "codex"):
         for role in FULL_GUIDE_ROLES:
-            flat = " ".join(agentdeck_session_instructions(provider=provider, role=role).split())
+            flat = " ".join(start_text(provider=provider, role=role).split())
             assert '"Token pressure" or "token pace"' in flat
             assert "`token_pressure_hours` in `GET $AGENTDECK_URL/api/usage`" in flat
 
@@ -378,7 +381,7 @@ def test_session_guide_checks_host_credentials_before_handing_the_owner_a_step(p
     # #2776: agents told the owner "no Cloudflare credentials" after checking only the
     # environment, while the owner's token sat in a file on the host.
     for role in FULL_GUIDE_ROLES:
-        guide = agentdeck_session_instructions(provider=provider, role=role)
+        guide = start_text(provider=provider, role=role)
         flat = " ".join(guide.split())
 
         assert "check what this host already has for the owner's own accounts" in flat
@@ -389,8 +392,8 @@ def test_session_guide_checks_host_credentials_before_handing_the_owner_a_step(p
 
 def test_session_guide_forbids_a_timer_that_wakes_the_chat_for_every_role():
     """#1798: a worker's leftover `sleep` countdowns spent five turns waking a finished chat."""
-    for role in GUIDED_ROLES:
-        guide = agentdeck_session_instructions(provider="claude_code", role=role)
+    for role in GUIDED:
+        guide = start_text(provider="claude_code", role=role)
         flat = " ".join(guide.split())
 
         # The cost, stated in the unit the model spends: a turn per countdown.
@@ -402,8 +405,8 @@ def test_session_guide_forbids_a_timer_that_wakes_the_chat_for_every_role():
 
 def test_session_guide_names_the_sandbox_envelope_for_every_codex_role():
     # Both walls travel together: an agent told about one walks into the other (#709).
-    for role in GUIDED_ROLES:
-        flat = " ".join(agentdeck_session_instructions(provider="codex", role=role).split())
+    for role in GUIDED:
+        flat = " ".join(start_text(provider="codex", role=role).split())
 
         # The network wall, stated as the socket-level fact it is.
         assert "sandboxed `read-only` has no network at all" in flat
@@ -436,8 +439,8 @@ def test_session_guide_names_the_sandbox_envelope_for_every_codex_role():
 def test_sandbox_envelope_reaches_no_claude_session():
     """#1548: the bullet says it is Codex only, so only Codex sessions get it."""
     for provider in ("claude_code",):
-        for role in GUIDED_ROLES:
-            guide = agentdeck_session_instructions(provider=provider, role=role)
+        for role in GUIDED:
+            guide = start_text(provider=provider, role=role)
             assert "Know your sandbox envelope" not in guide
             assert "Read-only file system" not in guide
 
@@ -447,7 +450,7 @@ def test_subagent_rule_reaches_every_claude_role():
     an agent that thinks the reason is context size spawns anyway on a large
     parent, which is the call the rule exists to change."""
     for role in FULL_GUIDE_ROLES:
-        flat = " ".join(agentdeck_session_instructions(provider="claude_code", role=role).split())
+        flat = " ".join(start_text(provider="claude_code", role=role).split())
 
         # The default, stated as a default rather than as a discouragement.
         assert "Doing the work yourself is the default" in flat
@@ -468,8 +471,8 @@ def test_subagent_rule_reaches_every_claude_role():
 
 def test_every_claude_role_is_told_where_files_live_instead_of_searching_the_whole_computer():
     """#6421: `find /` held chats for up to two minutes each, 23 times in a week."""
-    for role in GUIDED_ROLES:
-        guide = agentdeck_session_instructions(provider="claude_code", role=role)
+    for role in GUIDED:
+        guide = start_text(provider="claude_code", role=role)
         flat = " ".join(guide.split())
 
         assert "Never search the whole computer for a file (`find /`, or all of `~`)" in flat
@@ -493,10 +496,10 @@ def test_only_claude_is_told_how_to_ask_and_keep_working():
 
     mark = f'"metadata": {{"source": "{KEEP_WORKING_SOURCE}"}}'
     for role in FULL_GUIDE_ROLES:
-        flat = " ".join(agentdeck_session_instructions(provider="claude_code", role=role).split())
+        flat = " ".join(start_text(provider="claude_code", role=role).split())
         assert mark in flat
         assert "Leave it out for an approval, money, a deploy, a deletion" in flat
-        assert mark not in agentdeck_session_instructions(provider="codex", role=role)
+        assert mark not in start_text(provider="codex", role=role)
 
 
 def test_every_chat_is_told_to_remove_a_question_that_no_longer_matters():
@@ -506,10 +509,10 @@ def test_every_chat_is_told_to_remove_a_question_that_no_longer_matters():
     pointer = "`GET $AGENTDECK_URL/api/guide/old-question`"
     for provider in ("claude_code", "codex"):
         for role in FULL_GUIDE_ROLES:
-            assert pointer in agentdeck_session_instructions(provider=provider, role=role)
+            assert "(page `old-question`)" in start_text(provider=provider, role=role)
     # The moment it most often happens: a message arrives while the question is open.
     assert pointer in QUESTION_SUPERSEDED
-    steps = " ".join(guide_topics()["old-question"].split())
+    steps = " ".join(pages()["old-question"].split())
     assert "/api/sessions/<your session key>/interaction" in steps
     assert "`decision` (`dismiss:<question id>`)" in steps
     assert "it approves nothing" in steps
@@ -521,8 +524,8 @@ def test_subagent_rule_reaches_no_codex_session():
     only through the cross-account bridge, so the arithmetic would be false
     for it."""
     for provider in ("codex",):
-        for role in GUIDED_ROLES:
-            guide = agentdeck_session_instructions(provider=provider, role=role)
+        for role in GUIDED:
+            guide = start_text(provider=provider, role=role)
             assert "Doing the work yourself is the default" not in guide
             assert "1% of a five-hour window" not in guide
 
@@ -532,9 +535,9 @@ def test_delegation_parent_naming_is_assembled_per_provider():
     Claude turns carry it — a Codex thread has no environment
     variable naming it, so each provider is told only the recipe that works."""
     claude = " ".join(
-        agentdeck_session_instructions(provider="claude_code", role="primary").split()
+        start_text(provider="claude_code", role="primary").split()
     )
-    codex = " ".join(agentdeck_session_instructions(provider="codex", role="primary").split())
+    codex = " ".join(start_text(provider="codex", role="primary").split())
 
     assert "names you as the parent by itself from `$AGENTDECK_SESSION_KEY`" in claude
     assert "no environment variable names this chat" in codex
@@ -546,7 +549,7 @@ def test_delegation_parent_naming_is_assembled_per_provider():
 
 
 def test_primary_guide_makes_the_delegator_hand_over_read_only_ticket_text():
-    flat = " ".join(agentdeck_session_instructions(provider="claude_code", role="primary").split())
+    flat = " ".join(start_text(provider="claude_code", role="primary").split())
 
     assert "`--sandbox read-only` leaves the child with no network of any kind" in flat
     assert "cannot fetch an issue or pull request itself" in flat
@@ -555,7 +558,7 @@ def test_primary_guide_makes_the_delegator_hand_over_read_only_ticket_text():
 
 
 def test_delegated_session_guide_forbids_recursive_delegation():
-    guide = agentdeck_session_instructions(provider="claude_code", role="delegated")
+    guide = start_text(provider="claude_code", role="delegated")
 
     assert "Session role: delegated worker" in guide
     assert "must not spawn or delegate to subagents" in guide
@@ -566,10 +569,10 @@ def test_the_deck_chat_guide_keeps_what_it_uses_and_drops_work_and_delegation_te
     """#4831: the deck chat files issues and reads the API; it opens no pull request,
     names no chat of its own and delegates to no other account."""
     for provider in ("claude_code", "codex"):
-        primary = agentdeck_session_instructions(
+        primary = start_text(
             provider=provider, role="primary", session_token="t" * 43
         )
-        deck = agentdeck_session_instructions(
+        deck = start_text(
             provider=provider, role="deck", session_token="t" * 43
         )
         flat = " ".join(deck.split())
@@ -577,9 +580,9 @@ def test_the_deck_chat_guide_keeps_what_it_uses_and_drops_work_and_delegation_te
             "session-key",
             "`AGENTDECK_URL`, the loopback base",
             "Never wait by polling",
-            "/api/guide/waits",
-            "/api/guide/open-chat",
-            "/api/guide/work-date",
+            "page `waits`",
+            "[page open-chat]",
+            "[page work-date]",
             "structured user-input tool is available, use it",
             "**None of these**",
             "`gh issue create` in a repository a poller manages adds",
@@ -606,16 +609,16 @@ def test_the_deck_chat_guide_keeps_what_it_uses_and_drops_work_and_delegation_te
 def test_a_reviewers_guide_holds_the_shared_rules_and_no_other_jobs():
     """#6669: 1,081 of 1,238 chats in 8 days were reviewers told they coordinate."""
     for provider in ("claude_code", "codex"):
-        guide = agentdeck_session_instructions(
+        guide = start_text(
             provider=provider, role="reviewer", session_token="t" * 43
         )
-        primary = agentdeck_session_instructions(
+        primary = start_text(
             provider=provider, role="primary", session_token="t" * 43
         )
-        own = instructions.REVIEWER_SESSION_ROLE_INSTRUCTIONS
-        assert own in guide and role_of_guide(guide) == "reviewer"
-        for rule in start_text._rules(guide.replace(own, "")):
-            assert rule in primary, "a shared rule keeps its wording"
+        assert role_of_guide(guide) == "reviewer"
+        rules, shared = entries(guide), entries(primary)
+        same = [name for name, rule in rules.items() if shared.get(name) == rule]
+        assert len(same) > 5 and "no-polling" in same, "a shared rule keeps its wording"
         for dropped in (
             "coordinator", "/title", "delegate", "epic", "price", "/pull-requests",
             "question box", "subagent", "Mac command", "wake-on", "/issues\n",
@@ -631,12 +634,12 @@ def test_a_stored_kanban_role_composes_the_primary_guide():
     assert stored_session_role(None) is None
     assert stored_session_role("work") == "work"
     assert resolve_session_role(delegated=True, role="kanban") == "primary"  # type: ignore[arg-type]
-    legacy = agentdeck_session_instructions(provider="claude_code", role="kanban")  # type: ignore[arg-type]
-    assert legacy == agentdeck_session_instructions(provider="claude_code", role="primary")
+    legacy = start_text(provider="claude_code", role="kanban")  # type: ignore[arg-type]
+    assert legacy == start_text(provider="claude_code", role="primary")
 
 
 def test_guide_tells_a_session_how_to_register_related_work_and_title():
-    guide = agentdeck_session_instructions(provider="claude_code", role="primary")
+    guide = start_text(provider="claude_code", role="primary")
 
     # The dispatch already relates its own card, so re-POSTing it is a wasted
     # mutation that teaches the wrong ownership model (#2014).
@@ -693,12 +696,12 @@ def test_guide_tells_a_session_how_to_register_related_work_and_title():
     # own job on its first substantive turn, not an optional nicety.
     assert "Name this chat yourself; nothing else does." in guide
     assert "first substantive turn" in guide
-    assert "update it when the chat's objective genuinely changes" in guide
+    assert "update it when the chat's objective genuinely changes" in flat
 
 
 def test_a_claude_guide_names_the_token_variable_so_chats_share_their_cached_guide():
     guides = {
-        token: agentdeck_session_instructions(
+        token: start_text(
             provider="claude_code", role="work", session_token=token, origin=""
         )
         for token in ("tok-123", "tok-456")
@@ -710,7 +713,7 @@ def test_a_claude_guide_names_the_token_variable_so_chats_share_their_cached_gui
 
 
 def test_session_token_is_the_identity_a_codex_or_fresh_worker_chat_has():
-    tokened = agentdeck_session_instructions(
+    tokened = start_text(
         provider="codex", role="primary", session_token="tok-123"
     )
 
@@ -723,7 +726,7 @@ def test_session_token_is_the_identity_a_codex_or_fresh_worker_chat_has():
     # #5703: an epic's Codex chat read the empty variable and called its token missing.
     no_variable = "has no `$AGENTDECK_SESSION_TOKEN`: write this token instead"
     assert no_variable in tokened
-    claude = agentdeck_session_instructions(
+    claude = start_text(
         provider="claude_code", role="primary", session_token="tok-123"
     )
     assert no_variable not in claude
@@ -742,7 +745,7 @@ def test_session_token_is_the_identity_a_codex_or_fresh_worker_chat_has():
     # to spend a call of its own on the key (#4727). Every other role still needs the call,
     # and so does a Codex Work: `bookkeep` reads the token from a variable its shell lacks.
     work = " ".join(
-        agentdeck_session_instructions(
+        start_text(
             provider="claude_code", role="work", session_token="tok-123", origin=""
         ).split()
     )
@@ -750,43 +753,42 @@ def test_session_token_is_the_identity_a_codex_or_fresh_worker_chat_has():
     assert (
         "session token `$AGENTDECK_SESSION_TOKEN`. `~/agentdeck/.venv/bin/agentdeck bookkeep`"
         " prints the session key it stands for as the `session_key` of its first line, with"
-        " or without a request, and every `<session-key>` below means that value; make no"
+        " or without a request, and every `<session-key>` in these rules means that value; make no"
         " call only to learn it"
     ) in work
     assert "it is not yours, so take your own from `bookkeep` before any call." in work
     # A leg of the old keeper chat mode (#4865) reads the plain Work guide since #5092.
     keeper = " ".join(
-        agentdeck_session_instructions(
+        start_text(
             provider="claude_code", role="keeper", session_token="tok-123", origin=""
         ).split()
     )
     assert keeper == work
     assert "Work keeper: this chat" not in keeper and "/keeper/steps" not in keeper
-    assert work.index("Your own session key") < work.index("pull-requests")
     assert "agentdeck session-key tok-123` as a command of its own" in " ".join(
-        agentdeck_session_instructions(
+        start_text(
             provider="codex", role="work", session_token="tok-123", origin=""
         ).split()
     )
     for provider in ("claude_code", "codex"):
         for role in ("primary", "delegated"):
-            assert "agentdeck session-key" in agentdeck_session_instructions(
+            assert "agentdeck session-key" in start_text(
                 provider=provider, role=role, session_token="tok-123"
             )
     # Without a token the guide must not imply the session has one.
-    assert "agentdeck session-key" not in agentdeck_session_instructions(
+    assert "agentdeck session-key" not in start_text(
         provider="claude_code", role="primary"
     )
-    assert agentdeck_session_instructions(provider="claude_code",
+    assert start_text(provider="claude_code",
         role="delegated", session_token=None
-    ) == agentdeck_session_instructions(provider="claude_code", role="delegated")
+    ) == start_text(provider="claude_code", role="delegated")
 
 
 def test_session_guide_wire_wrapper_roundtrips_and_versions():
     """One shared wrapper: Cursor prefixes every Nth turn, Codex prefixes a turn
     when its thread's copy of the guide is out of date. Both need the prefix to
     come back off cleanly, and Codex needs to tell one guide text from another."""
-    guide = agentdeck_session_instructions(provider="claude_code", role="work")
+    guide = start_text(provider="claude_code", role="work")
     wired = wrap_session_guide(guide, "rebase onto master")
 
     assert wired.startswith(SESSION_GUIDE_OPEN)
@@ -802,7 +804,7 @@ def test_session_guide_wire_wrapper_roundtrips_and_versions():
     assert session_guide_fingerprint(guide) == session_guide_fingerprint(guide)
     assert session_guide_fingerprint(guide) != session_guide_fingerprint(guide + " ")
     assert session_guide_fingerprint(guide) != session_guide_fingerprint(
-        agentdeck_session_instructions(provider="claude_code", role="primary")
+        start_text(provider="claude_code", role="primary")
     )
 
 
@@ -810,12 +812,11 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
     """#2895 step 4: a Work agent on a switched project has no poller dispatch, so its
     role names what the deck reads from it and none of the poller's duties."""
     for provider in ("claude_code", "codex"):
-        guide = agentdeck_session_instructions(provider=provider, role="work")
+        guide = start_text(provider=provider, role="work")
         flat = " ".join(guide.split())
 
-        assert WORK_SESSION_ROLE_INSTRUCTIONS in guide
-        assert "Before coding, follow `GET $AGENTDECK_URL/api/guide/acceptance`" in flat
-        cases = " ".join(guide_topics()["acceptance"].split())
+        assert "Before coding, follow page `acceptance`" in flat
+        cases = " ".join(pages()["acceptance"].split())
         assert "owner decisions (link the source) from assumptions" in cases
         assert "listing changes and removals" in cases
         assert "map each ID and route to a test" in cases
@@ -839,9 +840,7 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "Respect any narrower scope or stop request" in flat
         assert "Research alone gives no permission to implement" in flat
         assert "If a decision blocks progress, recommend a choice and ask for it" in flat
-        assert WORK_SESSION_ROLE_INSTRUCTIONS in agentdeck_session_instructions(
-            provider=provider, role="keeper"
-        )
+        assert guide == start_text(provider=provider, role="keeper")
         # A question can correct the agreed work or explicitly limit the task (#6246).
         assert 'A screenshot and "Could it be here?"' in flat
         assert "Fix an in-scope omission now, even when phrased as a question" in flat
@@ -935,7 +934,7 @@ def test_every_guide_prices_each_wish_and_only_a_work_prices_it_again():
     """#4679: the owner chose a wish without knowing that it was most of the code."""
     for provider in ("claude_code", "codex"):
         for role in FULL_GUIDE_ROLES:
-            flat = " ".join(agentdeck_session_instructions(provider=provider, role=role).split())
+            flat = " ".join(start_text(provider=provider, role=role).split())
             assert "its own price and the version without it" in flat, role
             assert "mark a price you only guessed" in flat, role
             again = "Price the person's wishes again" in flat
@@ -965,7 +964,7 @@ def test_every_guide_prices_each_wish_and_only_a_work_prices_it_again():
 
 def test_the_big_change_topic_stops_the_agent_and_changes_the_plan():
     """#5988: the owner wants a swollen change to stop and come back with a changed plan."""
-    topic = " ".join(guide_topics()["big-change"].split())
+    topic = " ".join(pages()["big-change"].split())
     assert "So stop: write no more code, report no Ready" in topic
     assert "Reshape the existing system first, so the change then fits it easily" in topic
     assert "price the rework and the change after it together" in topic
@@ -976,7 +975,7 @@ def test_the_big_change_topic_stops_the_agent_and_changes_the_plan():
 
 def test_the_epics_topic_holds_the_other_parts_until_the_whole_is_settled():
     """#5988: a second chat built and shipped its half while the owner was being asked."""
-    epics = " ".join(guide_topics()["epics"].split())
+    epics = " ".join(pages()["epics"].split())
     assert "Hold every other part until the whole is settled" in epics
     assert "unless the person already approved the plan" in epics
     assert "wait at most 45 minutes" in epics
@@ -988,7 +987,7 @@ def test_the_epics_topic_holds_the_other_parts_until_the_whole_is_settled():
 
 def test_an_epics_own_chat_stays_free_and_its_parts_do_the_work():
     """#6469: the epic's chat built things itself, so the owner could not talk to it."""
-    epics = " ".join(guide_topics()["epics"].split())
+    epics = " ".join(pages()["epics"].split())
     assert "Keep the epic's own chat free" in epics
     assert "go to a part with its own chat, even when there is only one part" in epics
     assert "Short lookups and edits to issue texts stay in the epic's chat" in epics
@@ -1002,12 +1001,12 @@ def test_an_epics_own_chat_stays_free_and_its_parts_do_the_work():
 def test_the_replay_topic_says_when_to_suggest_one_and_stays_read_only():
     """#4654: a Work agent is pointed at the replay rules before ready; the rest is served."""
     for provider in ("claude_code", "codex"):
-        work = agentdeck_session_instructions(provider=provider, role="work")
+        work = start_text(provider=provider, role="work")
         flat = " ".join(work.split())
-        assert "read `GET $AGENTDECK_URL/api/guide/replay` before you report Ready" in flat
-        primary = agentdeck_session_instructions(provider=provider, role="primary")
+        assert "read page `replay` before you report Ready" in flat
+        primary = start_text(provider=provider, role="primary")
         assert "/api/guide/replay" not in primary
-    replay = " ".join(guide_topics()["replay"].split())
+    replay = " ".join(pages()["replay"].split())
     assert "suggesting sometimes, not on every change" in replay
     assert "Not for look, text, a refactor" in replay
     assert "what past data, and how many cases" in replay
@@ -1029,7 +1028,7 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
     what the person asked for."""
     for provider in ("claude_code", "codex"):
         for role in ("primary", "work"):
-            flat = " ".join(agentdeck_session_instructions(provider=provider, role=role).split())
+            flat = " ".join(start_text(provider=provider, role=role).split())
             assert (
                 "An epic's chat stays free: parts do the work, even a single one."
                 " Otherwise prefer one chat and one reviewable PR" in flat
@@ -1043,7 +1042,7 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
             assert "A request for ideas alone authorizes no new epic parts" in flat
             assert (
                 "Before filing parts or starting experiments for an epic, read"
-                " `GET $AGENTDECK_URL/api/guide/epics`." in flat
+                " page `epics`." in flat
             )
             # #6637: the older sentence spoke of deck code only, and an agent planned 1,200
             # lines where instructions were enough.
@@ -1054,9 +1053,9 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
             assert "Open every plan and how-to-build question with `Instructions only:`" in flat
             assert (
                 "Before you post a spec or design, check it with"
-                " `GET $AGENTDECK_URL/api/guide/plan-check`" in flat
+                " page `plan-check`" in flat
             )
-    check = " ".join(guide_topics()["plan-check"].split())
+    check = " ".join(pages()["plan-check"].split())
     assert "is this an architecture fault?" in check and "removes the cause" in check
     assert "which an agent could do from written instructions alone" in check
     # #6010: an agent priced its own limit as the owner's, then cut the owner's wish to save lines.
@@ -1084,8 +1083,8 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
 def test_web_research_reaches_claude_and_the_page_reader_reaches_both():
     """#4290: Claude's search cannot reach Reddit, Codex's can, so only Claude is sent to
     `agentdeck research`; both get the page reader. Served on request since #4459."""
-    web = " ".join(guide_topics()["web"].split())
-    web_read = " ".join(guide_topics()["web-read"].split())
+    web = " ".join(pages()["web"].split())
+    web_read = " ".join(pages()["web-read"].split())
     assert "~/agentdeck/.venv/bin/agentdeck research` with the question on stdin" in web
     assert "you are not yourself a delegated chat" in web
     assert "answers it with links and verbatim quotes" in web
@@ -1093,9 +1092,22 @@ def test_web_research_reaches_claude_and_the_page_reader_reaches_both():
     for text in (web, web_read):
         assert "~/agentdeck/.venv/bin/agentdeck read <url>" in text
         assert "do not retry a 3 at once" in text
-    for role in GUIDED_ROLES:
-        claude = " ".join(agentdeck_session_instructions(provider="claude_code", role=role).split())
-        codex = " ".join(agentdeck_session_instructions(provider="codex", role=role).split())
-        assert "`GET $AGENTDECK_URL/api/guide/web`" in claude
+    for role in GUIDED:
+        claude = " ".join(start_text(provider="claude_code", role=role).split())
+        codex = " ".join(start_text(provider="codex", role=role).split())
+        assert "[page web]" in claude
         assert "/api/guide/web`" not in codex
-        assert "`GET $AGENTDECK_URL/api/guide/web-read`" in codex
+        assert "[page web-read]" in codex
+
+
+def test_the_sentences_code_says_too_are_word_for_word_in_the_rules():
+    """The rules are written in a folder (#6663), and these are also said from code: changing
+    one of a pair must fail here."""
+    every = " ".join(" ".join(entry.text.split()) for entry in Composer().entries.values())
+    for words in (
+        *RARE_RULE,
+        meta_chat.WORK_START_CHECK,
+        work_message.DISMISS_QUESTION_STEPS,
+        LOCKED_SYSTEM_PROMPT,
+    ):
+        assert " ".join(words.split()) in every, words

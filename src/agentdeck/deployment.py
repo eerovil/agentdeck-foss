@@ -19,6 +19,15 @@ _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _REASON_MAX = 200
 _READ_MAX = 4096
 
+#: The programs a release restarts after the pages, by the record of the commit each was
+#: last released at, with the name the deploy mark gives them (#6844).
+_PROGRAMS = (
+    ("services_sha", "Work services"),
+    ("runner_sha", "Message runner"),
+    ("speech_sha", "Speech"),
+    ("runtime_sha", "Runtime"),
+)
+
 
 @dataclass(frozen=True)
 class DeploymentStatus:
@@ -27,6 +36,7 @@ class DeploymentStatus:
     frontend_subject: str | None
     runtime_subject: str | None
     blocked_reason: str | None = None
+    behind: tuple[str, ...] = ()  # programs not at the pages' commit yet
 
     @property
     def available(self) -> bool:
@@ -48,6 +58,7 @@ class DeploymentStatus:
             self.frontend_sha is not None
             and self.runtime_sha is not None
             and self.frontend_sha == self.runtime_sha
+            and not self.behind
         )
 
 
@@ -171,8 +182,23 @@ def _git_subject(repo: str, sha: str) -> str | None:
     return subject or None
 
 
+def _behind(state_dir: Path, frontend_sha: str | None) -> tuple[str, ...]:
+    """The programs whose record is not the pages' commit. One with no record is not in use
+    here, except the runtime, whose record is gone while a restart is unproven, and a part
+    whose restart was given up on."""
+    if frontend_sha is None:
+        return ()
+    names = []
+    for record, name in _PROGRAMS:
+        sha = _read_sha(state_dir / record)
+        failed = _read_sha(state_dir / record.replace("_sha", "_failed_sha"))
+        if sha != frontend_sha and (sha or failed or record == "runtime_sha"):
+            names.append(name)
+    return tuple(names)
+
+
 def deployment_status() -> DeploymentStatus:
-    """Read the deploy markers now: four small files, and ``git show`` for a new commit.
+    """Read the deploy markers now: a few small files, and ``git show`` for a new commit.
 
     That is disk and a subprocess, so never call this on the event loop: a page reads
     :func:`current_deployment_status` instead (#4849)."""
@@ -186,6 +212,7 @@ def deployment_status() -> DeploymentStatus:
         frontend_subject=_commit_subject(repo, frontend_sha) if frontend_sha else None,
         runtime_subject=_commit_subject(repo, runtime_sha) if runtime_sha else None,
         blocked_reason=_read_blocked_reason(state_dir / "blocked"),
+        behind=_behind(state_dir, frontend_sha),
     )
 
 

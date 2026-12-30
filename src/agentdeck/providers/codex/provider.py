@@ -7,7 +7,7 @@ import copy
 import logging
 import time
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -450,6 +450,8 @@ class CodexProvider(SessionProvider):
         # label, which bled cached paths across roots on Claude (#737, #790).
         self._paths: dict[tuple[str, str], Path] = {}
         self._clients: dict[str, CodexRuntimeClient] = {}
+        # The new core puts its own here, as for Claude.
+        self.make_client: Callable[..., CodexRuntimeClient] = CodexRuntimeClient
         self._states = {}
         self._runtime_tasks: dict[str, asyncio.Task] = {}
         self._subagent_names: dict[str, str] = {}
@@ -458,7 +460,7 @@ class CodexProvider(SessionProvider):
         self._refresh_ok: dict[str, bool] = {}
 
     async def start_account(self, account: Account, state) -> None:
-        client = CodexRuntimeClient(
+        client = self.make_client(
             account,
             on_change=lambda thread_id: self._runtime_changed(account, state, thread_id),
         )
@@ -477,6 +479,8 @@ class CodexProvider(SessionProvider):
         A runtime from before the change feed, or one that cannot be reached, is read
         on the old one-second cadence instead.
         """
+        if (watch := getattr(client, "watch", None)) is not None:
+            return await watch()
         item = runtime_feed.workers_item(account.provider_id, account.label)
         with runtime_feed.shared().subscribe(item) as changes:
             failed = False
@@ -549,6 +553,15 @@ class CodexProvider(SessionProvider):
             # turn state a runtime change set meanwhile matches the controls.
             if client.owns(session.session_id) or session.kind == "appServer":
                 self._project_runtime_session(account, session)
+
+    def learn_files(self, account: Account, files: Iterable[tuple[Session, Path]]) -> None:
+        super().learn_files(account, files)
+        client = self._clients.get(account.key)
+        for session, path in files:
+            if session.kind == "appServer" or (client and client.owns(session.session_id)):
+                # Read here, so that ``project_published`` reads no file on the main loop.
+                self._cached_meta(path)
+                self._cached_last_event(path)
 
     def injection_diagnostics(self, account: Account, session: Session) -> dict[str, bool]:
         """Read-only send facts for a refused message's report (#5362)."""

@@ -49,10 +49,11 @@ from ..models import (
     Session,
 )
 from ..pending_events import refused_before_write, with_notes
-from ..providers import PROVIDERS, pending_interaction_for
+from ..providers import PROVIDERS, account_health, pending_interaction_for
 from ..providers.codex.web_only import ensure_research_cwd
 from ..providers.delivery import DeliveryCorrelation, DeliveryReceipts, delivery_participated
-from ..providers.instructions import SessionRole, stored_session_role
+from ..providers.session_roles import SessionRole, stored_session_role
+from ..providers.usage import shared_cache_dir
 from ..public_origin import public_origin
 from ..restart_nudge import NUDGE_MESSAGE, RestartNudgeRegistry
 from ..state import OPERATOR_PRESENCE_IDLE_AFTER_S
@@ -68,6 +69,7 @@ from ..wake_on import (
 from ..work import work_id_for
 from ..worker_cuts import repository_of
 from .chat_successor import reserve_chat_successor
+from .core_page import CoreMessages
 from .deps import (
     chat_jobs,
     delegation_account,
@@ -273,7 +275,7 @@ async def list_sessions(request: Request) -> JSONResponse:
     return JSONResponse(
         {
             "sessions": [
-                _session_summary(session) for session in state.all_sessions()
+                _session_summary(session) for session in state.all_shown()
             ]
         }
     )
@@ -354,13 +356,19 @@ async def get_usage(request: Request) -> dict:
 
     state = get_state(request)
     gap = usage_gap(request.app.state.accounts, state)
+    cache_dir = shared_cache_dir(request.app.state.config.usage.shared_cache_dir)
     return {
         "stale_after_s": state.usage_stale_after_s,
         # The top bar's figure for all accounts together, which the owner calls token
         # pressure or token pace (#6171); None when no account's week can be read.
         "token_pressure_hours": gap.hours if gap else None,
+        # ``full``: why the account cannot run a turn now, or "" (#6894), for the programs
+        # that pick an account by these rows.
         "usage": [
-            jsonable_encoder(state.usage[account_key])
+            {
+                **jsonable_encoder(state.usage[account_key]),
+                "full": account_health.full_now(cache_dir, account_key, state.usage[account_key]),
+            }
             for account_key in sorted(state.usage)
         ],
     }
@@ -415,7 +423,7 @@ async def _pending_view(request: Request, *, refresh: bool = False):
     backlog = await request.app.state.issues.resolve(force=refresh)
     return issue_context.join_pending(
         backlog,
-        state.all_sessions(),
+        state.all_shown(),
         request.app.state.assistant.contexts,
         attention_report_for=state.attention_report_for,
     )
@@ -497,12 +505,7 @@ async def _message_clients(request: Request, session_key: str) -> list[str]:
 @router.get("/sessions/by-token/{token:path}")
 async def session_for_token(request: Request, token: str) -> dict:
     # A path: a Work Controller start's token is ``wc-start:github_issue:owner/repo#n`` (#5868).
-    try:
-        session_key = get_state(request).session_key_for_token(token, strict=True)
-    except sqlite3.Error as error:
-        raise HTTPException(
-            status_code=503, detail="the deck could not look up this token right now; ask again"
-        ) from error
+    session_key = get_state(request).session_key_for_token(token)
     if session_key is None:
         raise HTTPException(status_code=404, detail="unknown session token")
     session = get_state(request).sessions.get(session_key)
@@ -656,8 +659,9 @@ async def put_session_issues(
 ) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
     refs = [_issue_ref(value) for value in body.issues]
-    saved = get_state(request).set_issues(session_key, refs, must_save=True)
-    return _issues_payload(session_key, saved)
+    state = get_state(request)
+    await state.sure(lambda: state.set_issues(session_key, refs))
+    return _issues_payload(session_key, state.issues_for(session_key))
 
 
 @router.post("/sessions/{session_key}/issues")
@@ -666,16 +670,18 @@ async def add_session_issue(
 ) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
     ref = _issue_ref(body.issue)
-    saved = get_state(request).add_issue(session_key, ref, must_save=True)
-    return _issues_payload(session_key, saved)
+    state = get_state(request)
+    await state.sure(lambda: state.add_issue(session_key, ref))
+    return _issues_payload(session_key, state.issues_for(session_key))
 
 
 @router.delete("/sessions/{session_key}/issues")
 async def delete_session_issue(request: Request, session_key: str, issue: str) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
     ref = _issue_ref(issue)
-    saved = get_state(request).remove_issue(session_key, ref, must_save=True)
-    return _issues_payload(session_key, saved)
+    state = get_state(request)
+    await state.sure(lambda: state.remove_issue(session_key, ref))
+    return _issues_payload(session_key, state.issues_for(session_key))
 
 
 class CloseCheckRequest(BaseModel):
@@ -759,8 +765,10 @@ async def put_session_pull_requests(
             for ref in refs
         ]
     session_key = named
-    saved = state.set_pull_requests(session_key, refs, infer=not body.work_id)
-    return _pull_requests_payload(session_key, saved)
+    await state.sure(
+        lambda: state.set_pull_requests(session_key, refs, infer=not body.work_id)
+    )
+    return _pull_requests_payload(session_key, state.pull_requests_for(session_key))
 
 
 @router.post("/sessions/{session_key}/pull-requests")
@@ -773,17 +781,25 @@ async def add_session_pull_request(
     known = {item.identity: item for item in get_state(request).pull_requests_for(named)}
     if body.work_id or not known.get(ref.identity, ref).work_id:
         ref = dataclasses.replace(ref, work_id=_pull_work(request, named, body.work_id))
+    state, infer = get_state(request), not body.work_id
     if body.fixes:
-        await _note_shipped_fix(request, ref, known.get(ref.identity, ref), body.fixes)
-    session_key = named
-    saved = get_state(request).add_pull_request(session_key, ref, infer=not body.work_id)
-    return _pull_requests_payload(session_key, saved)
+        before = known.get(ref.identity, ref)
+        await _register_fix(request, named, ref, before, body.fixes, infer=infer)
+    else:
+        await state.sure(lambda: state.add_pull_request(named, ref, infer=infer))
+    return _pull_requests_payload(named, state.pull_requests_for(named))
 
 
-async def _note_shipped_fix(
-    request: Request, ref: PullRequestRef, known: PullRequestRef, fixes: str
+async def _register_fix(
+    request: Request,
+    chat_key: str,
+    ref: PullRequestRef,
+    known: PullRequestRef,
+    fixes: str,
+    *,
+    infer: bool,
 ) -> None:
-    """Record ``ref`` as the fix of what pull request ``fixes`` shipped with for its Work
+    """Register ``ref`` as the fix of what pull request ``fixes`` shipped with for its Work
     (#4212 review), or 409 when ``fixes`` shipped with Ship now for no Work ``ref`` is for.
 
     Refused too when ``ref`` is the shipped pull request itself, or has already merged (or
@@ -804,7 +820,9 @@ async def _note_shipped_fix(
                 "pull request that fixes the findings"
             ),
         )
-    if not work or not get_state(request).note_shipped_fix(named, work, fix):
+    if not work or not await get_state(request).register_fix(
+        chat_key, ref, named, work, infer=infer
+    ):
         raise HTTPException(
             status_code=409,
             detail=f"{named} did not ship with Ship now for the Work this pull request is for",
@@ -847,9 +865,9 @@ async def delete_session_pull_request(
 ) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
     ref = _pull_request_ref(pull_request)
-    return _pull_requests_payload(
-        session_key, get_state(request).remove_pull_request(session_key, ref)
-    )
+    state = get_state(request)
+    await state.sure(lambda: state.remove_pull_request(session_key, ref))
+    return _pull_requests_payload(session_key, state.pull_requests_for(session_key))
 
 
 # --- session title --------------------------------------------------------
@@ -899,9 +917,7 @@ async def put_session_title(
     _refuse_long_title(title, MAX_TITLE_CHARS)
     # Nothing reads the signature back; a chat not scanned yet has no prompts to sign.
     signature = title_evidence_signature(session) if session is not None else ""
-    get_state(request).set_generated_title(
-        session_key, title, signature, source="agent", must_save=True
-    )
+    await get_state(request).save_generated_title(session_key, title, signature, source="agent")
     return _title_payload(request, session_key)
 
 
@@ -913,7 +929,7 @@ async def delete_session_title(request: Request, session_key: str) -> dict:
     one, exactly as the PUT above refuses to overwrite it.
     """
     session_key, _session = resolve_chat_key(request, session_key)
-    get_state(request).clear_generated_title(session_key, must_save=True)
+    await get_state(request).drop_generated_title(session_key)
     return _title_payload(request, session_key)
 
 
@@ -1012,7 +1028,7 @@ async def put_work_resolution(
 # (#5039): root commands, a login, a yes/no question. The Work is under Needs answer with the
 # first as its line, also while it waits for something else (#6346, the owner's pick). The agent
 # replaces the whole list with each PUT and clears it with an empty one or DELETE; a person's
-# own message to the chat clears it as well (``Db.note_person_message``).
+# own message to the chat clears it as well (``AppState.note_person_message``).
 
 PERSON_STEPS_MAX = 10
 PERSON_STEP_CHARS = 300
@@ -1241,7 +1257,8 @@ async def put_session_attention(
 ) -> dict:
     _account, _session, _provider = resolve_current_leg(request, session_key)
     session_key = _session.key
-    get_state(request).set_attention_report(session_key, body.state, must_save=True)
+    state = get_state(request)
+    await state.sure(lambda: state.set_attention_report(session_key, body.state))
     return _attention_payload(request, session_key)
 
 
@@ -1249,7 +1266,8 @@ async def put_session_attention(
 async def delete_session_attention(request: Request, session_key: str) -> dict:
     _account, _session, _provider = resolve_current_leg(request, session_key)
     session_key = _session.key
-    get_state(request).clear_attention_report(session_key, must_save=True)
+    state = get_state(request)
+    await state.sure(lambda: state.clear_attention_report(session_key))
     return _attention_payload(request, session_key)
 
 
@@ -2054,7 +2072,10 @@ async def _keyed_deliver(
         if prepared is not None:
             payload, context_row, source = prepared
             token = str(payload["session_token"])
-    reservation = reserve_chat_successor(request, source, token) if source else None
+    reservation = await reserve_chat_successor(request, source, token) if source else None
+    if source and reservation is None and state.saves is not None and context_row is None:
+        # Nothing is sent yet, and it would run beside the chat it belongs to.
+        raise HTTPException(status_code=503, detail="not saved: send the same call again")
     reserved = reservation in {"new", "reserved", "linked"}
     if source and not reserved:
         # An unlinked session used to leave no trace at all, which is how a card quietly
@@ -2115,7 +2136,7 @@ async def _keyed_deliver(
         )
     except HTTPException as exc:
         if reserved and context_row is None:
-            state.release_chat_successor(token)
+            await state.let_go_start(token)
         never_seen = runtime_operation == "deliver-command-artifacts-v1" and exc.status_code == 404
         if notes_key and never_seen:  # a runtime without that route wrote nothing
             injector.release_notes(notes_key)
@@ -2153,7 +2174,7 @@ async def _keyed_deliver(
             context_row is None
             or (not successor_created and write_state == "not_started")
         ):
-            state.release_chat_successor(token)
+            await state.let_go_start(token)
         if context_row is not None:
             _settle_context_delivery(state.budget_db, context_row, result)
             if result.get("action") == "uncertain":
@@ -2165,8 +2186,8 @@ async def _keyed_deliver(
     if context_row is not None and result.get("successor_created"):
         state.budget_db.mark_successor_created(context_row.action_id, session_key)
     if reserved and session_key == source:
-        state.release_chat_successor(token)
-    state.bind_session_token(token, session_key)
+        await state.let_go_start(token)
+    await state.session_started(token, session_key)
     _register_delivered_card(state, session_key, body.issue_ref)
     _bind_delivered_run(state, session_key, body, result)
     if (
@@ -2932,8 +2953,8 @@ async def _reconcile_uncertain_context_delivery(
         session_key = f"{row.account_key}:{session_id}"
         state.budget_db.mark_successor_created(row.action_id, session_key)
         if row.session_token:
-            reservation = state.reserve_chat_successor(
-                row.session_token, row.source_session_key
+            reservation = await reserve_chat_successor(
+                request, row.source_session_key, row.session_token
             )
             if reservation not in {"new", "reserved", "linked"}:
                 state.budget_db.mark_uncertain(
@@ -2944,7 +2965,7 @@ async def _reconcile_uncertain_context_delivery(
                 return _context_refusal(
                     "context_delivery_uncertain", write_state="unknown"
                 )
-            state.bind_session_token(row.session_token, session_key)
+            await state.session_started(row.session_token, session_key)
         if state.chat_identity_key(session_key) != state.chat_identity_key(
             row.source_session_key
         ):
@@ -3044,9 +3065,19 @@ async def keyed_release(
     )
 
 
+NO_WORKER_ADDRESSES = "The new core has no worker addresses: send to the chat, or start one."
+
+
 async def _runtime_proxy(
     request: Request, method: str, path: str, json: dict | None = None
 ) -> dict:
+    operation = path.partition("?")[0].rsplit("/", 1)[-1]
+    if isinstance(getattr(request.app.state, "injector", None), CoreMessages) and (
+        path.startswith("/workers/")
+        or (path.startswith("/claude/") and operation not in ("workers", "interrupt"))
+    ):
+        # The old Poller's own way to its workers, which nothing has called since 2026-10-19.
+        raise HTTPException(status_code=409, detail=NO_WORKER_ADDRESSES)
     client: httpx.AsyncClient | None = getattr(request.app.state, "runtime_http", None)
     if client is None:
         raise HTTPException(status_code=503, detail="runtime service not configured")
@@ -3100,7 +3131,7 @@ async def claude_deliver(request: Request, label: str, body: WorkerDeliverReques
     if session_id:
         # Binding a revived worker's token again is harmless and keeps the newest token
         # for a session valid, which is what an agent reading its own instructions holds.
-        get_state(request).bind_session_token(token, f"claude_code:{label}:{session_id}")
+        await get_state(request).session_started(token, f"claude_code:{label}:{session_id}")
     return result
 
 

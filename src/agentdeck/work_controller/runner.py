@@ -21,6 +21,7 @@ import httpx
 from .. import agent_review
 from ..deployment import request_deploy
 from ..epic_branch import epic_reader, part_checker
+from ..inject import AT_CAPACITY
 from ..live_check_scope import DECK_REPOSITORY
 from ..providers.codex.runtime_client import runtime_socket_path
 from .accounts import AccountChooser, review_provider
@@ -43,6 +44,7 @@ COMMANDS = frozenset(
         "remove_pull",
         "ready",
         "press_merge",
+        "start_again",
         "live_checked",
         "questions_changed",
         "review_request",
@@ -384,9 +386,12 @@ def _reviewer(
         if answer.get("sent") and answer.get("started") is False:
             # The runtime refused it after the send: settled here, the row is ``sent``.
             store.settle(attempt, "failed", {"reason": why})
+        if answer.get("refused") and AT_CAPACITY in why and not astra:
+            store.note_unsent(attempt, {"account": ""})  # full, and nothing sent: choose again
         if answer.get("refused") or answer.get("started") is False:
             return refused(attempt, token, why)
-        # Started, or sent with no answer: counted as started, never sent again.
+        # Started, or sent with no answer: counted as started. Only
+        # ``WorkStore.take_back_lost`` may have it sent again (#6917).
         return True, why
 
     def checkout_of(pull: str) -> list[Path]:
@@ -451,7 +456,7 @@ async def run(
             await asyncio.to_thread(_comments, controller, inbox)
 
     async def pending_deliveries() -> None:
-        controller.wake_refused()  # [Help] a start refused only for now (#6368)
+        controller.wake_due()  # [Help] a wait that ran out (#6368, #6887)
         # One batch per turn so a busy stream still lets the scan advance.
         if wake is not None and wake.is_set() and not stop.is_set():
             # A saved policy takes precedence. Leave the wake set for the reload above
@@ -470,16 +475,16 @@ async def run(
         # A steady stream of hints must not postpone recovery of missed ones.
         due = monotonic() + interval
         while not stop.is_set():
-            controller.retry_added.clear()
-            retry = controller.next_retry_in()
+            controller.look_sooner.clear()
+            look = controller.next_look_in()
             until = due - monotonic()
-            events = (stop, changed, controller.retry_added)
+            events = (stop, changed, controller.look_sooner)
             waits = [asyncio.ensure_future(event.wait()) for event in events]
             if wake is not None:
                 waits.append(asyncio.ensure_future(wake.wait()))
             _, pending = await asyncio.wait(
                 waits,
-                timeout=max(0, until if retry is None else min(until, retry)),
+                timeout=max(0, until if look is None else min(until, look)),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in pending:

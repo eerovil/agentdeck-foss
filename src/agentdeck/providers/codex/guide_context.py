@@ -1,31 +1,23 @@
-"""Whether a Codex thread's context holds its own AgentDeck guide (#5703, #5709).
+"""What a Codex thread's rollout says of a guide from before the rules had names (#5703).
 
-Read from the thread's rollout: a ``compacted`` line carries the whole context that
-replaced the older one, so a guide missing there and not given since is gone.
+The role the thread began with, whether it is a side chat (a copy of another thread, #5709),
+and whether a text is such a guide. What a thread's context holds now is read in
+``rules_in_log``.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterator
 from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from ..instructions import (
-    GUIDE_OPENING,
-    OWN_GUIDE_NOTICE,
-    SessionRole,
-    role_of_guide,
-)
 from ..session_guide_markers import SESSION_GUIDE_CLOSE, SESSION_GUIDE_OPEN
+from ..session_roles import GUIDE_OPENING, SessionRole, role_of_guide
 
 #: The guide is among a thread's first lines, after Codex's own opening messages.
 HEAD_LINES = 12
-
-#: Where a guide names the session token of the chat it was written for.
-TOKEN_FIELD = re.compile(r"AgentDeck session token\s+`([^`]+)`")
 
 
 def _guide_in(text: str) -> str | None:
@@ -88,56 +80,6 @@ def is_side_chat(rollout: Path | None) -> bool:
 
 def _guide_role(guide: str) -> SessionRole:
     return role_of_guide(guide) or "primary"
-
-
-def _guide_token(guide: str) -> str | None:
-    field = TOKEN_FIELD.search(guide)
-    return field[1] if field else None
-
-
-def context_lost_guide(rollout: Path, token: str | None) -> bool | None:
-    """Whether the thread's context lacks its own guide: dropped, or never there.
-
-    The last compaction dropped it and nothing restated it since, or the thread is a side
-    chat, whose copied history holds its parent's guide (#5709). In a side chat only a
-    primary guide with the chat's own ``token`` counts, and while its parent's is in view
-    (a compaction keeps one that stood in a person's message) it must also say that it
-    replaces that one. A chat with no saved token owns only a guide that names none.
-
-    A compaction that does not say what it kept reads as "no": a missing answer must not
-    repeat a long guide. ``None`` when the rollout cannot be read, so it is asked again.
-    """
-    lost = side_chat = parents_in_view = False
-
-    def own(guide: str) -> bool:
-        if not side_chat:
-            return True
-        return _guide_token(guide) == token and _guide_role(guide) == "primary"
-
-    def counts(guide: str) -> bool:
-        return own(guide) and (not parents_in_view or OWN_GUIDE_NOTICE in guide)
-
-    try:
-        with rollout.open(encoding="utf-8", errors="replace") as handle:
-            for number, line in enumerate(handle):
-                if number == 0 and _is_side_chat(line):
-                    lost = side_chat = parents_in_view = True
-                    continue
-                compacted = '"compacted"' in line[:200]
-                if not compacted and not (lost and GUIDE_OPENING in line):
-                    continue
-                kind, payload = _record(line)
-                if kind == "compacted":
-                    history = payload.get("replacement_history")
-                    if isinstance(history, list):
-                        guides = [guide for item in history for guide in _guides(item)]
-                        parents_in_view = not all(map(own, guides))
-                        lost = not any(map(counts, guides))
-                elif kind == "response_item" and any(map(counts, _guides(payload))):
-                    lost = False
-    except OSError:
-        return None
-    return lost
 
 
 def started_role(rollout: Path | None) -> SessionRole | None:

@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Sequence
+from pathlib import Path
 from typing import Any
 
 from . import guess_cli
 from .guess_cli import NO_GUESS
 from .models import Account
+from .providers.account_health import full_now
+from .providers.usage import shared_cache_dir
 
 # Two guesses at once at most: each is a CLI process on a host that also runs every
 # deck-owned agent, and nothing stops several New work forms asking at once.
@@ -45,7 +48,10 @@ The task:
 
 
 def guess_account(
-    accounts: Iterable[Account], usage: dict[str, Any], preferred: str | None = None
+    accounts: Iterable[Account],
+    usage: dict[str, Any],
+    preferred: str | None = None,
+    cache_dir: Path | None = None,
 ) -> Account | None:
     """``preferred`` when it is a Claude account with room, else the first Claude one that does.
 
@@ -55,12 +61,16 @@ def guess_account(
     claude = [account for account in accounts if account.provider_id == "claude_code"]
 
     def has_room(account: Account) -> bool:
-        snapshot = usage.get(account.key)
-        fullest = snapshot.max_pct() if snapshot is not None else None
-        return fullest is None or fullest < 100
+        return not full_now(cache_dir, account.key, usage.get(account.key))
 
     ordered = sorted(claude, key=lambda account: account.key != preferred)
     return next((account for account in ordered if has_room(account)), None)
+
+
+def account_with_room(app) -> Account | None:
+    """``guess_account`` over this deck's accounts, with its kept refusals."""
+    cache_dir = shared_cache_dir(app.state.config.usage.shared_cache_dir)
+    return guess_account(app.state.accounts, app.state.app_state.usage, cache_dir=cache_dir)
 
 
 def project_prompt(text: str, projects: Sequence[tuple[str, str]]) -> str:
@@ -83,7 +93,7 @@ def chosen_repository(reply: str | None, repositories: Iterable[str]) -> str | N
 async def ask(app, prompt: str, **options: Any) -> str | None:
     """One call on a Claude account with room, or None when there is none. ``options`` are
     ``guess_cli.run_claude``'s: Haiku answers unless they name a ``model``."""
-    account = guess_account(app.state.accounts, app.state.app_state.usage)
+    account = account_with_room(app)
     if account is None:
         return None
     async with _slots:

@@ -589,14 +589,6 @@ def test_a_refused_extension_answers_no_hook_at_all(tmp_path):
         assert response.health["reason"] == "it would not say which hooks it implements"
 
 
-def test_a_refused_release_gate_leaves_its_release_pending(tmp_path):
-    """Case 8: missing evidence is never success."""
-    _folder(tmp_path, "deploy_watch", "raise SystemExit(1)")
-    found, _ = _discovered(tmp_path, wake=True)
-    states, degraded = extensions.release_states(found, context={"builds": {}})
-    assert states == {} and degraded == ["deploy-watch"]
-
-
 def test_an_unknown_request_kind_still_fails_closed(tmp_path):
     """Case 7: the engine's request vocabulary is the boundary, whatever build is deployed."""
     extension = write_extension(

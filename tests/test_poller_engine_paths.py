@@ -36,19 +36,3 @@ def test_a_relative_or_user_path_becomes_absolute(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     assert paths.resolve("~/repo") == str(tmp_path.resolve() / "repo")
     assert Path(paths.resolve("repo")).is_absolute()
-
-
-def test_a_recorded_list_collapses_the_two_spellings_to_the_first_one_seen(tmp_path):
-    real, alias = _ostree_layout(tmp_path)
-    assert paths.resolve_all([str(alias), str(real)]) == [str(real)]
-    assert paths.resolve_all([str(real), str(alias)]) == [str(real)]
-
-
-def test_a_recorded_list_keeps_its_order_and_drops_what_is_not_a_path():
-    assert paths.resolve_all(["/a/one", 7, None, "/a/two", "/a/one"]) == ["/a/one", "/a/two"]
-
-
-def test_a_missing_or_broken_record_reads_as_no_paths():
-    assert paths.resolve_all(None) == []
-    assert paths.resolve_all("/a/one") == []
-    assert paths.resolve_all({"worktrees": "/a/one"}) == []

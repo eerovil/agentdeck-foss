@@ -69,7 +69,7 @@
       // Older than every row on screen: its place is in history still to load, unless
       // the chat's beginning is already here (no "load earlier" button left).
       if ((!rows.length || when < timeOf(rows[0])) &&
-          transcript.querySelector(':scope > .load-earlier')) return;
+          document.querySelector('[data-chat-earlier]:not([hidden])')) return;
       var after = null;
       for (var i = 0; i < rows.length; i++) {
         if (timeOf(rows[i]) > when) break;

@@ -29,16 +29,3 @@ ASK_TEST = (
     f"it happens less than once a year and either {COSTLY}, is a security hole, or loses or"
     " leaks personal data"
 )
-#: The whole rule, in every session's guide (``providers/instructions.py``).
-GUIDE_RULE = (
-    "Before you fix a fault that you or a reviewer found, work out how often it happens. "
-    + HOW_OFTEN
-    + " Leave it unfixed, with no question, when "
-    + LEAVE_TEST
-    + "; write down its frequency and cost. Ask the user, even about a detail you"
-    " assumed, and write no fix before the answer, when "
-    + ASK_TEST
-    + "; give its frequency, its cost each time and the size of the fix. A fault your own"
-    " change causes follows this too, unless undoing it is simpler. Review, tests and merging"
-    " stay."
-)

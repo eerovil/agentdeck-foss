@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from chat_rows import continue_chat, give_chats
 
 from agentdeck.live_window import ON_DEMAND_S, LiveWindow
 from agentdeck.models import IssueRef, Session, SessionStatus
@@ -97,8 +98,8 @@ def test_a_held_chat_brings_its_older_legs_and_its_relatives(tmp_path):
     state = AppState(db=db)
     state.live_window = LiveWindow(7)
     old_leg, new_leg = "claude_code:main:old-leg", "codex:alt:new-leg"
-    db.ensure_session_chats((old_leg, new_leg))
-    db.append_chat_leg(old_leg, new_leg)
+    give_chats(db, (old_leg, new_leg))
+    continue_chat(db, old_leg, new_leg)
     recent = datetime.now(UTC) - timedelta(hours=1)
     state.replace_account_sessions("codex:alt", [_session(new_leg, last_activity=recent)])
     state.recorded_delegation_parents = {"codex:alt:child": new_leg}
@@ -127,7 +128,7 @@ def test_a_held_chat_still_ages_out_and_an_open_still_ends(tmp_path):
     state.live_window = LiveWindow(7, clock=clock)
     window = state.live_window
     key, opened = "codex:alt:ageing", "codex:alt:opened"
-    db.ensure_session_chats((key, opened))
+    give_chats(db, (key, opened))
     six_days_ago = datetime.fromtimestamp(clock.now - 6 * 86400, UTC)
     eight_days_ago = datetime.fromtimestamp(clock.now - 8 * 86400, UTC)
     window.request([opened])
@@ -151,6 +152,24 @@ def test_a_held_chat_still_ages_out_and_an_open_still_ends(tmp_path):
     db.close()
 
 
+def test_a_family_of_recent_chats_ages_out_together():
+    """#6889: two recent chats of one family keep each other only while one is recent."""
+    clock = _Clock()
+    state = AppState()
+    state.live_window = LiveWindow(7, clock=clock)
+    parent, child = "codex:a:parent", "codex:a:child"
+    recent = datetime.fromtimestamp(clock.now - 3600, UTC)
+    state.recorded_delegation_parents = {child: parent}
+    state.replace_account_sessions(
+        "codex:a", [_session(key, last_activity=recent) for key in (parent, child)]
+    )
+    state.publish_live_companions()
+    assert state.live_window.companions == {parent, child}
+    clock.now += 8 * 86400
+    state.publish_live_companions()
+    assert state.live_window.companions == frozenset()
+
+
 def test_opened_survives_being_written_while_it_reads():
     """#2860 review: ``opened`` rebuilds the map instead of deleting from it in place."""
     clock = _Clock()
@@ -171,8 +190,8 @@ def test_a_loaded_relative_stays_a_companion_on_the_next_scan(tmp_path):
     state = AppState(db=db)
     state.live_window = LiveWindow(7)
     old_leg, new_leg = "claude_code:main:old-leg", "codex:alt:new-leg"
-    db.ensure_session_chats((old_leg, new_leg))
-    db.append_chat_leg(old_leg, new_leg)
+    give_chats(db, (old_leg, new_leg))
+    continue_chat(db, old_leg, new_leg)
     recent = datetime.now(UTC) - timedelta(hours=1)
     long_ago = datetime.now(UTC) - timedelta(days=10)
     state.replace_account_sessions("codex:alt", [_session(new_leg, last_activity=recent)])
@@ -187,6 +206,30 @@ def test_a_loaded_relative_stays_a_companion_on_the_next_scan(tmp_path):
         assert old_leg in state.live_window.companions
         assert state.live_window.keeps(old_leg, long_ago.timestamp())
     db.close()
+
+
+def test_a_recent_relative_past_the_scans_cap_is_named_once():
+    """#6889: such a chat is listed only as a companion. Two of them, named one scan apart,
+    each dropped out as the other came in, and the account was scanned again without end."""
+    state = AppState()
+    state.live_window = LiveWindow(7)
+    root, first, second = "claude_code:a:root", "claude_code:a:one", "claude_code:a:two"
+    recent = datetime.now(UTC) - timedelta(hours=1)
+
+    def scan() -> frozenset[str]:
+        listed = [root, *(key for key in (first, second) if key in state.live_window.companions)]
+        state.replace_account_sessions(
+            "claude_code:a", [_session(key, last_activity=recent) for key in listed]
+        )
+        return state.publish_live_companions()
+
+    state.recorded_delegation_parents = {first: root}
+    assert scan() == {first}
+    state.recorded_delegation_parents = {first: root, second: root}
+    assert scan() == {second}
+    for _ in range(4):
+        assert scan() == frozenset()
+        assert set(state.sessions) == {root, first, second}
 
 
 def test_a_one_chat_load_adds_it_beside_the_accounts_other_chats():
@@ -209,8 +252,8 @@ def test_a_roots_whole_delegation_family_is_kept_however_deep(tmp_path):
     state.live_window = LiveWindow(7)
     root, child, grandchild = "codex:a:root", "codex:a:child", "claude_code:b:grandchild"
     child_old_leg = "claude_code:b:child-old"
-    db.ensure_session_chats((root, child, grandchild, child_old_leg))
-    db.append_chat_leg(child_old_leg, child)
+    give_chats(db, (root, child, grandchild, child_old_leg))
+    continue_chat(db, child_old_leg, child)
     recent = datetime.now(UTC) - timedelta(hours=1)
     state.replace_account_sessions("codex:a", [_session(root, last_activity=recent)])
     state.recorded_delegation_parents = {child: root, grandchild: child}

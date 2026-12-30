@@ -517,16 +517,9 @@ def queue_advice(command: str, cwd: str | None = None) -> str:
         # only to a lane this host has set up — advertising more earns a refusal (#3623).
         advice += (
             "That submission runs off this host by default, in a throwaway cluster pod "
-            "(issue #1368). "
-        )
-        if "mac" in lanes:
-            advice += "Add --where mac for a pod on the Mac lane when the others are busy, or "
-        else:
-            advice += "Add "
-        advice += (
-            "--where local to run it here instead — worth doing only when the clusters "
-            "are backed up or down, because only one local job runs at a time and yours "
-            "waits its turn.\n\n"
+            "(issue #1368). Add --where local to run it here instead — worth doing only when "
+            "the clusters are backed up or down, because only one local job runs at a time "
+            "and yours waits its turn.\n\n"
         )
     else:
         advice += "Only one local job runs at a time, so yours waits its turn.\n\n"
@@ -564,7 +557,7 @@ def _remote_lanes(cwd: str) -> list[str]:
             settings = tomllib.load(handle)
     except (OSError, ValueError):
         settings = {}
-    listed = [lane for lane in ("kube", "mac", "desktop") if lane in (settings.get("lanes") or {})]
+    listed = [lane for lane in ("kube", "desktop") if lane in (settings.get("lanes") or {})]
     if not listed:
         return []
     projects = settings.get("projects") or {}

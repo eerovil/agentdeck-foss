@@ -9,25 +9,11 @@ page: an agent that needs a page itself opens it with ``agentdeck read``.
 
 from __future__ import annotations
 
-RESEARCH_BRIEF = """\
-You are a web researcher. Use your web search to answer the question below; web search is
-the only tool you need, and this chat has no shell or files. Read discussions themselves (Reddit,
-Hacker News, Stack Overflow, forums, GitHub issues) as well as articles when the question is
-about people's experiences or opinions.
-
-Back every claim with the page it came from: its full URL and a short quote (under 30 words)
-copied word for word from that page. Never paraphrase inside quotation marks. If a page would
-not open, say so rather than guessing what it says.
-
-End your answer with a section that starts with the line `Sources:` and lists each page you
-used: its full URL and the quote you took from it.
-
-The question:
-"""
+from .agent_guide.composer import Composer
 
 
 def build_prompt(question: str) -> str:
-    return RESEARCH_BRIEF + question.strip() + "\n"
+    return f"{Composer().start_text('research', 'codex').text}\n{question.strip()}\n"
 
 
 _WINDOWS = ("five_hour_pct", "seven_day_pct")
@@ -40,7 +26,7 @@ def roomiest_account(usage: list[dict], provider: str) -> str | None:
         row
         for row in usage
         if str(row.get("account_key", "")).startswith(f"{provider}:")
-        and not any((row.get(window) or 0) >= 100 for window in _WINDOWS)
+        and row.get("full") == ""  # a row that does not say cannot be told to have room
     ]
     if not rows:
         return None
@@ -55,8 +41,8 @@ def roomiest_account(usage: list[dict], provider: str) -> str | None:
 def research_account(usage: list[dict]) -> str | None:
     """The Codex account to research on: the usable one whose fullest window has most room.
 
-    An account with any window at its limit is skipped, as ``scripts/upstream_upgrade.py``
-    skips it: a delegation there is refused. One whose usage is unknown or stale sorts after
+    An account the deck says is full is skipped, as ``scripts/upstream_upgrade.py`` skips it:
+    a delegation there is refused. One whose usage is unknown or stale sorts after
     every known one. ``None`` when no Codex account has room.
     """
     return roomiest_account(usage, "codex")

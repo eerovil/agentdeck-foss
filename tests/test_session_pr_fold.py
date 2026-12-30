@@ -143,30 +143,22 @@ async def test_an_opened_fold_stays_open_through_a_push(tmp_path, monkeypatch):
         page = await browser.new_page(
             viewport={"width": 390, "height": 844}, service_workers="block"
         )
-        await page.add_init_script(
-            """
-            window.__sseEvents = [];
-            document.addEventListener('DOMContentLoaded', () => {
-              document.body.addEventListener('htmx:sseMessage', (event) => {
-                window.__sseEvents.push(event.detail && event.detail.type);
-              });
-            });
-            """
-        )
         await page.goto(f"{base}/sessions/{KEY}")
-        # The stream's first update re-pushes every fragment, this row included; measured
-        # before it lands, the summary can be swapped out between lookup and measurement.
-        await page.wait_for_function("() => window.__sseEvents.includes('related-links')")
-        fold = page.locator("#session-related-links details.pr-fold")
+        # The stream's first news draws every part again, this row included; measured before
+        # it lands, the summary can be swapped out between lookup and measurement.
+        links = page.locator('[data-panel="related-links"]')
+        drawn = "() => document.querySelector('[data-panel=related-links]').lastPanel"
+        await page.wait_for_function(drawn)
+        fold = links.locator("details.pr-fold")
         summary = fold.locator("summary")
         await summary.wait_for(state="visible")
         assert await summary.inner_text() == "3 PRs merged"
         assert await fold.evaluate("el => el.open") is False
-        open_pr = page.locator("#session-related-links a.pr-link.pr-open")
+        open_pr = links.locator("a.pr-link.pr-open")
         closed_height = (await summary.bounding_box())["height"]
         assert abs(closed_height - (await open_pr.bounding_box())["height"]) < 1
         # The ChatGPT review chip left chat pages (#2864).
-        assert await page.locator("#session-related-links .chat-chip").count() == 0
+        assert await links.locator(".chat-chip").count() == 0
         bar = page.locator("#session-action-bar")
         if shots:
             await bar.screenshot(path=str(Path(shots) / "issue-2711-folded.png"))
@@ -174,6 +166,14 @@ async def test_an_opened_fold_stays_open_through_a_push(tmp_path, monkeypatch):
         await summary.click()
         merged = fold.locator("a.pr-link.pr-merged")
         await merged.first.wait_for(state="visible")
+        assert await merged.count() == 3
+        before = await page.evaluate(drawn)
+        pulls = (*context.pull_requests, _pull(3502, "open"))
+        context = replace(context, pull_requests=pulls)
+        app.state.assistant._contexts.update({KEY: context})
+        state.sessions_changed((KEY,))
+        await page.wait_for_function(f"before => ({drawn})() !== before", arg=before)
+        assert await fold.evaluate("el => el.open") is True
         assert await merged.count() == 3
         if shots:
             await bar.screenshot(path=str(Path(shots) / "issue-2711-opened.png"))

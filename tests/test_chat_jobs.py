@@ -9,6 +9,7 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
+from chat_rows import continue_chat, give_chats
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck import deck_bug
@@ -156,8 +157,8 @@ async def test_a_chat_that_moved_account_keeps_its_job_under_both_keys(app, repo
     """A7."""
     state = app.state.app_state
     state.add_issue(OLD, _issue(ONE))
-    app.state.control_db.ensure_session_chats((OLD,))
-    app.state.control_db.append_chat_leg(OLD, NEW)
+    give_chats(app.state.control_db, (OLD,))
+    continue_chat(app.state.control_db, OLD, NEW)
     state.update_session(
         Session(
             key=NEW,

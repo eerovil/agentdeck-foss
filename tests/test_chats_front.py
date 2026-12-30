@@ -29,7 +29,7 @@ from test_work_ui import (
     whole_front_page,  # noqa: F401 -- autouse here too (#5773)
 )
 
-from agentdeck import work_chats, work_date, work_story
+from agentdeck import work_chats, work_date, work_story, work_waits
 from agentdeck.helpers import Circle
 from agentdeck.standin import Journal
 from agentdeck.web.work_view import _shown_as_new
@@ -56,6 +56,7 @@ from agentdeck.work_story import (
     front_sections,
 )
 from agentdeck.work_tree import fold
+from agentdeck.work_waits import Wait
 
 
 def _ids(html: str, part: str = "works-chats") -> list[str]:
@@ -144,7 +145,107 @@ def test_a_row_that_waits_says_for_what_beside_what_its_agent_said(kind, state, 
     # One with a date says which day, whatever its agent said last (#5766).
     until = work_date.waiting_text(NOW + timedelta(days=3), NOW)
     dated = work_chats.chat_row(replace(row, reason=until))
-    assert (dated.label, dated.line) == (until, "The tests run now.")
+    assert (dated.label, dated.line) == (_short(until), "The tests run now.")
+    alone = work_chats.chat_row(replace(quiet, reason=until))
+    assert (alone.label, alone.line) == (_short(until), "")
+
+
+def _short(until: str) -> str:
+    """"Waiting until Tue 5 Jan 2027 23:12" as a row says it: "Waiting until 5 Jan 23:12"."""
+    words = until.split()
+    return " ".join([*words[:2], *words[3:5], words[-1]])
+
+
+def _waiting(number: int, *waits: Wait, line: str = "waiting to check live: an old note", **card):
+    """An idle Work, its line the note of its live check as the Work Controller gives it."""
+    row = _row(number, card={"waits": work_waits.ordered(waits), "said": "Live now."} | card)
+    status = replace(row.status, kind=AGENT_IDLE, headline="Waiting")
+    return replace(row, status=status, reason=line)
+
+
+def _reminder(what: str, days: int) -> Wait:
+    return Wait(work_waits.PROGRAM, work_waits.REMINDER, what, until=_soon(days))
+
+
+def _soon(days: int) -> datetime:
+    return datetime.now(UTC) + timedelta(days=days)
+
+
+SHA = "0f7efdecc" + "a" * 31
+RUN = Wait(work_waits.PROGRAM, work_waits.COMMAND, "its background run: Speed test", until=_soon(1))
+SUBS = Wait(work_waits.WORK, work_waits.PARTS, "its open sub-issues")
+PARK = Wait(work_waits.NOBODY, work_waits.PARKED, "Parked until you write")
+
+
+@pytest.mark.parametrize(
+    ("waits", "label"),
+    [
+        ((RUN,), "Waiting for its background run: Speed test"),
+        ((PARK, RUN), "Parked until you write"),
+        ((SUBS,), "Waiting for its open sub-issues"),
+        (
+            (replace(RUN, kind=work_waits.EVENT, what=f"this deck's own deploy of commit {SHA}"),),
+            "Waiting for this deck's own deploy of commit 0f7efde",
+        ),
+        # Nobody can say for what, or it is its agent's own next turn: the state alone.
+        ((), "Waiting"),
+        ((work_waits.unknown(),), "Waiting"),
+        ((Wait("", "not known", "the deck has no contact with this chat"),), "Waiting"),
+        ((Wait(work_waits.AGENT, work_waits.HANDOVER, "a message on its way to it"),), "Waiting"),
+    ],
+)
+def test_a_waiting_row_names_its_wait_and_never_its_old_live_check_note(waits, label):
+    """#6944: the owner had to ask whether a row that said only "Waiting" moved."""
+    shown = work_chats.chat_row(_waiting(1, *waits))
+    assert (shown.label, shown.line) == (label, "Live now.")
+
+
+def test_a_waiting_row_gives_its_wait_and_the_last_words_a_line_each(tmp_path):
+    """The owner's pick (#6944); the page's style sheet cuts each at the row's edge."""
+    templates = _client(_deck(tmp_path)).app.state.templates
+    draw = templates.get_template("partials/chat_rows.html").module.row
+    label = '<b class="ch-label">Waiting for its background run: Speed test</b>'
+    assert f'{label} <span class="ch-last">Live now.</span>' in draw(
+        work_chats.chat_row(_waiting(1, RUN)), "r"
+    )
+    # Any other row reads on, as before.
+    assert "ch-last" not in draw(work_chats.chat_row(_row(2, FINISHED, card={"said": "Ok."})), "r")
+
+
+def test_a_waiting_row_says_until_when_its_agent_looks_again():
+    row = _waiting(1, _reminder("a week of real use", 5))
+    full = work_date.waiting_text(_soon(5), datetime.now(UTC))
+    until = _short(full)
+    assert work_chats.chat_row(row).label == f"{until}: a week of real use"
+    # A date the owner set comes before what its agent waits for.
+    held = replace(row, status=replace(row.status, kind=PARKED_WAIT), reason=full)
+    assert work_chats.chat_row(held).label == until
+
+
+def test_a_waiting_epic_names_the_wait_that_ends_first():
+    """#6944: its own wait can be weeks away while a part's ends tonight."""
+    until = _short(work_date.waiting_text(_soon(2), datetime.now(UTC)))
+    own, late, soon = (_reminder(what, days) for what, days in (("own", 9), ("late", 5), ("s", 2)))
+
+    def label(waits, *parts) -> str:
+        front = _waiting(1, *waits)
+        folded = replace(front, children=parts, own=front)
+        return work_chats.chat_row(folded).label
+
+    first, second = _waiting(2, late), _waiting(3, soon)
+    assert label((own, SUBS), first, second) == f"{until} for #3: s"
+    assert label((soon, SUBS), first) == f"{until}: s"
+    assert label((SUBS,), _waiting(4, RUN)) == "Waiting for #4: its background run: Speed test"
+    away = replace(second, card=replace(second.card, source_label="o/elsewhere#3"))
+    assert label((SUBS,), away) == f"{until} for elsewhere#3: s"
+    assert label((SUBS,), _waiting(5, SUBS), _waiting(4, RUN)).startswith("Waiting for #4: ")
+    # Parked itself, or with no part that says more.
+    assert label((PARK, SUBS), second) == "Parked until you write"
+    assert label((SUBS,), _waiting(5, PARK), _waiting(6)) == "Waiting for its open sub-issues"
+    # Each part in the folder says its own.
+    epic = _waiting(1, SUBS)
+    shown = work_chats.chat_row(replace(epic, children=(second,), own=epic))
+    assert shown.parts[0].line == f"{until}: s"
 
 
 def test_a_reply_does_not_redraw_the_starred_strip_but_a_new_state_does():
@@ -727,10 +828,11 @@ def test_leaving_a_chat_keeps_a_stop_it_did_not_show(tmp_path, category, after, 
     assert is_unseen(stop, control.works_opened()[card.work_id]) is unseen
 
 
-def test_opening_and_leaving_a_sub_issues_chat_reads_its_epics_row(tmp_path):
-    """Through the real pages: the epic's row opens the epic's chat (#6230), which reads the
-    row; so does opening its sub-issue's chat (#5793) and a reply seen there, but not one that
-    came after."""
+def _epic_with_an_asking_part(tmp_path):
+    """An epic and its sub-issue, whose chat asks, on a deck that counts both as seen.
+
+    Three tests share it: as one test they took over the 1 s per-test cap on a busy pod (#6934).
+    """
     from agentdeck.web.work_view import chats_front
 
     now = datetime.now(UTC)
@@ -767,18 +869,34 @@ def test_opening_and_leaving_a_sub_issues_chat_reads_its_epics_row(tmp_path):
         (found,) = chats_front(app, app.state.work_overview.overview)
         return found
 
+    path = app.state.app_state.chat_path_for_session
+    return SimpleNamespace(
+        app=app, client=client, epic=epic, part=part, reply=reply, row=row, path=path
+    )
+
+
+def test_opening_and_leaving_a_sub_issues_chat_reads_its_epics_row(tmp_path):
+    """Through the real pages: the epic's row opens the epic's chat (#6230), which reads the
+    row; so does opening its sub-issue's chat (#5793)."""
+    deck = _epic_with_an_asking_part(tmp_path)
+    client, epic, part, reply, row = deck.client, deck.epic, deck.part, deck.reply, deck.row
+
     reply("part", part, datetime.now(UTC))
     shown = row()
     assert shown.work_id == epic.work_id and shown.state in {work_chats.ASK, work_chats.STUCK}
-    path = app.state.app_state.chat_path_for_session
-    assert shown.unread and shown.chat_href == path("claude_code:test:epic")
+    assert shown.unread and shown.chat_href == deck.path("claude_code:test:epic")
     assert client.get(shown.chat_href).status_code == 200
     assert not row().unread
 
     reply("part", part, datetime.now(UTC))
     assert row().unread
-    assert client.get(path("claude_code:test:part")).status_code == 200
+    assert client.get(deck.path("claude_code:test:part")).status_code == 200
     assert not row().unread
+
+
+def test_a_reply_seen_in_a_sub_issues_chat_reads_its_epics_row_but_not_a_later_one(tmp_path):
+    deck = _epic_with_an_asking_part(tmp_path)
+    client, epic, part, reply, row = deck.client, deck.epic, deck.part, deck.reply, deck.row
 
     at = datetime.now(UTC)
     reply("part", part, at)
@@ -798,15 +916,18 @@ def test_opening_and_leaving_a_sub_issues_chat_reads_its_epics_row(tmp_path):
     assert client.post("/works/seen", data=own).status_code == 200
     assert not row().unread
 
-    # A new stop of the sub-issue: opening the epic reads its row (#6230), and the top bar
-    # keeps the sub-issue as new.
+
+def test_opening_an_epic_keeps_its_sub_issues_new_stop_in_the_top_bar(tmp_path):
+    """Opening the epic reads its row (#6230), and the top bar keeps the sub-issue as new."""
+    deck = _epic_with_an_asking_part(tmp_path)
+    app, client, epic, part, path = deck.app, deck.client, deck.epic, deck.part, deck.path
     control = app.state.control_db
     stop = control.work_stops()[part.work_id]
     at = datetime.now(UTC)
-    control.save_work_stops([replace(stop, stopped_at=at)], forget_before=now - timedelta(days=9))
+    control.save_work_stops([replace(stop, stopped_at=at)], forget_before=at - timedelta(days=9))
 
     def new():
-        row()
+        deck.row()
         front = app.state.work_overview.overview.front
         return [
             [item.card.work_id for item in rows if item.unseen]
@@ -2384,7 +2505,9 @@ async def test_a_row_opens_its_chat_on_a_phone_and_is_read_up_to_what_it_showed(
         # The agent answers while the chat is open, on the screen or with the phone put away.
         if not seen:
             await page.evaluate(
-                "() => Object.defineProperty(document, 'visibilityState', {get: () => 'hidden'})"
+                "() => { Object.defineProperty(document, 'visibilityState', {get: () => 'hidden'});"
+                " Object.defineProperty(document, 'hidden',"
+                " {get: () => true, configurable: true}); }"
             )
         reply("Second answer.", 0)
         at = app.state.app_state.sessions["claude_code:test:worker"].last_message_at
@@ -2394,8 +2517,13 @@ async def test_a_row_opens_its_chat_on_a_phone_and_is_read_up_to_what_it_showed(
             await page.wait_for_function(shown, arg=at.isoformat()[:19])
         else:
             await page.wait_for_timeout(1500)  # longer than one look
-        async with page.expect_response("**/works/seen"), page.expect_response("**/api/presence"):
+            await page.evaluate("() => delete document.hidden")  # the list draws again
+        async with page.expect_response("**/works/seen"):
             await page.go_back()
+        for _ in range(50):
+            if not state.viewing("unrelated", chat):
+                break
+            await asyncio.sleep(0.05)
         assert not state.viewing("unrelated", chat)
         assert not state.viewing(WORK.work_id, "unrelated")  # nor the Work it was docked on
         await page.wait_for_function(

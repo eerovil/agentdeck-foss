@@ -60,6 +60,10 @@ when: Before you file parts, start experiments for an epic or file an issue tied
   you find and add only what it lacks (a link GitHub says exists is done);
   close all but the oldest of a part filed twice before you start it. File again
   only a part neither list shows.
+- Write hand-over notes into the next part's issue before the part ahead of it can
+  merge: it starts within seconds. When you hold another chat, say exactly what is held
+  and until when. Under a standing go-ahead, file the next part before the running ones
+  finish.
 - When a part's Work completes, the deck sends the epic's Work chat one message
   naming the part and how it finished; its result is in the part's closing
   comments. Nothing else is sent: for a merge, a deploy or a part not run as a

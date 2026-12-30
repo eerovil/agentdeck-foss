@@ -41,11 +41,10 @@ import contextlib
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import replace
-from datetime import datetime
 from pathlib import Path
 
 from . import wayfinder_map, work_search
-from .github_cache import Drop, GitHubMetadata, GitHubMetadataCache, Offer, Revise
+from .github_cache import Drop, GitHubMetadata, GitHubMetadataCache, Offer, Revise, newest
 from .webhook_tailer import Delivery, WebhookTailer, WebhookWatcher, apply_off_loop
 
 log = logging.getLogger(__name__)
@@ -105,14 +104,6 @@ _PULL_SIZE_FIELDS = (
     ("deletions", "deletions"),
     ("changedFiles", "changed_files"),
 )
-
-
-def _auto_merge(value: object) -> dict | None:
-    """The payload's ``auto_merge`` as ``gh pr view``'s ``autoMergeRequest``: None when off."""
-    if not isinstance(value, dict):
-        return None
-    enabled = value.get("enabled_at")
-    return {"enabledAt": enabled if isinstance(enabled, str) else None}
 
 
 def _keep_file_list(held: object, value: dict) -> None:
@@ -183,15 +174,6 @@ def _api_issue(url: object) -> tuple[str, int] | None:
     if not owner or not name or "/" in name or not tail.isdigit():
         return None
     return (f"{owner}/{name}", int(tail))
-
-
-def _parse_updated_at(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 class WebhookStatusCacheService:
@@ -502,13 +484,6 @@ class WebhookStatusCacheService:
             "updatedAt": updated_at,
             # The base commit a local checkout counts the size's code lines against (#4812).
             **({"baseRefOid": base["sha"]} if isinstance(base.get("sha"), str) else {}),
-            # Whether GitHub merges it by itself (#2275), in ``gh pr view``'s shape; a payload
-            # without the key leaves the row without, which reads as not armed.
-            **(
-                {"autoMergeRequest": _auto_merge(pull["auto_merge"])}
-                if "auto_merge" in pull
-                else {}
-            ),
             # Its description (#4137), not a pill field: an edit of it wakes nothing. A payload
             # without the key leaves the row without, and ``_keep_body`` then keeps the held one.
             **({"body": pull["body"] or ""} if "body" in pull else {}),
@@ -750,19 +725,10 @@ class WebhookStatusCacheService:
 
     @staticmethod
     def _is_newer(held: object, value: dict) -> bool:
-        """Last-writer-wins on ``updatedAt`` — never on arrival order (#1625).
-
-        A held row without ``updatedAt`` predates this consumer (or came from an older
-        polled shape); it cannot be compared, so the delivery wins and stamps the row
-        comparable for every event after it.
-        """
-        if not isinstance(held, dict):
-            return True
-        held_at = _parse_updated_at(held.get("updatedAt"))
-        offered_at = _parse_updated_at(value.get("updatedAt"))
-        if held_at is None or offered_at is None:
-            return True
-        return offered_at >= held_at
+        """Whether ``value`` stands against the held row, by the one rule notices and answers
+        share (``newest``). A held row without ``updatedAt`` cannot be compared, so the delivery
+        wins and stamps the row comparable for every event after it."""
+        return not isinstance(held, dict) or newest(held, value) is not held
 
 
 def _assignee_login(user: object) -> str | None:

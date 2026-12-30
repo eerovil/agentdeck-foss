@@ -9,6 +9,7 @@ and owns all mutable/persisted state; ``triage`` stays pure.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
 import time
@@ -17,6 +18,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+from .chats import ChatSnapshot
 from .config import AppConfig
 from .git_context import GitContext, GitContextResolver, GitContexts
 from .models import (
@@ -25,6 +27,7 @@ from .models import (
     Session,
 )
 from .providers import pending_interaction_for
+from .saving import NotRead
 from .state import AppState
 from .triage import (
     CAUSE_PENDING_INTERACTION,
@@ -96,6 +99,9 @@ class AssistantService:
         # ``AppState.sessions_revision`` as of the last pass that looked.
         self._known_sessions_revision = -1
         self._known_attention_inputs: tuple[tuple[object, ...], ...] | None = None
+        # What the check has just worked out, for the pass that follows it and no later one:
+        # the sessions' revision, the chat map and the sessions as pages show them (#6922).
+        self._checked: tuple[int, ChatSnapshot | None, dict[str, Session]] | None = None
         # Which accounts were still missing their initial scan on the last pass.
         # ``None`` until a pass has looked, so a fresh loop always forces one
         # refresh: an empty first scan need not move ``sessions_revision``, yet it
@@ -130,6 +136,11 @@ class AssistantService:
     def contexts(self) -> Mapping[str, GitContext]:
         """Read-only view of the resolved git contexts, for the web layer."""
         return self._contexts.view
+
+    @property
+    def _ends_mutes(self) -> bool:
+        """In a pair the page program does (#6909)."""
+        return getattr(self.state, "decides_boss_turns", True)
 
     @property
     def visible_insights(self) -> tuple[AssistantInsight, ...]:
@@ -247,22 +258,23 @@ class AssistantService:
             and self._attention_root(session.key, parents) == session.key
         )
 
-    def _current_legs(self) -> dict[str, str]:
+    def _current_legs(self, chats: ChatSnapshot | None = None) -> dict[str, str]:
         """Every session's chat's current leg, from one walk of the deck (#2841).
 
         A pass asked ``chat_current_session_key`` for every session three or four times
         over — for the parent graph, the owners, the eligible chats and the working ones —
         on the web process's event loop, where it held a chat page that was being opened.
-        The answer cannot change inside a pass, which never yields while it reads state.
+        The answer cannot change inside a pass, which never yields while it reads state, and
+        which hands its one chat map to all that asks for one (#6885).
         """
-        chats = self.state.chat_snapshot()
+        chats = chats or self.state.chat_snapshot()
         return {
             key: self.state.chat_current_session_key(key, chats)
             for key in self.state.sessions
         }
 
-    def _reported_attention(self, session_key: str):
-        return self.state.attention_report_for(session_key)
+    def _reported_attention(self, session_key: str, chats: ChatSnapshot | None = None):
+        return self.state.attention_report_for(session_key, chats)
 
     def _job_working_keys(self, session_keys) -> set[str]:
         """Sessions doing their own queued or running heavy work."""
@@ -270,13 +282,16 @@ class AssistantService:
         return set(activity(session_keys)) if activity is not None else set()
 
     def _attention_parents(
-        self, *, current_of: Mapping[str, str] | None = None
+        self,
+        *,
+        current_of: Mapping[str, str] | None = None,
+        chats: ChatSnapshot | None = None,
     ) -> dict[str, str | None]:
         """Resolve the session parent graph without building the UI projection."""
         sessions = list(self.state.sessions.values())
         builder = getattr(self.state, "_parents_by_key", None)
         if builder is not None:
-            chats = self.state.chat_snapshot()
+            chats = chats or self.state.chat_snapshot()
             parent_index = self.state._parent_index(sessions)
             # A chat rollover changes the concrete key that owns attention.
             # Normalize every old leg identity to the current leg before parent
@@ -340,12 +355,13 @@ class AssistantService:
         unscanned_accounts: frozenset[str],
         parents: dict[str, str | None],
         owners: frozenset[str],
+        chats: ChatSnapshot | None = None,
     ) -> set[str]:
         """Owners whose absent descendants belong to an unread account."""
         if not unscanned_accounts:
             return set()
         prefixes = tuple(f"{account}:" for account in unscanned_accounts)
-        chats = self.state.chat_snapshot()
+        chats = chats or self.state.chat_snapshot()
         identity_to_current = {
             identity: self.state.chat_current_session_key(session.key, chats)
             for session in self.state.sessions.values()
@@ -392,25 +408,29 @@ class AssistantService:
         parents: dict[str, str | None] | None = None,
         owners: frozenset[str] | None = None,
         current_of: Mapping[str, str] | None = None,
+        shown: Mapping[str, Session] | None = None,
+        chats: ChatSnapshot | None = None,
     ) -> set[str]:
         """Top-level owners working themselves or through any descendant."""
         current_of = current_of if current_of is not None else self._current_legs()
         sessions = [
             session
-            for session in self.state.sessions.values()
+            for session in (shown or self.state.shown_sessions()).values()
             if current_of.get(session.key) == session.key
         ]
         parents = parents or self._attention_parents(current_of=current_of)
         owners = owners or self._attention_owner_keys(parents=parents, current_of=current_of)
         activity = getattr(self.state, "_effective_activity", None)
         if activity is not None:
-            effective_working, _, _ = activity(sessions, parents)
+            effective_working, _ = activity(
+                sessions, parents, chats or self.state.chat_snapshot()
+            )
         else:
             jobs = self._job_working_keys({session.key for session in sessions})
             effective_working = {
                 session.key
                 for session in sessions
-                if session.thinking or session.key in jobs
+                if session.at_work or session.key in jobs
             }
         working: set[str] = set()
         for session in sessions:
@@ -545,6 +565,7 @@ class AssistantService:
         Looking is a field read on state the collector has already computed, so
         every eligible chat is looked at every time.
         """
+        checked, self._checked = self._checked, None
         # First, as the one wait in here before the cards: all that follows reads one moment.
         await self._freshen_contexts_from_cache()
         # The loop supplies the accounts whose initial scan is still unknown.
@@ -552,13 +573,21 @@ class AssistantService:
         # are kept rather than erased by absence.
         unread_prefixes = tuple(f"{key}:" for key in unscanned_accounts)
         # Which leg each chat is on, once for the whole pass (#2841).
-        current_of = self._current_legs()
-        parents = self._attention_parents(current_of=current_of)
-        owner_keys = self._attention_owner_keys(parents=parents, current_of=current_of)
         chats = self.state.chat_snapshot()
+        current_of = self._current_legs(chats)
+        parents = self._attention_parents(current_of=current_of, chats=chats)
+        owner_keys = self._attention_owner_keys(parents=parents, current_of=current_of)
+        # The check just before this pass worked these out: used again when nothing moved (#6922).
+        shown = (
+            checked[2]
+            if checked is not None
+            and checked[0] == self.state.sessions_revision
+            and checked[1] is chats
+            else self.state.shown_sessions(chats)
+        )
         current_sessions = [
             session
-            for session in self.state.sessions.values()
+            for session in shown.values()
             if current_of.get(session.key) == session.key
         ]
         unread_owner_keys = {
@@ -568,11 +597,11 @@ class AssistantService:
             and (root := self._attention_root(session.key, parents)) in owner_keys
         }
         unread_owner_keys |= self._unscanned_recorded_owner_keys(
-            unscanned_accounts, parents, owner_keys
+            unscanned_accounts, parents, owner_keys, chats
         )
         sessions = [
             session
-            for session in self.state.sessions.values()
+            for session in shown.values()
             if session.key in owner_keys
             and session.account_key not in unscanned_accounts
             and session.key not in unread_owner_keys
@@ -590,7 +619,7 @@ class AssistantService:
         # in a way the first cannot be, because the deck caused it rather than
         # read about it afterwards (#1450).
         working_now = self._working_owner_keys(
-            parents=parents, owners=owner_keys, current_of=current_of
+            parents=parents, owners=owner_keys, current_of=current_of, shown=shown, chats=chats
         ) & set(by_key)
         activity = self._owner_activity(
             (
@@ -603,6 +632,7 @@ class AssistantService:
         )
 
         cards: list[tuple[AssistantInsight, datetime]] = []
+        before = {insight.session_key: insight for insight in self.view.insights}
         for key, session in by_key.items():
             interaction = self._interaction(session)
             # A chat that stopped on an open box waits for the person even while a job it
@@ -622,7 +652,12 @@ class AssistantService:
             # Reading a question box does not answer it, so an open one keeps its card (#5998).
             if interaction is None and opened_at is not None and stamp <= opened_at:
                 continue
-            report = self._reported_attention(key)
+            if session.state_unknown and interaction is None:
+                # Nobody can tell whether it stopped: no new card, and a card it has stays.
+                if key in before:
+                    cards.append((before[key], stamp))
+                continue
+            report = self._reported_attention(key, chats)
             # ``stopped_card`` reads chat state only, so the words always say
             # what is true now. Nothing about GitHub reaches it, so a merged pull
             # request can recolour a card but never create one.
@@ -633,7 +668,8 @@ class AssistantService:
                 reported_detail=report.detail if report is not None else "",
             )
             cards.append((card, stamp))
-        self._unmute_blocked_targets([card for card, _stamp in cards])
+        if self._ends_mutes:
+            self._unmute_blocked_targets([card for card, _stamp in cards])
         # Waiting before finished, and the longest-waiting first within each: the
         # card most likely to be forgotten is the one that has sat there longest.
         cards.sort(key=lambda item: (card_priority(item[0]), item[1].timestamp()))
@@ -880,10 +916,15 @@ class AssistantService:
         """
         rows = []
         job_working = self._job_working_keys(self.state.sessions)
-        for session in self.state.sessions.values():
+        chats = None
+        with contextlib.suppress(NotRead):
+            chats = self.state.chat_snapshot()
+        shown = self.state.shown_sessions(chats)
+        self._checked = (self.state.sessions_revision, chats, shown)
+        for session in shown.values():
             awaiting_reply = self.state.session_awaiting_reply(session)
             has_job = session.key in job_working
-            working = session.thinking or awaiting_reply or has_job
+            working = session.at_work or awaiting_reply or has_job
             resting = (
                 (
                     session.title,
@@ -902,7 +943,8 @@ class AssistantService:
                     session.key,
                     session.chat_id,
                     session.status,
-                    session.thinking,
+                    session.at_work,
+                    session.state_unknown,
                     awaiting_reply,
                     has_job,
                     session.turn_failed,
@@ -949,7 +991,7 @@ class AssistantService:
             # A mute lease running out is the other clock: nothing else notices it, and
             # only this loop drops the lease and republishes the row (#2865).
             mute_deadline = getattr(self.state, "mute_lease_deadline", None)
-            mute_end = mute_deadline() if mute_deadline is not None else None
+            mute_end = mute_deadline() if mute_deadline and self._ends_mutes else None
             timeouts = [
                 wait
                 for wait in (
@@ -969,7 +1011,7 @@ class AssistantService:
                 pass
             self._wake.clear()
             expire = getattr(self.state, "expire_mute_leases", None)
-            if expire is not None:
+            if expire is not None and self._ends_mutes:
                 expire()  # publishes the unmuted rows itself
             settle = self._settle_until - loop.time()
             if settle > 0:
@@ -1001,6 +1043,7 @@ class AssistantService:
             attention_inputs_changed = attention_inputs != self._known_attention_inputs
             self._known_attention_inputs = attention_inputs
             if not self._force and not attention_inputs_changed:
+                self._checked = None
                 continue
             self._force = False
             self._last_run = loop.time()

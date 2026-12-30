@@ -6,17 +6,18 @@ import argparse
 import asyncio
 import logging
 import os
-import re
 import socket
 from collections.abc import Callable
+from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI
 
 from . import loop_watchdog, shutdown
-from .app import create_app, hold_templates
+from .app import ALONE, PAGES, create_app, hold_templates
 from .config import config_path, load_config
-from .error_reporting import PRIVATE_PLACE, initialize_error_reporting
+from .error_reporting import initialize_error_reporting
+from .error_reporting import install_redaction_filter as _install_redaction_filter
 from .github_accounts import check_at_start
 from .shared_file import refresh_shared_files
 from .web import routes_voice
@@ -29,40 +30,6 @@ from .web_idle import (
 )
 
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 5.0
-
-
-def _install_redaction_filter() -> None:
-    pattern = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+|sk-ant-[A-Za-z0-9._\-]+")
-    token = re.compile(r"sk-ant-[A-Za-z0-9._\-]+")
-    previous = logging.getLogRecordFactory()
-
-    def redacting_factory(*args, **kwargs) -> logging.LogRecord:
-        record = previous(*args, **kwargs)
-        if isinstance(record.msg, str):
-            # Uvicorn's AccessFormatter consumes a five-field tuple directly;
-            # flattening it into msg would make every access log fail. Redact
-            # string fields in place and preserve that formatter contract.
-            if record.name == "uvicorn.access" and isinstance(record.args, tuple):
-                record.msg = pattern.sub(r"\g<1>[redacted]", record.msg)
-                record.args = tuple(
-                    PRIVATE_PLACE.sub("[redacted]", token.sub("[redacted]", value))
-                    if isinstance(value, str)
-                    else value
-                    for value in record.args
-                )
-                return record
-            try:
-                rendered = record.getMessage()
-            except (TypeError, ValueError):
-                rendered = record.msg
-            redacted = pattern.sub(r"\g<1>[redacted]", rendered)
-            redacted = PRIVATE_PLACE.sub("[redacted]", redacted)
-            if redacted != rendered:
-                record.msg = redacted
-                record.args = ()
-        return record
-
-    logging.setLogRecordFactory(redacting_factory)
 
 
 def _initial_scans_finished(app: FastAPI) -> bool:
@@ -95,6 +62,7 @@ def _set_accepting(app: object, accepting: bool) -> None:
 
 class _ReadyServer(uvicorn.Server):
     """Tell the supervisor only after the app lifespan has started."""
+
 
     def __init__(
         self,
@@ -261,6 +229,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--ready-fd", type=int, required=True)
     parser.add_argument("--command-fd", type=int, required=True)
     parser.add_argument("--acknowledgement-fd", type=int, required=True)
+    parser.add_argument("--background-socket", type=Path, help="where the pair's other half is")
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -271,7 +240,7 @@ def main(argv: list[str] | None = None) -> None:
     initialize_error_reporting("web-worker")
     check_at_start("web-worker")
     config = load_config(config_path())
-    app = create_app(config)
+    app = create_app(config, PAGES if args.background_socket else ALONE, args.background_socket)
     hold_templates(app)
     # Not serving until the supervisor's activation command (``A``) says so.
     _set_accepting(app, False)

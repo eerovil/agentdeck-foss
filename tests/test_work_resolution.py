@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 from functools import partial
 
 import pytest
+from chat_rows import with_box
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
@@ -338,7 +340,7 @@ async def test_the_ticks_follow_the_issues_text(deck):
     """#6035, #6124: each ticked from the issue's line; none on a finished Work or one the
     Controller does not run."""
     from agentdeck import new_work
-    from agentdeck.web.work_view import load_work_detail, render_work_sections
+    from agentdeck.web.work_view import load_work_detail
     from agentdeck.work_controller.view import ControllerView
 
     held = {"body": "Do it."}
@@ -349,17 +351,15 @@ async def test_the_ticks_follow_the_issues_text(deck):
         view = {"controller": ControllerView(known=True), "work_state": "open"} | card
         card = dataclasses.replace(detail.card, **view)
         shown = dataclasses.replace(detail, card=card, issue_text=held["body"])
-        return dict(render_work_sections(deck.state.templates, shown, names=("issue",)))["issue"]
+        return shown.issue_ticks
 
     names = ("draft-only", "show-first")
-    assert all(f'data-issue-tick="{name}"' in tick() for name in names)
-    assert " checked>" not in tick()
+    assert [(name, ticked) for name, _, ticked, *_ in tick()] == [(name, False) for name in names]
     for name, line in zip(names, (new_work.DRAFT_ONLY, new_work.SHOW_FIRST), strict=True):
         held["body"] = f"Do it.\n\n{line}"
-        (ticked,) = [form for form in tick().split("<form") if " checked>" in form]
-        assert f'data-issue-tick="{name}"' in ticked
-    assert "data-issue-tick" not in tick(controller=None)
-    assert "data-issue-tick" not in tick(work_state="done")
+        assert [one[0] for one in tick() if one[2]] == [name]
+    assert not tick(controller=None)
+    assert not tick(work_state="done")
 
 
 def test_a_pull_requests_own_text_starts_open_only_while_it_waits():
@@ -902,23 +902,27 @@ async def test_a_chat_that_only_mentions_an_issue_cannot_write_its_resolution(tm
 
 @pytest.mark.browser
 @pytest.mark.asyncio
-async def test_an_issue_tick_messages_the_agent_and_goes_back_when_refused(
-    tmp_path, monkeypatch
-):
-    """#6035: each tick sends its own message; a refused one leaves the tick as it was."""
-    from urllib.parse import parse_qs
-
+async def test_an_issue_tick_messages_the_agent_and_waits_for_the_issue(tmp_path, monkeypatch):
+    """#6035: each tick sends its own message; the tick itself changes with the issue's text."""
     from conftest import async_playwright
     from test_web import _live_server
     from test_work_actions import _no_overflow
 
-    from agentdeck import new_work
-    from agentdeck.web.work_view import WorkDetail
+    from agentdeck import new_work, wayfinder_map
+    from agentdeck.models import Capability
+    from agentdeck.web.work_view import WORKS_TOPIC, WorkDetail
     from agentdeck.work_controller.view import ControllerView
 
     replace = dataclasses.replace
     app = _deck(tmp_path, monkeypatch)
-    app.state.issues.held_issue_body = lambda *ref: ("Do it.", True)
+    body = ["Do it."]
+    app.state.issues.held_issue_body = lambda *ref: (body[0], True)
+    worker, state = "claude_code:test:worker", app.state.app_state
+    state.update_session(
+        dataclasses.replace(state.sessions[worker], capabilities=frozenset({Capability.INJECT}))
+    )
+    app.state.config.inject.enabled = True
+    with_box(app, worker)
     await app.state.work_overview.refresh()
     # The fixture's Work has no Controller, which offers no tick.
     real = WorkDetail.issue_ticks.fget
@@ -927,37 +931,40 @@ async def test_an_issue_tick_messages_the_agent_and_goes_back_when_refused(
         lambda self: real(replace(self, card=replace(self.card, **running)))
     )
     monkeypatch.setattr(WorkDetail, "issue_ticks", shown)
-    sent, status = [], [202]
-
-    async def answer(route):
-        fields = parse_qs(route.request.post_data)
-        sent.append((fields["message"][0], fields["client_action_id"][0]))
-        await route.fulfill(
-            status=status[0], content_type="text/html", body=f"<p>answer {len(sent)}</p>"
-        )
-
+    sent = []
     async with _live_server(app) as base, async_playwright() as p:
         browser = await p.chromium.launch()
         page = await browser.new_page(
             viewport={"width": 390, "height": 844}, service_workers="block"
         )
-        await page.route("**/message", answer)
         await page.goto(base + work_href(WORK_ID) + "#work")
-        box = page.locator("[data-issue-tick=show-first] input[type=checkbox]")
+        box = page.get_by_label("Show me the changes before merge")
         await box.wait_for()
+        # htmx keeps a box in place by "#" and its id, and a Work's own id holds : / and #.
+        kept = await page.locator("[data-chat-compact]").first.get_attribute("id")
+        assert re.fullmatch(r"[\w-]+", kept)
         await _no_overflow(page, 390)
         if shots := os.environ.get("AGENTDECK_SCREENSHOT_DIR"):
             await page.screenshot(path=os.path.join(shots, "issue-ticks-work.png"))
-        result = page.locator("#work-answer")
-        for number, ticked, code in ((1, True, 202), (2, False, 202), (3, False, 409)):
-            status[0] = code
-            await box.click()
-            await result.get_by_text(f"answer {number}").wait_for()
-            assert await box.is_checked() is ticked, number
+        for text, ticked in (("Do it.", False), (f"Do it.\n\n{new_work.SHOW_FIRST}", True)):
+            if text != body[0]:
+                body[0] = text
+                wayfinder_map.bump_generation()
+                app.state.app_state.bus.publish(WORKS_TOPIC)
+                await page.reload()
+                await box.wait_for()
+            assert await box.is_checked() is ticked
+            async with page.expect_response("**/messages") as said:
+                await box.click()
+            answer = await said.value
+            assert answer.status == 200
+            asked = answer.request.post_data_json
+            sent.append((asked["text"], asked["id"]))
+            assert await box.is_checked() is ticked  # the agent has not changed the issue yet
         await browser.close()
     on, off = new_work.SHOW_FIRST_ON, new_work.SHOW_FIRST_OFF
-    assert [message for message, _ in sent] == [on, off, on]
-    assert len({action for _, action in sent}) == 3
+    assert [message for message, _ in sent] == [on, off]
+    assert len({action for _, action in sent}) == 2
 
 
 @pytest.mark.browser

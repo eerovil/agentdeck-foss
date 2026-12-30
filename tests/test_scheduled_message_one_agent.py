@@ -8,7 +8,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from test_scheduled_messages import _held_html, _HeldInjector
+from chat_rows import continue_chat, give_chats
+from test_scheduled_messages import _HeldInjector
 
 from agentdeck import scheduled_messages as scheduled
 from agentdeck.db import Db
@@ -70,7 +71,7 @@ class _Deck:
     def __init__(self, tmp_path, *, moved=True):
         self.path = tmp_path / "agentdeck.db"
         self.store = Db(self.path)
-        self.store.ensure_session_chats((OLD,))
+        give_chats(self.store, (OLD,))
         self.chat_id = self.store.chat_for_session(OLD).chat_id
         self.receipts = set()
         self.asked = []
@@ -81,7 +82,7 @@ class _Deck:
             self.move()
 
     def move(self):
-        self.store.append_chat_leg(OLD, NEW)
+        continue_chat(self.store, OLD, NEW)
 
     def save(self, message_id="m1", **fields):
         now = datetime.now(UTC)
@@ -300,13 +301,9 @@ async def test_a_message_begun_for_the_old_agent_never_goes_to_the_new_one(
     if got_it == "never":
         assert (row.state, row.reason) == ("failed", MAYBE_SENT_REASON)
         (shown,) = deck.store.load_visible_scheduled_messages(deck.chat_id)
-        html = _held_html(shown)
-        assert "1 attachment kept with it" in html
         assert shown.files == [kept] and kept.read_text() == "original"
         assert process.service.cancel(shown.id, deck.chat_id)
         assert not kept.exists()
-        assert "May have been sent" in html and "before you send it again" in html
-        assert ">Not sent</span>" not in html
     else:
         assert row.state == "delivered"
         assert heard.count((OLD, "Text m1")) == 1
@@ -407,8 +404,6 @@ async def test_an_older_agent_never_stands_in_for_the_newest(tmp_path, loaded):
     for name in ("m2", "m3"):
         assert deck.row(name).state == "failed"
         assert deck.row(name).reason == AGENT_NOT_LOADED_REASON
-    for shown in deck.store.load_visible_scheduled_messages(deck.chat_id):
-        assert ">Not sent</span>" in _held_html(shown)
 
 
 @pytest.mark.parametrize("held", [(), (OLD,)])

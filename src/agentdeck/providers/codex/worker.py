@@ -29,14 +29,7 @@ from ...models import (
     waits_on_person,
 )
 from ..delivery import DeliverResult, DeliveryCorrelation, DeliveryReceipts, ReceiptSweep
-from ..instructions import (
-    SessionRole,
-    agentdeck_session_instructions,
-    resolve_session_role,
-    session_guide_fingerprint,
-    stored_session_role,
-    wrap_session_guide,
-)
+from ..session_roles import SessionRole, resolve_session_role, stored_session_role
 from .appserver import CodexAppServer
 from .diagnostics import redact_diagnostic, redacted_exc_info
 
@@ -70,13 +63,6 @@ class CodexWorkerRecord:
     model: str | None = None
     effort: str | None = None
     command_artifacts: dict[str, Any] | None = None
-    # Which guide text this thread was actually given. Codex takes
-    # `developerInstructions` at `thread/start` and `thread/resume`, but shows a
-    # running conversation new ones only after its next compaction (#5703), so
-    # without this a thread keeps the old `providers/instructions.py` text until then.
-    # None means "never told", which is what every record written before this
-    # field existed says, so those threads refresh on their next turn.
-    guide_fingerprint: str | None = None
     deliveries: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending_context_delivery_id: str | None = None
     pending_context_operation: str | None = None
@@ -174,8 +160,9 @@ class CodexWorkerHost:
         self.inventory_complete = True
         for item in raw["workers"]:
             try:
+                item.pop("guide_fingerprint", None)  # saved until #6791
                 record = CodexWorkerRecord(**item)
-            except TypeError:
+            except (AttributeError, TypeError):
                 self.inventory_complete = False
                 continue
             if (
@@ -626,14 +613,6 @@ class CodexWorkerHost:
                         reason="artifact_policy_unavailable",
                         session_id=record.session_id,
                     )
-                # `create_thread` composed the guide from the same record fields,
-                # so the thread now holds exactly this text as its developer
-                # instructions and owes no refresh until the text itself changes.
-                record.guide_fingerprint = (
-                    None  # the client tells it what changes (#6675)
-                    if self.client.tells_rules
-                    else session_guide_fingerprint(self._current_guide(record))
-                )
                 if record.session_token:
                     self._bind_session_token(
                         record.session_token,
@@ -771,15 +750,9 @@ class CodexWorkerHost:
                         queue_kwargs["before_start"] = prepare_receipt
                     if require_idle:
                         queue_kwargs["require_idle"] = True
-                    # Only an ordinary idle follow-up carries a guide refresh. A
-                    # steer is a mid-turn nudge, and compaction is the deck
-                    # talking to itself; neither is a turn the operator chose.
-                    guide_refresh = None if context_maintenance else self._stale_guide(record)
                     result = await self.client.queue_turn(
                         record.session_id,
-                        wrap_session_guide(guide_refresh, message)
-                        if guide_refresh is not None
-                        else message,
+                        message,
                         **queue_kwargs,
                     )
                     if not result.accepted:
@@ -809,11 +782,6 @@ class CodexWorkerHost:
                             reason=result.reason,
                             session_id=record.session_id,
                         )
-                    if guide_refresh is not None:
-                        # Only once the turn was accepted: a refresh recorded for a
-                        # turn that never landed would leave the thread stale with
-                        # nothing left to tell it.
-                        record.guide_fingerprint = session_guide_fingerprint(guide_refresh)
                     action = "queued"
             except Exception:  # the app-server may have accepted before transport failed
                 if not receipt_prepared:
@@ -1017,33 +985,6 @@ class CodexWorkerHost:
             if record.session_id == session_id:
                 return key
         return None
-
-    def _current_guide(self, record: CodexWorkerRecord) -> str:
-        return agentdeck_session_instructions(
-            role=resolve_session_role(delegated=record.delegated, role=record.role),
-            provider="codex",
-            session_token=record.session_token,
-        )
-
-    def _stale_guide(self, record: CodexWorkerRecord) -> str | None:
-        """Return the guide this thread has not been told yet, else None.
-
-        Claude rebuilds `--append-system-prompt` for every CLI process, including
-        a `--resume` revive, so an edit to the guide reaches it on the next turn
-        for free. Codex cannot: the thread holds the instructions it was born
-        with. Prefixing one user turn is the only channel left, so it is spent
-        once per guide version rather than on a turn counter — the text is ~13k
-        characters and stays in the thread's history forever.
-        """
-        if self.client.tells_rules:
-            # The client does, before every turn (#6675). Forgotten here, so that a deck put
-            # back to the older way gives the chat its whole guide again.
-            record.guide_fingerprint = None
-            return None
-        guide = self._current_guide(record)
-        if session_guide_fingerprint(guide) == record.guide_fingerprint:
-            return None
-        return guide
 
     def worker_role(self, key: str) -> SessionRole | None:
         record = self._records.get(key)

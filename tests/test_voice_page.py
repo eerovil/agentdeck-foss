@@ -6,6 +6,7 @@ import contextlib
 import json
 
 import pytest
+from chat_rows import with_box
 from test_composer_speech import _FAKE_MICROPHONE, _host_voice_app, _silent_wav, _until, _voice_page
 from test_voice import voice_deck  # noqa: F401 - a fixture
 
@@ -20,7 +21,15 @@ async def test_a_talk_by_phone_from_the_tap_to_the_end(voice_deck, tmp_path, mon
     from test_inject import _live_server
 
     from agentdeck.voice import ear, talk
+    from agentdeck.voice.parts import History
+    from agentdeck.web import routes_voice
 
+    async def history(_ports):
+        return History(leg="deck")
+
+    # With no chat to read the talk says so after five seconds awake, which is about when this
+    # page is loaded again (#6967).
+    monkeypatch.setattr(routes_voice.DeckPorts, "history", history)
     monkeypatch.setattr(ear, "QUIET_S", 1.5)
     monkeypatch.setattr(talk, "NUDGE_S", 0.5)
     app, server = voice_deck
@@ -209,7 +218,7 @@ def _deck_app(tmp_path):
     )
     app.state.db.record_deck_chat_start("deck-token", meta_chat.FIRST)
     state.budget_db.record_session_token("deck-token", "codex:test:sid")
-    return app
+    return with_box(app, "codex:test:other")
 
 
 @contextlib.asynccontextmanager
@@ -323,22 +332,7 @@ async def test_a_talk_ends_when_another_chat_takes_the_deck_chats_place(tmp_path
         await ear.click()
         await _shows(page, "Listening")
 
-        # The box turned to the side chat: 🎤 is dictation there.
-        side = """(mode) => { agentdeckSidePanel.mode = () => mode; document.dispatchEvent(
-            new CustomEvent('agentdeck:side-mode', {detail: {mode}})); }"""
-        await page.evaluate(side, "side")
-        await _off(page)
-        count = len(line.lines)
-        await page.locator("form [data-voice-mute]").click()
-        await wait_until(page, "it dictates", LIVE + " === 1")
-        assert len(line.lines) == count
-        await page.locator("form [data-voice-mute]").click()
-        await wait_until(page, "dictation ends", "() => !__streams.some((s) => s.active)")
-        await page.evaluate(side, "main")
-
         # "Stay on deck chat": the other chat opens over it, and the talk goes on.
-        await ear.click()
-        await _shows(page, "Listening")
         await page.evaluate("localStorage.setItem('agentdeck:deck-voice-hold', '1')")
         assert await page.evaluate(f"AgentDeckDeckVoiceHold.take('{OTHER}')")
         frame = page.locator("[data-deck-voice-frame]")
@@ -433,10 +427,10 @@ async def test_elsewhere_the_microphone_only_writes_into_the_box(tmp_path):
 
     async with _chats(tmp_path) as (base_url, page, host, line):
         sent = []
-        page.on("request", lambda r: sent.append(r.url) if r.url.endswith("/inject") else None)
+        page.on("request", lambda r: sent.append(r.url) if r.url.endswith("/messages") else None)
         await page.goto(f"{base_url}{OTHER}?voice=on")
         assert await page.locator("[data-voice-start]").count() == 0
-        mic = page.locator("form.inject-form [data-speech-button]")
+        mic = page.locator("form.chat-writer [data-speech-button]")
         assert await mic.get_attribute("title") == "Dictate"
         await mic.click()
         await wait_until(page, "it listens", "() => __streams.some((s) => s.active)")
@@ -444,7 +438,7 @@ async def test_elsewhere_the_microphone_only_writes_into_the_box(tmp_path):
         await wait_until(
             page,
             "the words",
-            "() => document.querySelector('form.inject-form textarea')"
+            "() => document.querySelector('form.chat-writer textarea')"
             ".value === 'Korjaa se zoomi.'",
         )
         await page.wait_for_timeout(1500)

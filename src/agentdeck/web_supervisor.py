@@ -5,18 +5,22 @@ from __future__ import annotations
 import logging
 import os
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import config_path, load_config
 from .error_reporting import initialize_error_reporting
 from .local_bin import ensure_local_bin_on_path, raise_open_file_limit
+from .pair_link import OTHER_VERSION_EXIT
 from .web_idle import IDLE_EXIT_CODE
 
 _LOG = logging.getLogger(__name__)
@@ -40,6 +44,33 @@ _LOOP_POLL_S = 0.25
 class _WorkerControl:
     command_write: int
     acknowledgement_read: int
+
+
+#: A background program that dies this often within the time is started more slowly.
+_QUICK_DEATHS = 3
+_QUICK_DEATHS_WITHIN_S = 100.0  # over three slow starts, so that it stays slow
+_SLOW_START_S = 30.0
+
+
+@dataclass
+class _Background:
+    """The other half of a pair (#6909): the program that follows the chats for one worker."""
+
+    process: subprocess.Popen[bytes]
+    folder: Path
+    started: list[float] = field(default_factory=list)
+
+    @property
+    def socket(self) -> Path:
+        return self.folder / "pair"
+
+    def may_start(self, now: float) -> bool:
+        self.started = [at for at in self.started if now - at < _QUICK_DEATHS_WITHIN_S]
+        return len(self.started) < _QUICK_DEATHS or now - self.started[-1] >= _SLOW_START_S
+
+
+def _own_background_program() -> bool:
+    return load_config(config_path()).background.own_program
 
 
 def _take_systemd_listener() -> socket.socket | None:
@@ -109,6 +140,7 @@ class WebSupervisor:
         stop_timeout_s: float = _DEFAULT_STOP_TIMEOUT_S,
         talk_timeout_s: float = _DEFAULT_TALK_TIMEOUT_S,
         phrase_timeout_s: float = _DEFAULT_PHRASE_TIMEOUT_S,
+        own_program: Callable[[], bool] = lambda: False,
     ) -> None:
         self.listener = listener
         self.pid_file = pid_file
@@ -118,7 +150,9 @@ class WebSupervisor:
         self.stop_timeout_s = stop_timeout_s
         self.talk_timeout_s = talk_timeout_s
         self.phrase_timeout_s = phrase_timeout_s
+        self.own_program = own_program
         self.worker: subprocess.Popen[bytes] | None = None
+        self.background: _Background | None = None
         self._worker_controls: dict[int, _WorkerControl] = {}
         # Guards the control pipes: a drain thread writes to the current worker's while
         # the main thread may be closing it.
@@ -132,7 +166,58 @@ class WebSupervisor:
     def request_stop(self, _signum: int, _frame: object) -> None:
         self._stop.set()
 
-    def _spawn_ready_worker(self) -> subprocess.Popen[bytes]:
+    def _start_background(self, socket: Path) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            [sys.executable, "-m", "agentdeck.background", "--socket", str(socket)]
+        )
+
+    def _new_background(self) -> _Background | None:
+        if not self.own_program():
+            return None
+        self.pid_file.parent.mkdir(parents=True, exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix="pair-", dir=self.pid_file.parent))
+        try:
+            process = self._start_background(folder / "pair")
+        except Exception:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        return _Background(process, folder, [time.monotonic()])
+
+    def _stop_background(self, background: _Background | None) -> None:
+        if background is None:
+            return
+        background.process.terminate()
+        try:
+            background.process.wait(timeout=self.stop_timeout_s)
+        except subprocess.TimeoutExpired:
+            _LOG.warning("background program %d did not end; killing it", background.process.pid)
+            background.process.kill()
+            background.process.wait()
+        shutil.rmtree(background.folder, ignore_errors=True)
+
+    def _tend_background(self) -> None:
+        """A dead one starts again beside the same worker, which marks its pages meanwhile. One
+        that ended as its partner is of another version is replaced with it, as a pair."""
+        background = self.background
+        if background is None or background.process.poll() is None:
+            return
+        now = time.monotonic()
+        if not background.may_start(now):
+            return
+        code = background.process.returncode
+        _LOG.error("background program %d exited with %s", background.process.pid, code)
+        background.started.append(now)
+        if code == OTHER_VERSION_EXIT:
+            self._reload.set()
+            return
+        try:
+            background.process = self._start_background(background.socket)
+        except OSError:
+            _LOG.exception("the background program did not start; trying again")
+
+    def _spawn_ready_worker(
+        self, background: _Background | None = None
+    ) -> subprocess.Popen[bytes]:
         ready_read, ready_write = os.pipe()
         command_read, command_write = os.pipe()
         acknowledgement_read, acknowledgement_write = os.pipe()
@@ -149,6 +234,8 @@ class WebSupervisor:
             "--acknowledgement-fd",
             str(acknowledgement_write),
         ]
+        if background is not None:
+            command += ["--background-socket", str(background.socket)]
         worker = subprocess.Popen(
             command,
             pass_fds=(
@@ -173,6 +260,11 @@ class WebSupervisor:
                     if worker.poll() is not None:
                         raise RuntimeError(
                             f"web worker {worker.pid} exited before becoming ready"
+                        )
+                    if background is not None and background.process.poll() is not None:
+                        raise RuntimeError(
+                            f"background program {background.process.pid} exited before "
+                            f"web worker {worker.pid} was ready"
                         )
                     if selector.select(timeout=0.1):
                         if os.read(ready_read, 1) == b"1":
@@ -271,10 +363,13 @@ class WebSupervisor:
             f"web worker {worker.pid} did not acknowledge {command!r}"
         )
 
-    def _drain_worker(self, worker: subprocess.Popen[bytes]) -> None:
+    def _drain_worker(
+        self, worker: subprocess.Popen[bytes], background: _Background | None = None
+    ) -> None:
         worker.terminate()
         worker.wait()
         self._close_worker_control(worker)
+        self._stop_background(background)
         _LOG.info("web worker %d drained", worker.pid)
         self._tell_drained()
 
@@ -307,8 +402,32 @@ class WebSupervisor:
             raise
 
     def _hand_over(self) -> None:
-        old = self.worker
-        replacement = self._spawn_ready_worker()
+        old, old_background = self.worker, self.background
+        background = self._new_background()
+        try:
+            replacement = self._activated(old, background)
+        except Exception:
+            self._stop_background(background)
+            if self.worker is None and old is not None:
+                self._stop_background(old_background)
+                self.background = None
+            raise
+        self.worker, self.background = replacement, background
+        self._record_worker(replacement)
+        _LOG.info("web worker %d is ready", replacement.pid)
+        if old is not None:
+            threading.Thread(
+                target=self._drain_worker,
+                args=(old, old_background),
+                name=f"web-worker-drain-{old.pid}",
+                daemon=True,
+            ).start()
+
+    def _activated(
+        self, old: subprocess.Popen[bytes] | None, background: _Background | None
+    ) -> subprocess.Popen[bytes]:
+        """A new worker that serves, and ``old`` no longer; else ``old`` serves on."""
+        replacement = self._spawn_ready_worker(background)
         old_may_be_quiesced = False
         try:
             if old is not None:
@@ -339,16 +458,7 @@ class WebSupervisor:
                 self._stop_failed_worker(old)
                 self.worker = None
             raise
-        self.worker = replacement
-        self._record_worker(replacement)
-        _LOG.info("web worker %d is ready", replacement.pid)
-        if old is not None:
-            threading.Thread(
-                target=self._drain_worker,
-                args=(old,),
-                name=f"web-worker-drain-{old.pid}",
-                daemon=True,
-            ).start()
+        return replacement
 
     def run(self) -> None:
         signal.signal(signal.SIGHUP, self.request_reload)
@@ -357,6 +467,7 @@ class WebSupervisor:
         self._replace_worker()
         try:
             while not self._stop.wait(_LOOP_POLL_S):
+                self._tend_background()
                 if self._reload.is_set():
                     self._reload.clear()
                     try:
@@ -388,6 +499,7 @@ class WebSupervisor:
                 self.worker.terminate()
                 self.worker.wait()
                 self._close_worker_control(self.worker)
+            self._stop_background(self.background)
             self.pid_file.unlink(missing_ok=True)
             self.listener.close()
 
@@ -402,7 +514,9 @@ def main() -> None:
     ensure_local_bin_on_path()
     raise_open_file_limit()
     listener = _open_listener()
-    WebSupervisor(listener, pid_file=_pid_file()).run()
+    WebSupervisor(
+        listener, pid_file=_pid_file(), own_program=_own_background_program
+    ).run()
 
 
 if __name__ == "__main__":

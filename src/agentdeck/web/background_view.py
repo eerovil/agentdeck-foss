@@ -27,7 +27,7 @@ import httpx
 
 from .. import error_reporting
 from ..jobs import FINAL_STATES
-from ..models import BACKGROUND_TASK_ACTIVITY, Session
+from ..models import Session
 from ..poller_engine import verification, workspace
 from ..providers import PROVIDERS
 from ..providers.base import BackgroundCommand
@@ -151,7 +151,7 @@ def has_background(app: Any, session: Session) -> bool:
     """Whether the chat's header shows its timer: held in memory only, as it is asked on
     every live update. A needs-you wait stays for as long as the chat lives, so it does not
     light the timer."""
-    if session.activity == BACKGROUND_TASK_ACTIVITY:
+    if session.only_command:
         return True
     state = app.state.app_state
     keys = set(state.chat_session_keys(session.key))

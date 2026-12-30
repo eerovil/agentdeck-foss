@@ -75,6 +75,15 @@ class LiveWindow:
         self._opened = live
         return frozenset(live)
 
+    @property
+    def opened_at(self) -> dict[str, float]:
+        """For the pair's other program (#6909): when each was opened, by the wall clock."""
+        return self._opened
+
+    def take_opened(self, opened: dict[str, float]) -> None:
+        for key, at in opened.items():
+            self._opened[key] = max(at, self._opened.get(key, 0.0))
+
     def _opened_now(self, key: str) -> bool:
         at = self._opened.get(key)
         return at is not None and self._clock() - at <= ON_DEMAND_S

@@ -75,7 +75,8 @@ made in step 1 and never shared with another instance:
   beside it.
 - Leftovers nothing reads any more, safe to delete: `binding.json`, `activation.json`, `current` and
   `generations/` (the approved copies, gone in #6096; make sure `poller.toml` does not still point
-  into them), `dispatch-acks/`, `dispatch-deferrals/`, `turn-watch/`, `turn-ends/`.
+  into them), `dispatch-acks/`, `dispatch-deferrals/`, `review-verdicts/`,
+  `ownership.json`, `turn-watch/`, `turn-ends/`.
 - `canary-evidence.json` — written by `scripts/poller_canary.py` and the acceptance artifact for
   #115: it records what each capability was judged on, and a step with no positive evidence is
   recorded as `unknown` rather than as a pass.

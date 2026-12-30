@@ -30,7 +30,7 @@ host behind the one heavy slot, as above. The ``kube`` lane instead hands the
 suite to ``scripts/kube_pytest.sh``, which runs it in a throwaway pod on a
 Kubernetes cluster and streams the local working copy in — so it costs this
 host one ``kubectl`` rather than four pytest workers, and several can run at
-once. ``mac`` is the same runner pointed at the Mac's own Kubernetes (#1597).
+once. ``desktop`` is the same runner pointed at another cluster (#2297).
 Each lane counts against its own pool, which is the entire point: a remote job
 that waited for the local slot would save nobody any time, and a job waiting on
 one cluster's queue must not leave the other cluster idle.
@@ -81,7 +81,6 @@ from .host_slots import (
 )
 from .host_slots import desktop_slot_paths as default_desktop_slot_paths
 from .host_slots import kube_slot_paths as default_kube_slot_paths
-from .host_slots import mac_slot_paths as default_mac_slot_paths
 from .job_scratch import JOB_SCRATCH_ENV, job_scratch_choice
 from .poller_engine import baseline, flaky
 from .poller_engine.baseline import extract_failures, extract_listed, extract_passed
@@ -96,12 +95,14 @@ from .poller_engine.workspace import (
 from .public_origin import PUBLIC_URL_ENV
 from .run_evidence import DEFAULT_DIRNAME as EVIDENCE_DIRNAME
 from .run_evidence import RunEvidenceLedger
+from .test_results import PLUGINS_ENV, RESULTS_ENV, Results, read_results, results_path_for_log
 from .test_timings import TIMINGS_ENV, read_timings, summarize, timings_path_for_log
-from .verification_baselines import DEFAULT_FILENAME as BASELINE_FILENAME
-from .verification_baselines import BaselineLedger
 
 log = logging.getLogger(__name__)
 
+# The folder of the queue's own pytest plugins. On a run's ``PYTHONPATH``, its entry point has
+# pytest write each test's result beside the log (#6859, ``test_results``).
+#
 # How a verification leaves its quarantined tests out (#3055): a standalone pytest plugin
 # matching whole test ids, told which ones through the environment. A local run loads it from
 # here; a pod runner that knows the plugin-file variable copies it into the pod.
@@ -172,18 +173,17 @@ class WorkRows:
             return [self._rows[index] for index in self._shared]
         return [self._rows[index] for index in sorted((*self._shared, *own))]
 
-# Where a job runs. ``local`` is this host behind the heavy slot; ``kube``, ``mac`` and
-# ``desktop`` are throwaway pods on a Kubernetes cluster each (#1368, #1597, #2297). Which
+# Where a job runs. ``local`` is this host behind the heavy slot; ``kube`` and
+# ``desktop`` are throwaway pods on a Kubernetes cluster each (#1368, #2297). Which
 # of the remote lanes this host has, which cluster profile each asks ``scripts/kube_pytest.sh``
 # for and what a person calls it all come from ``job-lanes.toml`` (``lane_settings``); a
 # remote lane the file does not list counts as down, so a host with no file runs everything
 # here (#3623). A lane's table may list ``aliases``, older names it is still known by.
 LOCAL = "local"
 KUBE = "kube"
-MAC = "mac"
 DESKTOP = "desktop"
-REMOTE_LANES = (KUBE, MAC, DESKTOP)
-LANES = (LOCAL, KUBE, MAC, DESKTOP)
+REMOTE_LANES = (KUBE, DESKTOP)
+LANES = (LOCAL, KUBE, DESKTOP)
 KUBE_PROFILE_ENV = "AGENTDECK_KUBE_PROFILE"
 
 # This host's remote lanes and the other projects that may use them (#3623)::
@@ -327,9 +327,7 @@ def spill_back_note(home: str) -> str:
 
 
 # Where a job the queue placed goes when its cluster answers "no room": once,
-# and only to a lane that can run it. Never to the Mac (#2297): the mac lane
-# runs only what names it with `--where mac`, so a full kube cluster fails the
-# job as before #2170 rather than sending it there.
+# and only to a lane that can run it.
 #
 # An agentdeck suite the queue sent to the kube lane because the desktop is marked
 # down (#2835) comes back to this host instead, since its first choice is away.
@@ -466,6 +464,9 @@ PROGRESS_TAIL_CHARS = 2000
 # enough for kube_pytest.sh to delete its pod, short enough that a wedged tree does not hold
 # its slot past the limit for long.
 KILL_GRACE_S = 30.0
+# How long a failed verification's message waits for its repeats (#6859), from its own end: one
+# message then tells both. 136 of the 160 rounds of repeats in December 2026 ended in five minutes.
+REPEATS_HOLD_S = 300.0
 # How much of the end of a log is read to find the failure summary (#1737). Far more than the
 # message tail, because six thousand tests can name a lot of failures — and still bounded,
 # because a run whose summary does not fit simply reports an incomplete list and never compares.
@@ -579,8 +580,8 @@ class Job:
     verified_workspace: dict[str, Any] | None = None
     # A verification job's evidence keyed by repository (#2148): ``cwd`` and every entry of
     # ``workspaces``, before the command and again after it succeeded. The singular fields
-    # above are still written, for the one checkout the job ran in, because the baseline
-    # ledger reads them and a row from before this reads only them.
+    # above are still written, for the one checkout the job ran in, because the
+    # follow-ups read them and a row from before this reads only them.
     tested_workspaces: dict[str, dict[str, Any]] | None = None
     verified_workspaces: dict[str, dict[str, Any]] | None = None
     # The head and repository a verification's checkout was at when it was submitted (#5186):
@@ -589,15 +590,10 @@ class Job:
     submitted_workspace: dict[str, Any] | None = None
     tested_branch: str = ""
     planning_pending: bool = False
-    result_id: str = ""
     result_class: str = ""
-    output_bytes: int = 0
-    output_sha256: str = ""
-    diagnostic_excerpt: str = ""
-    # What this run actually failed, and what it ran against (#1737). The failure list is
+    # What this run actually failed (#1737). The failure list is
     # extracted here because this is where the log is; whether it means a regression is decided
     # by the poller engine, which never touches a file.
-    environment: str = ""
     failures: tuple[str, ...] = ()
     failures_complete: bool = False
     # A job the queue submitted by itself for a verification (#2382): ``follows`` is that
@@ -709,14 +705,9 @@ class Job:
                 ),
                 tested_workspaces=_keyed_records(raw.get("tested_workspaces")),
                 verified_workspaces=_keyed_records(raw.get("verified_workspaces")),
-                result_id=str(raw.get("result_id", "")),
                 result_class=str(raw.get("result_class", "")),
-                output_bytes=int(raw.get("output_bytes", 0) or 0),
-                output_sha256=str(raw.get("output_sha256", "")),
-                diagnostic_excerpt=str(raw.get("diagnostic_excerpt", "")),
                 # Absent from any row written before #1737, which reads as a run whose
-                # failures were never extracted -- so it simply never compares.
-                environment=str(raw.get("environment", "")),
+                # failures were never extracted.
                 failures=tuple(str(item) for item in raw.get("failures") or ()),
                 failures_complete=bool(raw.get("failures_complete", False)),
                 follows=str(raw.get("follows", "")),
@@ -821,9 +812,7 @@ class JobQueue:
         notify: Notifier | None = None,
         slot_paths: list[Path] | None = None,
         kube_slot_paths: list[Path] | None = None,
-        mac_slot_paths: list[Path] | None = None,
         desktop_slot_paths: list[Path] | None = None,
-        baselines: BaselineLedger | None = None,
         evidence: RunEvidenceLedger | None = None,
         quarantine: Quarantine | None = None,
         poll_s: float = 1.0,
@@ -833,6 +822,7 @@ class JobQueue:
         notify_progress: ProgressNotifier | None = None,
         progress_interval_s: float = PROGRESS_INTERVAL_S,
         kill_grace_s: float = KILL_GRACE_S,
+        repeats_hold_s: float = REPEATS_HOLD_S,
         clock: Callable[[], float] = time.time,
         starred: Callable[[], Collection[str]] | None = None,
         checking_live: Callable[[], Collection[str]] | None = None,
@@ -877,9 +867,7 @@ class JobQueue:
         self._pending_messages: dict[str, str] = {}
         self._slot_paths = slot_paths
         self._kube_slot_paths = kube_slot_paths
-        self._mac_slot_paths = mac_slot_paths
         self._desktop_slot_paths = desktop_slot_paths
-        self._baselines = baselines or BaselineLedger(self._dir / BASELINE_FILENAME)
         self._evidence = evidence or RunEvidenceLedger(self._dir / EVIDENCE_DIRNAME)
         # Which tests a verification leaves out until their fix issue closes (#3055); None
         # leaves nothing out.
@@ -888,6 +876,7 @@ class JobQueue:
         self._notify_progress = notify_progress
         self._progress_interval_s = progress_interval_s
         self._kill_grace_s = kill_grace_s
+        self._repeats_hold_s = repeats_hold_s
         # Progress deliveries in flight, held so they are not collected half-way.
         self._progress_tasks: set[asyncio.Task] = set()
         self._poll_s = poll_s
@@ -923,12 +912,6 @@ class JobQueue:
                 default_kube_slot_paths()
                 if self._kube_slot_paths is None
                 else self._kube_slot_paths
-            )
-        if lane == MAC:
-            return (
-                default_mac_slot_paths()
-                if self._mac_slot_paths is None
-                else self._mac_slot_paths
             )
         if lane == DESKTOP:
             return (
@@ -1069,7 +1052,8 @@ class JobQueue:
         protected = {
             j.follows or j.id
             for j in self._jobs.values()
-            if j.planning_pending or (j.follows and not j.is_final)
+            # An unsent message tells of its repeats too (#6859).
+            if j.planning_pending or not _prunable(j)
         }
 
         def removable(job: Job) -> bool:
@@ -1103,7 +1087,11 @@ class JobQueue:
         self._notify_after.pop(job_id, None)
         if job is None:
             return
-        for path in (Path(job.log_path), timings_path_for_log(job.log_path)):
+        for path in (
+            Path(job.log_path),
+            timings_path_for_log(job.log_path),
+            results_path_for_log(job.log_path),
+        ):
             with contextlib.suppress(OSError):
                 path.unlink()
 
@@ -1820,7 +1808,6 @@ class JobQueue:
             tested_workspace=tested.as_record(),
             tested_branch=branch,
             tested_workspaces=tested_all,
-            environment=environment_identity(job.lane, tested.root or job.cwd),
         )
         limit = await asyncio.to_thread(self._time_limit, job)
         job = replace(job, time_limit_s=limit.seconds, time_limit_basis=limit.basis)
@@ -1860,6 +1847,8 @@ class JobQueue:
             # A job moved off a full cluster keeps the attempt that found it full
             # above its second run, so the log still says why it ran where it did.
             mode = "ab" if job.moved_from_lane else "wb"
+            # The first attempt's results are not this run's.
+            results_path_for_log(job.log_path).unlink(missing_ok=True)
             handle = open(job.log_path, mode)  # noqa: SIM115 -- closed in finally
             # A job that may outlive this runtime (#3248) runs in a scope of its own, outside
             # the runtime's cgroup that a restart tears down, and keeps its slot locked
@@ -2015,7 +2004,7 @@ class JobQueue:
             hidden = (
                 code == 0
                 and _reads_as_test_run(job)
-                and await asyncio.to_thread(_log_reports_failures, job)
+                and await asyncio.to_thread(_hides_failures, job, code)
             )
             failed = code != 0 or hidden
             if _is_verification(job) or job.follows:
@@ -2026,7 +2015,9 @@ class JobQueue:
                     verified_workspaces=after_all,
                 )
             if _is_verification(job) and failed:
-                present = await asyncio.to_thread(_failures_present_on_base, self._jobs[job.id])
+                present = await asyncio.to_thread(
+                    _failures_present_on_base, self._jobs[job.id], code
+                )
                 self._jobs[job.id] = replace(self._jobs[job.id], base_present=present)
             # A queued row carries no note of its own unless it was moved here
             # from a full cluster, which the finished run should still say.
@@ -2142,31 +2133,21 @@ class JobQueue:
     def _finish(self, job_id: str, *, state: str, exit_code: int | None, note: str) -> bool:
         job = self._jobs[job_id]
         classification = _result_class(job, state=state, exit_code=exit_code)
-        output_bytes, output_sha256, excerpt = _log_identity(job.log_path)
-        failures, failures_complete = _read_failures(job, succeeded=state == DONE)
+        results = _results(job, exit_code)
+        failures, failures_complete = _read_failures(
+            job, succeeded=state == DONE, results=results
+        )
         if state == FAILED and _says_tmp_filled(job, exit_code):
             # The full disk failed them, so this is no result of the tests (#5676). The class
             # is what the notice and the retry read (``flaky.tmp_filled``).
             classification, failures, failures_complete = "infrastructure", (), False
-        passed = (
-            extract_passed(read_tail(job.log_path, limit=FAILURE_SUMMARY_CHARS))
-            if job.follow_kind in {flaky.RERUN, flaky.BASE}
-            else ()
-        )
-        result_id = hashlib.sha256(
-            json.dumps(
-                {
-                    "job_id": job.id,
-                    "state": state,
-                    "exit_code": exit_code,
-                    "workspace": job.tested_workspace,
-                    "output_bytes": output_bytes,
-                    "output_sha256": output_sha256,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode()
-        ).hexdigest()
+        passed: tuple[str, ...] = ()
+        if job.follow_kind in {flaky.RERUN, flaky.BASE}:
+            passed = (
+                results.passed
+                if _decides(job, results)
+                else extract_passed(read_tail(job.log_path, limit=FAILURE_SUMMARY_CHARS))
+            )
         finished = replace(
             job,
             state=state,
@@ -2175,11 +2156,7 @@ class JobQueue:
             exit_code=exit_code,
             finished_at=self._clock(),
             note=note,
-            result_id=result_id,
             result_class=classification,
-            output_bytes=output_bytes,
-            output_sha256=output_sha256,
-            diagnostic_excerpt=excerpt,
             failures=failures,
             failures_complete=failures_complete,
             passed=passed,
@@ -2199,7 +2176,6 @@ class JobQueue:
         self._jobs[job_id] = finished
         self._prune(self._clock())
         if self._save():
-            self._record_baseline(finished)
             if _counts_as_duration(finished):
                 self._durations.record(
                     _duration_key(finished),
@@ -2240,17 +2216,6 @@ class JobQueue:
         self._save()
         return self._jobs[job_id]
 
-    def _record_baseline(self, job: Job) -> None:
-        """Keep this result if it is reusable as a base-branch baseline (#1737).
-
-        Deliberately after the queue's own save and never able to fail it: the baseline is a
-        cache, and a card whose verification finished must not be held up because a cache
-        write did not land.
-        """
-        entry = baseline.baseline_entry(job.to_dict())
-        if entry is not None:
-            self._baselines.record(entry)
-
     def _quarantined(self, job: Job, repository: str) -> tuple[str, ...]:
         """The quarantined tests this job leaves out: only a verification's ``pytest`` does.
 
@@ -2266,7 +2231,7 @@ class JobQueue:
         """Say when a rerun or base check exited 0 without running a test it was given (#4864).
 
         Its exit code alone reads as a pass, so the chat is told the run checked nothing about
-        those tests and counts for nothing; the next follow-up keeps off its lane.
+        those tests and counts for nothing.
         """
         missed = _not_run(finished)
         if not missed:
@@ -2286,8 +2251,9 @@ class JobQueue:
         """Tell the chat when this follow-up completed the evidence its verification needed.
 
         Nothing is written onto the verification: whether it counts is worked out from it and
-        its follow-ups wherever it is read (``flaky.forgiveness``, #2382). This only puts the
-        news in the completion message of the follow-up that brought the last piece.
+        its follow-ups wherever it is read (``flaky.forgiveness``, #2382). This only notes the
+        news on the follow-up that brought the last piece; the one message about the
+        verification repeats it (#6859).
         """
         if finished.follow_kind not in {flaky.RERUN, flaky.BASE}:
             return
@@ -2331,8 +2297,8 @@ class JobQueue:
         is resubmitted once. ``poller_engine.flaky.follow_up`` decides and bounds it; this only
         carries it out, and a follow-up that cannot be submitted is dropped rather than allowed
         to fail the job it follows; a refusal is said on that job, whose announcement waits
-        for this (#5503). Each follow-up tells the same chat when it
-        finishes, and the job it follows says it was scheduled.
+        for this (#5503). The job it follows tells the chat how they went, in one message
+        (``_announce``, #6859).
         """
         finished = self._jobs.get(job_id)
         if finished is None:
@@ -2506,6 +2472,17 @@ class JobQueue:
                 submitted_workspace=_claimed_workspace(verification),
             )
         else:
+            # Pinned to the lane the verification ran on (#6835): a result from another kind of
+            # machine proves nothing, so a queue-placed run gets none once its lane is marked down.
+            if (
+                verification.lane_defaulted
+                and not verification.workspaces
+                and verification.lane in lanes_down()
+            ):
+                raise JobError(
+                    f"{lane_label(verification.lane)}, where this ran, is marked down, and a run "
+                    "anywhere else would not show whether its failures are the commit's doing"
+                )
             tested = verification.tested_workspace or {}
             source = _lasting_cwd(_head_checkout(verification.cwd) or verification.cwd)
             if plan.kind == flaky.BASE:
@@ -2538,42 +2515,12 @@ class JobQueue:
                     newer.get("id"),
                 )
                 return
-            # ``-rA`` lists each passed test, the only proof one ran rather than skipped (#4197).
-            command = [
-                *flaky.environment(verification.command),
-                *_follow_up_pytest(verification, cwd),
-                *flaky.selection_options(verification.command),
-                "-rA",
-                "-q",
-                *plan.tests,
-            ]
-            down = self._skipped_lanes()
-            placed = _follow_up_lane(verification, cwd, command, down)
-            # A lane where an earlier follow-up skipped one of these tests would skip it again
-            # (#4864): the pod has no git checkout. The verification's own lane ran it.
-            skipped_on = {
-                job.lane
-                for job in self._jobs.values()
-                if job.follows == verification.id
-                and set(_not_run(job)) & set(plan.tests)
-            }
-            # Pinned there, not merely placed, so a full slot cannot spill it back; never to a
-            # lane marked down or just unreachable, which a pinned job would wait on.
-            if (
-                skipped_on
-                and placed["lane_defaulted"]
-                and verification.lane not in skipped_on | down
-            ):
-                placed = {"lane": verification.lane, "lane_defaulted": False}
-                where += (
-                    f" on {lane_label(verification.lane)}, as an earlier run elsewhere "
-                    "skipped them"
-                )
+            command = _repeat_command(verification, cwd, plan.tests)
 
             def rerun_note(follow: Job) -> str:
                 count = len(plan.tests)
                 return (
-                    f"The queue is running its {count} failing test{'' if count == 1 else 's'} "
+                    f"The queue repeats its {count} failing test{'' if count == 1 else 's'} "
                     f"on {where} as job {follow.id}. If a same-commit run passes them, or they "
                     "also fail on the merge base, this verification counts as green."
                 )
@@ -2582,7 +2529,7 @@ class JobQueue:
                 planning=(finished.id, rerun_note),
                 command=command,
                 cwd=cwd,
-                **placed,
+                lane=verification.lane,
                 session_key=verification.session_key,
                 label=f"{plan.kind} of verification {verification.id}",
                 work_id=verification.work_id,
@@ -2624,6 +2571,20 @@ class JobQueue:
             or job.id in self._following
         ):
             return
+        if self._held(current):
+            return  # the dispatch loop looks again
+        first = self._told_by(current)
+        if first is not None and (
+            first.id in self._announcing or first.id in self._pending_messages
+        ):
+            return  # its text was fixed before this ended: told by itself, after that one
+        if first is not None:
+            self._jobs[job.id] = replace(current, notified=True)
+            self._save()
+            self._notify_after.pop(job.id, None)
+            if first.id != job.id:
+                await self._announce(first)
+            return
         if _result_speaks_for_itself(current) and not self._waits_on_it(current):
             # Its chat hears of it with its next message (#4306); a note not kept is the
             # silence of before.
@@ -2657,8 +2618,18 @@ class JobQueue:
         try:
             message = self._pending_messages.get(job.id)
             if message is None:
-                followed_up = any(other.follows == current.id for other in self._jobs.values())
-                message = job_message(current, followed_up=followed_up)
+                followed_up = self._repeating(current)
+                repeats = self._ended_repeats(current)
+                message = job_message(
+                    current,
+                    followed_up=followed_up,
+                    repeats=repeats,
+                    forgiven=self._forgiven(current),
+                )
+                if not followed_up:
+                    # Told here, so none tells it again, whichever the dispatch loop saw first.
+                    for repeat in repeats:
+                        self._jobs[repeat.id] = replace(self._jobs[repeat.id], notified=True)
                 if current.state == FAILED and _is_verification(current) and current.failures:
                     # The delivery receipt fingerprints the entire text, and a crash replay
                     # may word it anew: a follow-up can arrive in between.
@@ -2690,6 +2661,61 @@ class JobQueue:
             self._defer_or_give_up(job.id, "the delivery raised", host_busy=False)
         finally:
             self._announcing.discard(job.id)
+
+    def _follows_of(self, job: Job) -> list[Job]:
+        return [other for other in self._ordered() if other.follows == job.id]
+
+    def _repeating(self, job: Job) -> bool:
+        """Whether a follow-up of ``job`` is being prepared, waits, runs or is being decided."""
+        return job.id in self._preparing or any(
+            not other.is_final
+            or other.planning_pending
+            or other.id in self._following
+            or self._repeating(other)
+            for other in self._follows_of(job)
+        )
+
+    def _held(self, job: Job) -> bool:
+        """Whether ``job``'s message still waits for its follow-ups, to tell both at once."""
+        return self._repeating(job) and (
+            self._clock() < (job.finished_at or 0.0) + self._repeats_hold_s
+        )
+
+    def _told_by(self, job: Job) -> Job | None:
+        """The job whose message tells the end of ``job``, which then sends none (#6859).
+
+        A repeat is told by the run it is for, or, once that one's message has gone, by the last
+        repeat. A run with no test result is told by its resubmission. ``None``: by itself.
+        Worked out from the rows alone, so a restart comes to the same answer.
+        """
+        if job.follow_kind in {flaky.RERUN, flaky.BASE}:
+            first = self._jobs.get(job.follows)
+            if first is None or (first.notified and not self._repeating(first)):
+                return None
+            return first
+        again = [other for other in self._follows_of(job) if other.follow_kind == flaky.RESUBMIT]
+        if again and not self._repeating(job):
+            return again[-1]
+        return None
+
+    def _forgiven(self, job: Job) -> bool:
+        """Whether ``job``, or the verification it repeats, counts as green by its repeats."""
+        if job.follow_kind in {flaky.RERUN, flaky.BASE}:
+            job = self._jobs.get(job.follows, job)
+        rows = [other.to_dict() for other in self._jobs.values()]
+        return bool(flaky.forgiveness(job.to_dict(), rows))
+
+    def _ended_repeats(self, job: Job) -> list[Job]:
+        """The repeats the message about ``job`` tells of: its own, or the ones beside it."""
+        first = job.follows if job.follow_kind in {flaky.RERUN, flaky.BASE} else job.id
+        return [
+            other
+            for other in self._ordered()
+            if other.follows == first
+            and other.id != job.id
+            and other.is_final
+            and other.follow_kind in {flaky.RERUN, flaky.BASE}
+        ]
 
     def _superseding(self, job: Job) -> Job | None:
         """The newer verification that leaves this follow-up's verification behind (#5186).
@@ -3019,9 +3045,8 @@ def _result_speaks_for_itself(job: Job) -> bool:
     itself: the merge waits on the evidence, not on the chat, so the wake-up had nothing to say.
 
     Everything else still wakes the chat. A run that passed on a tree that moved or was unclean
-    proves nothing, and only the chat can run it again. A poller Run's job is left out because
-    the poller holds its card until the job's message is delivered and then expects the
-    worker's report (``awaited_run_job``).
+    proves nothing, and only the chat can run it again. A poller Run's job (no new one since #3732)
+    always tells its chat.
     """
     if not _is_verification(job) or not job.work_id or job.run_id:
         return False
@@ -3100,27 +3125,6 @@ def _read_unreachable(path: Path) -> dict[str, float]:
 def _clock_time(at: float) -> str:
     """``at`` as this host's local HH:MM."""
     return time.strftime("%H:%M", time.localtime(at))
-
-
-def _log_identity(path: str) -> tuple[int, str, str]:
-    """Hash a full log incrementally while retaining only its bounded tail."""
-    digest = hashlib.sha256()
-    total = 0
-    tail = bytearray()
-    try:
-        with Path(path).open("rb") as handle:
-            while chunk := handle.read(64 * 1024):
-                total += len(chunk)
-                digest.update(chunk)
-                tail.extend(chunk)
-                if len(tail) > NOTIFY_TAIL_CHARS * 4:
-                    del tail[: len(tail) - NOTIFY_TAIL_CHARS * 4]
-    except OSError:
-        return 0, "", ""
-    text = bytes(tail).decode("utf-8", errors="replace").rstrip()
-    if len(text) > NOTIFY_TAIL_CHARS:
-        text = "…" + text[-NOTIFY_TAIL_CHARS:]
-    return total, digest.hexdigest(), text
 
 
 def _argv(job: Job) -> list[str]:
@@ -3207,10 +3211,13 @@ def _checkout_pytest() -> list[str]:
 def _not_run(job: Job) -> tuple[str, ...]:
     """``flaky.not_run`` for this job, trusted only when its log's tail holds pytest's short
     test summary: a summary cut off before its header lists no pass at all, which would read
-    every test as skipped (#4864)."""
+    every test as skipped (#4864). A whole result file needs no log."""
     missed = flaky.not_run(job.to_dict())
     if not missed:
         return ()
+    results = _results(job, job.exit_code)
+    if _decides(job, results):
+        return tuple(test for test in missed if test not in results.ran)
     text = read_tail(job.log_path, limit=FAILURE_SUMMARY_CHARS)
     if "short test summary info" not in text:
         return ()
@@ -3219,14 +3226,51 @@ def _not_run(job: Job) -> tuple[str, ...]:
     return tuple(test for test in missed if test not in ran)
 
 
+def _repeat_command(verification: Job, checkout: str, tests: Iterable[str]) -> list[str]:
+    """The verification's own command with ``tests`` in place of the words that named its tests
+    (#6859), started as ``checkout`` needs.
+
+    pytest itself said which words those were, so ``-m browser`` or ``-c other.ini`` stays. When
+    it did not, only the options known to turn skipped tests on are kept (#6360). ``-rA`` lists
+    each passed test, for a run whose result file cannot be read (#4197).
+    """
+    start = [*flaky.environment(verification.command), *_follow_up_pytest(verification, checkout)]
+    options = _options_without_tests(verification)
+    if options is None:
+        options = flaky.selection_options(verification.command)
+        return [*start, *options, "-rA", "-q", *tests]
+    return [*start, *options, "-rA", *tests]
+
+
+def _options_without_tests(verification: Job) -> list[str] | None:
+    """What followed ``pytest`` in the command, less the words that named tests; ``None`` when
+    those are not known for certain."""
+    results = _results(verification, verification.exit_code)
+    if not _decides(verification, results):
+        return None
+    words = verification.command[len(flaky.environment(verification.command)) :]
+    if words[:2] == ["uv", "run"]:
+        words = words[2:]
+    launcher = 3 if words[1:3] == ["-m", "pytest"] else 1
+    words = words[launcher:]
+    if any(verification.cwd in word for word in words if word not in results.named):
+        return None  # an option that would read the first checkout, not the repeat's
+    for name in results.named:
+        # Twice may be an option's value (``-k tests tests``); not at all came from a file.
+        if words.count(name) != results.named.count(name) or "--" in words:
+            return None
+    return [word for word in words if word not in results.named]
+
+
 def _follow_up_lane(
     verification: Job, cwd: str, command: list[str], down: frozenset[str] | None = None
 ) -> dict[str, Any]:
-    """Where a verification's follow-up job runs, and whether the queue may move it (#3043).
+    """Where a verification run again whole goes, and whether the queue may move it (#3043).
+    A rerun of its failing tests or a merge-base check stays on its lane instead (#6835).
 
     A lane the submitter named is kept. A lane the queue chose is chosen again, as for a
     fresh submission — a pod first, even when the verification only reached this host by
-    fallback — and the follow-up may spill and fall back exactly as the verification could,
+    fallback — and the new run may spill and fall back exactly as the verification could,
     rather than waiting for this host's one slot while the dev cluster has room. One that
     also tested another checkout stays here and is not moved, because a pod receives only
     its own (#2148) and a rerun does not carry the other checkouts that would hold it here.
@@ -3300,14 +3344,39 @@ def _reads_as_test_run(job: Job) -> bool:
     return _is_verification(job) or bool(job.follows) or any("pytest" in p for p in job.command)
 
 
+def _results(job: Job, exit_code: int | None) -> Results:
+    return read_results(results_path_for_log(job.log_path), exit_code)
+
+
+def _decides(job: Job, results: Results) -> bool:
+    """Whether the result file alone says how the tests went (#6859): it is whole, and the job
+    was one plain pytest. A script may run another pytest where the file cannot see it."""
+    return results.whole and flaky.runs_pytest(job.command)
+
+
+def _hides_failures(job: Job, exit_code: int) -> bool:
+    """Whether a job that exited zero had failing tests all the same (#4565)."""
+    results = _results(job, exit_code)
+    if results.failures:
+        return True
+    return not _decides(job, results) and _log_reports_failures(job)
+
+
 def _log_reports_failures(job: Job) -> bool:
     """Whether a job that exited zero still reports failed or erroring tests in its log."""
     return baseline.reports_failures(read_tail(job.log_path, limit=FAILURE_SUMMARY_CHARS))
 
 
-def _read_failures(job: Job, *, succeeded: bool = False) -> tuple[tuple[str, ...], bool]:
-    """The failing test ids in this job's log, each made whole by the per-test record when the
-    suite kept one: a parametrized id can hold `` - `` itself (#3865)."""
+def _read_failures(
+    job: Job, *, succeeded: bool = False, results: Results | None = None
+) -> tuple[tuple[str, ...], bool]:
+    """The failing test ids of this job, and whether that is all of them: from its result file
+    when that decides (#6859), else from its log, each made whole by the per-test record when
+    the suite kept one: a parametrized id can hold `` - `` itself (#3865)."""
+    results = results or Results()
+    if _decides(job, results):
+        found = results.failures
+        return found[: baseline.MAX_FAILURES], len(found) <= baseline.MAX_FAILURES
     if succeeded:
         return extract_failures("", succeeded=True)
     known = [
@@ -3315,6 +3384,7 @@ def _read_failures(job: Job, *, succeeded: bool = False) -> tuple[tuple[str, ...
         for timing in read_timings(timings_path_for_log(job.log_path))
         if timing.outcome in {"failed", "error"}
     ]
+    known += results.failures
     text = read_tail(job.log_path, limit=FAILURE_SUMMARY_CHARS)
     failures, complete = extract_failures(text, succeeded=succeeded, known=known)
     if complete and not failures and baseline.reports_failures(text):
@@ -3325,10 +3395,14 @@ def _read_failures(job: Job, *, succeeded: bool = False) -> tuple[tuple[str, ...
         # the cut even when only one remains after it (#4197). One pytest prints one summary,
         # so only its header inside the tail proves the list whole.
         complete = False
+    if not set(results.failures) <= set(failures):
+        failures = tuple(sorted({*failures, *results.failures}))
+        complete = complete and len(failures) <= baseline.MAX_FAILURES
+        failures = failures[: baseline.MAX_FAILURES]
     return failures, complete
 
 
-def _failures_present_on_base(job: Job) -> tuple[str, ...] | None:
+def _failures_present_on_base(job: Job, exit_code: int | None = None) -> tuple[str, ...] | None:
     """Which of this run's failing tests its merge base already has, or None if unknown.
 
     Read from the base commit's own files: a test whose file or ``def`` is not there is one the
@@ -3338,7 +3412,7 @@ def _failures_present_on_base(job: Job) -> tuple[str, ...] | None:
     import re
     import subprocess
 
-    failures, _complete = _read_failures(job)
+    failures, _complete = _read_failures(job, results=_results(job, exit_code))
     base = str((job.tested_workspace or {}).get("base_head") or "")
     if not failures or not base:
         return None
@@ -3583,24 +3657,6 @@ def kube_image_tag(root: Path) -> str:
     return digest.hexdigest()[:12]
 
 
-def environment_identity(lane: str, root: str) -> str:
-    """What a result is only comparable with another result of (#1737).
-
-    The lane, because a pod and this host are different machines, and the dependency set the
-    lane installs from — the same digest the runner image is tagged with, so a lockfile change
-    invalidates a baseline by simply not matching it.
-
-    Empty when the dependencies cannot be read. An environment nobody can name is one no
-    comparison may be made in, and the engine treats the empty answer as exactly that.
-    """
-    if not lane or not root:
-        return ""
-    try:
-        return f"{lane}:{kube_image_tag(Path(root))}"
-    except OSError:
-        return ""
-
-
 def kube_image_ledger_path() -> Path:
     """Where this host records the runner-image tags it knows are baked."""
     override = os.environ.get("AGENTDECK_KUBE_IMAGE_LEDGER")
@@ -3797,7 +3853,7 @@ def default_lane(
     For the agentdeck checkout that is the desktop (#2297): a machine of our own,
     idle most of the time, where a shared cluster's CI nodes are busy with other
     builds. The queue moves such a job on to the kube lane when the desktop is busy,
-    full or switched off, and never to the Mac. Another project's suites cannot run
+    full or switched off. Another project's suites cannot run
     on the desktop, so they still take the kube lane.
 
     A remote pod first, whenever a remote lane can honour the command:
@@ -3875,18 +3931,21 @@ def _child_env(job: Job, scratch: str = "") -> dict[str, str]:
     # passes the folder it checked then.
     if scratch and job.lane not in REMOTE_LANES:
         env["TMPDIR"] = scratch
+    env[RESULTS_ENV] = str(results_path_for_log(job.log_path))
+    if job.lane in REMOTE_LANES:
+        env[PLUGINS_ENV] = str(QUARANTINE_PLUGIN_DIR)
+    else:
+        env["PYTHONPATH"] = os.pathsep.join(
+            part for part in (str(QUARANTINE_PLUGIN_DIR), env.get("PYTHONPATH", "")) if part
+        )
     if job.quarantined:
         env[QUARANTINE_ENV] = json.dumps(list(job.quarantined))
         if job.lane in REMOTE_LANES:
             env[QUARANTINE_PLUGIN_FILE_ENV] = str(QUARANTINE_PLUGIN_DIR / f"{QUARANTINE_PLUGIN}.py")
-        else:
-            env["PYTHONPATH"] = os.pathsep.join(
-                part for part in (str(QUARANTINE_PLUGIN_DIR), env.get("PYTHONPATH", "")) if part
-            )
     profile = kube_profile(job.lane)
     if profile is not None:
         # Set rather than defaulted to, so a stray value in the queue's own
-        # environment cannot send a mac job to the dev cluster or the reverse.
+        # environment cannot send a desktop job to the dev cluster or the reverse.
         env[KUBE_PROFILE_ENV] = profile
     return env
 
@@ -4253,11 +4312,40 @@ def _nothing_left_to_run(job: Job) -> bool:
     return bool(tests) and all(test in left_out for test in tests)
 
 
-def job_message(job: Job, *, followed_up: bool = False) -> str:
+def _repeat_lines(repeats: list[Job]) -> list[str]:
+    """How a failed verification's repeats went, for the one message that tells both (#6859)."""
+    lines = ["Repeats of the failing tests:"]
+    for repeat in repeats:
+        where = "the merge base" if repeat.follow_kind == flaky.BASE else "the same commit"
+        went = [
+            f"{word} {', '.join(tests)}"
+            for word, tests in (
+                ("passed", [test for test in repeat.passed if test not in repeat.failures]),
+                ("failed", repeat.failures),
+                ("did not run", _not_run(repeat)),
+            )
+            if tests
+        ]
+        lines.append(
+            f"- Job {repeat.id} on {where}: "
+            + ("; ".join(went) or f"{repeat.state}, no test result")
+            + f" (output: {repeat.log_path})"
+        )
+    return lines
+
+
+def job_message(
+    job: Job,
+    *,
+    followed_up: bool = False,
+    repeats: list[Job] | None = None,
+    forgiven: bool = False,
+) -> str:
     """What the submitting chat is told when its job ends.
 
     ``followed_up`` says the queue already reruns or resubmits this job's failures itself, and
-    its note says so: advice to recheck them by hand would then contradict it.
+    its note says so: advice to recheck them by hand would then contradict it. ``repeats`` are
+    the ones that have ended, told in the same message; ``forgiven`` says they cleared ``job``.
     """
     outcome = {
         DONE: "finished successfully",
@@ -4275,7 +4363,15 @@ def job_message(job: Job, *, followed_up: bool = False) -> str:
     cut_off = job.state == INTERRUPTED and bool(job.started_at)
     if cut_off:
         outcome = f"was cut off by a runtime restart after {_cut_off_minutes(job)} min"
+    asked = job.follow_kind in {flaky.RERUN, flaky.BASE}
+    if forgiven and not asked:
+        outcome += ", but counts as green after its repeats"
     lines = [f"Your queued job {job.id} {outcome}."]
+    if job.follow_kind == flaky.RESUBMIT:
+        lines.append(
+            f"It is the queue's second run of your job {job.follows}, "
+            "which ended with no test result."
+        )
     if job.exit_code is not None:
         lines.append(f"Exit code: {job.exit_code}")
     if job.started_at and job.finished_at and not cut_off:
@@ -4299,7 +4395,13 @@ def job_message(job: Job, *, followed_up: bool = False) -> str:
     if nothing_left:
         rerun = list(NOTHING_LEFT_LINES)
     else:
-        rerun = [] if followed_up or job.follows else _failing_tests_lines(job, tail)
+        rerun = [] if followed_up or forgiven or asked else _failing_tests_lines(job, tail)
+        told = _repeat_lines(repeats) if repeats else []
+        if told and not asked and repeats[-1].note:
+            told.append(repeats[-1].note)  # the verdict, or why nothing more was tried
+        if (told or asked) and not forgiven and not followed_up:
+            told.append("The verification stays red.")
+        rerun = [*told, *([""] if told and rerun else []), *rerun]
     if rerun:
         lines.append("")
         lines.extend(rerun)

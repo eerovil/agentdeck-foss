@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from chat_rows import continue_chat, give_chats
 from watchfiles import Change
 
 from agentdeck import collector as collector_module
@@ -609,8 +610,8 @@ async def test_an_earlier_leg_question_reads_the_current_leg_from_its_start(tmp_
         session_id="thread-current",
         status=SessionStatus.IDLE,
     )
-    state.budget_db.ensure_session_chats((old_key,))
-    state.budget_db.append_chat_leg(old_key, current.key)
+    give_chats(state.budget_db, (old_key,))
+    continue_chat(state.budget_db, old_key, current.key)
     # The control-plane link can land before the next provider scan installs
     # the successor in state. Selection must trust the durable chat identity,
     # not fall back to the predecessor merely because it is still resolvable.
@@ -679,8 +680,8 @@ async def test_a_sweep_never_brings_back_an_old_legs_answered_question(tmp_path)
         last_activity=now,
         last_event_seq=2,
     )
-    state.budget_db.ensure_session_chats((old.key, lone.key))
-    state.budget_db.append_chat_leg(old.key, current.key)
+    give_chats(state.budget_db, (old.key, lone.key))
+    continue_chat(state.budget_db, old.key, current.key)
     for session in (old, current, lone):
         state.update_session(session)
     for session in (old, lone):  # each said it waits, so its last message is its question
@@ -752,15 +753,9 @@ async def test_a_question_derived_for_an_idle_chat_is_not_rewritten_every_scan(t
             reads.append(after_seq)
             return [event for event in transcript if event.seq > after_seq]
 
-    writes: list[str] = []
-    for name in ("record_open_question", "delete_open_question"):
-        real = getattr(db, name)
-
-        def spy(*args, _real=real, _name=name):
-            writes.append(_name)
-            return _real(*args)
-
-        setattr(db, name, spy)
+    writes: list = []
+    real = db.saves.put
+    db.saves.put = lambda sessions, change: (writes.append(sessions), real(sessions, change))[1]
 
     for _ in range(4):
         await collector._reconcile_open_questions(Provider(), account, [session])
@@ -821,3 +816,23 @@ async def test_a_question_answered_between_the_scan_and_the_read_still_clears(tm
     await collector._reconcile_open_questions(Provider(), account, [fresh])
 
     assert state.open_question_for(key) is None
+
+
+@pytest.mark.asyncio
+async def test_a_scan_asked_for_without_waiting_ends_with_the_collector(monkeypatch):
+    """#6722: it went on after the database was closed."""
+    collector = Collector(AppConfig(), AppState())
+    begun, ended = asyncio.Event(), []
+
+    async def scan_now(_account_key):
+        begun.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.append(True)
+
+    monkeypatch.setattr(collector, "scan_now", scan_now)
+    collector.scan_soon("claude_code:test")
+    await begun.wait()
+    await collector.stop()
+    assert ended == [True]

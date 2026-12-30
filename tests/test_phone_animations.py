@@ -13,8 +13,8 @@ PHONE = "@media (hover: none) and (pointer: coarse) {"
 #: Endless animations a phone keeps: each ends by itself, or shows an open microphone.
 KEPT = {
     ".refresh-nav-link.is-refreshing svg",
-    '.inject-form [data-voice-mic][data-voice-state="listening"]',
-    '.inject-form .speech-button[aria-pressed="true"]',
+    '.chat-box [data-voice-mic][data-voice-state="listening"]',
+    '.chat-box .speech-button[aria-pressed="true"]',
     '.new-chat .speech-button[aria-pressed="true"]',
     ".send-spinner",
     ".inject-result.start-status.waiting::before",

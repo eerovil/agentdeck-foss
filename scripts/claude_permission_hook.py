@@ -19,7 +19,8 @@ Installed for owned Claude workers through the deck's ``--settings`` file
 Any failure prints nothing and exits 0: a broken hook leaves the block in place
 and never approves anything. The runtime is reached over its own Unix socket,
 not the web process, so a web deploy does not interrupt a wait; a runtime that
-is briefly unreachable is retried until it answers.
+is briefly unreachable is retried until it answers. With the new core (#6694) its
+runner has the chats and answers beside the runtime; the runtime then knows no chat.
 """
 
 from __future__ import annotations
@@ -63,8 +64,15 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self._path)
 
 
+def _asked_program() -> str:
+    """The runner's socket while there is one: only the program that has the chats makes it."""
+    folder = Path(runtime_socket()).parent
+    runner = folder.with_name(f"{folder.name}-runner") / "runner.sock"  # as runner_socket_path
+    return str(runner) if runner.exists() else runtime_socket()
+
+
 def _call(method: str, path: str, body: dict | None = None, *, timeout: float = 10.0) -> dict:
-    connection = _UnixConnection(runtime_socket(), timeout)
+    connection = _UnixConnection(_asked_program(), timeout)
     try:
         payload = json.dumps(body).encode() if body is not None else None
         headers = {"content-type": "application/json"} if payload is not None else {}

@@ -132,9 +132,12 @@ async def test_a_services_process_out_of_reach_shows_in_the_top_bar_and_healthz(
     templates = Jinja2Templates(
         directory=str(Path(services_link.__file__).parent / "web" / "templates")
     )
+    templates.env.filters["reltime_ago"] = str
     templates.env.globals.update(
         deployment_status=lambda: SimpleNamespace(available=False),
         github_suspensions=lambda: [],
+        github_silences=lambda: (),
+        not_live_since=lambda: None,
         services_unreachable=follower.unreachable,
     )
     app_state = SimpleNamespace(services_follower=follower)

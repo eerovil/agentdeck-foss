@@ -65,6 +65,8 @@ names another call.
   For a job another chat queued, whose end is told only to that chat, check every minute:
   `out=$(~/agentdeck/.venv/bin/agentdeck job status <id>) || exit 1;
   grep -qE '^[^ ]+ +(queued|running)' <<<"$out" && exit 3; echo "$out"`.
+  List your waits before you delete one, because registering the same wait again
+  updates the old one in place. Cancel a time wait once what it was for has happened.
   Before you register a check, run it once under `env -i` with only `PATH`,
   `XDG_RUNTIME_DIR` and the tokens `~/.bashrc` exports (`mcp-call` also needs
   `CLAUDE_CONFIG_DIR`), both while not yet and on done. Keep its read bounded, use no

@@ -1,7 +1,17 @@
 import base64
+import itertools
 import json
+import os
+import threading
+import time
+from types import SimpleNamespace
 
+import pytest
+
+from agentdeck.models import Account
 from agentdeck.providers.claude_code import registry
+from agentdeck.providers.claude_code.provider import ClaudeCodeProvider
+from agentdeck.state import AppState
 
 
 def _si_token(session_id: str) -> str:
@@ -75,15 +85,24 @@ def test_session_deep_link_none_when_proc_missing(make_proc):
     assert registry.session_deep_link(9999, proc_root=make_proc.root) is None
 
 
+_STAMPS = itertools.count(1_700_000_000)
+
+
+def _stamp(*paths):
+    """Give what was just changed a time of its own.
+
+    These tests jump the clock past the wait for a file or folder to settle, but not the
+    filesystem's: two changes within one of its ticks carry the same time (#6937).
+    """
+    for path in paths:
+        stamp = next(_STAMPS)
+        os.utime(path, (stamp, stamp))
+
+
 def test_a_settled_file_is_read_once_until_it_moves(tmp_path, monkeypatch):
     """#4639: the liveness sweep re-read every process file the CLI ever left behind."""
-    import itertools
-    import os
-    import time
-
     sessions = tmp_path / "sessions"
     sessions.mkdir()
-    stamps = itertools.count(1_700_000_000)
     reads: list[str] = []
     real = registry._read_entry
     monkeypatch.setattr(registry, "_read_entry", lambda p: (reads.append(p.name), real(p))[1])
@@ -93,9 +112,7 @@ def test_a_settled_file_is_read_once_until_it_moves(tmp_path, monkeypatch):
     def write(name, session_id):
         text = json.dumps({"pid": 7, "sessionId": session_id})
         (sessions / name).write_text(text)
-        # Each write its own second: the clock here jumps, the filesystem's does not.
-        stamp = next(stamps)
-        os.utime(sessions / name, (stamp, stamp))
+        _stamp(sessions / name, sessions)
 
     def ids():
         reads.clear()
@@ -116,11 +133,130 @@ def test_a_settled_file_is_read_once_until_it_moves(tmp_path, monkeypatch):
     assert ids() == ["cc", "bb"] and "1.json" in reads
     write("new.tmp", "dd")
     os.replace(sessions / "new.tmp", sessions / "2.json")
+    _stamp(sessions)
     assert ids() == ["cc", "dd"]
     (sessions / "bad.json").write_text('{"pid": 8, "sessionId": "ff"}')
     assert ids() == ["cc", "dd", "ff"]
     (sessions / "bad.json").unlink()
     (sessions / "1.json").unlink()
+    _stamp(sessions)
     assert ids() == ["dd"]
     write("1.json", "ee")
     assert ids() == ["ee", "dd"]
+
+
+def _look_counter(monkeypatch):
+    looked: list[str] = []
+    real = registry.os.stat
+    monkeypatch.setattr(
+        registry.os, "stat", lambda p, *a, **k: (looked.append(str(p)), real(p, *a, **k))[1]
+    )
+    return looked
+
+
+def _process_file(sessions, pid, session_id, started="1"):
+    path = sessions / f"{pid}.json"
+    path.write_text(json.dumps({"pid": pid, "sessionId": session_id, "procStart": started}))
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    return path
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch, make_proc):
+    """Files of ended processes and one that runs (4242), read until nothing is new."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    clock = [time.time() + 60]
+    monkeypatch.setattr(registry.time, "time", lambda: clock[0])
+    make_proc(4242, starttime="1")
+
+    def alive():
+        entries = registry.read_registry(tmp_path)
+        return {e.session_id for e in entries if registry.is_alive(e, make_proc.root)}
+
+    return SimpleNamespace(root=tmp_path, sessions=sessions, clock=clock, alive=alive)
+
+
+@pytest.mark.parametrize("ended", [3, 300])
+def test_a_look_costs_the_same_however_many_processes_have_ended(folder, monkeypatch, ended):
+    """#6889: 10,000 left-over files were looked at on each change, on the event loop."""
+    for pid in range(100_000, 100_000 + ended):
+        _process_file(folder.sessions, pid, f"s{pid}")
+    _process_file(folder.sessions, 4242, "runs")
+    for _ in range(3):
+        assert folder.alive() == {"runs"}
+    looked = _look_counter(monkeypatch)
+    assert folder.alive() == {"runs"}
+    assert len(registry.read_registry(folder.root)) == ended + 1  # what they said is kept
+    assert looked == [str(folder.sessions), str(folder.sessions / "4242.json")] * 2
+    looked.clear()
+    assert len(registry.known_registry(folder.root)) == ended + 1 and looked == []
+
+
+def test_a_new_process_with_an_ended_ones_number_is_seen(folder, make_proc):
+    """The CLI writes over the ended one's file, first or only after its new key file."""
+    file = _process_file(folder.sessions, 4300, "old", started="5")
+    for _ in range(3):
+        assert folder.alive() == set()
+    make_proc(4300, starttime="9")
+    (folder.sessions / "4300.abc.key").write_text("")
+    _stamp(folder.sessions)
+    assert folder.alive() == set() == folder.alive()  # not written over yet
+    file.write_text(json.dumps({"pid": 4300, "sessionId": "new", "procStart": "9"}))
+    assert folder.alive() == {"new"}
+
+
+def test_an_ended_file_that_changed_unseen_is_found_by_the_look_at_all(folder, monkeypatch):
+    file = _process_file(folder.sessions, 4300, "old")
+    for _ in range(3):
+        folder.alive()
+    file.write_text(json.dumps({"pid": 4242, "sessionId": "late", "procStart": "1"}))
+    assert folder.alive() == set()
+    now = time.monotonic()
+    monkeypatch.setattr(registry.time, "monotonic", lambda: now + registry._EVERY_FILE_S + 1)
+    assert folder.alive() == {"late"}
+
+
+def test_a_failed_read_of_a_process_does_not_end_it(folder, monkeypatch):
+    _process_file(folder.sessions, 4242, "runs")
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "proc_starttime", lambda *a: None)
+        assert folder.alive() == set()
+    assert folder.alive() == {"runs"}
+
+
+async def test_a_start_reads_the_files_off_the_main_loop(fake_config_dir, monkeypatch):
+    """The start's own sweep was the first to ask, so it read every file on the loop (#6889)."""
+    readers, swept = [], []
+    read = registry._read_folder
+
+    def noted(*args):
+        readers.append(threading.current_thread())
+        return read(*args)
+
+    monkeypatch.setattr(registry, "_read_folder", noted)
+
+    class Client:
+        def __init__(self, on_change):
+            self.on_change = on_change
+
+        async def probe(self):
+            self.on_change()
+            swept.append(True)
+
+        def supports(self, _):
+            return False
+
+        async def watch(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    provider = ClaudeCodeProvider()
+    monkeypatch.setattr(provider, "make_client", lambda account, on_change, **_: Client(on_change))
+    account = Account("claude_code:main", "claude_code", "main", fake_config_dir.path)
+    await provider.start_account(account, AppState())
+    await provider.stop_account(account)
+    assert swept and readers
+    assert threading.main_thread() not in readers

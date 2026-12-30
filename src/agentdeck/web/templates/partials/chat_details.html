@@ -1,0 +1,68 @@
+<div id="chat-more" class="chat-more" popover aria-label="Chat details and controls">
+  <div class="detail-meta">
+    <span class="chip chat-working" data-chat-working data-panel="status" role="status">{{ panels.status }}</span>
+    <span data-panel="chat-model">{{ panels['chat-model']|safe }}</span>
+    <span class="chip" data-panel="account">{{ panels.account }}</span>
+    {% if session.cwd %}<span class="chip cwd">{{ session.cwd }}</span>{% endif %}
+    {% if session.deep_link %}<a class="chip" href="{{ session.deep_link }}" target="_blank" rel="noopener">{{ session.deep_link_label or 'open session' }} ↗</a>{% endif %}
+  </div>
+  {% include "partials/assistant_session_details.html" %}
+  <div class="detail-controls">
+    {% include "partials/session_title_editor.html" %}
+    {% if permission_prompts_available %}{% include "partials/session_permission_prompts.html" %}{% endif %}
+    {% if bypass_permissions_available %}{% include "partials/session_bypass_permissions.html" %}{% endif %}
+    {% include "partials/session_mac_runner.html" %}
+    <button class="chip bg-more" type="button" popovertarget="chat-background">⏱ Background</button>
+    {% include "partials/new_work.html" %}
+    {% if voice_log_saved %}
+    <a class="chip voice-log-link" href="/sessions/{{ session.key }}/voice-log"
+       title="What was heard and said by voice">🎧 Voice log</a>
+    {% endif %}
+  </div>
+  {% if next_options and new_chat_accounts %}
+  <div class="continue-chat">
+    <form data-chat-next data-model-picker onsubmit="return false">
+      <label for="continue-chat-account">Account</label>
+      <select id="continue-chat-account" name="account" required data-model-picker-account>
+        {% for account in new_chat_accounts %}
+        <option value="{{ account.key }}" data-provider="{{ account.provider_id }}"{% if account.key == session.account_key %} selected{% endif %}
+                data-default-model="{{ new_chat_defaults[account.key].model }}"
+                data-default-effort="{{ new_chat_defaults[account.key].effort }}">{{ account.label }} · {{ account.provider_id | replace('_', ' ') }}</option>
+        {% endfor %}
+      </select>
+      {% for name, title, choices, field, picker in [
+        ("model", "Model", new_chat_models, "data-model-picker-field", "data-model-picker-select"),
+        ("effort", "Effort", new_chat_efforts, "data-effort-picker-field", "data-effort-picker-select")] %}
+      <div class="model-field" {{ field }}>
+        <label for="continue-chat-{{ name }}">{{ title }}</label>
+        <select id="continue-chat-{{ name }}" name="{{ name }}" {{ picker }}>
+          <option value="">Default ({{ new_chat_defaults.get(session.account_key, new_chat_defaults[new_chat_accounts[0].key])[name] }})</option>
+          {% for choice in choices %}<option value="{{ choice.value }}" data-provider="{{ choice.provider_id }}">{{ choice.label }}</option>{% endfor %}
+        </select>
+      </div>
+      {% endfor %}
+      <fieldset class="continue-actions">
+        <button type="submit">Continue in new chat</button>
+        <button type="submit" value="handoff">Hand off to new chat</button>
+      </fieldset>
+    </form>
+  </div>
+  {% endif %}
+</div>
+{% for path,title in [('choices','Choices'),('background','In the background')] %}
+<div id="chat-{{ path }}" class="chat-more" popover aria-label="{{ title }}"
+     hx-get="/partials/sessions/{{ session.key }}/{{ path }}" hx-trigger="toggle[newState=='open']"
+     hx-target="find .bg-body" hx-swap="innerHTML">
+  <h2 class="bg-title">{{ title }}</h2>
+  <div class="bg-body choice-list" aria-live="polite">Reading…</div>
+</div>
+{% endfor %}
+{% if main_key or live_prototype_url or live_diagram_url %}
+<div class="detail-links">
+  {% if main_key and not is_side %}<span class="chip side-chat-origin-label">↗ New Work from <a href="/sessions/{{ main_key }}">main chat</a></span>{% endif %}
+  {% if live_prototype_url %}<a class="chip live-prototype-link" href="{{ live_prototype_url }}">▶ Live prototype</a>{% endif %}
+  {% if live_diagram_url %}<a class="chip live-diagram-link" href="{{ live_diagram_url }}"{% if live_diagram_external %} target="_blank" rel="noopener"{% endif %}>◇ Diagram</a>{% endif %}
+</div>
+{% endif %}
+<div id="chat-notes" class="chat-notes-source" data-panel="notes" hidden>{{ panels.notes|safe }}</div>
+<div data-panel="worker-exit">{{ panels['worker-exit']|safe }}</div>

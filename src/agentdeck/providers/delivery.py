@@ -23,6 +23,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -30,9 +31,32 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from ..models import InjectResult
-from .instructions import SessionRole
+from .session_roles import SessionRole
 
 log = logging.getLogger(__name__)
+
+# Claude Code (reproduced on 2.1.220) silently drops a prompt containing the
+# bare word "Stuck?" from the request it sends. The CLI still writes the
+# message to its own transcript, so the deck, the person, and the transcript
+# all agree a question was asked while the model was handed nothing and
+# answers "what would you like to work on?". It bites the message that opens
+# a CLI process — a new chat, and every delivery that has to respawn an idle
+# owned worker with --resume — which is most of what this deck sends.
+# Narrow on purpose: "Broken?", "Stuck" without the question mark, lowercase
+# "stuck?", "Stuck ?" and "aStuck?" all arrive intact.
+DROPPED_BY_CLAUDE = re.compile(r"(?<!\w)Stuck\?")
+
+
+def claude_refusal(text: str) -> str | None:
+    """Why Claude Code would throw this text away unread, or None."""
+    if DROPPED_BY_CLAUDE.search(text):
+        return (
+            "Claude Code drops a message containing “Stuck?” before the "
+            "model sees it, so this would be answered blind. Reword it "
+            "(“stuck?” in lower case gets through) and send again."
+        )
+    return None
+
 
 # A caller may retry the same delivery ID for this long after a confirmed
 # outcome. Every settled receipt must remain replayable for the whole horizon:
@@ -422,11 +446,14 @@ class DeliveryReceipts:
         *,
         session_id: str | None,
         correlation: DeliveryCorrelation | None = None,
+        staged: bool = False,
     ) -> None:
         """Arm the fence with a durable prepared receipt. The caller MUST persist
         the store before writing to the child, so a crash in the write→confirm
         window replays as uncertain instead of re-delivering. The correlation is
-        frozen here, with the fence, so it is durable before provider I/O (#2142)."""
+        frozen here, with the fence, so it is durable before provider I/O (#2142).
+        ``staged``: the caller also persists after ``begin_write``, so that a crash
+        before it reads as never written (#6692)."""
         if not delivery_id:
             return
         receipt = {
@@ -439,6 +466,8 @@ class DeliveryReceipts:
         frozen = correlation or DeliveryCorrelation.from_receipt(self._store.get(delivery_id))
         if frozen is not None:
             frozen.stamp(receipt)
+        if staged:
+            receipt["delivery_stage"] = "prepared_before_write"
         self._store[delivery_id] = receipt
         self._prune()
 

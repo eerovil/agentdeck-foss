@@ -49,6 +49,7 @@ from .work_attention import (
     RELEASE,
     REVIEW,
     START,
+    START_AGAIN,
     UNSTARTED,
     OperatorAttention,
 )
@@ -85,7 +86,7 @@ RETIRED_ACTIONS = frozenset(
 )
 # Not a press (#5789): the deck closed the issue, as nobody tried it in time.
 TRY_TIMEOUT = "try_timeout"
-WRITES = frozenset({CLOSE, MERGE, START})
+WRITES = frozenset({CLOSE, MERGE, START, START_AGAIN})
 # A new Work filed from the deck (#2415): reserved in the same store under the press's id, so a
 # replay answers with what that press did. Its ``work_id`` is ``new-work:<owner/repo>``, since
 # the Work it starts has no issue number until the press makes one.
@@ -119,6 +120,7 @@ LABELS = {
     "pause": "Pause",
     "resume": "Resume",
     START: "Start agent",
+    START_AGAIN: "Try the start again",
     # No longer offered (#6257, #5789): only old presses name them.
     TRIED_OK: "Works, close",
     TRY_TIMEOUT: "Automatic close",

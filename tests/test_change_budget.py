@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from chat_rows import continue_chat, give_chats
 from test_work_ui import OTHER, WORK, _add, _app, _board, _overview
 
 from agentdeck import work_counter
@@ -146,7 +147,7 @@ async def test_a_pass_reads_the_database_as_often_for_many_works_as_for_few(tmp_
         for number in numbers:
             ref = WorkRef(WORK.repository, number)
             key = _add(app, f"claude_code:test:chat{number}", ref, thinking=True)
-            (chat,) = db.ensure_session_chats((key,))
+            (chat,) = give_chats(db, (key,))
             store.record_started(ref.work_id, f"a{number}", key, chat.chat_id)
             app.state.controller_views[ref.work_id] = cv.unknown("restarting")
 
@@ -214,7 +215,7 @@ async def test_two_tabs_on_one_chat_share_one_read_and_one_render(tmp_path, monk
 
     from agentdeck.models import TranscriptEvent
     from agentdeck.providers import PROVIDERS
-    from agentdeck.web.routes_sse import _session_stream
+    from agentdeck.web.routes_sse import _tail_session
 
     app = _app_with_state(tmp_path)
     key = "claude_code:test:sid1"
@@ -258,12 +259,12 @@ async def test_two_tabs_on_one_chat_share_one_read_and_one_render(tmp_path, monk
                 return event
         pytest.fail(f"no {name} event")
 
-    first = _session_stream(FakeRequest(app), key)
-    second = _session_stream(FakeRequest(app), key)
+    first = _tail_session(FakeRequest(app), key)
+    second = _tail_session(FakeRequest(app), key)
     try:
-        # Both tabs primed: each has pushed its Needs you list, the last prime.
-        await until(first, "needs_you")
-        await until(second, "needs_you")
+        # Both tabs primed: each has pushed its tools line, the last prime.
+        await until(first, "tools")
+        await until(second, "tools")
         appended.append(TranscriptEvent(seq=1, role="assistant", text="hello from the tail"))
         state = app.state.app_state
         with work_counter.counting() as spent:
@@ -311,9 +312,11 @@ async def test_a_tab_closing_mid_read_does_not_cancel_the_other_tabs_read():
 async def test_two_tabs_on_one_chat_share_one_replay_at_an_account_switch(tmp_path):
     """An account switch moves every open tab on the chat at once (#2865). The leg being
     left is drained and the new leg replayed once between them, not once per tab."""
+    import asyncio
+
     from test_web import _switching_chat_app
 
-    from agentdeck.web.routes_sse import _session_stream
+    from agentdeck.web.routes_sse import _tail_session
 
     app, _chat, old_key, new_key, write = _switching_chat_app(tmp_path)
 
@@ -330,18 +333,18 @@ async def test_two_tabs_on_one_chat_share_one_replay_at_an_account_switch(tmp_pa
 
     async def until(gen, name):
         for _ in range(30):
-            event = await gen.__anext__()
+            event = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
             if topic(event) == name:
                 return event
         pytest.fail(f"no {name} event")
 
-    first = _session_stream(FakeRequest(app), old_key)
-    second = _session_stream(FakeRequest(app), old_key)
+    first = _tail_session(FakeRequest(app), old_key)
+    second = _tail_session(FakeRequest(app), old_key)
     try:
-        await until(first, "needs_you")
-        await until(second, "needs_you")
+        await until(first, "tools")
+        await until(second, "tools")
         write("alt", "sid2", [("user", "asked on alt"), ("assistant", "answered on alt")])
-        app.state.budget_db.append_chat_leg(old_key, new_key)
+        continue_chat(app.state.budget_db, old_key, new_key)
         with work_counter.counting() as spent:
             app.state.app_state.sessions_changed((new_key,))
             got = [await until(first, "transcript"), await until(second, "transcript")]
@@ -425,3 +428,34 @@ async def test_one_work_change_renders_its_row_once_for_every_tab(tmp_path):
         await stream.aclose()
 
 
+@pytest.mark.parametrize("parts", [2, 12])
+async def test_an_epics_page_groups_the_works_once_however_many_parts(tmp_path, monkeypatch, parts):
+    """#6889: each open part of an open epic's page asked for the grouping again, and each ask
+    walks every chat of the deck to see whether it moved."""
+    from agentdeck import chat_owners, step_questions
+    from agentdeck.work import WorkRef
+
+    app = _app(tmp_path)
+    state = app.state.app_state
+    keeper = _add(app, "claude_code:test:keeper", WORK)
+    steps = [WorkRef(WORK.repository, 9000 + number) for number in range(parts)]
+    for step in steps:
+        _add(app, f"claude_code:test:part{step.number}", step)
+    monkeypatch.setattr(chat_owners, "issue_open", lambda _issues, _ref: True)
+    monkeypatch.setattr(chat_owners, "open_parent", lambda *_: WORK.work_id)
+    monkeypatch.setattr(
+        chat_owners,
+        "held_steps",
+        lambda _app, _ref: [{"repository": s.repository, "number": s.number} for s in steps],
+    )
+    asked = []
+    real = state.work_projection
+    monkeypatch.setattr(state, "work_projection", lambda **kw: (asked.append(1), real(**kw))[1])
+    legs: set[str] = set()
+    step_questions.for_keeper(app, state.sessions[keeper], legs)
+    # Each part's chat was found, all by the one grouping.
+    assert {f"claude_code:test:part{step.number}" for step in steps} <= legs
+    assert len(asked) == 1
+    # And while no link was written the saved rows are the very same, so comparing them is free.
+    first, second = state.work_link_rows(), state.work_link_rows()
+    assert first[0] is second[0] and first[1] is second[1]

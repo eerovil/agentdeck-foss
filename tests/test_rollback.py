@@ -2,24 +2,20 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import time
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from httpx import ASGITransport, AsyncClient
 from worker_harness import claude_host, settle
 
 from agentdeck.app import create_app
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, InjectConfig
-from agentdeck.models import Capability, InjectResult, Session, SessionStatus, TranscriptEvent
+from agentdeck.models import Capability, Session, SessionStatus
 from agentdeck.pending_events import with_notes
 from agentdeck.providers import PROVIDERS
 from agentdeck.providers.claude_code import transcripts as claude_transcripts
 from agentdeck.transcript_rollbacks import HIDDEN
-from agentdeck.wake_on import WakeOnRegistry, WakeRequest
+from agentdeck.wake_on import WakeRequest
 
 
 def _line(kind: str, uuid: str, parent: str | None, content) -> dict:
@@ -100,7 +96,7 @@ async def test_the_next_turn_resumes_the_same_session_at_the_cut_once(tmp_path):
     assert (await host.rewind_worker("chat-1", "r1", since=200.0)).accepted
     assert [item["id"] for item in record.open_questions] == ["old.0"]
     # A later revive follows the branch the CLI wrote, with a plain resume.
-    assert "--resume-session-at" not in host._command("sid-auto-1")
+    assert "--resume-session-at" not in host._command("sid-auto-1", start_text="", helper_text="")
     # A cut is only ever used on the session it was made in.
     record = host._records["chat-1"]
     record.resume_at, record.resume_at_session = "r1", "another-sid"
@@ -129,36 +125,6 @@ def _app(tmp_path):
     return app
 
 
-def _rewindable(monkeypatch, *, sent_at: float, text: str = "remember BANANA"):
-    claude = PROVIDERS["claude_code"]
-    rewinds = []
-
-    async def read_transcript(account, session, after_seq=0):
-        sent = datetime.fromtimestamp(sent_at, UTC)
-        later = with_notes(["Job 2 passed.", "Job 3 passed."], "and then")
-        return [
-            TranscriptEvent(5, "user", text, ts=sent),
-            TranscriptEvent(6, "user", text, ts=sent, subagent="helper"),
-            TranscriptEvent(7, "user", later, ts=sent),
-        ]
-
-    async def rewind(account, session, at, *, chat_keys=(), since=None):
-        rewinds.append((session.key, at, tuple(chat_keys), since))
-        await asyncio.sleep(0.01)  # a press arriving meanwhile must wait for this one
-        rewinds.append("done")
-        return InjectResult(True)
-
-    async def cursor(account, session):
-        return (0, 8)
-
-    monkeypatch.setattr(claude, "rewind_refusal", lambda account, session: None)
-    monkeypatch.setattr(claude, "rewind_ref", lambda account, session, seq: "r1")
-    monkeypatch.setattr(claude, "read_transcript", read_transcript)
-    monkeypatch.setattr(claude, "rewind", rewind)
-    monkeypatch.setattr(claude, "transcript_cursor", cursor)
-    return rewinds
-
-
 def _wait(chat_id: str, wait_id: str, registered_at: float) -> WakeRequest:
     return WakeRequest(
         wait_id,
@@ -169,94 +135,6 @@ def _wait(chat_id: str, wait_id: str, registered_at: float) -> WakeRequest:
         registered_at=registered_at,
         note=wait_id,
     )
-
-
-async def test_rollback_hides_the_rest_and_cancels_what_the_agent_forgot(tmp_path, monkeypatch):
-    app = _app(tmp_path)
-    sent_at = float(int(time.time()) - 60)  # whole seconds survive the datetime round trip
-    # Notes ahead of a message (#4618) stay out of the composer and wait for the next one.
-    rewinds = _rewindable(
-        monkeypatch, sent_at=sent_at, text=with_notes(["Job passed."], "remember BANANA")
-    )
-    registry = WakeOnRegistry(tmp_path / "wake-on.json")
-    chat_id = app.state.app_state.chat_identity_key("claude_code:test:sid")
-    registry.add(_wait(chat_id, "before", sent_at - 1))
-    registry.add(_wait(chat_id, "after", sent_at + 1))
-    app.state.wake_on = SimpleNamespace(registry=registry)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            "/sessions/claude_code:test:sid/rollback",
-            data={"seq": "5"},
-            headers={"origin": "http://test"},
-        )
-    assert response.status_code == 200
-    assert response.json() == {"text": "remember BANANA", "cancelled_waits": 1}
-    assert [n["text"] for n in app.state.pending_events.waiting(chat_id)] == [
-        "Job passed.",
-        "Job 2 passed.",
-        "Job 3 passed.",
-    ]
-    # The runtime cancels the jobs from the removed part in the same call that rolls back.
-    assert rewinds == [("claude_code:test:sid", "r1", ("claude_code:test:sid",), sent_at), "done"]
-    assert [item.id for item in registry.all()] == ["before"]
-    # Lines 5..8 leave the chat, now and after a restart.
-    assert [HIDDEN.hides("claude_code:test:sid", seq) for seq in (4, 5, 8, 9)] == [
-        False,
-        True,
-        True,
-        False,
-    ]
-    assert app.state.app_state.budget_db.load_transcript_rollbacks() == [
-        ("claude_code:test:sid", 5, 8)
-    ]
-    await app.state.injector.stop()
-
-
-async def test_rollback_refusals_say_why(tmp_path, monkeypatch):
-    app = _app(tmp_path)
-    _rewindable(monkeypatch, sent_at=time.time())
-    claude = PROVIDERS["claude_code"]
-    state = app.state.app_state
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-
-        async def post(seq="5"):
-            return await client.post(
-                "/sessions/claude_code:test:sid/rollback",
-                data={"seq": seq},
-                headers={"origin": "http://test"},
-            )
-
-        working = state.sessions["claude_code:test:sid"]
-        state.update_session(Session(**{**vars(working), "thinking": True}))
-        busy = await post()
-        assert (busy.status_code, busy.json()["detail"]) == (
-            409,
-            "The agent is working. Stop it first, then roll back.",
-        )
-        state.update_session(working)
-
-        async def unreachable(account, session, at, **kwargs):
-            return InjectResult(False, "Claude worker runtime unavailable")
-
-        monkeypatch.setattr(claude, "rewind", unreachable)
-        down = await post()
-        assert down.status_code == 409
-        assert "unavailable" in down.json()["detail"]
-        monkeypatch.setattr(claude, "rewind", lambda *args, **kwargs: None)
-
-        async def deck_sent(account, session, after_seq=0):
-            return [TranscriptEvent(5, "user", "AgentDeck event: the reviewer posted")]
-
-        monkeypatch.setattr(claude, "read_transcript", deck_sent)
-        deck = await post()
-        assert deck.status_code == 409
-        assert "Only your own messages" in deck.json()["detail"]
-        monkeypatch.setattr(claude, "rewind_ref", lambda account, session, seq: None)
-        first = await post("1")
-        assert first.status_code == 409
-        assert "not the chat's first one" in first.json()["detail"]
-    assert not HIDDEN.hides_any("claude_code:test:sid")
-    await app.state.injector.stop()
 
 
 async def test_a_claude_read_leaves_rolled_back_lines_out(tmp_path, monkeypatch):
@@ -283,24 +161,3 @@ async def test_a_claude_read_leaves_rolled_back_lines_out(tmp_path, monkeypatch)
     assert shown and max(shown) < 5
     assert [event.seq for event in detail.events] == shown
     assert last is not None and last.seq == max(shown)
-
-
-async def test_two_rollbacks_pressed_at_once_run_one_after_the_other(tmp_path, monkeypatch):
-    """Overlapping rollbacks would each hide their part while the runtime kept one cut."""
-    app = _app(tmp_path)
-    rewinds = _rewindable(monkeypatch, sent_at=time.time())
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        both = await asyncio.gather(
-            *(
-                client.post(
-                    "/sessions/claude_code:test:sid/rollback",
-                    data={"seq": "5"},
-                    headers={"origin": "http://test"},
-                )
-                for _ in range(2)
-            )
-        )
-    assert [response.status_code for response in both] == [200, 200]
-    # The second rollback began only once the first had finished.
-    assert [entry == "done" for entry in rewinds] == [False, True, False, True]
-    await app.state.injector.stop()

@@ -32,7 +32,11 @@ def cache_stamp(held: dict[str, bytes]) -> str:
     when a less frequently changed script is deployed.
     """
     h = hashlib.sha1()
-    names = {asset.name for asset in _STATIC_DIR.iterdir() if asset.is_file()}
+    names = {
+        asset.relative_to(_STATIC_DIR).as_posix()
+        for asset in _STATIC_DIR.rglob("*")
+        if asset.is_file()
+    }
     for name in sorted(names | held.keys()):
         h.update(name.encode())
         try:

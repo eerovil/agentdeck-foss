@@ -26,12 +26,6 @@ Two pools exist and they are deliberately separate:
     figure would throw away the whole point of running elsewhere. What it
     protects is the cluster — the CI nodes it lands on also carry Drone builds.
 
-``mac``
-    The same thing for the Mac's own Kubernetes (#1597). A pool of its own
-    rather than a share of ``kube``, because the two count different clusters:
-    the Mac's one node cannot fit what a CI node group fits, and a job waiting
-    on the other cluster's queue would leave this one idle.
-
 Merging them would deadlock: a heavy job holding a heavy slot runs a suite whose
 browser tests then need slots from the same exhausted pool, and jobs raised
 above one slot would wait on each other forever.
@@ -62,7 +56,6 @@ HEAVY_SLOT_HELD_ENV = "AGENTDECK_HEAVY_SLOT_HELD"
 # a queued suite, which may use every core it was given, from a direct run here.
 QUEUED_JOB_ENV = "AGENTDECK_QUEUED_JOB"
 KUBE_SLOT_ENV = "AGENTDECK_KUBE_SLOTS"
-MAC_SLOT_ENV = "AGENTDECK_MAC_SLOTS"
 DESKTOP_SLOT_ENV = "AGENTDECK_DESKTOP_SLOTS"
 
 # A heavy slot per this many usable cores (#3614). A queued job runs at low priority in
@@ -74,7 +67,6 @@ DESKTOP_SLOT_ENV = "AGENTDECK_DESKTOP_SLOTS"
 CORES_PER_HEAVY_SLOT = 3
 MIN_CORES_FOR_SHARED_SLOTS = 10
 DEFAULT_KUBE_SLOTS = 3
-DEFAULT_MAC_SLOTS = 2
 DEFAULT_DESKTOP_SLOTS = 1
 SLOT_TIMEOUT_S = 900.0
 _POLL_S = 0.05
@@ -610,17 +602,6 @@ def kube_slot_count() -> int:
     return _configured_count(KUBE_SLOT_ENV, DEFAULT_KUBE_SLOTS)
 
 
-def mac_slot_count() -> int:
-    """How many suites may run in pods on the Mac's Kubernetes at once (#1597).
-
-    Two, because that is what the node holds: eight cores and 24 GB against a
-    pod asking for three cores and 6 GB, with the rest left for the machine
-    itself. Lower than ``kube`` for the plain reason that it is one node rather
-    than a CI node group.
-    """
-    return _configured_count(MAC_SLOT_ENV, DEFAULT_MAC_SLOTS)
-
-
 def desktop_slot_count() -> int:
     """How many suites may run in pods on the desktop's Kubernetes at once (#2297).
 
@@ -658,10 +639,6 @@ def heavy_slot_paths(count: int | None = None, directory: Path | None = None) ->
 
 def kube_slot_paths(count: int | None = None, directory: Path | None = None) -> list[Path]:
     return slot_paths("kube", kube_slot_count() if count is None else count, directory)
-
-
-def mac_slot_paths(count: int | None = None, directory: Path | None = None) -> list[Path]:
-    return slot_paths("mac", mac_slot_count() if count is None else count, directory)
 
 
 def desktop_slot_paths(

@@ -6,6 +6,7 @@
 profile = "kube"
 label = "the kube cluster"
 
+# A lane the queue no longer has (#6859): a host's leftover table is ignored.
 [lanes.mac]
 profile = "mac"
 label = "the Mac's Kubernetes"

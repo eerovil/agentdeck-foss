@@ -60,6 +60,7 @@ PAGES = {
     "account.html": "/accounts/claude_code:test",
     "accounts.html": "/accounts",
     "browser.html": "/browser",
+    "chat_page.html": f"/sessions/{CHAT}",
     "chats.html": "/chats",
     "chats_front.html": "/",
     "helper.html": "/helpers/load",
@@ -70,17 +71,16 @@ PAGES = {
     "meta_chat.html": "/meta",
     "pollers.html": "/pollers",
     "processes.html": "/processes",
-    "session.html": f"/sessions/{CHAT}",
     "settings.html": "/settings",
     "standin.html": "/standin",
     "voice.html": "/voice",
     "voice_log.html": f"/sessions/{CHAT}/voice-log",
-    "work.html": work_href(WORK.work_id) + "#page",  # not its chat, which session.html is
+    "work.html": work_href(WORK.work_id) + "#page",  # not its chat, which chat_page.html is
     "work_other_deck.html": work_href(ELSEWHERE.work_id),
     "works.html": "/works",
 }
-#: Never opened on a phone: the kitchen screen's page.
-NOT_ON_A_PHONE = {"kiosk.html"}
+#: Never opened on a phone: the kitchen screen's page, and one only a trial copy has.
+NOT_ON_A_PHONE = {"kiosk.html", "trial_chats.html"}
 #: These show only the deck's own words and account names, which are short.
 OWN_WORDS = {
     "account.html",

@@ -28,7 +28,7 @@
       {%- if line.done %}<span class="wd-epic-done">{{ line.done }}</span>{% endif %}</summary>
     <ul>
       <li><a{% if line.epic %} href="{{ line.epic.href }}"{% if line.epic.chat_href %} data-chat-href="{{ line.epic.chat_href }}"{% endif %}{% else %} aria-current="page"{% endif %}><span aria-hidden="true">▤</span><span>{{ name }}<small>The epic itself</small></span></a></li>
-      {%- for part in line.parts %}
+      {%- for part in line.listed %}
       <li{% if part.finished and not part.needs_you %} class="is-closed"{% endif %} data-epic-part="{{ part.work_id }}"><a{% if part.work_id != card.work_id %} href="{{ part.href }}"{% if part.chat_href %} data-chat-href="{{ part.chat_href }}"{% endif %}{% else %} aria-current="page"{% endif %}><span class="ep-dot is-{{ part.kind }}" aria-hidden="true"></span><span>{{ part.title }}<small{% if part.needs_you %} class="wd-epic-asks"{% endif %}>{% if part.needs_you %}Needs you · {% endif %}{{ part.status }}{{ read_ago(part.old_since) }}</small></span></a></li>
       {%- endfor %}
     </ul>
@@ -415,17 +415,15 @@
 {%- elif section == "issue" %}
 {#- Draft only (#6035) and Show changes before merge (#6124): each only messages the Work's
     agent, who then edits the issue's text, where the tick is read from. In this section so
-    that nothing but such an edit redraws it. `work_list.js` picks the message and puts the
-    tick back when it was not sent. #}
-{%- for name, label, ticked, on, off in detail.issue_ticks %}
-<form class="wd-issue-tick" hx-post="{{ card.href }}/message" hx-target="#work-answer" hx-swap="innerHTML"
-      hx-disabled-elt="find input[type=checkbox]" data-work-action data-agentdeck-action="work_action" data-issue-tick="{{ name }}"
-      data-on="{{ on }}" data-off="{{ off }}">
-  <input type="hidden" name="message" value="">
-  <label class="new-work-check" title="Sends the Work's agent a message; the deck itself holds nothing">
-    <input type="checkbox"{% if ticked %} checked{% endif %}> {{ label }}</label>
-</form>
-{%- endfor %}
+    that nothing but such an edit redraws it. `chat/page.js` sends the message. #}
+{% if writing_box and detail.message_target %}
+{% with key=detail.message_target.session_key, work=card.work_id, question_id=none %}
+  {% include "partials/chat_compact.html" %}
+{% endwith %}
+{% for name, label, ticked, on, off in detail.issue_ticks %}
+<label class="new-work-check"><input type="checkbox" data-chat-preset="{{ card.work_id }}" data-on="{{ on }}" data-off="{{ off }}"{% if ticked %} checked{% endif %}> {{ label }}</label>
+{% endfor %}
+{% endif %}
 {#- The issue's own text (#4101), which the page's markdown pass formats. A long one shows its
     first lines shut, in the summary because a shut <details> hides all the rest; a short one
     has nothing to open. The preview is inert: the whole text below is the one to read aloud,
@@ -464,9 +462,7 @@
   {%- endfor %}
   {%- if resolution.updated_at %}
   {#- On the same line, so a current summary costs no height (#3199). #}
-  {%- set behind = detail.resolution_behind %}
-  <p class="rt-note wd-resolution-when">Updated <time datetime="{{ resolution.updated_at.isoformat() }}" data-activity-age>{{ resolution.updated_at | reltime_ago }}</time>
-  {%- if behind %} · <span class="wd-resolution-behind" data-wd-resolution-behind>written before the latest commit (<time datetime="{{ behind.isoformat() }}" title="{{ behind | chat_time_title }}">{{ behind | chat_time }}</time>)</span>{% endif %}</p>
+  <p class="rt-note wd-resolution-when">Updated <time datetime="{{ resolution.updated_at.isoformat() }}" data-activity-age>{{ resolution.updated_at | reltime_ago }}</time></p>
   {%- endif %}
 </section>
 {%- endif %}

@@ -1,16 +1,19 @@
 """Unit tests for the shared FileCache memoizer."""
 
+import fcntl
 import json
 import os
 import threading
 from collections import OrderedDict
 
+from agentdeck.providers import _filecache as filecache_mod
 from agentdeck.providers._filecache import (
     FileCache,
     SharedFileCache,
     mtime_sig,
     size_mtime_sig,
 )
+from agentdeck.providers._filecache_tidy import prune
 
 
 class _ReportingLock:
@@ -331,6 +334,42 @@ def test_shared_cache_rejects_symlinked_runtime_root(tmp_path, monkeypatch):
     assert cache._cache_dir is None
 
 
+def _wait_for_tidying():
+    for thread in threading.enumerate():
+        if thread.name == "filecache-tidy":
+            thread.join(10)
+
+
+def test_a_slow_tidying_pass_holds_no_file_lock_and_starts_no_second_one(tmp_path, monkeypatch):
+    """On 30 Dec 2026 a new web program tidied 153,000 files while holding a record's lock, and
+    each write meanwhile started another pass; the old program's main loop waited 7 s (#6753)."""
+    _wait_for_tidying()  # an earlier test's pass would run into the stand-in below
+    finish = threading.Event()
+    commands: list[list[str]] = []
+
+    def slow_run(command, **_kwargs):
+        commands.append(command)
+        assert finish.wait(10)
+
+    monkeypatch.setattr(filecache_mod, "run", slow_run)
+    root = tmp_path / "cache"
+    cache = SharedFileCache(size_mtime_sig, "test", cache_dir=root)
+    paths = [tmp_path / f"{index}.jsonl" for index in range(3)]
+    try:
+        for path in paths:
+            path.write_text("x")
+            assert cache.get(path, lambda item: item.read_text(), "") == "x"
+        locks = list(cache._cache_dir.glob(".lock-*"))
+        assert locks
+        for lock in locks:
+            with lock.open("a+b") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        finish.set()
+        _wait_for_tidying()
+    assert len(commands) == 1
+
+
 def test_shared_cache_prunes_old_parser_versions(tmp_path):
     root = tmp_path / "cache"
     for index in range(3):
@@ -343,6 +382,7 @@ def test_shared_cache_prunes_old_parser_versions(tmp_path):
     cache = SharedFileCache(size_mtime_sig, "current", cache_dir=root)
     cache._MAX_VERSION_DIRS = 2
     assert cache.get(path, lambda item: item.read_text(), "") == "current"
+    _wait_for_tidying()
     assert len([directory for directory in root.iterdir() if directory.is_dir()]) <= 2
 
 
@@ -363,6 +403,7 @@ def test_shared_cache_keeps_three_active_parser_generations(tmp_path):
     path.write_text("current")
     cache = SharedFileCache(size_mtime_sig, "current", cache_dir=root)
     assert cache.get(path, lambda item: item.read_text(), "") == "current"
+    _wait_for_tidying()
 
     assert len([directory for directory in root.iterdir() if directory.is_dir()]) == (
         namespace_count
@@ -378,15 +419,8 @@ def test_shared_cache_prunes_periodically_not_on_every_write(tmp_path):
     is thousands of directory walks per scan (#1335).
     """
     cache = SharedFileCache(size_mtime_sig, "test", cache_dir=tmp_path / "cache")
-    prunes = 0
-    real_prune = cache._prune
-
-    def counting_prune():
-        nonlocal prunes
-        prunes += 1
-        real_prune()
-
-    cache._prune = counting_prune
+    started: list[bool] = []
+    cache._start_tidy = started.append
     writes = cache._PRUNE_EVERY_WRITES * 3
     for index in range(writes):
         path = tmp_path / f"{index}.jsonl"
@@ -394,23 +428,15 @@ def test_shared_cache_prunes_periodically_not_on_every_write(tmp_path):
         cache.get(path, lambda item: item.read_text(), "")
 
     # One prune for the first write of the process, then one per interval.
-    assert prunes == 1 + (writes - 1) // cache._PRUNE_EVERY_WRITES
-    assert prunes < writes
+    assert len(started) == 1 + (writes - 1) // cache._PRUNE_EVERY_WRITES
 
 
 def test_shared_cache_version_sweep_is_rarer_than_its_own_prune(tmp_path):
     """The cross-namespace sweep stats every record in every version directory,
     so it must not run on every prune of a history-sized cache (#1335)."""
     cache = SharedFileCache(size_mtime_sig, "test", cache_dir=tmp_path / "cache")
-    sweeps = 0
-    real_sweep = cache._prune_versions
-
-    def counting_sweep():
-        nonlocal sweeps
-        sweeps += 1
-        real_sweep()
-
-    cache._prune_versions = counting_sweep
+    started: list[bool] = []
+    cache._start_tidy = started.append
     # Small intervals keep the run to a few dozen writes; the ratio is what is checked.
     cache._PRUNE_EVERY_WRITES = 4
     cache._VERSION_SWEEP_EVERY_PRUNES = 4
@@ -421,8 +447,8 @@ def test_shared_cache_version_sweep_is_rarer_than_its_own_prune(tmp_path):
         cache.get(path, lambda item: item.read_text(), "")
 
     # Still swept on the process's first prune, so a restart always collects.
-    assert sweeps >= 1
-    assert sweeps <= 1 + prunes_wanted // cache._VERSION_SWEEP_EVERY_PRUNES
+    assert started[0] is True
+    assert sum(started) <= 1 + prunes_wanted // cache._VERSION_SWEEP_EVERY_PRUNES
 
 
 def test_shared_cache_entry_caps_are_per_instance(tmp_path):
@@ -443,7 +469,8 @@ def test_shared_cache_entry_caps_are_per_instance(tmp_path):
         path = tmp_path / f"{index}.jsonl"
         path.write_text(str(index))
         cache.get(path, lambda item: item.read_text(), "")
-    cache._prune()
+    _wait_for_tidying()
+    prune(cache._cache_dir, cache._max_entries, cache._max_bytes)
 
     assert len(list(cache._cache_dir.glob("*.pickle"))) <= 32
 

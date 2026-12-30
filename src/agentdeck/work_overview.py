@@ -27,9 +27,10 @@ from urllib.parse import quote
 from . import work_waits
 from .agent_review import is_reviewer_prompt
 from .chat_cwd import cannot_resume
+from .chat_state import Why
 from .chat_use import ChatUse
 from .issue_context import identity
-from .models import BACKGROUND_TASK_ACTIVITY, IssueRef
+from .models import IssueRef
 from .poller_engine.schedules import LABEL as SCHEDULE_LABEL
 from .triage import CAUSE_PENDING_INTERACTION, KIND_FINISHED
 from .work import Work, WorkEvidence, WorkProjection, WorkRef
@@ -372,6 +373,7 @@ class WorkChat:
     reviewer: bool = False  # a deck-started reviewer's chat (#3101)
     delegated: bool = False  # started by another chat of the deck
     said_at: datetime | None = None  # when the agent said ``last_text``, else None
+    unclear: bool = False  # nobody can tell whether it works (``_chat_unclear``)
 
 
 @dataclass(frozen=True)
@@ -485,7 +487,7 @@ def chat_legs(state: Any, chats: Any = None) -> dict[str, tuple[str, ...]]:
     return legs
 
 
-def _chat_row(state: Any, chat_id: str, legs: Sequence[str], chats: Any) -> tuple[Any, ...]:
+def chat_row(state: Any, chat_id: str, legs: Sequence[str], chats: Any) -> tuple[Any, ...]:
     """(current session, leg keys) of one chat, or (None, legs) when no leg is loaded."""
     sessions = state.sessions
     current_key = state.chat_current_session_key(legs[0], chats) if legs else chat_id
@@ -511,20 +513,50 @@ def _latest(state: Any, legs: Sequence[str]) -> datetime | None:
     return max((stamp for stamp in stamps if stamp), default=None)
 
 
+def as_shown(session: Any, presentation: Any) -> Any:
+    """``session`` with the state that this drawing shows (#6721)."""
+    return session if session is None or presentation is None else presentation.own(session)
+
+
 def _leg_working(session: Any, presentation: Any = None) -> bool:
     """Taking a turn, or running a subagent; not merely holding a background command.
 
-    A chat whose turn ended with a command still running in the background stays
-    ``thinking`` so it is not read as finished (#683), but for the Work that is not work:
-    a dev server never reports back, and the poller already took the ended turn as the
-    end of its Run (#2783). A helper agent the chat started still counts, even when the
-    chat's own label names only the background command.
+    A command that a chat left running after its turn is not work for the Work: a dev server
+    never reports back, and the poller already took the ended turn as the end of its Run
+    (#2783). A helper agent the chat started still counts.
     """
-    if not getattr(session, "thinking", False):
+    session = as_shown(session, presentation)
+    return session is not None and session.at_work and not session.only_command
+
+
+# The deck could not learn it. Any other reason beside "not known" is a rest that only nobody
+# confirms now: that chat was not working when it was last seen.
+_UNTOLD = frozenset({Why.NOT_READ, Why.NO_CORE, Why.LOST})
+
+
+def _leg_unclear(session: Any, presentation: Any = None, now: datetime | None = None) -> bool:
+    """It may be in the middle of a turn, but nobody can tell (#6869). One that has not moved
+    within ``RECENT_CHAT`` is not: a chat whose file is gone stays unread for good."""
+    shown = as_shown(session, presentation)
+    if shown is None or not shown.state_unknown or shown.told.why not in _UNTOLD:
         return False
-    if getattr(session, "activity", None) != BACKGROUND_TASK_ACTIVITY:
-        return True
-    return presentation is not None and presentation.has_working_subagent(session)
+    moved = _when(session)
+    return moved is not None and (now or datetime.now(UTC)) - moved <= RECENT_CHAT
+
+
+def _chat_unclear(
+    state: Any,
+    chat_id: str,
+    legs: Sequence[str],
+    chats: Any,
+    presentation: Any = None,
+    now: datetime | None = None,
+) -> bool:
+    """Asked of its present session alone, whose answer is the chat's: an earlier one that
+    nobody can read says nothing about a chat that went on (#6869)."""
+    return any(
+        _leg_unclear(state.sessions.get(key), presentation, now) for key in legs
+    ) and _leg_unclear(chat_row(state, chat_id, legs, chats)[0], presentation, now)
 
 
 def _chat_working(state: Any, legs: Sequence[str], presentation: Any = None) -> bool:
@@ -589,6 +621,7 @@ class WorkCard:
     starred: bool = False
     # Its date (``work_date``, #5766), while that is ahead: listed under Parked until then.
     date: WorkDate | None = None
+    unclear: bool = False  # nobody can tell whether one of its chats works (#6869)
     # What its agent left for a person (#5039), as "2 steps, 1 question": a ✋ on the row.
     for_person: str = ""
     for_person_count: int = 0
@@ -808,6 +841,7 @@ def build_work_card(
         said_at=said_at,
         said_more=said_more,
         controller=_with_agent(facts.controller, chats),
+        unclear=any(chat.unclear for chat in chats),
         waits=work_waits.ordered((
             *facts.waits,
             *_card_waits(
@@ -879,6 +913,8 @@ def work_candidates(
     presentation: Any = None,
     let_go: Mapping[str, WorkCandidate] | None = None,
     unstarted: Mapping[WorkRef, datetime] | None = None,
+    now: datetime | None = None,
+    chats: Any = None,
 ) -> list[WorkCandidate]:
     """Every Work with a loaded chat or a current Runtime or queue fact, newest activity first.
 
@@ -893,19 +929,26 @@ def work_candidates(
     ``unstarted`` are open issues no agent works on, by when each was opened
     (``unstarted_issues``, #3558): each is current, so it waits in Needs you until a person
     starts an agent on it or it ages past ``UNSTARTED_WINDOW``.
+    A chat that may be working (``_chat_unclear``) keeps its Work live: one that worked must not
+    leave the list because the deck lost sight of it (#6869).
     """
     owned_insights = owned_insights or {}
     legs_by_chat = legs_by_chat or {}
     current_work_ids = frozenset(current_work_ids)
     found: dict[WorkRef, WorkCandidate] = {}
     for work in projection.works:
-        legs = [key for chat_id in work.chat_ids for key in legs_by_chat.get(chat_id, (chat_id,))]
+        own = {chat_id: legs_by_chat.get(chat_id, (chat_id,)) for chat_id in work.chat_ids}
+        legs = [key for keys in own.values() for key in keys]
         loaded = [state.sessions[key] for key in legs if key in state.sessions]
         latest = max((_when(session) for session in loaded if _when(session)), default=None)
         live = (
             # The same rule as the card's working count: a chat holding only a background
             # command does not keep its Work live (#2783).
             any(_leg_working(session, presentation) for session in loaded)
+            or any(
+                _chat_unclear(state, chat_id, keys, chats, presentation, now)
+                for chat_id, keys in own.items()
+            )
             or any(_waiting(insight) for insight in owned_insights.get(work.work_id, ()))
             or work.work_id in current_work_ids
         )
@@ -1346,6 +1389,7 @@ class OtherChat:
     # A person can act on it here: it waits on one (not a finished handoff) and can still be
     # woken where it ran (#2332). What the front page counts and marks as needing you.
     needs_you: bool = False
+    unknown: bool = False  # nobody can tell whether it works (#6721)
 
 
 # Deckhand states that report a finished turn rather than ask for anything (``triage``): a
@@ -1374,7 +1418,7 @@ def other_activity(
     for chat_id, legs in chat_legs(state, chats).items():
         if chat_id in in_work:
             continue
-        current, _ = _chat_row(state, chat_id, legs, chats)
+        current, _ = chat_row(state, chat_id, legs, chats)
         if (
             current is None
             or getattr(current, "parent_session_key", None)
@@ -1385,7 +1429,8 @@ def other_activity(
             continue
         # The chat row's own state, background command included: only a Work leaves that
         # out of its working count (#2783).
-        working = any(getattr(state.sessions.get(key), "thinking", False) for key in legs)
+        own = [as_shown(state.sessions[key], presentation) for key in legs if key in state.sessions]
+        working = any(leg.at_work for leg in own)
         attention = next((attention_keys[leg] for leg in legs if leg in attention_keys), "")
         latest = _latest(state, legs)
         # A chat whose worktree is gone and that cannot resume in its repository (#2524)
@@ -1402,6 +1447,7 @@ def other_activity(
             title=getattr(shown, "display_title", current.key),
             href=getattr(current, "detail_path", f"/sessions/{current.key}"),
             working=working,
+            unknown=not working and as_shown(current, presentation).state_unknown,
             last_activity=latest,
             attention=attention,
             needs_you=held and attention not in HANDOFF_STATES,
@@ -1446,7 +1492,7 @@ def work_chats(
     rows = []
     for membership in work.memberships:
         legs = tuple(legs_by_chat.get(membership.chat_id, ())) or (membership.chat_id,)
-        session, legs = _chat_row(state, membership.chat_id, legs, chats)
+        session, legs = chat_row(state, membership.chat_id, legs, chats)
         evidence = tuple(dict.fromkeys(str(item.evidence) for item in membership.provenance))
         pulls: dict[tuple[str, int], str] = {}
         for leg in legs:
@@ -1471,6 +1517,7 @@ def work_chats(
                 href=href,
                 working=_chat_working(state, legs, presentation),
                 background=_chat_background(state, legs, presentation),
+                unclear=_chat_unclear(state, membership.chat_id, legs, chats, presentation),
                 last_activity=latest,
                 evidence=evidence,
                 other_works=other_works,

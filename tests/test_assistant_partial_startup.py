@@ -76,6 +76,9 @@ class _State:
         self.unmuted = []
         self.opened = {}
 
+    def shown_sessions(self, _snapshot=None):
+        return self.sessions
+
     def session_scan_revision(self, key):
         self.scan_read.set()
         return self.scans.get(key, 0)
@@ -98,13 +101,14 @@ class _State:
             top_level=tuple(s for s in self.sessions.values() if s.key not in nested),
             children_of=self.children,
             working_count=sum(s.thinking for s in self.sessions.values()),
+            own=lambda s: s,
             display=lambda s: s,
         )
 
     def session_awaiting_reply(self, session):
         return False
 
-    def attention_report_for(self, key):
+    def attention_report_for(self, key, _snapshot=None):
         return None
 
     def assistant_changed(self):
@@ -123,7 +127,8 @@ class _State:
 def _session(account=HEALTHY, name="chat", *, working=False, stamp=OLD, **kwargs):
     fields = dict(
         key=f"{account}:{name}", account_key=account, session_id=name,
-        thinking=working, last_activity=stamp, last_progress=stamp,
+        thinking=working, at_work=working, state_unknown=False,
+        last_activity=stamp, last_progress=stamp,
         is_subagent=False, is_delegated=False, parent_session_key=None,
         pull_requests=(), capabilities=frozenset(), status=SessionStatus.LIVE,
         title=name, display_title=name, chat_id=name, last_prompt="", last_role="assistant",
@@ -189,7 +194,7 @@ async def test_failed_initial_account_no_longer_blocks_healthy_handoffs(build, m
     try:
         await _wake(service)
         assert service.view.insights == ()
-        session.thinking = False
+        session.thinking = session.at_work = False
         await _wake(service)
         assert session.key in _cards(service)
         assert service._contexts.view[f"{UNREAD}:saved"] == {"saved": True}
@@ -348,7 +353,7 @@ async def test_normal_complete_snapshot_still_tracks_work_and_operator_handoffs(
     service.state.sessions[session.key] = session
     await service.refresh()
     assert service.view.insights == ()
-    session.thinking = False
+    session.thinking = session.at_work = False
     session.is_waiting = waiting
     await service.refresh()
     assert _cards(service)[session.key].kind == ("waiting" if waiting else "finished")
@@ -364,6 +369,21 @@ async def test_opening_the_chat_takes_its_card_away(build):
     service.state.opened[session.key] = OLD + timedelta(minutes=6)
     await service.refresh()
     assert service.view.insights == ()
+
+
+async def test_a_chat_nobody_can_tell_about_gets_no_card_and_keeps_the_one_it_has(build):
+    service = build()
+    session = _session(stamp=OLD + timedelta(minutes=5))
+    service.state.sessions[session.key] = session
+    session.state_unknown = True
+    await service.refresh()
+    assert service.view.insights == ()
+    session.state_unknown = False
+    await service.refresh()
+    (card,) = service.view.insights
+    session.state_unknown = True
+    await service.refresh()
+    assert service.view.insights == (card,)
 
 
 async def test_checkpoint_survives_a_new_database_connection(build, tmp_path):

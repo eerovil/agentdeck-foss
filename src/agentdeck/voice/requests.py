@@ -6,12 +6,14 @@ A request is an entry on the timeline: settling -> ready -> trying -> sent, refu
 doubt makes it "asking": only a plain yes to "shall I send it?" makes it ready then. "unsure"
 is an attempt that takes too long: they are told, and its end is still waited for. When they
 close the talk, one that they heard taken and that nothing puts in doubt goes at once; the deck
-chat asks them about any other (#6609)."""
+chat asks them about any other (#6609). When an update of the deck cuts the talk off, one that
+nothing puts in doubt goes on by itself in the next process (#6958)."""
 
 from __future__ import annotations
 
 import logging
 import re
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,7 +27,9 @@ log = logging.getLogger(__name__)
 QUIET_S = 1.2  # how long a request waits for "no, hold on"
 SEND_S = 30.0
 ASKS = 3
-CONTEXT = 1400  # characters of notes a message carries
+UPDATE_S = 10.0  # a talk an update cut off is back in about 2 s; after longer it asks
+ASKED_TURNS = 4  # how far back a question may still be what they answer
+CONTEXT = 2100  # characters of notes a message carries, under MAX_TALK_CONTEXT
 OPEN = ("settling", "asking", "ready")
 FLYING = ("trying", "unsure")
 
@@ -34,6 +38,7 @@ TAKEN = "Selvä."
 ASK = "Hoidanko sen?"
 ASK_WORDS = "Kuulin pyynnön: {words}. Hoidanko sen?"
 ASK_LOST = "Yhteys katkesi kesken pyyntösi: {words}. Hoidanko sen nyt?"
+GOES_ON = "Selvä, hoidan sen."
 WITHDRAWN = "Selvä, jätetään se."
 # They may have asked for something else since, so each names the request it is about (#6527).
 NOT_SENT = "Tämä jäi hoitamatta: {words}. Sano se uudestaan, jos haluat sen."
@@ -62,11 +67,16 @@ BARE_OPEN = (
     "line. They decide nothing else: write no other >> line and no >> change, and ask your "
     "question again if it is still open."
 )
+# The owner, 30 December: removing code is only changing code, so one yes is enough (#6946).
+DELETES = (
+    "deletes live data, files, accounts or anything else that git cannot bring back (removing "
+    "code, or a guide or another file kept in git, is only a change of code)"
+)
 # The owner, 29 December: a plain yes is enough to what they just heard asked (#6567).
 ANSWER = (
     "The words below are only a yes or a no, and they answer your question, heard to its end: "
     '"{question}" If that was your offer to go through what waits for them, begin, with no >> '
-    "line. If a yes to it deletes something, costs money or sends a message to anybody else, such "
+    f"line. If a yes to it {DELETES}, costs money or sends a message to anybody else, such "
     "as a reply to a customer, one yes is never enough: unless you had already asked them to "
     "confirm it, ask once more now, naming what happens, with no >> line. If "
     "it does not settle the question, as when you asked which of two, ask again. Else pass it on: "
@@ -74,8 +84,31 @@ ANSWER = (
 )
 ANSWERED = (
     ' Their yes or no answers this question of the helper, heard to its end: "{question}" If a '
-    "yes to it deletes something, costs money or sends a message to another person, and the lines "
+    f"yes to it {DELETES}, costs money or sends a message to another person, and the lines "
     "below do not show that they were asked twice, ask them once more before you do it."
+)
+# The same when they answer in more words than that, "poistetaan ne, joo": the general rule alone
+# let some of these through on one yes (#6951).
+AS_ASKED = (
+    "Go by what the question says is deleted, never by what might be: starting a Work that "
+    "installs, replaces or removes code or an old version of a program needs no second question."
+)
+NOT_TWICE = (
+    "Having them say it again or in a whole sentence, after a yes that did not count, was no "
+    "second question."
+)
+ASKED = (
+    'Before the words below you had asked: "{question}" If they are a yes to it, in whatever '
+    f"words, and a yes to it {DELETES}, costs money or sends a message to anybody else, one yes "
+    "is never enough, however plainly they say it: unless you had already asked them to confirm "
+    "it, ask once more now, naming what happens, with no >> line for it, and do not go on to the "
+    f"next matter. {NOT_TWICE} {AS_ASKED} Anything else in their words you handle as usual."
+)
+ASKED_BEFORE = (
+    ' Before this they were asked aloud: "{question}" If this is a yes to it, and a yes to '
+    f"it {DELETES}, costs money or sends a message to another person, and neither that question "
+    "nor the lines below show that they were asked twice, ask them once more before you do it. "
+    f"{NOT_TWICE} {AS_ASKED}"
 )
 HELPER = (
     "The helper read it as: {read}. It has acknowledged this aloud: skip the start note and do "
@@ -90,10 +123,23 @@ EARLIER = (
 )
 
 CLOSED = (
-    " They closed the talk right after this, with no more time to take it back. If it deletes "
-    "something, costs money, merges or sends a message to another person, ask them here before "
+    " They closed the talk right after this, with no more time to take it back. If it "
+    f"{DELETES}, costs money, merges or sends a message to another person, ask them here before "
     "you do it."
 )
+RESUMED = (
+    " An update cut the talk off right after this: a word to take it back may be lost. If it "
+    "deletes live data (not code), costs money, merges or sends a message to another person, ask "
+    "them here first."
+)
+# To the quick model. Hearing their own sentence back annoys them (#6958).
+ASK_ALOUD = (
+    'It is not sure that they want this done: "{words}" (read as: {read}). Ask them now, in one '
+    "short question of your own that names the matter in a few words and that a yes or a no "
+    'answers, such as "Korjataanko se zoomi?" Do not say their sentence again, answer nothing '
+    "and write no >> line."
+)
+A_QUESTION = re.compile(r"\?\W*$")
 # To the deck chat, not as their words (#6609).
 UNCONFIRMED = (
     "Not sent: {words}\n\n"
@@ -202,6 +248,7 @@ class Request:
     version: int = 0
     tries: int = 0
     tried_at: float | None = None
+    resumed: bool = False  # it goes on after an update cut the talk off
     carried: list[Entry] = field(default_factory=list)  # the talk's lines that go with it
 
     @property
@@ -244,6 +291,7 @@ class Requests(Part):
         self.due = False  # they said something that may concern an open request
         self.checking = False
         self.leaving: list[tuple[Request, bool]] = []  # as they closed: whether it stands
+        self.phrasing: Request | None = None  # the quick model writes the question about it
 
     def open(self) -> list[Request]:
         return [request for request in self.all if request.state in OPEN]
@@ -254,11 +302,21 @@ class Requests(Part):
         for entry in self.host.timeline.of("request", *OPEN, *FLYING):
             if entry.state in OPEN:
                 self.all.append(request := Request(entry, question=ASK_LOST))
-                self._doubt(request, ASK_LOST)
+                if 0 <= time.time() - entry.more.pop("sure", 0) < UPDATE_S:
+                    entry.state, request.resumed = "settling", True
+                else:
+                    self._doubt(request, ASK_LOST)
             else:
                 if entry.state == "trying":
                     self._own(named(UNSURE, entry.text))
                 self._end(Request(entry), "lost", "the deck stopped while it was being sent")
+
+    def line_breaks(self, clean: bool) -> None:
+        for request in self.open():
+            request.version += 1  # a look at the chat that is under way sends nothing any more
+            request.entry.more.pop("sure", None)
+            if clean and self.begun is None and not self.due and self._plain(request):
+                request.entry.more["sure"] = time.time()  # for the next process
 
     def line_lost(self) -> None:
         self.begun, self.due = None, bool(self.host.timeline.of("heard", "waiting"))
@@ -336,10 +394,18 @@ class Requests(Part):
             return [*notes, ANSWER.format(question=end_of(question, 300))]
         if self._says_nothing(entries):
             notes.append(BARE_OPEN.format(n=requests[-1].n) if requests else BARE)
+        elif question := self._asked(entries):
+            notes.append(ASKED.format(question=end_of(question, 300)))
         return notes
 
     def written(self, wishes: list[str], entries: list[Entry], lines: list[Line]) -> bool:
         if not entries:
+            if (request := self.phrasing) is not None and request.state == "asking":
+                if not lines:
+                    request.asked = self._ask_fixed(request)
+                elif lines[-1].source == f"request:{request.n}":
+                    request.asked = lines[-1]
+            self.phrasing = None
             return False
         requests, due, self.due = {r.n: r for r in self.open()}, self.due, False
         told: dict[int, tuple[str, str]] = {}
@@ -418,14 +484,18 @@ class Requests(Part):
     def _stands(self, request: Request) -> bool:
         """Whether they surely want it, as they close the talk before it went."""
         return not self.pauses or (
-            request.state != "asking"
+            self._plain(request)
             and self.begun is None
             and not self.due
             and self.host.ear.quiet(request.since) is not None
             and request.heard_taken()
-            and "[unsure:" not in request.entry.more["sent"]
-            and not bare(request.words)
         )
+
+    @staticmethod
+    def _plain(request: Request) -> bool:
+        """Nothing in the request itself is in doubt."""
+        unsure = "[unsure:" in request.entry.more["sent"]
+        return request.state != "asking" and not unsure and not bare(request.words)
 
     async def leave(self) -> None:
         """What the next talk must tell them is in the file's ``untold``."""
@@ -472,6 +542,7 @@ class Requests(Part):
             "read": read,
             "heard": self._heard_reply(entries),
             "answers": self._answers(entries),
+            "asked": self._asked(entries),
         }
         self.all.append(request := Request(entry))
         self._say_back(request, lines)
@@ -505,6 +576,7 @@ class Requests(Part):
         entry.more["sent"] += " " + " ".join(e.more.get("sent") or e.text for e in entries)
         entry.more["read"] += f"; then: {read}"
         entry.more["answers"] = self._answers(entries) or entry.more.get("answers", "")
+        entry.more["asked"] = self._asked(entries) or entry.more.get("asked", "")
         entry.state = "settling"
         self._say_back(request, lines)
 
@@ -545,9 +617,11 @@ class Requests(Part):
         if self.begun is None and not self.due:
             for request in requests:
                 if request.state == "settling":
-                    self._settled(request)
+                    self._settled(request, calm)
             asking = next((r for r in requests if r.state == "asking"), None)
-            if asking is not None and calm:
+            # A question now would cut a line that has just been given to say.
+            told = all(line.state in ("played", "cut") for r in requests for line in r.lines)
+            if asking is not None and calm and told:
                 self._ask(asking)
         flying = next((r for r in self.all if r.state in FLYING), None)
         if flying is not None:
@@ -568,8 +642,15 @@ class Requests(Part):
                     self.ports.history(), lambda found: self._checked(request, version, found)
                 )
 
-    def _settled(self, request: Request) -> None:
+    def _settled(self, request: Request, calm: bool) -> None:
         if self.pauses:
+            if request.resumed and not request.lines and not request.acknowledged:
+                # What took it was cut, and a "no" may have been: they hear that it goes.
+                if calm and (line := self.host.say(GOES_ON, f"request:{request.n}")):
+                    for other in self.open():  # said once for all of them
+                        if other.resumed and other.state == "settling" and not other.lines:
+                            other.lines, other.kept = [line], False
+                return
             if not request.kept and any(line.state == "cut" for line in request.lines):
                 self._doubt(request, ASK_WORDS)
                 return
@@ -589,8 +670,17 @@ class Requests(Part):
             self._drop(request, "they did not answer whether to send it")
             return
         request.asks += 1
+        if "{words}" not in request.question:
+            request.asked = self._ask_fixed(request)
+            return
+        self.phrasing, request.asked = request, None
+        read = clip(request.entry.more["read"], 300)
+        note = ASK_ALOUD.format(words=clip(request.words, 400), read=read)
+        self.host.ask(note, f"request:{request.n}", A_QUESTION)
+
+    def _ask_fixed(self, request: Request) -> Line | None:
         text = request.question.format(words=request.words)
-        request.asked = self.host.say(text, f"request:{request.n}")
+        return self.host.say(text, f"request:{request.n}")
 
     # --- sending
 
@@ -636,6 +726,23 @@ class Requests(Part):
             spoken.insert(0, entry.text)
         return " ".join(spoken)
 
+    def _asked(self, entries: list[Entry]) -> str:
+        """The last question they were asked before these words, by the quick model or the deck
+        chat, heard to its end or spoken over. Lines that ask nothing do not hide it, such as
+        "say it in a whole sentence" after a bare yes, or an answer to "which ones?". The words
+        may be about something else."""
+        if not self.pauses or self._answers(entries):
+            return ""  # ``ANSWER`` says it of the bare ones
+        turns = [""]  # what was said to them between their words, the newest first
+        for entry in reversed(self.host.timeline.entries):
+            if entry.n > entries[-1].n:
+                continue
+            if entry.kind == "said":
+                turns[-1] = f"{entry.text} {turns[-1]}".strip()
+            elif entry.kind == "heard" and turns[-1]:
+                turns.append("")
+        return next((text for text in turns[:ASKED_TURNS] if "?" in text), "")
+
     def _checked(self, request: Request, version: int, found: Any) -> None:
         self.checking = False
         if request.version != version or request.state != "ready":
@@ -665,6 +772,8 @@ class Requests(Part):
         self, request: Request, heard: Heard | None, note: str, unchanged: Callable[[], bool]
     ) -> None:
         entry = request.entry
+        if request.resumed:
+            note += RESUMED
         if (note := self._put(request, note)) is None:
             if not self.host.timeline.taken:
                 self._drop(request, "the talk's file cannot be written")
@@ -688,6 +797,8 @@ class Requests(Part):
         note = HELPER.format(read=clip(entry.more["read"], 300)) + note
         if question := entry.more.get("answers"):
             note += ANSWERED.format(question=end_of(question, 300))
+        if asked := entry.more.get("asked"):
+            note += ASKED_BEFORE.format(question=end_of(asked, 300))
         lines, room = [], CONTEXT - len(note)
         for line in reversed(host.timeline.unsent()):
             room -= len(host.line(line)) + 3

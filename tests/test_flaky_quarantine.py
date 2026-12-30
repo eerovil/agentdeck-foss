@@ -219,3 +219,24 @@ def test_the_plugin_leaves_out_exactly_the_quarantined_test_not_its_namesakes(mo
     monkeypatch.setenv(QUARANTINE_ENV, "not json")
     plugin.pytest_collection_modifyitems(config, items)
     assert len(items) == 2
+
+
+async def test_a_list_that_cannot_be_read_is_left_alone_until_it_can(tmp_path, monkeypatch):
+    """Written over, every kept test and its fix issue would be forgotten (#6859)."""
+    github = FakeGitHub(monkeypatch)
+    path = tmp_path / "quarantine.json"
+    assert _quarantine(tmp_path).add(REPO, _forgiven(), verification="v1") == [FLAKE]
+    good = path.read_bytes()
+    one_bad = json.loads(good)
+    one_bad["tests"]["x"] = "not a record"
+    for bad in (good[:-9], b"[]", b"\xff", json.dumps(one_bad).encode()):
+        path.write_bytes(bad)
+        quarantine = _quarantine(tmp_path)
+        assert quarantine.tests(REPO) == ()
+        assert quarantine.add(REPO, _forgiven("tests/t.py::b"), verification="v2") == []
+        await quarantine.sweep()
+        assert path.read_bytes() == bad
+        assert github.calls == []
+    path.write_bytes(good)
+    await quarantine.sweep()
+    assert quarantine.tests(REPO) == (FLAKE,)

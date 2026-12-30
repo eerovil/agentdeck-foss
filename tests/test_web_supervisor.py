@@ -225,7 +225,7 @@ def test_failed_handoff_resumes_or_retires_the_old_worker(
             listener, pid_file=tmp_path / "worker.pid"
         )
         supervisor.worker = old  # type: ignore[assignment]
-        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda: replacement)
+        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda _background: replacement)
         monkeypatch.setattr(supervisor, "_send_worker_command", send)
 
         with pytest.raises(RuntimeError):
@@ -268,7 +268,7 @@ def test_an_old_worker_too_slow_to_stop_accepting_is_replaced_anyway(
         supervisor = web_supervisor.WebSupervisor(listener, pid_file=tmp_path / "worker.pid")
         (tmp_path / "reload.failed").write_text("an earlier failure\n")
         supervisor.worker = old  # type: ignore[assignment]
-        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda: replacement)
+        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda _background: replacement)
         monkeypatch.setattr(supervisor, "_send_worker_command", send)
 
         supervisor._replace_worker()
@@ -381,7 +381,7 @@ def test_replacement_does_not_wait_for_the_old_worker_to_finish_draining(
     with socket.socket() as listener:
         supervisor = web_supervisor.WebSupervisor(listener, pid_file=tmp_path / "worker.pid")
         supervisor.worker = old  # type: ignore[assignment]
-        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda: replacement)
+        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda _background: replacement)
         commands: list[tuple[int, bytes]] = []
         monkeypatch.setattr(
             supervisor,
@@ -437,9 +437,9 @@ def test_a_hand_over_waits_for_a_voice_conversation_to_pause(
         )
         old, new = SimpleNamespace(pid=501), SimpleNamespace(pid=502)
         supervisor.worker = old  # type: ignore[assignment]
-        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda: new)
+        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda _background: new)
         monkeypatch.setattr(supervisor, "_send_worker_command", send)
-        monkeypatch.setattr(supervisor, "_drain_worker", lambda _worker: None)
+        monkeypatch.setattr(supervisor, "_drain_worker", lambda _worker, _background: None)
         with caplog.at_level("INFO"):
             supervisor._replace_worker()
 
@@ -573,7 +573,7 @@ def in_process_workers(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(web_worker, "check_at_start", lambda _name: None)
     monkeypatch.setattr(web_worker, "config_path", lambda: None)
     monkeypatch.setattr(web_worker, "load_config", lambda _path: None)
-    monkeypatch.setattr(web_worker, "create_app", lambda _config: app)
+    monkeypatch.setattr(web_worker, "create_app", lambda _config, *_part: app)
     record_factory = logging.getLogRecordFactory()
     yield app
     logging.setLogRecordFactory(record_factory)
@@ -979,7 +979,7 @@ def test_the_supervisor_stands_down_instead_of_replacing_an_idle_worker(
         )
         replacements: list[int] = []
 
-        def spawn():
+        def spawn(_background):
             replacements.append(1)
             return Worker()
 
@@ -1106,7 +1106,7 @@ def test_the_serving_worker_is_told_once_its_predecessor_has_drained(
             supervisor._worker_controls[replacement.pid] = web_supervisor._WorkerControl(
                 command_write=command_write, acknowledgement_read=acknowledgement_read
             )
-            monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda: replacement)
+            monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda _background: replacement)
             monkeypatch.setattr(supervisor, "_send_worker_command", lambda worker, command: None)
 
             supervisor._replace_worker()
@@ -1117,3 +1117,111 @@ def test_the_serving_worker_is_told_once_its_predecessor_has_drained(
     finally:
         os.close(command_read)
         os.close(acknowledgement_write)
+
+
+class _Process:
+    """A program of a pair that does nothing but live."""
+
+    _pids = itertools.count(20_000_000)
+
+    def __init__(self, command: list[str] = (), **_options) -> None:
+        self.pid, self.command, self.returncode, self.ended = next(self._pids), command, None, []
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.ended.append("terminate")
+        self.returncode = 0
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+@pytest.fixture
+def pairs(tmp_path: Path, monkeypatch):
+    """A supervisor whose programs only live, with the setting to change (#6909)."""
+    monkeypatch.setattr(web_supervisor.subprocess, "Popen", _Process)
+    setting = {"own": True}
+    with socket.socket() as listener:
+        supervisor = web_supervisor.WebSupervisor(
+            listener, pid_file=tmp_path / "deck" / "worker.pid", own_program=lambda: setting["own"]
+        )
+        supervisor.setting = setting
+        supervisor.asked = []
+
+        def ready(background):
+            supervisor.asked.append(background)
+            return _Process()
+
+        monkeypatch.setattr(supervisor, "_send_worker_command", lambda _worker, command: command)
+        supervisor.really_spawn = supervisor._spawn_ready_worker
+        monkeypatch.setattr(supervisor, "_spawn_ready_worker", ready)
+        yield supervisor
+
+
+def test_a_pair_is_replaced_as_one_and_the_setting_takes_it_back(pairs) -> None:
+    """A12's hand-overs: on, off and on again, each with nothing of the last left."""
+    pairs._replace_worker()
+    first, worker = pairs.background, pairs.worker
+    assert pairs.asked == [first]
+    assert first.process.command[1:] == [
+        "-m", "agentdeck.background", "--socket", str(first.folder / "pair"),
+    ]
+    assert first.folder.stat().st_mode & 0o777 == 0o700
+    pairs.setting["own"] = False
+    pairs._replace_worker()
+    _wait_for(lambda: first.process.ended)
+    _wait_for(lambda: not first.folder.exists())
+    assert worker.ended and pairs.background is None and pairs.asked[-1] is None
+    pairs.setting["own"] = True
+    pairs._replace_worker()
+    assert pairs.background is not None and not pairs.background.process.ended
+
+
+def test_a10_a_pair_that_does_not_get_ready_leaves_the_old_one_serving(pairs, monkeypatch) -> None:
+    pairs._replace_worker()
+    old, worker = pairs.background, pairs.worker
+    tried = []
+
+    def never(background):
+        tried.append(background)
+        raise RuntimeError("not ready")
+
+    monkeypatch.setattr(pairs, "_spawn_ready_worker", never)
+    with pytest.raises(RuntimeError, match="not ready"):
+        pairs._replace_worker()
+    assert tried[0].process.ended and not tried[0].folder.exists()
+    assert (pairs.worker, pairs.background) == (worker, old)
+    assert not worker.ended and not old.process.ended and old.folder.exists()
+
+
+def test_a_background_program_that_ends_at_its_start_fails_the_start_at_once(pairs) -> None:
+    background = web_supervisor._Background(_Process(), pairs.pid_file.parent)
+    background.process.returncode = 1
+    with pytest.raises(RuntimeError, match="background program .* exited before"):
+        pairs.really_spawn(background)
+
+
+def test_a_dead_background_program_starts_again_and_more_slowly_when_it_keeps_dying(
+    pairs, monkeypatch
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(web_supervisor.time, "monotonic", lambda: now[0])
+    pairs._replace_worker()
+    background, worker, seen = pairs.background, pairs.worker, []
+    for _ in range(4 * 120):  # two minutes of a program that dies at once
+        if background.process.poll() is None:
+            seen.append(now[0] - 1000)
+            background.process.returncode = 1
+        pairs._tend_background()
+        now[0] += 0.25
+    assert seen[:3] == [0, 0.25, 0.5]
+    assert all(later - at >= 30 for at, later in zip(seen[2:], seen[3:], strict=False))
+    assert 5 <= len(seen) <= 8
+    assert pairs.worker is worker and not worker.ended, "the pages stay"
+    background.process.returncode = web_supervisor.OTHER_VERSION_EXIT
+    now[0] += 200
+    dead = background.process
+    pairs._tend_background()
+    assert pairs._reload.is_set() and background.process is dead, "both are replaced, as a pair"

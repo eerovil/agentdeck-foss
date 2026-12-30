@@ -90,7 +90,7 @@ def test_the_stores_and_readers_open_the_expanded_path(home, cwd, monkeypatch):
     _outcome(conn, "w1", "r1", "running", 5.0)
     conn.close()
 
-    assert [c.path for c in claims.read_claims(RAW, "w1")] == ["/wt/1"]
+    assert [c.path for c in claims.read_claims_of(RAW, ["w1"])["w1"]] == ["/wt/1"]
     assert [o.run_id for o in run_execution.read_outcomes(RAW, "w1")] == ["r1"]
     assert not (cwd / "~").exists()
 

@@ -23,6 +23,8 @@ from pathlib import Path
 
 from . import step_questions
 from .attachments import cleanup_uploaded_files
+from .chat_door import Doing, is_known, not_known, reset_of
+from .chat_state import State
 from .inject import InjectionService, _sibling_pids
 from .models import OPEN_QUESTIONS_PREFIX, Account, Capability, PendingInteraction, Session
 from .pid_watch import _pidfd_open, pidfd_send_signal
@@ -515,7 +517,7 @@ def batch_text(members: Iterable[ScheduledMessage]) -> str:
     return "\n\n".join([head, *parts])
 
 
-def _retry_still_applies(message: ScheduledMessage, session: Session) -> bool:
+def _retry_still_applies(message: ScheduledMessage, session: Session, doing: State) -> bool:
     """Whether a quota retry would still be sent: its chat is as the limit stopped it.
 
     True for a row that is no quota retry.
@@ -524,10 +526,9 @@ def _retry_still_applies(message: ScheduledMessage, session: Session) -> bool:
     if retry is None:
         return True
     source, reset_epoch = retry
-    reset = session.automatic_retry_at
+    reset = reset_of(session, doing)
     return bool(
         session.key == source
-        and session.turn_failed
         and reset is not None
         and abs(reset.timestamp() - reset_epoch) < 1.0
     )
@@ -556,6 +557,7 @@ class ScheduledMessageService:
         has_receipt: Callable[[str, str], Awaitable[bool]] | None = None,
         current_session: Callable[[str], Session | None] = lambda _chat_id: None,
         session_known: Callable[[str], bool] = lambda _session_key: True,
+        doing: Doing = not_known,
         on_change: Callable[[str], None] | None = None,
         on_delivering: Callable[[str], None] | None = None,
         on_delivered: Callable[[str, str], None] | None = None,
@@ -578,6 +580,7 @@ class ScheduledMessageService:
         # The chat's current leg whether or not it can take a message now, for what the
         # page shows; None while it is not known.
         self._current_session = current_session
+        self._doing = doing
         # Whether a scan has found this leg yet: until then an older one stands in for it.
         self._session_known = session_known
         self._on_change = on_change or (lambda _chat_id: None)
@@ -713,7 +716,8 @@ class ScheduledMessageService:
             # A leg its runtime has not reported yet, as after a restart, reads as not
             # failed and without a reset.
             return False
-        return not _retry_still_applies(message, session)
+        doing = self._doing(session)
+        return is_known(doing) and not _retry_still_applies(message, session, doing)
 
     def pending_ids(self) -> frozenset[str]:
         """Deferred turns that still own a future delivery."""
@@ -1062,7 +1066,11 @@ class ScheduledMessageService:
                 # Discovery may still be warming after a web restart. Leave the
                 # row scheduled and retry on the next chat change (#2865).
                 return False
-            if not _retry_still_applies(message, target.session):
+            doing = self._doing(target.session) if message.quota_retry else None
+            if doing and not is_known(doing):
+                unknown = True  # neither sent nor cancelled; what waits after it still goes
+                continue
+            if doing and not _retry_still_applies(message, target.session, doing):
                 if waiting:
                     self.cancel(message.id, message.chat_id)
                 else:
@@ -1255,6 +1263,9 @@ class ScheduledMessageService:
             None,
         )
         await self._injector.wait_for_delivery(target.session.key)
+        # The new core's queue answers with how a message stood: ask again (#6694).
+        if self._injector.saves_at_once:
+            item = self._injector.find_item(target.session.key, message.id)
         if item is None or item.state not in {"accepted", "observed", "complete", "failed"}:
             # Missing evidence is not success or proof that nothing was sent.
             # Leave the row dispatching for recovery under the same stable ID.

@@ -207,6 +207,8 @@ async def test_a_message_is_delivered_to_the_other_chat_and_leaves_its_owner_que
     from agentdeck.work_message import on_delivered, send
 
     class Injector:
+        saves_at_once = False
+
         def __init__(self):
             self.calls = []
 
@@ -941,6 +943,8 @@ async def test_notices_reach_the_deck_chat_through_the_real_queue_and_notes(tmp_
     cap = {"notes": 9}
 
     class Injector:
+        saves_at_once = False
+
         def __init__(self):
             self.calls = []
 

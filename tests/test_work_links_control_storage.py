@@ -1,3 +1,5 @@
+from chat_rows import give_chats
+
 from agentdeck.db import Db
 from agentdeck.models import IssueRef, PullRequestRef
 from agentdeck.state import AppState
@@ -10,7 +12,7 @@ def test_registered_work_links_survive_a_reopen(tmp_path):
     pull = PullRequestRef("eerovil/agentdeck", 1759)
     control = Db(path)
     try:
-        control.ensure_session_chats((session_key,))
+        give_chats(control, (session_key,))
         state = AppState(db=control, budget_db=control)
         assert state.set_issues(session_key, (issue,)) == (issue,)
         assert state.set_pull_requests(session_key, (pull,)) == (pull,)

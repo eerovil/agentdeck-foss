@@ -1,0 +1,10 @@
+{# The strip of a ticket whose plan is a map; wayfinder_map.js fills in what is next. #}
+{% if map_strip %}
+{%- set plan = map_strip.map %}
+<div class="wm-strip" data-wm-strip>
+  <p>Part of <a href="{{ plan.href }}">{{ plan.title }}</a>{% if plan.short %} · {{ plan.short }}{% endif %}</p>
+  <p class="wm-next" data-wm-next hidden>
+    {%- if map_strip.next %}Next on this map: <a href="{{ map_strip.next.href }}">{{ map_strip.next.line }} &rarr;</a>
+    {%- else %}<a href="{{ plan.href }}">Back to the map</a>{% endif %}</p>
+</div>
+{%- endif %}

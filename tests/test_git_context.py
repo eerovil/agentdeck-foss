@@ -980,7 +980,6 @@ def test_retain_drops_ineligible_keys_and_keeps_the_rest():
     store.retain(["a", "never-seen"])
 
     assert set(store.view) == {"a"}
-    assert store.shipped_keys() == ("a",)
 
 
 def test_the_view_is_read_only():

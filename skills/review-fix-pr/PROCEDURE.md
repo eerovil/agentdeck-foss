@@ -54,7 +54,7 @@ Carry the ask into the review (step 1) and into step 3's report.
 the current base into the branch first; never rewrite or force-push commits already
 on the remote, including a merge the poller added (#2675). The review pins one sha and
 `REVIEW.md` Step 4.5 invalidates it if the tip moves, so a base update done after the
-lanes have run throws the whole pass away and buys a second one. Doing it here
+review has run throws the whole pass away and buys a second one. Doing it here
 costs nothing (#1002).
 
 **Commit the uncommitted change set too, before the review** (a local commit; it
@@ -66,7 +66,7 @@ that sha is the fixes and nothing else.
 
 This branch may have been through here before. Every pass writes a Review note
 (step 3) recording what it fixed and what it deliberately skipped and why, so
-read that note now, before the lanes run:
+read that note now, before the review starts:
 
 - PR mode, or a branch with an open PR: `gh pr view <n> --json body,comments`.
 - Poller cards may put the note in the terminal issue comment instead, so read
@@ -77,10 +77,10 @@ From it, take two lists — the findings an earlier pass **fixed**, and the ones
 record and carry it into step 1. There is nothing to carry on a first pass; say
 so and move on.
 
-The prior record goes to **you**, not into any lane's brief. A lane told what was
+Keep the prior record **out of the review itself**. A reviewer who leans on what was
 already dismissed stops looking there, and the whole value of a fresh pass is
-that it does not know what the last one talked itself out of. Step 1 uses the
-record after the lanes report, never before.
+that it does not start from what the last one talked itself out of. Step 1 uses the
+record after the review's findings are listed, never before.
 
 ## 1. Review
 
@@ -90,11 +90,11 @@ installed folder that file is `../rate-my-pr/REVIEW.md`; in the tracked source i
 is `../../rate-my-pr/REVIEW.md`. It runs in this one chat at every effort and
 spawns nothing (#5510). Hand it the ask you
 recorded in step 0 — its *Scope & blast radius* dimension measures the diff
-against that ask, and without it the lane measures the diff against itself.
+against that ask, and without it the review measures the diff against itself.
 
 The procedure's *Evidence rules* are binding here, not advisory: a finding ships
-only with its cited line quoted verbatim from a tool result, an unreliable lane
-returns `LANE UNRELIABLE` rather than reasoning past garbled output, and the
+only with its cited line quoted verbatim from a tool result, an unreliable pass
+ends as `LANE UNRELIABLE` rather than reasoning past garbled output, and the
 reviewed sha is recorded up front and re-checked before the findings are acted
 on (#708). Do not re-implement or paraphrase the review inline when the sibling
 procedure is available; if it genuinely is not installed, review the diff
@@ -106,14 +106,14 @@ kind, confidence and the gate that kept it. The kind is the review's own:
 architecture item its prefix (`Simplify:`, `Design finding:` or
 `Design question:`). Keep the review's order: `bug`, then `edge case`, then
 `cosmetic`, then the architecture items. Every finding on the list already
-passed the review's gates — evidence first, then confidence ≥ 70, agreement
-between lanes, or ≥ 35 when only one correctness judgment came back — so do not
+passed the review's gates, evidence first and then confidence. `REVIEW.md` sets the
+limits (Step 2 for correctness findings, Step 4 for architecture items), so do not
 gate it again here. The report's sub-threshold notes and its beyond-the-ask line
 are not findings and stay off the list.
 
 ### Reconcile against the prior record
 
-Now — and only now, with the lanes' findings in hand — bring in the prior record
+Now — and only now, with the review's findings in hand — bring in the prior record
 from step 0. Match each finding against it by what the finding is about, not by
 file and line: a pass that names the same missing lock in a different function
 is raising the same thing, and one that has drifted to a neighbouring line is
@@ -125,12 +125,12 @@ not raising a new one.
   or a fix since made that invalidates the reason. Do not re-argue it from
   scratch. If you do act on it, say what changed.
 - **Matches something an earlier pass fixed** — check the current code before
-  acting. A lane reading a stale tree, or reading the fix and judging it
+  acting. Reading a stale tree, or reading the fix and judging it
   insufficient, both look like this. Quote the line as it stands now; if the fix
   is there and holds, drop the finding and note that it was already fixed.
 - **Matches nothing in the record** — it is new. Treat it normally.
 
-This is bookkeeping, not a gate: nothing here suppresses a finding a lane can
+This is bookkeeping, not a gate: nothing here suppresses a finding the review can
 evidence. It exists because the sub-threshold layer is where reruns churn — the
 same missing locks, races and debug-logged payloads come back in slightly
 different clothes every pass, get re-argued at length, and end up skipped again
@@ -138,7 +138,7 @@ for the reason already on file (#1148).
 
 **The full review runs once per turn.** Not once per commit — once. Every sha you
 push after this one is a fix for what this pass already found, and re-reviewing it
-buys another round of the same lanes reading mostly the same diff. Step 2.5 is the
+buys another round of the same review reading mostly the same diff. Step 2.5 is the
 only check the fixes get, and it is deliberately small (#1002).
 
 ## 2. Fix
@@ -178,19 +178,19 @@ unwind it here. Whether unasked-for work is welcome is the merging human's call,
 and ripping it out mid-turn is a bigger unreviewed change than leaving it. Name
 it in step 3 instead.
 
-## 2.5. Re-check the fixes — one lane
+## 2.5. Re-check the fixes — once
 
 A fix can be wrong, so the fixes do get checked. What they do not get is the
 review again.
 
 Skip this entirely when step 2 changed nothing. Otherwise run **exactly one**
 re-check yourself, in this chat, whatever the effort level (#5510): spawn nothing,
-and treat the lane brief below as your own. Use the same *Evidence rules*. Which lane
+and treat the brief below as your own. Use the same *Evidence rules*. Which brief
 depends on what the fixes did — see *When a fix adds a new entry point* below;
 by default it is the fix re-check with this brief. That diff
 leaves out a file a fix created, so name every one
 (`git ls-files --others --exclude-standard`, which lists only the fixes' new files
-since step 0 committed the rest) in the brief for the lane to read whole:
+since step 0 committed the rest) and read each one whole:
 
 > Here is a diff of fixes applied in response to a code review that has already
 > run: `git diff <sha reviewed in step 1>` (the working tree, since the fixes
@@ -202,7 +202,7 @@ since step 0 committed the rest) in the brief for the lane to read whole:
 > opinions: those were decided in the pass that produced these fixes. Return
 > nothing if the fixes are sound.
 
-That lane's findings are the last ones acted on this turn. Fix what it finds and
+That re-check's findings are the last ones acted on this turn. Fix what it finds and
 go to step 3 — do not run this step a second time on the fix-of-the-fix. If it
 returns something you cannot fix confidently in one edit, stop and say so: on a
 poller review card that is a `changes-needed` verdict, not a reason for another
@@ -241,7 +241,7 @@ is. Its brief:
 > do not raise design or scope opinions: those were decided in the pass that
 > produced these fixes. Return nothing if it is sound.
 
-This is still **one** lane and still one full review this turn — the cap in
+This is still **one** re-check and still one full review this turn — the cap in
 *Notes* is unchanged, and so is the poller's review brief that repeats it. Only the
 question widens, and only for this case.
 

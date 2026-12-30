@@ -93,11 +93,10 @@
   function words(key) { return ((talk ? talk.kitchen : kitchen()) ? KITCHEN : WORDS)[key] || ''; }
 
   // Whether a talk belongs here now: not in a page held open over the deck chat, which talks
-  // itself, nor while the box writes to the side chat, where 🎤 is dictation.
+  // itself. The side chat's box has no 🎧 at all.
   function here() {
     var hold = window.AgentDeckDeckVoiceHold;
-    var side = window.agentdeckSidePanel;
-    return !!root() && !(hold && hold.heldAbove()) && !(side && side.mode() === 'side');
+    return !!root() && !(hold && hold.heldAbove());
   }
   function read(storage, key) { try { return storage.getItem(key); } catch (e) { return null; } }
   function write(storage, key, value) {
@@ -725,13 +724,12 @@
     if (talk) press(!!event.detail && event.detail.call === true);
   });
 
-  // Another chat opened in this one's place, or the box turned to the side chat: the talk ends.
+  // Another chat opened in this one's place: the talk ends.
   function moved() {
     if (talk && !here()) stop('');
     else show(shown[0], shown[1]);
   }
   document.addEventListener('agentdeck:session-navigation', moved);
-  document.addEventListener('agentdeck:side-mode', moved);
 
   // A reload for a new version waits for a talk, and for the black screen of a phone in a
   // pocket. The kitchen's goes on by itself after one, so there only for what is being said.

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from told_texts import pages, start_text
 
 from agentdeck import wake_on
 from agentdeck.app import create_app
@@ -30,7 +31,6 @@ from agentdeck.db import Db
 from agentdeck.deck_notices import ROUTINE_LINE
 from agentdeck.github_webhook_log import Repository, WebhookLog
 from agentdeck.models import PullRequestRef
-from agentdeck.providers.instructions import agentdeck_session_instructions, guide_topics
 from agentdeck.scheduled_messages import ScheduledMessageService
 from agentdeck.wake_on import (
     LIVE_READ_AGAIN_S,
@@ -2472,12 +2472,12 @@ def test_two_time_waits_for_different_work_are_kept_apart(service):
 
 def test_the_session_guide_offers_the_wait_next_to_the_no_polling_rule():
     for role in ("primary", "delegated", "work"):
-        flat = " ".join(agentdeck_session_instructions(provider="claude_code", role=role).split())
+        flat = " ".join(start_text(provider="claude_code", role=role).split())
         assert "`POST $AGENTDECK_URL/api/sessions/<session-key>/wake-on`" in flat
         assert flat.index("Never wait by polling") < flat.index("/wake-on")
         # The bodies are served on request since #4459.
-        assert "`GET $AGENTDECK_URL/api/guide/waits`" in flat
-    waits = " ".join(guide_topics()["waits"].split())
+        assert "page `waits`" in flat
+    waits = " ".join(pages()["waits"].split())
     assert "`POST $AGENTDECK_URL/api/sessions/<session-key>/wake-on`" in waits
     assert '{"pull_request": "<owner/repo#number>"}' in waits
     assert '{"after_minutes": 90}' in waits

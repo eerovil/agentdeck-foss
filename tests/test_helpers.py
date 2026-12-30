@@ -21,11 +21,13 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from chat_rows import pending_next
 from message_program import MessageProgram
 from public_copy import shipped
 from test_meta_chat import KEY, _app, _client
 
 from agentdeck import helpers
+from agentdeck.agent_guide.composer import Composer
 from agentdeck.events import EventBus
 from agentdeck.helper_use import HelperUseMeter, Use
 from agentdeck.models import Account, Capability, InjectResult, Session, SessionStatus
@@ -58,6 +60,10 @@ def write(root, slug, *, on=True, limit=-10, trigger='every = 60\nname = "hourly
     return folder
 
 
+#: The rules every helper has, which the web program passes in from the rule folder.
+RULES = Composer().entries["helper-rules"].text
+
+
 class Deck:
     """The service over real folders, with the provider and the chats faked."""
 
@@ -84,6 +90,7 @@ class Deck:
             busy=lambda key: key in self.busy,
             waits_for_owner=lambda key: key in self.asking,
             chat_of=lambda token: f"chat-{token}",
+            rules=RULES,
         )
 
     async def at(self, minutes=0, service=None):
@@ -127,7 +134,7 @@ async def test_a_trigger_waits_for_pressure_and_makes_one_look_with_its_reasons(
     assert await deck.at(201) == "time"
     (look,) = deck.started
     assert "- hourly\n- news: 12 new" in look.message
-    for part in ("Study time.", "Look at tests first.", "org/shop", str(folder), helpers.RULES):
+    for part in ("Study time.", "Look at tests first.", "org/shop", str(folder), RULES):
         assert part in look.message
     assert look.chat is None
     # The next look carries on the same chat.
@@ -158,11 +165,11 @@ async def test_a_look_in_the_same_conversation_is_told_only_what_changed(deck):
         change()
         assert await deck.at(61 * turn) == "time"
         look = deck.started[-1]
-        assert look.chat == KEY and helpers.RULES in look.message
+        assert look.chat == KEY and RULES in look.message
         texts.append(look.more)
         await deck.at(61 * turn + 3)
         assert deck.circle["time"].state == "resting"
-    assert all("- hourly" in text and helpers.RULES not in text for text in texts)
+    assert all("- hourly" in text and RULES not in text for text in texts)
     assert all(f"Your folder: {folder}" in text for text in texts)
     assert [text.count("## ") for text in texts] == [0, 1, 1, 0]
     assert "Study the new thing." in texts[1] and "Empty now." in texts[2]
@@ -401,6 +408,87 @@ async def test_a_look_is_never_doubled_by_a_crash_or_an_unknown_answer(deck):
     deck.service.state_path.write_text("{")
     with pytest.raises(ValueError):
         await deck.at(120, after)
+    assert len(deck.started) == 1
+
+
+def _due_again(deck, token_known=True):
+    """An ordinary helper that has something new every minute and a chat from a look before."""
+    write(deck.root, "links", trigger='every = 1\nname = "news"', extra="gap = 1")
+    deck.service.state_path.write_text(json.dumps({"links": {"chat": "old"}}))
+    if not token_known:
+        deck.service._chat_of = lambda token: None
+        deck.answer = (True, helpers.UNCLEAR)
+    return None if token_known else "old"
+
+
+async def _look_seen_working(deck, chat):
+    """Its look starts at 0 and is seen working by the pass at 1.5 minutes."""
+    assert await deck.at() == "links"
+    deck.busy = {chat or f"chat-{deck.started[0].token}"}
+    assert await deck.at(1.5) is None
+
+
+@pytest.mark.parametrize("token_known", [True, False])
+async def test_a_look_seen_working_holds_nothing_once_it_stops(deck, token_known):
+    """#6898, A1 and A2: also when only the entry knows its chat, as after an unclear send."""
+    await _look_seen_working(deck, _due_again(deck, token_known))
+    deck.busy = set()
+    assert await deck.at(1.9) == "links"
+
+
+@pytest.mark.parametrize("token_known", [True, False])
+async def test_a_restart_during_a_look_does_not_forget_that_it_was_seen(deck, token_known):
+    """#6898, A3: it ends while no web process looks."""
+    await _look_seen_working(deck, _due_again(deck, token_known))
+    after = deck.new_service()
+    after._chat_of = deck.service._chat_of
+    deck.busy = set()
+    assert await deck.at(1.9, after) == "links"
+    # A6: that sighting was of the look before, for either process.
+    assert await deck.at(3.8, after) is None
+    assert await deck.at(3.8) is None
+
+
+@pytest.mark.parametrize(("token_known", "until"), [(True, 2), (False, 30)])
+async def test_a_look_never_seen_working_holds_for_its_whole_time(deck, token_known, until):
+    """#6898, A4 and A5: its start may still be on its way."""
+    _due_again(deck, token_known)
+    assert await deck.at() == "links"
+    assert await deck.at(until - 0.1) is None
+    assert await deck.at(until) == "links"
+
+
+async def test_work_in_the_old_chat_is_not_the_look_of_a_new_one(deck):
+    """#6898, A11: a clean start got no answer, and the owner writes in the chat before it."""
+    chat = _due_again(deck, token_known=False)
+    deck.answer = (True, "")
+    await _look_seen_working(deck, chat)
+    deck.busy = set()
+    assert await deck.at(29.9) is None
+    assert await deck.at(30) == "links"
+
+
+async def test_the_end_of_a_short_look_of_any_helper_starts_the_next_pass(deck):
+    """#6898, A12: it starts and ends between two passes, and no helper wakes for questions."""
+    _due_again(deck)
+    bus = EventBus()
+    assert await deck.at() == "links"
+    with bus.subscribe("sessions") as signals:
+        signal = asyncio.create_task(deck.service._signal(signals))
+        deck.busy = {f"chat-{deck.started[0].token}"}
+        bus.publish("sessions")
+        await asyncio.sleep(0.01)
+        assert not signal.done()
+        deck.busy = set()
+        bus.publish("sessions")
+        await asyncio.wait_for(signal, 1)
+    assert await deck.at(1) == "links"
+
+
+async def test_a_look_still_working_after_the_hold_is_not_doubled(deck):
+    """#6898, A7."""
+    await _look_seen_working(deck, _due_again(deck, token_known=False))
+    assert await deck.at(45) is None
     assert len(deck.started) == 1
 
 
@@ -918,11 +1006,11 @@ async def test_a_look_is_the_next_leg_of_one_chat_on_any_account(tmp_path, monke
     ((account, cwd, sent),) = starts
     assert (account, cwd) == (second, look.helper.path)
     assert (sent["origin"], sent["source_session_key"]) == ("continue", KEY)
-    assert state.pending_chat_successor(KEY)[0] == look.token
+    assert pending_next(state.budget_db, KEY).token == look.token
     # Once its chat exists, both legs are one chat.
     new = f"{second}:new"
     state.update_session(Session(new, second, "new", SessionStatus.IDLE, cwd=cwd))
-    state.bind_session_token(look.token, new)
+    await state.session_started(look.token, new)
     assert state.chat_newest_leg_key(KEY) == new
 
 
@@ -963,7 +1051,7 @@ async def test_a_look_within_the_hour_goes_to_the_same_conversation(tmp_path, mo
     if idle < 60:
         assert await chat.start() == (True, helpers.CONTINUED)
         assert chat.sent == [(KEY, "Go on.")] and not chat.starts
-        assert chat.app.state.app_state.pending_chat_successor(KEY) is None
+        assert pending_next(chat.app.state.db, KEY) is None
     else:
         assert await chat.start() == (True, "")
         assert not chat.sent and [start["message"] for start in chat.starts] == ["Study."]
@@ -1000,7 +1088,7 @@ async def test_a_conversation_that_cannot_go_on_gives_one_clean_look(tmp_path, m
 async def test_an_unclear_send_starts_nothing_else(tmp_path, monkeypatch, answer):
     chat = Conversation(tmp_path, monkeypatch)
     chat.answer = answer
-    assert await chat.start() == (True, "")
+    assert await chat.start() == (True, helpers.UNCLEAR)
     assert len(chat.sent) == 1 and not chat.starts
 
 
@@ -1013,7 +1101,7 @@ async def test_a_send_that_takes_too_long_counts_as_started(tmp_path, monkeypatc
 
     monkeypatch.setattr(PROVIDERS["claude_code"], "inject", slow)
     monkeypatch.setattr(helpers, "SEND_TIMEOUT_S", 0.01)
-    assert await chat.start() == (True, "")
+    assert await chat.start() == (True, helpers.UNCLEAR)
     assert not chat.starts
     gate.set()
     await chat.app.state.injector.wait_for_delivery(KEY)
@@ -1028,7 +1116,7 @@ async def test_a_lost_connection_counts_as_started(tmp_path, monkeypatch):
     monkeypatch.setattr(app.state.injector, "new_start_answer", lost)
     look = _look(tmp_path / "helpers", "t" * 32, KEY)
     assert await helpers.start_look(app, None, look) == (True, "")
-    assert app.state.app_state.pending_chat_successor(KEY)[0] == look.token
+    assert pending_next(app.state.db, KEY).token == look.token
 
 
 async def test_a_message_the_provider_would_drop_is_not_sent(tmp_path, monkeypatch):
@@ -1038,7 +1126,7 @@ async def test_a_message_the_provider_would_drop_is_not_sent(tmp_path, monkeypat
     look = _look(tmp_path / "helpers", "t" * 32, KEY)
     started, why = await helpers.start_look(app, None, replace(look, message="Is it Stuck?"))
     assert not started and "Stuck?" in why
-    assert not starts and app.state.app_state.pending_chat_successor(KEY) is None
+    assert not starts and pending_next(app.state.db, KEY) is None
 
 
 async def test_a_refused_look_frees_its_chat_and_a_full_deck_starts_nothing(tmp_path, monkeypatch):
@@ -1050,7 +1138,7 @@ async def test_a_refused_look_frees_its_chat_and_a_full_deck_starts_nothing(tmp_
 
     monkeypatch.setattr(app.state.injector, "start_new", refuse)
     assert await helpers.start_look(app, None, look) == (False, "at_capacity")
-    assert app.state.app_state.pending_chat_successor(KEY) is None
+    assert pending_next(app.state.db, KEY) is None
 
     # The best account at its limit gives way to the next; with all at it, nothing starts.
     def full(cache, key, **_):
@@ -1083,7 +1171,7 @@ async def test_the_live_service_reads_a_chats_state(tmp_path):
         return True
 
     service = helpers.service_for(
-        app, pressure=lambda: -50, usage_cache=lambda: None, ready=ready
+        app, pressure=lambda: -50, usage_cache=lambda: None, ready=ready, rules=RULES
     )
     assert service.directory == tmp_path / "helpers"
 
@@ -1194,6 +1282,7 @@ async def test_the_page_shows_everyones_use_and_sets_limits(tmp_path):
         ago = [(datetime.now(UTC) - timedelta(days=days)).isoformat() for days in (1, 2, 9)]
         with db._lock, db._conn as conn:
             conn.execute("DELETE FROM chat_legs WHERE session_key=?", (KEY,))
+            conn.execute("INSERT INTO chats VALUES('looks', ?)", (ago[2],))
             conn.executemany(
                 "INSERT INTO chat_legs VALUES('looks',?,?,?)",
                 [(7, KEY, ago[0]), (6, "codex:codex:new", ago[1]), (5, "codex:codex:old", ago[2])],

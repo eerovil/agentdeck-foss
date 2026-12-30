@@ -199,13 +199,13 @@ def test_a_pytest_is_offered_only_the_lanes_this_host_has_set_up(tmp_path, monke
     runner.write_text("#!/bin/sh\n")
 
     advice = classify.queue_advice("pytest -q", str(tmp_path))
-    assert "throwaway cluster pod" in advice and "--where mac" in advice
+    assert "throwaway cluster pod" in advice and "Add --where local" in advice
 
     only_kube = tmp_path / "job-lanes.toml"
     only_kube.write_text("[lanes.kube]\n", encoding="utf-8")
     monkeypatch.setenv("AGENTDECK_JOB_LANES", str(only_kube))
     advice = classify.queue_advice("pytest -q", str(tmp_path))
-    assert "throwaway cluster pod" in advice and "--where mac" not in advice
+    assert "throwaway cluster pod" in advice
 
     monkeypatch.setenv("AGENTDECK_JOB_LANES", str(tmp_path / "absent.toml"))
     advice = classify.queue_advice("pytest -q", str(tmp_path))

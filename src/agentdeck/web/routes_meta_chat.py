@@ -9,36 +9,21 @@ idle hour (``routes_actions._deck_chat_fresh_leg``).
 
 from __future__ import annotations
 
-import uuid
 from datetime import UTC, datetime
-from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from .. import meta_chat
-from ..attachments import cleanup_uploaded_files, display_message
 from ..chat_jump import MAX_LISTED, work_matches
-from ..providers import PROVIDERS
 from ..view_commands import VIEW_TOPIC, UnknownProject
-from . import start_spares
-from .action_timing import bind_action, timing_span
 from .chat_successor import blocking_start_is_live
 from .deps import get_accounts, get_config, get_db, get_injector, get_state, get_templates
-from .routes_actions import (
-    _claim_start_spare,
-    _reject_reserved_secret_command,
-    _render_start_accepted,
-    _render_start_refusal,
-    _require_same_origin,
-    _settle_start_spare,
-    _turn_form,
-)
+from .routes_actions import _require_same_origin
 
 router = APIRouter()
 
-RESULT_ID = "new-session-result"
 _EPOCH = datetime.min.replace(tzinfo=UTC)
 
 
@@ -75,81 +60,8 @@ async def deck_chat(request: Request) -> Response:
     return get_templates(request).TemplateResponse(
         request,
         "meta_chat.html",
-        {"account": account, "starting_token": _starting_token(request)},
+        {"account": account},
     )
-
-
-@router.post("/meta/new", response_class=HTMLResponse)
-async def start_deck_chat(request: Request) -> HTMLResponse:
-    """Start the deck chat with its brief; refused while one already exists."""
-    _require_same_origin(request)
-    message, uploads, _form = await _turn_form(request)
-    # A secret belongs in an existing chat's box, never in a first message (#1171).
-    _reject_reserved_secret_command(message, uploads)
-
-    def refuse(text: str, status: int = 422) -> HTMLResponse:
-        cleanup_uploaded_files(uploads.paths)
-        return _render_start_refusal(request, text, result_id=RESULT_ID, status_code=status)
-
-    state = get_state(request)
-    db = get_db(request)
-    if meta_chat.deck_chat_session_key(state, db) is not None or _starting_token(request):
-        return refuse("The deck chat already exists. Reload this page to open it.", 409)
-    config = get_config(request).meta_chat
-    account = meta_chat.resolve_account(get_accounts(request), config.account)
-    if account is None:
-        return refuse(
-            "No account for the deck chat: set [meta_chat] account to a configured label."
-        )
-    provider = PROVIDERS[account.provider_id]
-    undeliverable = provider.user_message_refusal(message)
-    if undeliverable is not None:
-        return refuse(undeliverable)
-    try:
-        cwd = Path(config.cwd).expanduser().resolve()
-    except (OSError, RuntimeError):
-        return refuse("The deck chat's folder ([meta_chat] cwd) is not usable.")
-    # A CLI already booted for the deck chat takes the message at once (#3420). The
-    # refusal above already answers a resend of this press, so it needs no action id.
-    spare = _claim_start_spare(
-        request,
-        start_spares.DECK_CHAT,
-        account_key=account.key,
-        cwd=str(cwd),
-        model=None,
-        effort=None,
-        action_id=None,
-    )
-    token = spare[0] if spare is not None else uuid.uuid4().hex
-    db.record_deck_chat_start(token, meta_chat.FIRST)
-    try:
-        with timing_span(request, "queue"):
-            result = await get_injector(request).start_new(
-                account,
-                provider,
-                cwd,
-                meta_chat.with_brief(message),
-                list(uploads.images),
-                files=[upload.path for upload in uploads.files],
-                client_action_id=bind_action(request, provider=account.provider_id),
-                session_token=token,
-                allow_over_budget=True,
-                origin="deck_chat",
-                role="deck",
-                display_message_override=display_message(message),
-                **({"worker_key": spare[1]} if spare is not None else {}),
-            )
-    except BaseException:
-        _settle_start_spare(request, start_spares.DECK_CHAT, spare, account, accepted=False)
-        cleanup_uploaded_files(uploads.paths)
-        raise
-    _settle_start_spare(
-        request, start_spares.DECK_CHAT, spare, account, accepted=result.accepted
-    )
-    if not result.accepted:
-        cleanup_uploaded_files(uploads.paths)
-        raise HTTPException(status_code=422, detail=result.reason)
-    return await _render_start_accepted(request, token, result_id=RESULT_ID)
 
 
 class ProjectFilter(BaseModel):
@@ -185,6 +97,8 @@ async def view_project_filter(request: Request, body: ProjectFilter) -> JSONResp
             "pages": get_state(request).bus.subscribers(VIEW_TOPIC),
         }
     )
+
+
 @router.get("/api/view/chats")
 async def view_chats(request: Request) -> JSONResponse:
     """The chats the deck chat can open on its page (#3816), most recently active first,
@@ -212,7 +126,7 @@ async def view_chats(request: Request) -> JSONResponse:
                     "title": session.display_title,
                     "project": session.project_name,
                     "issues": [f"{ref.repository}#{ref.number}" for ref in session.issues],
-                    "working": session.thinking,
+                    "working": state.told(session).at_work,
                     "last_activity": (
                         session.last_activity.isoformat() if session.last_activity else None
                     ),

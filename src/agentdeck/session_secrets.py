@@ -146,15 +146,17 @@ class SessionSecretStore:
     def _fingerprint(name: str, value: str) -> str:
         return hashlib.sha256(f"{name}\0{value}".encode()).hexdigest()
 
-    def register(self, *, session_key: str, action_id: str, name: str, value: str) -> SecretTicket:
+    def register(
+        self, *, session_key: str, action_id: str, name: str, value: str, one_shot: bool = False
+    ) -> SecretTicket:
         validate_secret(name, value)
         now = self._clock()
         self._purge(now)
-        fingerprint = self._fingerprint(name, value)
+        fingerprint = "" if one_shot else self._fingerprint(name, value)
         action_key = (session_key, action_id)
         existing = self._by_action.get(action_key)
         if existing is not None:
-            if existing.fingerprint != fingerprint:
+            if one_shot or existing.fingerprint != fingerprint:
                 raise ValueError("secret action payload changed")
             return existing
         if len(self._by_ticket) >= self._max_pending:
@@ -210,6 +212,7 @@ async def issue_runtime_secret(
     action_id: str,
     name: str,
     value: str,
+    one_shot: bool = False,
 ) -> IssuedSecret:
     """Issue one opaque ticket over the runtime's private Unix socket."""
     transport = httpx.AsyncHTTPTransport(uds=str(socket_path))
@@ -220,6 +223,7 @@ async def issue_runtime_secret(
             response = await client.post(
                 "/session-secrets",
                 json={
+                    **({"one_shot": True} if one_shot else {}),
                     "session_key": session_key,
                     "client_action_id": action_id,
                     "name": name,

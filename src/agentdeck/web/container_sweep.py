@@ -9,6 +9,8 @@ queued or running. A container also stops without the press once those issues ar
 its chats were quiet ``closed_quiet_hours`` with no open wake-on (#6385). Anything unknown
 leaves the container running.
 
+In a pair (#6911) the background program sweeps, and a person's Stop asks it.
+
 The stop itself is the runtime's (``POST /containers/stop``), which checks the chats again
 under the delivery lock. The result is kept as ``state.container_report`` for the top bar's
 host meter, the front page and the processes page, which list for a person's Stop button
@@ -31,6 +33,8 @@ from typing import Any
 import httpx
 
 from .. import chat_scopes, containers, live_prototype
+from ..chat_door import is_known
+from ..chat_state import Word
 from ..config import ContainersConfig
 from ..work import WorkRef
 from ..work_facts import awaiting_finish, work_finished_at
@@ -146,15 +150,14 @@ class ContainerSweep:
         state = self._state
         sessions = {s.key: s for s in state.all_sessions()}
         tokens = dict(state.session_tokens)
-        loader = getattr(getattr(state, "budget_db", None), "load_session_tokens", None)
-        if loader is not None:
+        saved = getattr(state, "chats", None)
+        if saved is not None:
             # A chat bound after this web process started is only in the database.
-            tokens.update(await asyncio.to_thread(loader))
+            tokens.update(await asyncio.to_thread(saved.tokens))
         # Every chat's last seen folder, kept in the database: a chat no scan holds any
         # more (let go once its Work finished, past the newest chats a scan reads, or not
         # read yet after a restart) still owns what it started in its worktree.
-        cwd_reader = getattr(getattr(state, "db", None), "load_session_cwds", None)
-        cwds = await asyncio.to_thread(cwd_reader) if cwd_reader is not None else {}
+        cwds = await asyncio.to_thread(saved.folders) if saved is not None else {}
         cwds.update({key: str(s.cwd) for key, s in sessions.items() if s.cwd})
         chats = (
             await asyncio.to_thread(state.chat_snapshot)
@@ -257,7 +260,12 @@ class ContainerSweep:
             # listed for a person. The runtime checks its worker again before a stop.
             return containers.ChatFacts(bool(verifying), None, works, known)
         working = bool(verifying) or any(
-            s.thinking or s.background_turn or s.lifecycle_active or s.revival_due for s in held
+            s.background_turn
+            or s.lifecycle_active
+            or s.revival_due
+            or (doing := self._app.state.chat_door.of(s)).word is Word.WORKING
+            or not is_known(doing)
+            for s in held
         )
         lasts = []
         for session in held:

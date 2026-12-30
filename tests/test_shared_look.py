@@ -16,7 +16,8 @@ SIGNALS = ("live", "warn", "crit", "remote", "wt-cloud", "wt-secretary", "muted"
 
 @cache
 def _css() -> str:
-    text = compiled_css(WEB / "web/static").decode()
+    static = WEB / "web/static"
+    text = compiled_css(static).decode() + (static / "chat/page.css").read_text()
     return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
 
 
@@ -124,6 +125,19 @@ def _never_given(css: str, program: str) -> list[str]:
     given = set(re.findall(r"(--[\w-]+)\s*:", css))
     given |= set(re.findall(r"(--[\w-]+)[\"'`]?\s*[:,]", program))
     return sorted(set(re.findall(r"var\(\s*(--[\w-]+)", css)) - given)
+
+
+def test_every_picture_a_style_names_is_there():
+    """An address is read from the file it stands in, so a rule moved to another folder loses it.
+
+    The page parts are served inside the one shared sheet, from its folder.
+    """
+    static = WEB / "web/static"
+    for sheet in static.rglob("*.css"):
+        folder = static if sheet.parent.name == "pages" else sheet.parent
+        for address in re.findall(r"""url\(["']?([^"')]+)""", sheet.read_text()):
+            if not address.startswith(("data:", "#")):
+                assert (folder / address).is_file(), f"{sheet.name}: {address}"
 
 
 def test_every_style_is_used_and_every_name_is_given():

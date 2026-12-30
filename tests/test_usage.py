@@ -363,6 +363,23 @@ def test_a_plan_with_no_five_hour_window_clears_its_circuit_on_the_week(account,
     assert account_health.open_circuit(cache, account.key) is None
 
 
+async def test_a_read_under_way_does_not_clear_a_refusal_that_came_meanwhile(account, tmp_path):
+    """#6894: the answer is stamped when it arrives, so the refusal looked older than it."""
+    roomy = {"five_hour": {"utilization": 3.0}, "seven_day": {"utilization": 98.0}}
+
+    class Slow(shared_usage.UsagePoller):
+        async def _fetch(self, _):
+            if account_health.open_circuit(tmp_path, account.key) is None:
+                account_health.trip_hard_quota(tmp_path, account.key, reason="weekly quota")
+            return usage.parse_usage(account.key, roomy)
+
+    poller = Slow(account, _FakeState(), cache_dir=tmp_path)
+    await poller._publish_once(None)
+    assert account_health.open_circuit(tmp_path, account.key) is not None
+    await poller._publish_once(None)
+    assert account_health.open_circuit(tmp_path, account.key) is None
+
+
 def test_read_shared_cache_round_trips_write(account, tmp_path):
     snap = usage.parse_usage(account.key, OK_BODY)
     cache = tmp_path / "cache"

@@ -26,6 +26,7 @@ from test_codex_guide_context import (
     _turn,
 )
 from test_rules_told import B2, A, B, C, Rules
+from told_texts import pages
 from worker_harness import codex_account, codex_client
 
 from agentdeck.agent_guide import first_message as folder
@@ -38,7 +39,6 @@ from agentdeck.providers.codex.rules_in_log import read_rules, role_in_log
 from agentdeck.providers.codex.transcripts import _is_internal_system
 from agentdeck.providers.codex.web_only import WEB_ONLY_INSTRUCTIONS
 from agentdeck.providers.codex.worker import CodexWorkerHost
-from agentdeck.providers.instructions import guide_topic_fingerprints, guide_topics
 from agentdeck.rule_shelf import EMERGENCY, Shelf
 from agentdeck.rule_text import ALL, CHANGED, COPIED, GONE, split_rules, start_block
 from agentdeck.work_controller import first_message
@@ -327,12 +327,15 @@ async def test_c6_a_side_chat_has_its_own_rules_and_token_before_its_first_messa
     assert started.accepted
     assert [m for m, _ in calls] == ["thread/fork", "thread/inject_items", "turn/start"]
     assert _added(calls) == [calls[0][1]["developerInstructions"]]
+    assert calls[1][1]["threadId"] == "side", "the parent is left alone"
+    assert calls[2][1]["input"][0]["text"] == "what about X?"
     assert split_rules(_added(calls)[0] + "\n")[0] == [("start primary", own)]
     assert TOKEN not in str(calls)
 
     with caplog.at_level(logging.DEBUG):
         _server_, calls, started = await _start_side_chat(tmp_path, refuse_guide=True)
     assert not started.accepted and "turn/start" not in [m for m, _ in calls]
+    assert not _server_.owns("side")
     assert "b" * 32 not in started.reason + caplog.text
 
 
@@ -359,7 +362,6 @@ async def test_c2_c11_a_managed_worker_is_told_by_the_client_and_its_record_says
     tmp_path,
 ):
     client = codex_client()
-    client.tells_rules = True
     host = CodexWorkerHost(codex_account(tmp_path), client, state_dir=tmp_path / "state")
     task = {"cwd": "/work", "delegated": True, "role": "delegated"}
     await host.deliver("owner/repo#12", "first", delivery_id="one", **task)
@@ -367,8 +369,7 @@ async def test_c2_c11_a_managed_worker_is_told_by_the_client_and_its_record_says
     await host.deliver("owner/repo#12", "second", delivery_id="two", **task)
     assert client.queue_turn.await_args.args[1] == "second"
     [record] = host._records.values()
-    # Put back to the older way, it is owed that way's whole guide.
-    assert record.guide_fingerprint is None
+    assert not hasattr(record, "guide_fingerprint")
 
 
 def test_a_log_that_shows_nothing_is_not_an_empty_one(tmp_path):
@@ -385,17 +386,15 @@ MESSAGES = "src/agentdeck/agent_guide/rules/private/pages/messages.txt"
 # --- the pages and a Work's first message ----------------------------------------------------
 
 
-@pytest.mark.parametrize("tools", [pytest.param(True, marks=shipped(MESSAGES)), False])
-def test_c14_no_page_whose_words_are_the_same_reads_as_changed(monkeypatch, tools):
+@shipped(MESSAGES)
+@pytest.mark.parametrize("tools", [True, False])
+def test_c14_a_page_for_a_tool_this_host_lacks_has_no_fingerprint(monkeypatch, tools):
     from agentdeck import mac_runner
-    from agentdeck.agent_guide import pages
-    from agentdeck.providers import instructions
+    from agentdeck.agent_guide import pages as guide
 
-    for module in (instructions, pages):
-        monkeypatch.setattr(module, "messages_offered", lambda: tools)
+    monkeypatch.setattr(guide, "messages_offered", lambda: tools)
     monkeypatch.setattr(mac_runner, "configured", lambda: tools)
-    assert fingerprints() == guide_topic_fingerprints()
-    assert (set(guide_topics()) - set(fingerprints())) == (
+    assert (set(pages()) - set(fingerprints())) == (
         set() if tools else {"mac-runner", "messages"}
     )
 
@@ -404,10 +403,11 @@ def test_c15_the_folder_writes_the_first_message_where_it_was_put_in(monkeypatch
     repo = WorkControllerRepository(repository="acme/widgets", required_checks=["ci"])
     notes = WorkControllerRepository(repository="acme/notes", workspace="acme/widgets")
     monkeypatch.setattr(first_message, "_writer", None)
-    older = first_message.first_message("acme/widgets#7", repo)
+    with pytest.raises(RuntimeError):
+        first_message.first_message("acme/widgets#7", repo)
     first_message.use(folder.write)
     text = first_message.first_message("acme/widgets#7", repo)
-    assert text != older and "branch agent/issue-7" in text and "ci" in text
+    assert "branch agent/issue-7" in text and "ci" in text
     assert "acme/widgets" in first_message.first_message("acme/notes#7", notes, repo)
     asked = "Fix {{address}} and [title] rules"
     early = first_message.first_message("", repo, branch="agent/x", asked=asked)
@@ -446,4 +446,4 @@ def test_a_changed_rule_restarts_the_services_process(monkeypatch, capsys):
 @shipped(MESSAGES)
 def test_the_pages_index_names_each_page():
     index = Composer().page_index()
-    assert all(f"/api/guide/{topic}" in index for topic in guide_topics())
+    assert all(f"/api/guide/{topic}" in index for topic in pages())

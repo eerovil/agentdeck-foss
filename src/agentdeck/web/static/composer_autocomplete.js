@@ -29,7 +29,7 @@
     (root || document).querySelectorAll('[data-composer-autocomplete]').forEach(function (box) {
       if (initialized.has(box)) return;
       initialized.add(box);
-      var input = box.querySelector('textarea[name="message"]');
+      var input = box.querySelector('textarea');
       var panel = box.querySelector('[data-composer-suggestions]');
       var data = box.querySelector('script[type="application/json"]');
       if (!input || !panel || !data) return;

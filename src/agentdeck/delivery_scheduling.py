@@ -5,7 +5,7 @@ That route and its per-delivery routing went with the poller's card dispatcher (
 selection itself stays, because starting a Work (``work_start``) and moving a chat to another
 account (``usage_move``) still choose with it:
 
-* a hard-quota circuit takes an account out of the running;
+* a hard-quota circuit, or a sign-in that no longer works, takes an account out of the running;
 * new work starts where the most budget is left per hour, Claude and Codex alike (#2757, #5411);
 * an account about to lose unspent subscription budget moves to the front (#1965);
 * a new card skips an account with a nearly full window, five-hour or weekly (#3580, #3977);
@@ -23,10 +23,6 @@ from pathlib import Path
 from .planned_reset import plan_for
 from .poller_engine import github as usage
 from .providers import account_health
-
-# How long a busy worker's activity clock pins it without a fresh tick (#2059). The same two
-# hours the Poller once gave a stop before calling it stalled, which is where it was defined.
-STALE_SECONDS = 2 * 3600
 
 
 def _expiring_budget_first(
@@ -124,7 +120,9 @@ def _room_first(
     pile every new card onto one account until a window runs out and stops its chats mid-turn.
     Accounts, Claude and Codex alike (#5411), with any window at ``NEAR_FULL_PCT`` or more
     move behind those with room, each keeping their order. When none has room, or nothing
-    reads, the order stands.
+    reads, the order stands. A week or month that ends at a person's planned reset counts only
+    once it is full: what is left of it then is lost (#6894). The plan does not end the
+    five-hour window, so that one keeps its line.
     """
     slots = list(range(len(order)))
     if len(slots) < 2:
@@ -133,11 +131,10 @@ def _room_first(
     full: dict[str, tuple[str, float]] = {}
     for index in slots:
         name = order[index]
-        readings = usage.account_window_readings(
-            usage_cache, name, now=now, planned_reset=plan_for(planned_resets, name)
-        )
+        plan = plan_for(planned_resets, name)
+        readings = usage.account_window_readings(usage_cache, name, now=now, planned_reset=plan)
         for window, pct, resets in readings:
-            limit = NEAR_FULL_PCT.get(window)
+            limit = usage.REFUSAL_PCT if resets == plan else NEAR_FULL_PCT.get(window)
             if limit is None or pct < limit or resets <= now:
                 continue
             if name not in full or pct > full[name][1]:
@@ -168,7 +165,8 @@ def choose_account(
     cold: bool = False,
     planned_resets: Mapping[str, datetime] | None = None,
 ) -> str:
-    """An eligible account, or ``""`` when every one has an open hard-quota circuit.
+    """An eligible account, or ``""`` when every one has an open hard-quota circuit
+    or is signed out.
 
     Every account is aimed at the engine's own target (``USAGE_TARGET_PCT``): the per-account
     targets an Overlay once set reached no caller and went (#4728).
@@ -191,7 +189,7 @@ def choose_account(
         notes.append(f"skipping provider-ineligible accounts: {details}")
     order = [name for name in order if name not in open_accounts]
     if not order:
-        notes.append("all configured accounts have open hard-quota circuits; withholding delivery")
+        notes.append("no configured account can run a turn; withholding delivery")
         return ""
     if cold:
         order = _budget_pace_first(order, usage_cache, notes, planned_resets)

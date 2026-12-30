@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 from fastapi import HTTPException
+from told_texts import SHELF
 from worker_harness import FakeProcess
 from worker_harness import claude_host as _host
 from worker_harness import settle as _settle
@@ -403,7 +404,12 @@ async def test_a_kiosk_locked_chat_woken_by_a_talk_steers_its_phrase_into_one_lo
         )
         return process
 
-    host = ClaudeWorkerHost(account, state_dir=tmp_path / "state", process_factory=factory)
+    host = ClaudeWorkerHost(
+        account,
+        state_dir=tmp_path / "state",
+        process_factory=factory,
+        shelf=SHELF,
+    )
     runtime = create_runtime_app(
         AppConfig.model_validate(
             {

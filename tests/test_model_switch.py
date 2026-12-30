@@ -318,12 +318,6 @@ def test_the_chat_page_shows_the_running_model_then_the_saved_one(tmp_path):
     assert fragment.changed(view(lifecycle_active=False, saved_model=SOL), seen)
     assert fragment.context(view(saved_model=SOL)) == {"model": SOL}
 
-    app = _app(tmp_path)
-    _add(app, KEY, model=ASTRA, saved_model=SOL)
-    page = _client(app).get(f"/sessions/{KEY}").text
-    chip = page.split('id="session-model"', 1)[1].split("</span>", 1)[0]
-    assert 'sse-swap="chat-model"' in chip and SOL in chip
-
 
 # --- the route and the account page ------------------------------------------------------
 

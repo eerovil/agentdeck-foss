@@ -5,8 +5,6 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
 
-from ..chat_transcript import load_chat_transcript_before
-from ..providers import PROVIDERS
 from .background_view import chat_background
 from .choices import SHOWN, chat_choices, standin_choices
 from .deps import (
@@ -17,10 +15,7 @@ from .deps import (
     resolve_session,
 )
 from .render import (
-    render_chat_transcript_leg,
     render_limit_bars,
-    render_load_earlier,
-    session_labels,
 )
 from .routes_helpers import STANDIN, helper_of_chat
 
@@ -42,43 +37,6 @@ def _limit_bars(request: Request) -> HTMLResponse:
 @router.get("/limit-bars", response_class=HTMLResponse)
 async def limit_bars(request: Request) -> HTMLResponse:
     return _limit_bars(request)
-
-
-@router.get("/sessions/{session_key}/transcript", response_class=HTMLResponse)
-async def transcript_earlier(
-    request: Request, session_key: str, before: str = "0"
-) -> HTMLResponse:
-    """ "Load earlier": the window ending just before ``before``.
-
-    ``before`` is a chat-level event identity, so a step that exhausts one leg
-    continues into the leg before it and the scroll stays continuous across the
-    boundary — no gap, and no message rendered twice (#1265).
-    """
-    _, session, _ = resolve_session(request, session_key)
-    state = get_state(request)
-    templates = get_templates(request)
-    accounts = get_accounts(request)
-    leg, cursor = await load_chat_transcript_before(
-        chat_keys=state.chat_session_keys(session.key),
-        before=before or "0",
-        current_session_key=session.key,
-        sessions=state.sessions,
-        accounts_by_key={item.key: item for item in accounts},
-        providers=PROVIDERS,
-        account_labels=session_labels(accounts),
-        rollover_reasons=state.chat_rollover_reasons(session.key),
-    )
-    if leg is None:
-        return HTMLResponse("")
-    # Button first (stays at the top of the transcript), then the earlier window.
-    html = render_load_earlier(templates, session.key, cursor)
-    html += render_chat_transcript_leg(
-        templates,
-        leg,
-        store=getattr(request.app.state, "control_db", None),
-        chat_id=state.chat_identity_key(session.key),
-    )
-    return HTMLResponse(html)
 
 
 @router.get("/sessions/{session_key}/background", response_class=HTMLResponse)

@@ -15,6 +15,7 @@ is the third. The rule lives here so they cannot drift apart again.
 from __future__ import annotations
 
 import logging
+import sqlite3
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,6 +24,8 @@ from fastapi import Request
 
 from ..chat_read import continuation_note as note_text
 from ..chat_read import load_lines
+from ..chats import NOT_KNOWN, Chats, Claimed, Kind, Refused
+from ..saving import NotMatched, NotRead, SaveError
 from .deps import get_injector, get_state
 
 log = logging.getLogger(__name__)
@@ -52,9 +55,19 @@ def blocking_start_is_live(injector: Any, token: str, reserved_at: datetime) -> 
     return start.status.state != "complete"
 
 
-def reserve_chat_successor(
-    request: Request,
-    source_session_key: str,
+async def reserve_chat_successor(
+    request: Request, source: str, token: str, *, newest_run: tuple[str, str] | None = None
+) -> str | None:
+    """``reserve_successor`` for a route."""
+    return await reserve_successor(
+        get_state(request), lambda: get_injector(request), source, token, newest_run=newest_run
+    )
+
+
+async def reserve_successor(
+    state: Any,
+    injector: Callable[[], Any],
+    source: str,
     token: str,
     *,
     newest_run: tuple[str, str] | None = None,
@@ -65,46 +78,54 @@ def reserve_chat_successor(
     Once that start is gone the fence is a corpse, and refusing because of it is what
     leaves a chat permanently un-continuable (#1620).
 
-    ``source_session_key`` is reserved against exactly as given. The store refuses a key
-    that is not its chat's newest leg, and that refusal is load-bearing for a caller
-    holding a *frozen* leg: a replayed context delivery must fence the leg it originally
-    decided about, never whichever leg the chat has moved on to since. A caller that
-    means "wherever this chat is now" resolves that itself before calling.
+    ``source`` is reserved against exactly as given. A key that is not its chat's newest leg
+    is refused, and that refusal is load-bearing for a caller holding a *frozen* leg: a
+    replayed context delivery must fence the leg it originally decided about, never whichever
+    leg the chat has moved on to since. A caller that means "wherever this chat is now"
+    resolves that itself before calling.
 
     ``newest_run`` fences the reservation on that Run still being its Work's newest (#2862).
-    """
-    return reserve_successor(
-        get_state(request),
-        lambda: get_injector(request),
-        source_session_key,
-        token,
-        newest_run=newest_run,
-    )
-
-
-def reserve_successor(
-    state: Any,
-    injector: Callable[[], Any],
-    source_session_key: str,
-    token: str,
-    *,
-    newest_run: tuple[str, str] | None = None,
-) -> str | None:
-    """``reserve_chat_successor`` for a caller with no request, such as the usage move.
-
     ``injector`` is read only when a conflict has to be weighed.
+
+    ``new`` or ``reserved``: the start may be made, once by whoever first hands it over.
+    ``dispatched``: it was handed over already. ``linked``: its session is known. ``conflict``
+    and ``superseded``: no. None: it was not saved.
     """
-    reservation = state.reserve_chat_successor(token, source_session_key, newest_run=newest_run)
-    if reservation != "conflict":
-        return reservation
-    pending = state.pending_chat_successor(source_session_key)
-    if pending is None:
-        return reservation
-    blocking_token, reserved_at = pending
-    if blocking_start_is_live(injector(), blocking_token, reserved_at):
-        return reservation
-    state.release_chat_successor(blocking_token)
-    return state.reserve_chat_successor(token, source_session_key, newest_run=newest_run)
+    if state.saves is None:
+        return None
+
+    def claim(chats: Chats, dead: str | None = None) -> Claimed:
+        if dead is not None:
+            chats.let_go(dead)
+        if source not in chats.members().chat_by_session:
+            chats.own_chat(source)
+        also = state.budget_db.still_newest_run(*newest_run) if newest_run is not None else ()
+        return chats.claim(Kind.NEXT, token, source, also=also)
+
+    try:
+        claimed = await state.saves.saved((), claim)
+        start = claimed.start
+        fenced = start.token != token or start.handed_over is NOT_KNOWN
+        if not claimed.new and fenced and start.session is None:
+            if blocking_start_is_live(injector(), start.token, start.at):
+                return "conflict" if start.token != token else "reserved"
+            start, _new = claimed = await state.saves.saved(
+                (), lambda chats: claim(chats, start.token)
+            )
+    except NotMatched:
+        return "superseded"
+    except Refused:
+        return "conflict"
+    except (SaveError, NotRead, sqlite3.Error):
+        log.warning("could not save that %s goes on", source, exc_info=True)
+        return None
+    if claimed.new:
+        return "new"
+    if start.token != token or start.source != source:
+        return "conflict"
+    if start.session is not None:
+        return "linked"
+    return "dispatched" if start.handed_over else "reserved"
 
 
 async def continuation_note(

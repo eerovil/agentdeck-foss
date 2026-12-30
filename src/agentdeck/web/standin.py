@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException, Request
 from starlette.datastructures import FormData
 from starlette.responses import RedirectResponse, StreamingResponse
 
-from ..guess import guess_account
+from ..guess import account_with_room
 from ..guess_cli import guess_command
 from ..models import Capability
 from ..providers import PROVIDERS
@@ -228,7 +228,8 @@ def safe(text):
 def waiting(app):
     """Each chat with an open question a reply could be sent to, from memory alone."""
     accounts = {a.key: a for a in app.state.accounts}
-    for session in app.state.app_state.all_sessions():
+    # Not in the pages' order: sorting every chat grows faster than this look (#6911).
+    for session in tuple(app.state.app_state.sessions.values()):
         if Capability.INTERACT not in session.capabilities:
             continue
         account = accounts.get(session.account_key)
@@ -1457,7 +1458,7 @@ async def action(request: Request):
         if "revision" in form:
             j.toggle_auto(int(form.get("generation", "-1")), int(form["revision"]))
         elif "generation" in form:
-            account = guess_account(app.state.accounts, app.state.app_state.usage)
+            account = account_with_room(app)
             j.toggle(int(form["generation"]), account.key if account else "")
             legs = {row["target"].leg for row in j.turns() if row["status"] == "Expired"}
             if legs:

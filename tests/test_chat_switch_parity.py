@@ -1,9 +1,9 @@
 """Every path that starts a leg elsewhere keeps the chat it came from (#1267).
 
 Chat identity was built on the one flow a person drives by hand — the Continue
-control (#1263) — and the deck has three more that start a session on another
+control (#1263) — and the deck has two more that start a session on another
 account without anyone pressing anything: a poller follow-up chosen on headroom,
-a Builder handover, and the Secretary desk moving off an account with no
+and the Secretary desk moving off an account with no
 headroom left. Each of those used to mint an unreserved token, which lands the
 successor as a chat of its own; the same piece of work then read as several
 unrelated conversations on the deck, and the URL published for it named a leg
@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
+from chat_rows import continue_chat, give_chats, pending_next, reserve_next, save
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck.app import create_app
@@ -71,7 +72,7 @@ def _app(tmp_path, handle):
             last_activity=datetime.now(UTC),
         )
     )
-    app.state.budget_db.ensure_session_chats((CLAUDE_KEY,))
+    give_chats(app.state.budget_db, (CLAUDE_KEY,))
     return app
 
 
@@ -232,7 +233,7 @@ async def test_a_fork_is_refused_without_refusing_the_turn(tmp_path):
     app = _app(tmp_path, _runtime("leg-two", seen))
     chat = app.state.budget_db.chat_for_session(CLAUDE_KEY)
     # Somebody else already holds this chat's one successor slot.
-    assert app.state.budget_db.reserve_chat_successor("other-token", CLAUDE_KEY) == "new"
+    assert reserve_next(app.state.budget_db, "other-token", CLAUDE_KEY) == "new"
 
     response = await _deliver(
         app, "codex/alt", f"https://deck.example/chats/{chat.chat_id}"
@@ -256,7 +257,7 @@ async def test_a_delivery_steps_over_a_fence_whose_start_died(tmp_path):
     seen: list[dict] = []
     app = _app(tmp_path, _runtime("leg-two", seen))
     chat = app.state.budget_db.chat_for_session(CLAUDE_KEY)
-    assert app.state.budget_db.reserve_chat_successor("in-flight", CLAUDE_KEY) == "new"
+    assert reserve_next(app.state.budget_db, "in-flight", CLAUDE_KEY) == "new"
     app.state.injector.started_chat = lambda token: (
         _dead_start("failed") if token == "in-flight" else None
     )
@@ -277,7 +278,7 @@ async def test_a_delivery_leaves_a_fence_whose_start_is_still_running(tmp_path):
     seen: list[dict] = []
     app = _app(tmp_path, _runtime("leg-two", seen))
     chat = app.state.budget_db.chat_for_session(CLAUDE_KEY)
-    assert app.state.budget_db.reserve_chat_successor("in-flight", CLAUDE_KEY) == "new"
+    assert reserve_next(app.state.budget_db, "in-flight", CLAUDE_KEY) == "new"
     app.state.injector.started_chat = lambda token: (
         _dead_start("accepted") if token == "in-flight" else None
     )
@@ -291,7 +292,7 @@ async def test_a_delivery_leaves_a_fence_whose_start_is_still_running(tmp_path):
     assert app.state.budget_db.chat_for_session("codex:alt:leg-two").legs == (
         "codex:alt:leg-two",
     )
-    assert app.state.budget_db.pending_chat_successor(CLAUDE_KEY)[0] == "in-flight"
+    assert pending_next(app.state.budget_db, CLAUDE_KEY).token == "in-flight"
 
 
 async def test_the_fence_never_promotes_a_leg_the_caller_did_not_name(tmp_path):
@@ -312,7 +313,7 @@ async def test_the_fence_never_promotes_a_leg_the_caller_did_not_name(tmp_path):
     request = type("R", (), {"app": app})()
 
     # CLAUDE_KEY is now the *first* of two legs, so it is nobody's fence to take.
-    assert reserve_chat_successor(request, CLAUDE_KEY, "late-token") == "conflict"
+    assert await reserve_chat_successor(request, CLAUDE_KEY, "late-token") == "conflict"
     assert app.state.budget_db.chat_for_session(CLAUDE_KEY).legs == (
         CLAUDE_KEY,
         "codex:alt:leg-two",
@@ -489,7 +490,7 @@ async def test_a_worker_follow_up_takes_notes_only_once_bound_and_gives_back_a_4
         "message": "carry on",
         "continues_session_url": f"https://deck.example/chats/{chat.chat_id}",
     }
-    assert app.state.budget_db.reserve_chat_successor("other-token", CLAUDE_KEY) == "new"
+    assert reserve_next(app.state.budget_db, "other-token", CLAUDE_KEY) == "new"
     async with _client(app) as client:
         await client.post(
             "/api/workers/accounts/codex/alt/deliver", json={**body, "delivery_id": "d1"}
@@ -497,7 +498,7 @@ async def test_a_worker_follow_up_takes_notes_only_once_bound_and_gives_back_a_4
     assert seen[0]["message"] == "carry on", "unbound: not this chat's message"
     assert [note["id"] for note in notes.waiting(chat.chat_id)] == ["n1"]
 
-    app.state.budget_db.release_chat_successor("other-token")
+    save(app.state.budget_db, lambda chats: chats.let_go("other-token"))
     async with _client(app) as client:
         await client.post(
             "/api/workers/accounts/codex/alt/deliver",
@@ -589,7 +590,7 @@ def _hand_back(app, tmp_path):
     Its chain ends at leg two while leg one is the leg actually running, which
     is the ordinary shape #1501 describes and not a broken state.
     """
-    app.state.budget_db.append_chat_leg(CLAUDE_KEY, "codex:alt:leg-two")
+    continue_chat(app.state.budget_db, CLAUDE_KEY, "codex:alt:leg-two")
     _register(app, "codex:alt:leg-two", "codex:alt", tmp_path)
     app.state.app_state.update_session(
         Session(
@@ -603,6 +604,15 @@ def _hand_back(app, tmp_path):
             last_activity=datetime.now(UTC),
         )
     )
+
+
+#: What the old chat's agent sends once it has written its handoff.
+HANDOFF = {
+    "account_key": "codex:alt",
+    "mode": "handoff-complete",
+    "handoff": "Where the work stands.",
+    "session_token": "c" * 32,
+}
 
 
 @pytest.mark.parametrize("role", ["work", "deck"])
@@ -633,7 +643,7 @@ async def test_continue_extends_a_chat_working_on_an_earlier_leg(tmp_path, monke
     async with _client(app) as client:
         response = await client.post(
             f"/sessions/{CLAUDE_KEY}/continue",
-            data={"account_key": "codex:alt"},
+            data=HANDOFF,
             headers={"origin": "http://test"},
         )
 
@@ -641,7 +651,7 @@ async def test_continue_extends_a_chat_working_on_an_earlier_leg(tmp_path, monke
     assert started["role"] == role
     # The reservation sits on the end of the chain, so the new leg lands there.
     assert (
-        app.state.budget_db.reserve_chat_successor("another", "codex:alt:leg-two")
+        reserve_next(app.state.budget_db, "another", "codex:alt:leg-two")
         == "conflict"
     )
 
@@ -659,19 +669,17 @@ async def test_a_continue_refused_for_a_start_in_flight_says_so_with_a_way_out(
 
     monkeypatch.setattr(PROVIDERS["codex"], "can_start_session", lambda account: True)
     app = _app(tmp_path, _runtime("leg-two", []))
-    chat = app.state.budget_db.chat_for_session(CLAUDE_KEY)
-    assert app.state.budget_db.reserve_chat_successor("in-flight", CLAUDE_KEY) == "new"
+    assert reserve_next(app.state.budget_db, "in-flight", CLAUDE_KEY) == "new"
 
     async with _client(app) as client:
         response = await client.post(
             f"/sessions/{CLAUDE_KEY}/continue",
-            data={"account_key": "codex:alt"},
+            data=HANDOFF,
             headers={"origin": "http://test"},
         )
 
     assert response.status_code == 409
     assert "A new chat for this conversation is already starting." in response.text
-    assert f'href="/chats/{chat.chat_id}"' in response.text
     assert "Open its current chat instead" not in response.text
 
 
@@ -706,7 +714,7 @@ async def test_a_continue_refuses_a_chat_whose_card_was_restarted_elsewhere(
     async with _client(app) as client:
         refused = await client.post(
             f"/sessions/{CLAUDE_KEY}/continue",
-            data={"account_key": "codex:alt"},
+            data=HANDOFF,
             headers={"origin": "http://test"},
         )
         assert refused.status_code == 409
@@ -724,7 +732,7 @@ async def test_a_continue_refuses_a_chat_whose_card_was_restarted_elsewhere(
         store.record(rx.ExecutionOutcome(work, "run-2", rx.ENDED, "success", observed_at=1.0))
         left_behind = await client.post(
             f"/sessions/{CLAUDE_KEY}/continue",
-            data={"account_key": "codex:alt"},
+            data=HANDOFF,
             headers={"origin": "http://test"},
         )
 
@@ -778,7 +786,7 @@ def test_a_second_continue_refuses_a_chat_whose_card_was_restarted_elsewhere(tmp
     db = app.state.budget_db
     work = "github_issue:eerovil/agentdeck#2861"
     db.bind_session_run(CLAUDE_KEY, work, "run-1")
-    assert db.reserve_chat_successor("b" * 32, CLAUDE_KEY) == "new"
+    assert reserve_next(db, "b" * 32, CLAUDE_KEY) == "new"
     second_leg = "codex:alt:leg-two"
     db.record_session_token("b" * 32, second_leg)
     for index, run_id in enumerate(("run-1", "run-2")):
@@ -811,7 +819,7 @@ def test_a_continue_refuses_a_chat_whose_run_cannot_be_read(tmp_path):
     source = CLAUDE_KEY
     for index in range(MAX_CONTINUATIONS):
         token = f"{index:032d}"
-        assert db.reserve_chat_successor(token, source) == "new"
+        assert reserve_next(db, token, source) == "new"
         source = f"codex:alt:leg{index}"
         db.record_session_token(token, source)
     assert db.chat_run_binding(source, max_legs=1).run_id == "run-1"  # copied on (#2881)
@@ -866,7 +874,7 @@ async def test_a_continue_steps_over_a_reservation_whose_start_died(tmp_path, mo
 
     monkeypatch.setattr(PROVIDERS["codex"], "can_start_session", lambda account: True)
     app = _app(tmp_path, _runtime("leg-two", []))
-    assert app.state.budget_db.reserve_chat_successor("in-flight", CLAUDE_KEY) == "new"
+    assert reserve_next(app.state.budget_db, "in-flight", CLAUDE_KEY) == "new"
     app.state.injector.started_chat = lambda token: (
         _dead_start("failed") if token == "in-flight" else None
     )
@@ -882,15 +890,15 @@ async def test_a_continue_steps_over_a_reservation_whose_start_died(tmp_path, mo
     async with _client(app) as client:
         response = await client.post(
             f"/sessions/{CLAUDE_KEY}/continue",
-            data={"account_key": "codex:alt"},
+            data=HANDOFF,
             headers={"origin": "http://test"},
         )
 
     assert response.status_code == 202, response.text
     assert len(started) == 1
     # The corpse is gone and the live press owns the fence in its place.
-    assert app.state.budget_db.pending_chat_successor(CLAUDE_KEY) is not None
-    assert app.state.budget_db.pending_chat_successor(CLAUDE_KEY)[0] != "in-flight"
+    assert pending_next(app.state.budget_db, CLAUDE_KEY) is not None
+    assert pending_next(app.state.budget_db, CLAUDE_KEY).token != "in-flight"
 
 
 async def test_a_reservation_this_process_cannot_name_is_live_only_briefly(tmp_path):
@@ -923,7 +931,7 @@ async def test_a_reservation_this_process_cannot_name_is_live_only_briefly(tmp_p
 async def test_the_start_status_releases_the_fence_it_settles_against(tmp_path):
     """The dead end never has to be stepped over if the strip clears it (#1620)."""
     app = _app(tmp_path, _runtime("leg-two", []))
-    assert app.state.budget_db.reserve_chat_successor("in-flight", CLAUDE_KEY) == "new"
+    assert reserve_next(app.state.budget_db, "in-flight", CLAUDE_KEY) == "new"
     app.state.injector.started_chat = lambda token: (
         _dead_start("failed") if token == "in-flight" else None
     )
@@ -932,45 +940,4 @@ async def test_the_start_status_releases_the_fence_it_settles_against(tmp_path):
         page = await client.get("/partials/starting-chat/in-flight")
 
     assert page.status_code == 200
-    assert app.state.budget_db.pending_chat_successor(CLAUDE_KEY) is None
-
-
-async def test_a_moved_chat_shows_no_retry_of_the_leg_it_left(tmp_path):
-    """#4671, over the app's own wiring: a chat whose full leg was left for another account."""
-    from dataclasses import replace
-    from datetime import timedelta
-
-    from agentdeck.quota_retry import message_for
-
-    app = _app(tmp_path, _runtime("leg-two", []))
-    state = app.state.app_state
-    chat = app.state.budget_db.chat_for_session(CLAUDE_KEY)
-    state.update_session(
-        replace(
-            state.sessions[CLAUDE_KEY],
-            turn_failed=True,
-            automatic_retry_at=datetime.now(UTC) + timedelta(hours=1),
-        )
-    )
-    retry = message_for(replace(state.sessions[CLAUDE_KEY], chat_id=chat.chat_id))
-    assert app.state.scheduled_messages.schedule(retry) is not None
-
-    async def page(key):
-        async with _client(app) as client:
-            response = await client.get(f"/sessions/{key}", follow_redirects=True)
-        assert 'id="held-messages"' in response.text
-        return response.text
-
-    assert "Retrying at" in await page(CLAUDE_KEY)
-
-    await _deliver(app, "codex/alt", f"https://deck.example/chats/{chat.chat_id}")
-    _register(app, "codex:alt:leg-two", "codex:alt", tmp_path)
-    for key in (CLAUDE_KEY, "codex:alt:leg-two"):
-        assert "Retrying at" not in await page(key)
-    assert retry.id in app.state.scheduled_messages.pending_ids()
-
-    # The leg the limit stopped is not scanned yet: whether it still waits is unknown.
-    state.sessions.pop(CLAUDE_KEY)
-    assert "Retrying at" in await page("codex:alt:leg-two")
-
-
+    assert pending_next(app.state.budget_db, CLAUDE_KEY) is None

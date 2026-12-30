@@ -16,11 +16,13 @@ import asyncio
 import dataclasses
 import hmac
 import logging
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..checkout_refresh import refresh_for_start
+from ..db import StartChoice
 from ..inject import AT_CAPACITY
 from ..models import PullRequestRef
 from ..pending_events import refused_before_write
@@ -72,27 +74,30 @@ async def _body(request: Request) -> dict:
 
 def controller_store(request: Request) -> WorkStore:
     """The Work Controller's records, as the web reads them (one store per app)."""
-    store = getattr(request.app.state, "controller_store", None)
+    return store_of(request.app)
+
+
+def store_of(app) -> WorkStore:
+    store = getattr(app.state, "controller_store", None)
     if store is None:
-        store = WorkStore(get_config(request).history.db_path)
-        request.app.state.controller_store = store
+        store = app.state.controller_store = WorkStore(app.state.config.history.db_path)
     return store
 
 
-def start_options(request: Request, account, repository: str) -> dict[str, str | None]:
-    """Helps the agent: a Work agent starts on its project's Work model, else the account's
-    saved New chat model and effort, as a Work start picks them today (#4723, #5735).
-    ``repository`` is the Work's, empty for a reviewer."""
+def start_options(
+    request: Request, account, repository: str, choice: StartChoice | None = None
+) -> dict[str, str | None]:
+    """Helps the agent: a Work agent starts on the model and effort picked for it in New
+    work (``choice``, #4181), else its project's Work model, else the account's saved New chat
+    ones (#4723, #5735). ``repository`` is the Work's, empty for a reviewer."""
     from .. import chat_start
-    from ..db import StartChoice
 
     app = request.app
     if getattr(app.state, "db", None) is None:
         return {"model": None, "effort": None}
-    choice = None
     if repository:
-        picked = StartChoice(account_key=account.key)
-        choice = chat_start.with_project_model(app, repository, picked)
+        choice = (choice or StartChoice())._replace(account_key=account.key)
+        choice = chat_start.with_project_model(app, repository, choice)
     return chat_start.chosen_options(app, account, choice)
 
 
@@ -102,8 +107,8 @@ async def start_chat(request: Request) -> dict:
 
     The attempt goes from ``new`` to ``sent`` here, just before the runtime gets it: an
     attempt another call already sent is not sent again. ``refused`` means the deck refused
-    it before anything was written, so the services process may record it as refused. A Work
-    start the runtime refused because the account is full goes back to ``new`` (#6022)."""
+    it before anything was written, so the services process may record it as refused. A start
+    the runtime refused because the account is full goes back to ``new`` (#6022, #6887)."""
     _caller(request)
     body = await _body(request)
     attempt = str(body.get("attempt") or "")
@@ -144,7 +149,12 @@ async def start_chat(request: Request) -> dict:
     from ..work_controller.policy import issue_of
 
     work = found[0] if found and role == "work" else ""
-    options = start_options(request, account, issue_of(work).partition("#")[0] if work else "")
+    options = start_options(
+        request,
+        account,
+        issue_of(work).partition("#")[0] if work else "",
+        controller_store(request).start_choice(work) if work else None,
+    )
     if astra:
         options = {"model": str(body["model"]), "effort": str(body.get("effort") or "") or None}
     # Helps the agent (#6003): a runtime that is restarting refuses before the attempt is
@@ -154,12 +164,15 @@ async def start_chat(request: Request) -> dict:
         return {"sent": False, "refused": True, "started": False, "why": why}
     store = controller_store(request)
 
-    def same_folder() -> bool:
-        """Stops a review's late start in a folder the Controller took back (#6764)."""
+    def still_so() -> bool:
+        """Stops a review's late start in a folder the Controller took back (#6764), and a
+        Work's start on an account a person's pick has just replaced (#6838)."""
         row = store.attempt(attempt)
-        return row is not None and row[1].result.get("cwd", str(cwd)) == str(cwd)
+        if row is None or row[1].result.get("cwd", str(cwd)) != str(cwd):
+            return False
+        return not work or row[1].result.get("account", account_key) == account_key
 
-    if not store.mark_sent(attempt, check=same_folder, durable=True):
+    if not store.mark_sent(attempt, {"sent_at": time.time()}, check=still_so, durable=True):
         return {"sent": False, "started": None, "why": "already sent"}
     try:
         result = await injector.start_new(
@@ -174,7 +187,7 @@ async def start_chat(request: Request) -> dict:
             # Every other start is a code or design reviewer's (#6669).
             role="work" if role == "work" else "reviewer",
         )
-        if result.accepted and role == "work":
+        if result.accepted:
             # Only queued so far: the runtime can still refuse it (#6022).
             result = await injector.new_start_answer(account.key)
     except Exception as exc:  # noqa: BLE001 - it may have started: the binding tells
@@ -192,7 +205,7 @@ async def start_chat(request: Request) -> dict:
     else:
         started = False  # a refusal that wrote nothing
         why = str(result.reason or "")
-        if role == "work" and why == AT_CAPACITY and controller_store(request).unsend(attempt):
+        if why == AT_CAPACITY and controller_store(request).unsend(attempt):
             why = f"{account.key} has every chat place taken ({why})"
             return {"sent": False, "refused": True, "started": False, "why": why}
     return {"sent": True, "started": started, "why": str(result.reason or "")}

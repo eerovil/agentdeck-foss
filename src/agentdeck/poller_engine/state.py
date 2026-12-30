@@ -29,7 +29,7 @@ import json
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -61,10 +61,6 @@ class EnginePaths:
     controls_backup: Path
     controls_archive: Path
     controls_archive_backup: Path
-    ownership: Path
-    dispatch_ack_dir: Path
-    dispatch_defer_dir: Path
-    review_verdict_dir: Path
 
     @classmethod
     def from_base(cls, state_path: str | os.PathLike[str]) -> EnginePaths:
@@ -80,13 +76,6 @@ class EnginePaths:
             # (#4147). Only a person rolling back to card-era software would ever read it.
             controls_archive=directory / "controls-archive.json",
             controls_archive_backup=directory / "controls-archive.json.bak",
-            ownership=directory / "ownership.json",
-            dispatch_ack_dir=directory / "dispatch-acks",
-            dispatch_defer_dir=directory / "dispatch-deferrals",
-            # What each merge review decided about one commit, written by the engine and
-            # drained into the deck's database by the host (#1122). The engine owns the
-            # fact; only the host can reach the database.
-            review_verdict_dir=directory / "review-verdicts",
         )
 
 
@@ -250,10 +239,9 @@ def _wrap(payload: dict) -> dict:
 
 @dataclass(frozen=True)
 class LoadReport:
-    """What the last load had to do: fall back, and rescue commands from the ledger."""
+    """Whether the last load fell back to the backup, and whether either file parsed."""
 
     used_backup: bool = False
-    recovered: tuple[str, ...] = field(default_factory=tuple)
     #: Did the state file or its backup parse at all? ``read`` returns an empty
     #: payload both for an instance that has never run and for one whose durable
     #: files are gone or corrupt, and a reader that must tell those apart would
@@ -289,10 +277,9 @@ class StateStore:
         version, payload = _unwrap(raw)
         payload = _migrate(payload, version)
         context = ledger.merge(payload, stored)
-        recovered = ledger.recover(payload, context, now=now or datetime.now(UTC))
+        ledger.recover(payload, context, now=now or datetime.now(UTC))
         self._last_load = LoadReport(
             used_backup=degraded,
-            recovered=tuple(recovered),
             found=loaded.source is not None,
         )
         return payload

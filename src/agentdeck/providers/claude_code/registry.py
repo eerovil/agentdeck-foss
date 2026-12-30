@@ -15,6 +15,7 @@ import base64
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -36,6 +37,8 @@ class RegistryEntry:
     kind: str | None
     entrypoint: str | None
     raw: dict = field(default_factory=dict, repr=False)
+    # Its process has been seen gone, so nobody writes its file any more.
+    ended: bool = field(default=False, compare=False, repr=False)
 
 
 def _parse_ts(value: object) -> datetime | None:
@@ -47,40 +50,93 @@ def _parse_ts(value: object) -> datetime | None:
         return None
 
 
-# A file this young may be written again within the same clock tick and size, so what was
-# read of it is not kept.
+# A file or folder this young may change again within the same clock tick, so what was read
+# of it is not kept.
 _SETTLED_S = 2.0
-# The files of each sessions directory as last read: path -> (stat signature, entry).
-# ``None`` is a malformed file.
-_READ: dict[str, dict[str, tuple[tuple, RegistryEntry | None]]] = {}
+# How often the files of ended processes are looked at too, in case one was missed.
+_EVERY_FILE_S = 300.0
+
+
+@dataclass
+class _Folder:
+    """One sessions folder as last read."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)  # one reader at a time
+    signature: tuple | None = None  # None: list it again
+    names: list[str] = field(default_factory=list)
+    #: name -> (stat signature, entry, no more to be looked at); a None entry is malformed.
+    files: dict[str, tuple[tuple, RegistryEntry | None, bool]] = field(default_factory=dict)
+    entries: list[RegistryEntry] | None = None
+    every_file_at: float = float("-inf")
+
+
+_READ: dict[str, _Folder] = {}
 
 
 def read_registry(config_dir: Path) -> list[RegistryEntry]:
     """Parse all sessions/*.json; malformed files are skipped, never fatal.
 
-    The CLI leaves a file behind for every process it ever ran, and the liveness sweep reads
-    them all on the event loop, so a file that has not moved is not read again (#4639).
+    The CLI leaves a file behind for every process that was killed, over 10,000 of them
+    (#6889). Each look at a file lets go of the interpreter lock, and beside one busy thread
+    waits to get it back: 37 ms became 20 s. So this looks only at the files of processes
+    that may still run, at those whose number a new file carries, as a new process can get
+    an ended one's number and its file, and at all of them now and then. Never call it on
+    the event loop: ``known_registry`` is for there.
     """
     sessions_dir = config_dir / "sessions"
+    folder = _READ.setdefault(str(sessions_dir), _Folder())
+    with folder.lock:
+        folder.entries = _read_folder(sessions_dir, folder)
+        return folder.entries
+
+
+def known_registry(config_dir: Path) -> list[RegistryEntry]:
+    """What ``read_registry`` last gave, without looking at any file. Reads only the first time."""
+    folder = _READ.get(str(config_dir / "sessions"))
+    if folder is None or folder.entries is None:
+        return read_registry(config_dir)
+    return folder.entries
+
+
+def _read_folder(sessions_dir: Path, folder: _Folder) -> list[RegistryEntry]:
     try:
-        with os.scandir(sessions_dir) as listing:
-            names = sorted(item.name for item in listing if item.name.endswith(".json"))
+        stat = os.stat(sessions_dir)
+        signature = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+        fresh: set[str] = set()
+        if signature != folder.signature:
+            names = os.listdir(sessions_dir)
+            # ``<pid>.json`` and ``<pid>.<hash>.key``: a start always makes a new key file.
+            fresh = {name.partition(".")[0] for name in set(names).difference(folder.names)}
+            folder.names = names
+            settled = time.time() - stat.st_mtime > _SETTLED_S
+            folder.signature = signature if settled else None
     except OSError:
+        folder.signature, folder.names, folder.files = None, [], {}
         return []
-    before = _READ.get(str(sessions_dir), {})
-    kept: dict[str, tuple[tuple, RegistryEntry | None]] = {}
+    every_file = time.monotonic() - folder.every_file_at > _EVERY_FILE_S
+    if every_file:
+        folder.every_file_at = time.monotonic()
+    before, kept = folder.files, {}
     entries: list[RegistryEntry] = []
-    for name in names:
+    for name in sorted(name for name in folder.names if name.endswith(".json")):
+        known = before.get(name)
+        if known and known[1] and name.partition(".")[0] in fresh:
+            known[1].ended = False  # its number runs again: look until its file is written
+        elif known and known[2] and not every_file:
+            kept[name] = known
+            entries.append(known[1])
+            continue
         path = os.path.join(sessions_dir, name)
+        # Before the look: what the process wrote last is then in what is read.
+        ended = known is not None and known[1] is not None and known[1].ended
         try:
             stat = os.stat(path)
         except OSError:
             continue
         signature = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        known = before.get(name)
         if known is not None and known[0] == signature:
             entry = known[1]
-            kept[name] = known
+            kept[name] = (signature, entry, ended)
         else:
             try:
                 entry = _read_entry(Path(path))
@@ -88,10 +144,10 @@ def read_registry(config_dir: Path) -> list[RegistryEntry]:
                 log.debug("skipping unreadable registry file %s: %s", name, exc)
                 continue
             if time.time() - stat.st_ctime > _SETTLED_S:
-                kept[name] = (signature, entry)
+                kept[name] = (signature, entry, False)
         if entry is not None:
             entries.append(entry)
-    _READ[str(sessions_dir)] = kept
+    folder.files = kept
     return entries
 
 
@@ -170,9 +226,13 @@ def session_deep_link(pid: int, proc_root: Path = PROC_ROOT) -> str | None:
 
 def is_alive(entry: RegistryEntry, proc_root: Path = PROC_ROOT) -> bool:
     """True iff the pid exists AND its starttime matches procStart."""
+    if entry.ended:
+        return False
     starttime = proc_starttime(entry.pid, proc_root)
     if starttime is None:
+        # Not after a failed read, nor when the number has gone to another process: that
+        # one may be about to write this file.
+        entry.ended = not os.path.lexists(proc_root / str(entry.pid))
         return False
-    if entry.proc_start is None:
-        return False  # can't rule out pid reuse — treat as dead (conservative)
+    # Without a procStart pid reuse cannot be ruled out: treat as dead (conservative).
     return starttime == entry.proc_start

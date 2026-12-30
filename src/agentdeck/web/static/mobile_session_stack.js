@@ -382,9 +382,7 @@
     // Back closed the keyboard and left the box focused (#4313): let go of the box, so the
     // next tap on it opens the keyboard again instead of doing nothing.
     if (!up && focused && !turned && mobile.matches) box.blur();
-    // The chat pane is the scroll box on a phone: keep its newest message in view as the
-    // pills leave or come back.
-    requestAnimationFrame(function () { detail.scrollTop = detail.scrollHeight; });
+    // `chat/reader.js` keeps the reader's place as the pills leave or come back.
   }
   if (viewport) viewport.addEventListener('resize', checkKeyboard, {signal: signal});
   window.addEventListener('resize', checkKeyboard, {signal: signal});

@@ -436,13 +436,23 @@ def sub_issue_parent(argv: list[str]) -> tuple[str, int] | None:
 def target_owner(argv: list[str], *, remote: str | None = None) -> str:
     """Which owner's authority this invocation needs, or ``""`` to refuse it (#2289).
 
-    ``--repo`` wins, then what the positionals name (a URL, ``repos/<o>/…``,
-    ``orgs/<o>``, ``users/<o>``), then the checkout's own remote.
+    ``--repo`` wins, then ``gh search --owner`` (#6835), then what the positionals name
+    (a URL, ``repos/<o>/…``, ``orgs/<o>``, ``users/<o>``), then the checkout's own remote.
+    A search naming several owners has no one authority, so it is refused.
     """
     explicit = repo_flag(argv)
     if explicit:
         return github_identity.owner_of(explicit)
-    positionals, _flags = _split_flags(argv)
+    positionals, flags = _split_flags(argv)
+    if positionals[:1] == ["search"]:
+        owners = {
+            owner.strip().lower()
+            for name, value in flags
+            if name == "--owner"
+            for owner in value.split(",")
+        }
+        if owners:
+            return owners.pop() if len(owners) == 1 else ""
     named = github_authority.owner_in_positionals(positionals)
     if named:
         return named

@@ -11,6 +11,8 @@ import pytest
 
 from agentdeck import setup_init
 from agentdeck.config import load_config
+from agentdeck.core.ownership import AgentsLock, saved_mode
+from agentdeck.db import Db
 from agentdeck.poller_engine import config as poller_config
 from agentdeck.poller_engine import github_authority
 
@@ -34,6 +36,13 @@ def test_the_written_files_pass_the_deck_and_poller_readers(tmp_path, monkeypatc
     assert (config.claude_workers.enabled, config.claude_workers.permission_mode) == (True, "auto")
     assert "[claude_workers]\nenabled = true" in text and 'permission_mode = "auto"' in text
     assert [(a.provider, a.label) for a in config.accounts] == [("claude_code", "main")]
+    # Codex as a service of its own goes on over an update (#6849); a Mac has no systemd.
+    assert config.keyed_workers.persistent_backend is True
+    with monkeypatch.context() as mac:
+        mac.setattr("sys.platform", "darwin")
+        assert "\n[keyed_workers]" not in setup_init.config_text(
+            (ROOT / "config.example.toml").read_text(), accounts
+        )
 
     # The Work Controller is on for the repository (#6064): a second one is added after it, a
     # rerun changes nothing, and one the person switched off is said, not overridden.
@@ -153,8 +162,8 @@ def test_a_run_stops_at_a_persons_step_with_what_to_ask_and_what_to_run(monkeypa
 
 
 def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
-    """macOS has no systemd: the web supervisor, the runtime and the Work services (#4454)
-    become launchd agents with the PATH Homebrew's tools need, loaded
+    """macOS has no systemd: the web supervisor, the runtime, the runner (#6849) and the Work
+    services (#4454) become launchd agents with the PATH Homebrew's tools need, loaded
     fresh on a rerun; the repair adds only a job launchd is not running."""
     import plistlib
     import subprocess
@@ -164,10 +173,18 @@ def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
     repo = Path("/opt/agentdeck")
     jobs = launchd.deck_jobs(repo, tmp_path)
     calls: list[list[str]] = []
+    # What launchd did on a real Mac (#6849): the old runner still ends after its bootout, and
+    # until then its label cannot be loaded.
+    ending = {"runner": 2}
+    monkeypatch.setattr(launchd.time, "sleep", lambda _s: None)
 
     def run(command):
         calls.append(command)
-        failed = command[1] == "bootstrap" and command[-1].endswith("agentdeck.services.plist")
+        name = command[-1].removesuffix(".plist").rpartition(".")[2]
+        if command[1] == "print":
+            ending[name] = ending.get(name, 0) - 1
+            return subprocess.CompletedProcess(command, 0 if ending[name] >= 0 else 113, "", "")
+        failed = command[1] == "bootstrap" and (name == "services" or ending[name] >= 0)
         return subprocess.CompletedProcess(command, 5 if failed else 0, "", "Input/output error")
 
     failures = launchd.install(jobs, tmp_path, run=run)
@@ -188,8 +205,12 @@ def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
     assert services["EnvironmentVariables"]["GIT_TERMINAL_PROMPT"] == "0"
     assert services["StandardOutPath"] == str(tmp_path / "Library/Logs/agentdeck/services.log")
     assert "XDG_RUNTIME_DIR" not in services["EnvironmentVariables"]  # the web's socket path
-    assert [c[1] for c in calls] == ["bootout", "bootstrap"] * 3
+    assert [c[1] for c in calls] == ["bootout"] * 4 + ["print"] * 6 + ["bootstrap"] * 4
     assert len(failures) == 1 and "agentdeck.services" in failures[0]
+    runner = plistlib.loads((agents / "com.agentdeck.runner.plist").read_bytes())
+    assert runner["ProgramArguments"][1:] == ["-m", "agentdeck.core.runner"]
+    # On the old core it ends well, and launchd must not start it for ever.
+    assert runner["KeepAlive"] == {"SuccessfulExit": False} and runner["RunAtLoad"] is True
 
     # A Mac set up before the services job: only that one is installed, nothing is unloaded.
     (agents / "com.agentdeck.services.plist").unlink()
@@ -204,8 +225,8 @@ def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
         launchd.deck_jobs(repo, tmp_path), tmp_path, run=running
     )
     assert installed == ["com.agentdeck.services"] and failures == []
-    assert [c[1] for c in calls] == ["print"] * 3 + ["bootout", "bootstrap"]
-    assert calls[-2][-1].endswith("/com.agentdeck.services")
+    assert [c[1] for c in calls] == ["print"] * 4 + ["bootout", "print", "bootstrap"]
+    assert calls[-3][-1].endswith("/com.agentdeck.services")
     assert (agents / "com.agentdeck.services.plist").exists()
     # An unknown answer is not "missing": nothing is unloaded, the failure is said.
     calls.clear()
@@ -214,7 +235,7 @@ def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
         tmp_path,
         run=lambda c: calls.append(c) or subprocess.CompletedProcess(c, 5, "", "I/O error"),
     )
-    assert installed == [] and len(failures) == 3 and {c[1] for c in calls} == {"print"}
+    assert installed == [] and len(failures) == 4 and {c[1] for c in calls} == {"print"}
     # The command itself refuses off a Mac, naming the systemd unit instead.
     monkeypatch.setattr("sys.platform", "linux")
     assert launchd.main([]) == 2
@@ -393,6 +414,7 @@ def test_the_services_find_tools_kept_outside_the_system_folders(tmp_path, monke
     dropins = sorted(tmp_path.glob("*.service.d/agentdeck-init-path.conf"))
     assert [d.parent.name for d in dropins] == [
         "agentdeck-codex.service.d",
+        "agentdeck-runner.service.d",
         "agentdeck-services.service.d",
         "agentdeck.service.d",
     ]
@@ -474,3 +496,147 @@ def test_a_project_is_turned_on_without_a_timer_and_a_rerun_ends_an_old_one(tmp_
     assert (instance / "poller.toml").readlink() == projects / "agent-tasks" / "poller.toml"
     assert poller_config.inspect(instance / "poller.toml", instance / "overlay.toml").ok
     assert stopped == ["agent-tasks"] * 2
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    """A machine with its own home and database, whose service manager only notes its orders."""
+    import subprocess
+    from types import SimpleNamespace
+
+    database, units = tmp_path / "deck.db", tmp_path / "units"
+    config = tmp_path / "config.toml"
+    config.write_text(f'[history]\ndb_path = "{database}"\n')
+    monkeypatch.setenv("AGENTDECK_CONFIG", str(config))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("AGENTDECK_SESSION_TOKEN", "AGENTDECK_SESSION_KEY", "AGENTDECK_GH_CONSUMER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr(setup_init.poller_host, "DEFAULT_UNIT_DIR", str(units))
+    monkeypatch.setattr(setup_init, "step_linger", lambda then: None)
+    orders: list[tuple[str, str]] = []
+
+    def run(command, **_):
+        if command[0] == "systemctl" and command[2] != "show-environment":
+            orders.append((command[2], saved_mode(database)))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(setup_init.subprocess, "run", run)
+    return SimpleNamespace(database=database, units=units, orders=orders, config=config)
+
+
+NEW_DECK = [("daemon-reload", "old"), ("stop", "old"), ("try-restart", "new"), ("enable", "new")]
+
+
+def test_setup_puts_a_new_deck_on_the_new_core_and_a_rerun_stops_nothing(host):
+    """A1, A4, A7 (#6849): chosen while all is stopped; the runner gets the runtime's settings."""
+    runtime = host.units / "agentdeck-codex.service.d"
+    runtime.mkdir(parents=True)
+    (runtime / "address.conf").write_text("[Service]")
+    (runtime / "own.conf").write_text("[Service]")
+    runner = host.units / "agentdeck-runner.service.d"
+    runner.mkdir()
+    (runner / "own.conf").write_text("the runner's own")
+    for _ in range(2):
+        setup_init.step_services("again")
+    assert host.orders == [*NEW_DECK, *[(name, "new") for name, _ in NEW_DECK if name != "stop"]]
+    assert (host.units / "agentdeck-runner.service").is_symlink()
+    assert (runner / "address.conf").resolve() == runtime / "address.conf"
+    assert (runner / "own.conf").read_text() == "the runner's own"
+    assert not (runner / setup_init.PATH_DROPIN).is_symlink()
+
+
+def test_setup_moves_an_old_deck_with_its_chats(host, capsys):
+    """A3 (#6849): the chat and the message that was under way are the new core's."""
+    import contextlib
+    import sqlite3
+
+    claude = host.config.parent / "claude"
+    claude.mkdir()
+    state = host.config.parent / "workers"
+    state.mkdir()
+    host.config.write_text(
+        host.config.read_text()
+        + f'[claude_workers]\nstate_dir = "{state}"\n[[accounts]]\nprovider = "claude_code"\n'
+        f'label = "main"\nconfig_dir = "{claude}"\n'
+    )
+    worker = {"key": "w1", "cwd": "/x", "session_id": "s1", "session_token": "t", "role": "primary"}
+    (state / "main.json").write_text(json.dumps({"workers": [worker]}))
+    Db(host.database).close()
+    with contextlib.closing(sqlite3.connect(host.database)) as conn, conn:
+        conn.execute("INSERT INTO chats VALUES ('c1', '2026-12-30')")
+        conn.execute("INSERT INTO chat_legs VALUES ('c1', 0, 'claude_code:main:s1', '2026-12-30')")
+    setup_init.step_services("again")
+    assert host.orders == NEW_DECK
+    with contextlib.closing(sqlite3.connect(host.database)) as conn:
+        assert conn.execute("SELECT id, worker_key FROM core_chats").fetchall() == [("c1", "w1")]
+
+
+@pytest.mark.parametrize("why", ["a core runs", "unreadable", "a stop that fails"])
+def test_a_deck_that_cannot_move_is_started_again_on_the_core_that_was(host, monkeypatch, why):
+    """A5 (#6849)."""
+    if why == "a core runs":
+        lock = AgentsLock(host.database)
+        lock.take(wait=False)
+    elif why == "unreadable":
+        monkeypatch.setattr("agentdeck.core.importing.gather", lambda config: 1 / 0)
+    else:
+        order = setup_init._systemctl
+
+        def refused(*words):
+            order(*words)
+            if words[0] == "stop":
+                raise setup_init.SetupError("no stop")
+
+        monkeypatch.setattr(setup_init, "_systemctl", refused)
+    with pytest.raises(setup_init.SetupError, match="not moved|no stop"):
+        setup_init.step_services("again")
+    assert host.orders == [(name, "old") for name, _ in NEW_DECK]
+
+
+def test_setup_in_a_chat_of_the_deck_stops_nothing(host, monkeypatch):
+    """A6 (#6849): it would stop the program it runs under. On the new core it may run there,
+    but not on a Mac, where every run stops them all."""
+    with monkeypatch.context() as chat:
+        chat.setenv("AGENTDECK_GH_CONSUMER", "codex:main")
+        with pytest.raises(setup_init.SetupError, match="outside the deck"):
+            setup_init.step_services("again")
+        assert host.orders == [] and not host.units.exists()
+    setup_init.step_services("again")
+    monkeypatch.setenv("AGENTDECK_SESSION_TOKEN", "x")
+    setup_init.step_services("again")
+    from agentdeck import launchd
+
+    monkeypatch.setattr("sys.platform", "darwin")
+    for name in ("stop", "install"):
+        monkeypatch.setattr(launchd, name, lambda *_a, **_k: pytest.fail("a job was stopped"))
+    with pytest.raises(setup_init.SetupError, match="outside the deck"):
+        setup_init.step_services("again")
+
+
+def test_a_mac_chooses_the_core_when_launchd_has_let_the_old_programs_go(host, monkeypatch):
+    """A2 (#6849): ``bootout`` answers before the program has ended."""
+    import subprocess
+
+    from agentdeck import launchd
+
+    monkeypatch.setattr("sys.platform", "darwin")
+    monkeypatch.setattr(launchd.time, "sleep", lambda _s: None)
+    calls, alive = [], {"runtime": 2}
+
+    def run(command):
+        name = command[-1].removesuffix(".plist").rpartition(".")[2]
+        calls.append((command[1], name, saved_mode(host.database)))
+        if command[1] != "print":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        alive[name] = alive.get(name, 0) - 1
+        return subprocess.CompletedProcess(command, 0 if alive[name] >= 0 else 113, "", "")
+
+    for name in ("stop", "install"):
+        plain = getattr(launchd, name)
+        monkeypatch.setattr(launchd, name, lambda *a, plain=plain, **_: plain(*a, run=run))
+    setup_init.step_services("again")
+    jobs = ["runtime", "runner", "services", "web"]
+    assert calls[:4] == [("bootout", name, "old") for name in jobs]
+    assert calls.count(("print", "runtime", "old")) == 3
+    assert [c for c in calls if c[0] == "bootstrap"] == [("bootstrap", n, "new") for n in jobs]

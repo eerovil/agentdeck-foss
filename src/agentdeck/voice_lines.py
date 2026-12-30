@@ -213,7 +213,7 @@ ASK_LINE = (
     + _TALK_TAIL
 )
 _ASK_HEAD = ASK_LINE.split("{context}")[0]
-MAX_TALK_CONTEXT = 1500
+MAX_TALK_CONTEXT = 2200
 # A question-box answer's line (#3876): the answer returns to a turn already running,
 # so it asks for the spoken note at once, saying back what was chosen.
 ANSWER_LINE = (

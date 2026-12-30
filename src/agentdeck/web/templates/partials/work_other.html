@@ -17,7 +17,7 @@
     {%- for chat in work_overview.other %}
     <li class="work-other-row{% if chat.needs_you %} needs-attention{% endif %}{% if chat.working %} is-working{% endif %}" data-chat-id="{{ chat.chat_id }}">
       <a href="{{ chat.href }}" data-session-key="{{ chat.session_key }}">{{ chat.title }}</a>
-      <span class="wo-state">{% if chat.attention %}{{ chat.attention | replace("_", " ") }}{% elif chat.working %}working{% else %}idle{% endif %}</span>
+      <span class="wo-state">{% if chat.attention %}{{ chat.attention | replace("_", " ") }}{% elif chat.working %}working{% elif chat.unknown %}not known{% else %}idle{% endif %}</span>
       {%- if chat.last_activity %}<time class="wo-age" datetime="{{ chat.last_activity.isoformat() }}" data-activity-age>{{ chat.last_activity | reltime_ago }}</time>{% endif %}
     </li>
     {%- endfor %}

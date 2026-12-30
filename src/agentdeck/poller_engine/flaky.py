@@ -19,6 +19,9 @@ reads another card's runs; the evidence is the verification and its own follow-u
     A verification that ended with no test result at all (no room on the cluster, killed,
     cut off by a restart), submitted again once.
 
+A rerun or base check runs on the verification's own lane, and counts only from there (#6835):
+a test can fail in every pod and pass on this host, which is no flake.
+
 A rerun runs ``pytest`` on the failing ids, so only a verification that was itself a plain
 ``pytest`` call is followed (#4197): a wrapper script builds its own environment (an image,
 containers, a flag that turns tests on), and the same ids run bare on the host are skipped,
@@ -68,7 +71,6 @@ __all__ = [
     "environment",
     "follow_up",
     "forgiveness",
-    "no_test_result",
     "not_pytest",
     "not_run",
     "runs_pytest",
@@ -324,12 +326,20 @@ def could_not_start(job: object) -> bool:
     )
 
 
+def _same_lane(verification: dict, follow: dict) -> bool:
+    """Whether both ran on the same kind of machine (#6835). A test can fail in every pod, which
+    runs as root, and pass on this host, so a result from another lane proves nothing."""
+    return (verification.get("lane") or "local") == (follow.get("lane") or "local")
+
+
 def _passed_on_rerun(verification: dict, reruns: Iterable[dict]) -> dict[str, str]:
     """Each failure a same-commit rerun passed, with that rerun's id."""
     head = _tested(verification).head
     passed: dict[str, str] = {}
     for rerun in reruns:
         if not _result(rerun) or _tested(rerun).head != head:
+            continue
+        if not _same_lane(verification, rerun):
             continue
         requested = {str(test) for test in rerun.get("follow_tests") or ()}
         failures = {str(test) for test in rerun.get("failures") or ()}
@@ -352,6 +362,8 @@ def _failed_on_base(verification: dict, bases: Iterable[dict]) -> dict[str, str]
     failed: dict[str, str] = {}
     for run in bases:
         if not base or not _result(run) or _tested(run).head != base:
+            continue
+        if not _same_lane(verification, run):
             continue
         ran = {str(test) for test in run.get("follow_tests") or ()}
         for test in run.get("failures") or ():
@@ -403,7 +415,7 @@ def _submitted(job: dict) -> float | None:
 
 
 def _work(job: dict) -> str:
-    """One spelling of a job's Work, as every other Work match reads it (``awaited_run_job``)."""
+    """One spelling of a job's Work, as every other Work match reads it."""
     return str(job.get("work_id") or "").strip().casefold()
 
 
@@ -501,11 +513,6 @@ def follow_up(finished: dict, jobs: Sequence[dict]) -> FollowUp | None:
     if _tested(verification).base_head and not _follow_ups(verification, mine, BASE):
         return FollowUp(BASE, str(verification["id"]), remaining)
     return None
-
-
-def no_test_result(job: object) -> bool:
-    """Whether this finished job ended before it had a test result to give (#2475)."""
-    return isinstance(job, dict) and _incomplete(job)
 
 
 def tmp_filled(job: dict) -> bool:

@@ -13,14 +13,6 @@
 //    the attribute's value, and is re-applied to whatever a swap brought in. One drawn with
 //    `data-open-by-default` (#4137) is the other way round: there the set holds that the
 //    reader shut it.
-// 3. The Work page's message box (#2218). Its text box sits outside the section a live update
-//    swaps, so typed text is never touched; this only empties it after a send the server
-//    accepted, and keeps its placeholder in step with whether the target is a question.
-//    A send whose answer never arrived may still have landed, so it is never replayed
-//    blindly: the page offers Retry, which resends the same text under the same action ID
-//    (`AgentDeckActionTiming.retryForm`), and the chat's queue keeps one copy. What may be
-//    kept for that is the composer's own rule (`AgentDeckSendRetry.bufferable`): a
-//    temporary secret is never kept, and has to be typed again.
 // 4. A Work action press (#2237) that got no answer may still have been made, so nothing here
 //    repeats it: the page says so, and the deck itself refuses a second press of the same
 //    action until the first is known to have failed.
@@ -481,6 +473,7 @@
 
   // A row let go of after a swipe (#4625): it is swapped at once for the one it is owed.
   window.AgentDeckRows = {
+    keepOpen: restore,
     settle: function (row, byTidy) {
       if (!mayApply(row, byTidy)) return false;
       var list = row.parentElement;
@@ -503,107 +496,10 @@
   document.addEventListener('htmx:afterSwap', function (e) { restore(e.target); });
   document.addEventListener('agentdeck:work-shown', function (e) { restore(e.target); });
 
-  // The words a send delivers: the server trims a message's ends (`_typed_text`), so a field
-  // that differs from the words sent only there, or in line endings, is the same message.
-  // Python's `str.strip()` set, not `trim()`'s: they differ at U+001C-U+001F, U+0085, U+FEFF.
-  var SPACE = '[\\t\\n\\x0b\\x0c\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
-  var ENDS = new RegExp('^' + SPACE + '+|' + SPACE + '+$', 'g');
-  function delivered(text) { return String(text || '').replace(/\r\n/g, '\n').replace(ENDS, ''); }
-  function sameMessage(a, b) { return delivered(a) === delivered(b); }
-  window.AgentDeckWorkMessage = {same: sameMessage};
-
-  function copyForm(data) {
-    var copy = new FormData();
-    if (data && data.forEach) data.forEach(function (value, key) { copy.append(key, value); });
-    return copy;
-  }
-
-  document.addEventListener('htmx:configRequest', function (e) {
-    var form = e.detail && e.detail.elt;
-    if (!form || !form.matches || !form.matches('form[data-work-message]')) return;
-    if (form._workRetrying) return;
-    // While Retry is offered, a message that may be with the chat goes again only as that
-    // Retry, under its first action id; no other way sends a new one (#5341, owner's pick).
-    if (form._workRetryOffered) { e.preventDefault(); return; }
-    form._workKeepDraft = false;
-    // What this attempt sent, kept for a Retry of the same action — unless the shared rule
-    // says it must not be kept, and then nothing is, not even an earlier send's copy.
-    form._workSent = bufferable(form) ? copyForm(e.detail.formData) : null;
-  });
-
-  function holdSend(form, on) {
-    form._workRetryOffered = on;
-    Array.prototype.forEach.call(form.querySelectorAll('.wd-message-send, .fr-reply-send'), function (send) {
-      if (on && !send.disabled) {
-        send.disabled = true;
-        send.setAttribute('data-wd-held', '');
-      } else if (!on && send.hasAttribute('data-wd-held')) {
-        send.disabled = false;
-        send.removeAttribute('data-wd-held');
-      }
-    });
-  }
-
-  function bufferable(form) {
-    var rule = window.AgentDeckSendRetry;
-    return Boolean(rule && rule.bufferable(form, form._agentdeckActionTiming));
-  }
-
   function uncertain(xhr) {
     // No answer, or the web process was down or failed mid-send: the message may or may not
     // be with the chat. A 4xx is a definite refusal and has its own words.
     return !xhr || xhr.status === 0 || xhr.status >= 500;
-  }
-
-  function keptNote(form) {
-    var result = form.querySelector('[data-work-message-result]') || form.querySelector('#work-message-result');
-    if (!result) return;
-    var note = document.createElement('p');
-    note.className = 'wd-receipt';
-    note.setAttribute('data-wd-kept', '');
-    note.textContent = 'The first words were sent. What is in the field now was not.';
-    result.appendChild(note);
-  }
-
-  function offerRetry(form) {
-    // An opened front-page row's reply (#5341) has its own slot; the Work page's has the id.
-    var result = form.querySelector('[data-work-message-result]') || form.querySelector('#work-message-result');
-    var record = form._agentdeckActionTiming;
-    var timing = window.AgentDeckActionTiming;
-    if (!result || !record || !timing) return;
-    result.innerHTML = '';
-    var note = document.createElement('p');
-    note.className = 'wd-receipt is-refused';
-    note.setAttribute('data-wd-receipt', 'uncertain');
-    note.textContent = 'No answer from the deck; the message may already be with the chat. ';
-    if (!form._workSent) {
-      // Nothing was kept to replay (a temporary secret): it has to be entered again.
-      note.textContent += 'Enter it again to resend.';
-      result.appendChild(note);
-      return;
-    }
-    holdSend(form, true);
-    var retry = document.createElement('button');
-    retry.type = 'button';
-    retry.className = 'wd-message-retry';
-    retry.textContent = 'Retry';
-    retry.addEventListener('click', function () {
-      retry.disabled = true;
-      // A Retry sends the words kept from the first try. If the field was changed since, its
-      // success leaves the field as it is (#5341): only a yes or no, never a copy of the text.
-      var box = form.querySelector('textarea[name="message"]');
-      // An emptied field holds nothing to keep.
-      form._workKeepDraft = Boolean(box && delivered(box.value) !== '' &&
-        !sameMessage(box.value, form._workSent.get('message')));
-      form._workRetrying = true;
-      try {
-        if (!timing.retryForm(form, record, form._workSent)) retry.disabled = false;
-      } finally {
-        form._workRetrying = false;
-      }
-    });
-    note.appendChild(retry);
-    result.appendChild(note);
   }
 
   document.addEventListener('htmx:afterRequest', function (e) {
@@ -620,23 +516,6 @@
     note.setAttribute('role', 'status');
     note.textContent = 'No answer from the deck; the action may already have been sent, so it was not repeated.';
     result.appendChild(note);
-  });
-
-  // Draft only (#6035), Show changes before merge (#6124): a tick sends its message, and goes back when the deck refused it.
-  document.addEventListener('change', function (e) {
-    var form = e.target.closest && e.target.closest('form[data-issue-tick]');
-    if (!form) return;
-    form.elements.message.value = e.target.checked ? form.dataset.on : form.dataset.off;
-    form.requestSubmit();
-  });
-
-  document.addEventListener('htmx:afterRequest', function (e) {
-    var form = e.detail && e.detail.elt;
-    if (!form || !form.matches || !form.matches('form[data-issue-tick]')) return;
-    var xhr = e.detail.xhr;
-    if (!xhr || xhr.status < 400 || xhr.status > 499) return;
-    var box = form.querySelector('input[type=checkbox]');
-    box.checked = !box.checked;
   });
 
   // Finish on an Inbox card (#3287, #5349) greys it on the press: the deck records it at once,
@@ -740,37 +619,6 @@
     if (submitter && submitter.value === 'clear') {
       var input = form.querySelector('input[name="title"]');
       if (input) input.value = '';
-    }
-  });
-
-  // While a message goes its text cannot change, so a success clears only what was sent
-  // (#5341), and no copy of it is kept to compare: a secret is never held past its request.
-  // On beforeSend, not beforeRequest: a request another handler cancels never locks.
-  function lockMessage(form, on) {
-    Array.prototype.forEach.call(form.querySelectorAll('textarea'), function (box) { box.readOnly = on; });
-  }
-  document.addEventListener('htmx:beforeSend', function (e) {
-    var form = e.detail && e.detail.elt;
-    if (form && form.matches && form.matches('form[data-work-message]')) lockMessage(form, true);
-  });
-
-  document.addEventListener('htmx:afterRequest', function (e) {
-    var form = e.detail && e.detail.elt;
-    if (!form || !form.matches || !form.matches('form[data-work-message]')) return;
-    lockMessage(form, false);
-    // By the status, not `successful`: a refusal in words is drawn as a swap
-    // (`refusal_swap.js`), which htmx then counts as successful, and it keeps what was typed.
-    var status = e.detail.xhr ? e.detail.xhr.status : 0;
-    // A definite answer ends the Retry offer; another send with no answer offers it again.
-    if (!uncertain(e.detail.xhr)) holdSend(form, false);
-    if (status >= 200 && status < 300) {
-      var box = form.querySelector('textarea[name="message"]');
-      if (box && !form._workKeepDraft) box.value = '';
-      form._workSent = null;
-      // A kept field is not a second answer that went: say so under the receipt.
-      if (box && form._workKeepDraft) window.setTimeout(function () { keptNote(form); }, 0);
-    } else if (uncertain(e.detail.xhr)) {
-      offerRetry(form);
     }
   });
 })();

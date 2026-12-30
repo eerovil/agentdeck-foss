@@ -123,21 +123,17 @@ def test_gh_runner_records_real_headers_without_forwarding_api_trace(
     assert reading.source == rate_limits.HEADER_SOURCE
 
 
-def test_gh_runner_remembers_what_github_answered_a_failed_call(tmp_path, monkeypatch):
-    """The status behind "unexpected end of JSON input", and whether it was a hiccup (#2714)."""
+def test_gh_runner_says_what_github_answered_a_failed_call(tmp_path, monkeypatch):
+    """The status behind "unexpected end of JSON input" (#2714)."""
     monkeypatch.setenv("AGENTDECK_GITHUB_CACHE", str(tmp_path / "github.sqlite3"))
-    answers = iter(
-        [
-            (1, "* Request at now\n> POST /graphql HTTP/1.1\n< HTTP/2.0 502 Bad Gateway\n"
-                "< X-Accepted-Github-Permissions: issues=write\n* Request took 1ms\n"
-                "unexpected end of JSON input\n"),
-            (0, ""),
-        ]
+    trace = (
+        "* Request at now\n> POST /graphql HTTP/1.1\n< HTTP/2.0 502 Bad Gateway\n"
+        "< X-Accepted-Github-Permissions: issues=write\n* Request took 1ms\n"
+        "unexpected end of JSON input\n"
     )
 
     def completed(argv, **_kwargs):
-        code, trace = next(answers)
-        return subprocess.CompletedProcess(argv, code, "{}", trace)
+        return subprocess.CompletedProcess(argv, 1, "{}", trace)
 
     monkeypatch.setattr(subprocess, "run", completed)
     gh = Gh(token="one-token", authority="app:o")
@@ -147,10 +143,6 @@ def test_gh_runner_remembers_what_github_answered_a_failed_call(tmp_path, monkey
     assert code == 1
     assert "lacks a permission" not in err
     assert "POST /graphql -> HTTP 502, empty body" in err
-    assert gh.last_failure == "github answered: POST /graphql -> HTTP 502, empty body"
-    assert gh.last_failure_transient is True
-    assert gh.run("api", "user")[0] == 0
-    assert (gh.last_failure, gh.last_failure_transient) == ("", False)
 
 
 def test_real_quota_path_shares_users_and_keeps_headers_authoritative(
@@ -831,7 +823,7 @@ def test_window_readings_are_empty_without_a_usable_snapshot(tmp_path):
     assert account_window_readings(tmp_path, "claude_code:nobody") == ()
     assert account_window_readings(None, "claude_code:main") == ()
     # The older cache format has no reset boundaries at all, so it reports no windows here
-    # while `account_usage_pct` still reads its percentages.
+    # while a percentage reader still reads its percentages.
     _usage(tmp_path, "main", five=80.0)
     assert account_window_readings(tmp_path, "claude_code:main") == ()
 

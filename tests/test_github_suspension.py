@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import subprocess
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
-from agentdeck import gh_cli, github_suspension
+from agentdeck import gh_cli, github_silence, github_suspension
 from agentdeck.poller_engine.github_authority import Authority
 
 USER_SUSPENDED = (
@@ -154,7 +155,11 @@ def client(tmp_path, monkeypatch):
 
 
 def test_healthz_says_github_is_ok_or_suspended_without_changing_status(client):
-    assert client.get("/healthz").json()["github"] == {"state": "ok", "suspended": []}
+    assert client.get("/healthz").json()["github"] == {
+        "state": "ok",
+        "suspended": [],
+        "silent": [],
+    }
 
     github_suspension.observe(AGENT, ok=False, text=USER_SUSPENDED, now=100.0)
     body = client.get("/healthz").json()
@@ -182,3 +187,18 @@ def test_the_topbar_shows_one_red_pill_only_while_suspended(client):
     assert body.count('class="deployment-status deployment-status-blocked github-status"') == 1
     assert "GitHub account suspended: eerovil-agent (agent) is refused for eerovil/*" in body
     assert "github-authority.toml" in body
+
+
+def test_the_topbar_and_healthz_name_a_repository_github_went_silent_about(client, monkeypatch):
+    """#6840: nothing else fails when the notices stop, so the deck says it."""
+    monkeypatch.setattr(github_silence, "_silent", {})
+    assert "GitHub silent" not in client.get("/").text
+
+    now = datetime.now(UTC)
+    changes = [(now - timedelta(minutes=20)).isoformat()]
+    assert github_silence.check("eerovil/deck", changes, now - timedelta(hours=3), now)
+    body = " ".join(client.get("/").text.split())
+
+    assert "<span>GitHub silent</span>" in body
+    assert "eerovil/deck: the last notice came 3h 0m ago" in body
+    assert client.get("/healthz").json()["github"]["silent"] == ["eerovil/deck"]

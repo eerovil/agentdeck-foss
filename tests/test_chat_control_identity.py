@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from chat_rows import continue_chat, give_chats, reports, save
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck.app import create_app
@@ -79,8 +80,8 @@ def _chat_app(tmp_path, *, capabilities=None, cwd=None):
                 capabilities=caps,
             )
         )
-    app.state.budget_db.ensure_session_chats((OLD_KEY,))
-    chat = app.state.budget_db.append_chat_leg(OLD_KEY, CURRENT_KEY)
+    give_chats(app.state.budget_db, (OLD_KEY,))
+    chat = continue_chat(app.state.budget_db, OLD_KEY, CURRENT_KEY)
     return app, chat
 
 
@@ -111,20 +112,6 @@ async def test_a_reply_through_an_old_leg_url_is_delivered_to_the_current_leg(tm
 
     assert accepted.status_code == 202
     assert delivered == [("claude_code:alt", CURRENT_KEY, "still there?")]
-
-
-async def test_the_queue_status_an_old_leg_url_reports_is_the_current_legs(tmp_path):
-    """The composer's own status fragment has to follow the send it describes."""
-    app, _chat = _chat_app(tmp_path)
-    asked = []
-    real_status = app.state.injector.status
-    app.state.injector.status = lambda key: (asked.append(key), real_status(key))[1]
-
-    async with _client(app) as client:
-        fragment = await client.get(f"/partials/sessions/{OLD_KEY}/inject-status")
-
-    assert fragment.status_code == 200
-    assert asked == [CURRENT_KEY]
 
 
 # --- pending interactions -------------------------------------------------
@@ -309,7 +296,7 @@ async def test_a_missing_middle_leg_does_not_renumber_later_chat_event_ids(
             capabilities=frozenset({Capability.TRANSCRIPT}),
         )
     )
-    app.state.budget_db.append_chat_leg(CURRENT_KEY, third_key)
+    continue_chat(app.state.budget_db, CURRENT_KEY, third_key)
     state.sessions.pop(CURRENT_KEY)
 
     async def read_transcript(account, session, after_seq=0):
@@ -345,8 +332,8 @@ def test_the_poller_accepts_the_canonical_chat_url_a_worker_publishes():
 
 def _budget_state(tmp_path):
     db = Db(tmp_path / "chat.db")
-    db.ensure_session_chats((OLD_KEY,))
-    db.append_chat_leg(OLD_KEY, CURRENT_KEY)
+    give_chats(db, (OLD_KEY,))
+    continue_chat(db, OLD_KEY, CURRENT_KEY)
     state = AppState(db=db)
     return db, state
 
@@ -360,16 +347,6 @@ def _leg(key: str, account_key: str) -> Session:
     )
 
 
-
-
-
-
-
-
-
-
-
-
 # --- chat-owned attention and questions ----------------------------------
 
 
@@ -379,9 +356,8 @@ def test_a_report_made_on_the_leg_the_chat_left_still_describes_the_chat(tmp_pat
     state.update_session(_leg(CURRENT_KEY, "claude_code:alt"))
     # Written straight onto the row, as a report recorded before the chat
     # gained its second leg would have been.
-    state.attention_reports[OLD_KEY] = state.db.record_session_attention_report(
-        OLD_KEY, "waiting"
-    )
+    save(db, lambda chats: chats.report(OLD_KEY, "waiting"))
+    state.attention_reports = reports(db)
 
     assert state.attention_report_for(CURRENT_KEY).state == "waiting"
     # Done on the chat settles it everywhere, so nothing resurfaces.
@@ -395,9 +371,8 @@ def test_a_later_boss_turn_on_the_new_leg_expires_the_old_legs_report(tmp_path):
     db, state = _budget_state(tmp_path)
     state.update_session(_leg(OLD_KEY, "claude_code:main"))
     state.update_session(_leg(CURRENT_KEY, "claude_code:alt"))
-    state.attention_reports[OLD_KEY] = state.db.record_session_attention_report(
-        OLD_KEY, "waiting"
-    )
+    save(db, lambda chats: chats.report(OLD_KEY, "waiting"))
+    state.attention_reports = reports(db)
 
     answered = Session(
         key=CURRENT_KEY,

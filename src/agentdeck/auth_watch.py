@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .models import Account
+from .providers import account_health
 from .providers.claude_code.auth import AuthStatus, LoginFlow, read_status
 
 log = logging.getLogger(__name__)
@@ -34,7 +35,10 @@ class AuthWatch:
     # keeps the deck honest without making every dashboard render pay for it.
     TTL_S = 300.0
 
-    def __init__(self, *, ttl_s: float | None = None, reader=read_status) -> None:
+    def __init__(
+        self, *, ttl_s: float | None = None, reader=read_status, cache_dir: Path | None = None
+    ) -> None:
+        self._cache_dir = cache_dir  # where a signed-out account is made known (#6894)
         self._ttl_s = self.TTL_S if ttl_s is None else ttl_s
         self._reader = reader
         self._status: dict[str, AuthStatus] = {}
@@ -59,8 +63,14 @@ class AuthWatch:
 
     def refresh(self, account: Account) -> AuthStatus:
         """Read this account's status now (blocking — call it off the event loop)."""
+        began = datetime.now(UTC)
         status = self._reader(Path(account.root))
+        kept = self._status.get(account.key)
+        if kept is not None and kept.checked_at is not None and kept.checked_at > began:
+            return kept  # a login ended while this check ran, and knows better (#6894)
         self._status[account.key] = status
+        if status.broken:
+            account_health.trip_signed_out(self._cache_dir, account.key, status.detail, now=began)
         return status
 
     async def refresh_async(self, account: Account) -> AuthStatus:
@@ -118,6 +128,8 @@ class AuthWatch:
         flow.submit_code(code)
         if flow.status is not None:
             self._status[account.key] = flow.status
+            if flow.status.logged_in:
+                account_health.clear_signed_out(self._cache_dir, account.key)
         return flow
 
     def forget(self, account_key: str) -> None:

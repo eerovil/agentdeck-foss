@@ -15,13 +15,15 @@ against, and it would count them twice.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import shlex
 import shutil
-import stat
 import sys
+import tempfile
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -203,24 +205,49 @@ def shim_dir() -> Path:
     return root / "agentdeck" / "gh-shim"
 
 
+def _is_temporary(folder: Path) -> bool:
+    """Whether ``folder`` is on scratch space, which is cleared while the host runs on."""
+    roots = {Path(root).resolve() for root in (tempfile.gettempdir(), "/tmp", "/var/tmp")}
+    folder = folder.resolve()
+    return not roots.isdisjoint((folder, *folder.parents))
+
+
 def ensure_shim(directory: Path | None = None) -> Path | None:
-    """Write the shim, returning its directory or ``None`` if it cannot be.
+    """Install the shim, returning its directory or ``None`` if there is none to use.
 
     A shim that cannot be installed is not an error worth failing a spawn over:
     the worker then reaches the real ``gh`` exactly as it does today, which is
     slower and less bounded but entirely correct.
+
+    Every running ``gh`` goes through this one file, so it is written beside itself and
+    switched in whole: writing in place left it empty for a moment, and an agent's ``gh``
+    then did nothing and said so with exit 0 (#6840). A deck run from a temporary copy uses
+    the host's shim and never replaces it, since its interpreter goes when the copy does.
     """
+    target = shim_dir() if directory is None else directory
+    path = target / "gh"
+    if not _is_temporary(target) and any(
+        # The folder, not the file: a venv's python is a link to the system's own.
+        _is_temporary(Path(os.path.abspath(own)).parent) for own in (__file__, sys.executable)
+    ):
+        log.warning("gh shim left as it is: this program runs from a temporary copy")
+        return target if _is_shim(path) else None
     interpreter = launcher_interpreter()
     if interpreter is None:
         return None
-    target = shim_dir() if directory is None else directory
+    script = _SCRIPT.format(interpreter=shlex.quote(str(interpreter)))
+    fresh = target / f".gh-{os.getpid()}-{threading.get_ident()}"
     try:
         target.mkdir(parents=True, exist_ok=True)
-        path = target / "gh"
-        path.write_text(_SCRIPT.format(interpreter=shlex.quote(str(interpreter))))
-        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    except OSError as exc:
+        if os.access(path, os.X_OK) and path.read_text() == script:
+            return target
+        fresh.write_text(script)
+        fresh.chmod(0o755)
+        fresh.replace(path)
+    except (OSError, ValueError) as exc:
         log.warning("gh shim could not be installed at %s: %s", target, exc)
+        with contextlib.suppress(OSError):
+            fresh.unlink()
         return None
     return target
 

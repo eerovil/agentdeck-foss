@@ -63,6 +63,7 @@ router = APIRouter(dependencies=[Depends(require_access)])
 LANGUAGE = "fi"
 WAV = {"Content-Type": "audio/wav"}
 MAX_RECORD = 32_000  # bytes of sound in one record to the detector: one second
+RESTARTS = 1012  # how the web server closes every line when it stops: an update of the deck
 MAX_BEHIND = 400_000  # sound the detector has not taken: twelve seconds, and it is stuck
 FACTS_TIMEOUT_S = 60.0
 RAISED = 4.0  # how much louder a quiet phrase from across the room is made
@@ -306,7 +307,9 @@ class DeckPorts:
         if not self.chat:
             key = meta_chat.deck_chat_session_key(state, get_db(ws))
         else:
-            keys = (k for k in list(state.sessions) if state.chat_identity_key(k) == self.chat)
+            chats = state.chat_snapshot()
+            identity = state.chat_identity_key
+            keys = (k for k in list(state.sessions) if identity(k, chats) == self.chat)
             key = next(keys, None)
         if key is None:
             raise HistoryFailed("no such chat")
@@ -338,7 +341,8 @@ class DeckPorts:
         ]
         if not detail.total_events and not self.chat:
             raise HistoryFailed("no transcript")
-        after = [*(event.role for event in said[1:]), None if session.thinking else "user"]
+        working = session.thinking or session.state_unknown
+        after = [*(event.role for event in said[1:]), None if working else "user"]
         return History(
             leg=session.key,
             replies=tuple(
@@ -352,21 +356,27 @@ class DeckPorts:
                 if event.role == "assistant" and not event.failed
             ),
             newest_is_reply=bool(said) and said[-1].role == "assistant" and not said[-1].failed,
-            working=bool(session.thinking),
+            working=working,
             written=tuple((e.seq, e.text) for e in said if e.role == "user"),
             steps=_steps(detail.events),
             unchanged=lambda: before is not None and stands() == before,
         )
 
     async def check(self, text: str) -> str:
-        """A process of its own for each check: one that is asked again begins to chat."""
+        return await self._once(chats.CHECK_PROMPT, text, chats.CHECK_S)
+
+    async def finnish(self, text: str) -> str:
+        return await self._once(chats.FINNISH_PROMPT, text, chats.FINNISH_S)
+
+    async def _once(self, prompt: str, text: str, within: float) -> str:
+        """A process of its own for each text: one that is asked again begins to chat."""
         app = self.websocket.app
-        checker = minds.Mind(lambda: _start_mind(app, chats.CHECK_PROMPT))
+        mind = minds.Mind(lambda: _start_mind(app, prompt))
         try:
-            async with asyncio.timeout(chats.CHECK_S):
-                return " ".join([piece.text async for piece in checker.ask(minds.Ask(text))])
+            async with asyncio.timeout(within):
+                return " ".join([piece.text async for piece in mind.ask(minds.Ask(text))])
         finally:
-            _background(_left_running, checker.close())
+            _background(_left_running, mind.close())
 
     async def send(self, send_id, words, note, heard, unchanged, mine) -> tuple[str, str]:
         """The owner's words through the message form, as its page posts them, with that form's
@@ -448,7 +458,7 @@ class DeckPorts:
 
 async def _start_mind(app, prompt: str) -> asyncio.subprocess.Process | None:
     binary = shutil.which("claude")
-    account = guess.guess_account(app.state.accounts, app.state.app_state.usage)
+    account = guess.account_with_room(app)
     if binary is None or account is None:
         log.info("voice: no Claude to talk with")
         return None
@@ -611,10 +621,11 @@ async def serve(
     talk.post("page", send=send)
     writer = asyncio.create_task(_write(websocket, outbox))
     watcher = asyncio.create_task(_watch_chat(talk, chat_now))
+    update = False
     try:
-        await _read(websocket, talk, writer)
+        update = await _read(websocket, talk, writer)
     finally:
-        talk.post("gone", send=send)
+        talk.post("gone", send=send, update=update)
         writer.cancel()
         watcher.cancel()
 
@@ -625,8 +636,9 @@ async def _watch_chat(talk: Talk, chat_now: Callable[[], str | None]) -> None:
     talk.post("close", reason="changed")
 
 
-async def _read(websocket: WebSocket, talk: Talk, writer: asyncio.Task) -> None:
-    """What the page sends, until it leaves or has got its last word."""
+async def _read(websocket: WebSocket, talk: Talk, writer: asyncio.Task) -> bool:
+    """What the page sends, until it leaves or has got its last word. Whether this process
+    stops, which cut it off."""
     while True:
         receive = asyncio.ensure_future(websocket.receive())
         await asyncio.wait({receive, writer}, return_when=asyncio.FIRST_COMPLETED)
@@ -634,13 +646,13 @@ async def _read(websocket: WebSocket, talk: Talk, writer: asyncio.Task) -> None:
             receive.cancel()
             with contextlib.suppress(Exception):
                 await websocket.close()
-            return
+            return False
         try:
             message = receive.result()
         except (WebSocketDisconnect, RuntimeError):
-            return
+            return False
         if message["type"] == "websocket.disconnect":
-            return
+            return message.get("code") == RESTARTS
         if sound := message.get("bytes"):
             talk.post("sound", pcm=sound)
             continue

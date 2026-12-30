@@ -2,8 +2,9 @@
 
 On Linux the deck runs as systemd user units (``systemd/``). macOS has no systemd, so
 ``agentdeck-init`` writes the same jobs as property lists in ``~/Library/LaunchAgents``: the
-web supervisor, the persistent runtime and the Work services (the Work router, the merge
-release and the missed-start backstop, #4016), kept alive.
+web supervisor, the persistent runtime, the runner that hands messages to the agents (#6849)
+and the Work services (the Work router, the merge release and the missed-start backstop,
+#4016), kept alive.
 ``agentdeck-launchd`` adds a deck job that is missing on a Mac set up before it existed,
 leaving the running ones alone (#4454).
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 import os
 import plistlib
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -29,8 +31,11 @@ LABEL_PREFIX = "com.agentdeck"
 WEB = f"{LABEL_PREFIX}.web"
 RUNTIME = f"{LABEL_PREFIX}.runtime"
 SERVICES = f"{LABEL_PREFIX}.services"
+RUNNER = f"{LABEL_PREFIX}.runner"
 # ``launchctl print`` exits with this for a job launchd does not know ("Could not find service").
 LAUNCHCTL_NOT_FOUND = 113
+# Longer than the longest ``ExitTimeOut`` below, after which launchd kills the program.
+STOP_WAIT_S = 100.0
 AGENTS_DIR = Path("~/Library/LaunchAgents")
 
 
@@ -86,9 +91,22 @@ def services_job(repo: Path, home: Path) -> dict:
     return job
 
 
+def runner_job(repo: Path, home: Path) -> dict:
+    """The core's runner, as ``systemd/agentdeck-runner.service`` runs it (#6849)."""
+    program = [str(repo / ".venv" / "bin" / "python"), "-m", "agentdeck.core.runner"]
+    job = _service(RUNNER, program, repo, home, "runner")
+    job["EnvironmentVariables"].update(GIT_TERMINAL_PROMPT="0", SSH_ASKPASS_REQUIRE="never")
+    # It ends well when the old core is the chosen one, and must then stay ended.
+    job["KeepAlive"] = {"SuccessfulExit": False}
+    # Without holders the agents' programs end with it, one after another.
+    job["ExitTimeOut"] = 90
+    return job
+
+
 def deck_jobs(repo: Path, home: Path) -> list[dict]:
     """The deck's own jobs, in the order they start."""
-    return [runtime_job(repo, home), services_job(repo, home), web_job(repo, home)]
+    jobs = (runtime_job, runner_job, services_job, web_job)
+    return [job(repo, home) for job in jobs]
 
 
 def _service(label: str, program: list[str], repo: Path, home: Path, name: str) -> dict:
@@ -116,21 +134,38 @@ def _run(command: list[str]) -> subprocess.CompletedProcess:
 def install(jobs: list[dict], home: Path, *, run: Runner = _run) -> list[str]:
     """Write each job's property list and (re)load it; returns the failures, if any.
 
-    A job already loaded is unloaded first, so a rerun picks up a changed file.
+    A job already loaded is unloaded first, so a rerun picks up a changed file. All of them must
+    have ended before the first starts: launchd refuses to load a job whose program still ends,
+    and a rerun then left the deck stopped (#6849).
     """
     agents = home / "Library" / "LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)
     (home / "Library" / "Logs" / "agentdeck").mkdir(parents=True, exist_ok=True)
     domain = f"gui/{os.getuid()}"
-    failures = []
+    failures = stop(jobs, run=run)
     for job in jobs:
         plist = agents / f"{job['Label']}.plist"
         plist.write_bytes(plistlib.dumps(job))
-        run(["launchctl", "bootout", f"{domain}/{job['Label']}"])  # not loaded is fine
         loaded = run(["launchctl", "bootstrap", domain, str(plist)])
         if loaded.returncode != 0:
             failures.append(f"launchctl bootstrap {plist}: {loaded.stderr.strip()}")
     return failures
+
+
+def stop(jobs: list[dict], *, run: Runner = _run, wait_s: float = STOP_WAIT_S) -> list[str]:
+    """Unload the jobs and wait until launchd knows none of them: ``bootout`` can answer while
+    the program still ends. Returns those that did not end."""
+    names = [f"gui/{os.getuid()}/{job['Label']}" for job in jobs]
+    for name in names:
+        run(["launchctl", "bootout", name])  # not loaded is fine
+    give_up_at = time.monotonic() + wait_s
+    while True:
+        names = [
+            n for n in names if run(["launchctl", "print", n]).returncode != LAUNCHCTL_NOT_FOUND
+        ]
+        if not names or time.monotonic() >= give_up_at:
+            return [f"{name} did not stop" for name in names]
+        time.sleep(0.5)
 
 
 def install_missing(
@@ -166,8 +201,8 @@ def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(
         prog="agentdeck-launchd",
         description=(
-            "On macOS, write and load any of the deck's launchd jobs (web, runtime, Work"
-            " services) that launchd is not running. Running jobs are left alone."
+            "On macOS, write and load any of the deck's launchd jobs (web, runtime, runner,"
+            " Work services) that launchd is not running. Running jobs are left alone."
         ),
     ).parse_args(sys.argv[1:] if argv is None else argv)
     if sys.platform != "darwin":

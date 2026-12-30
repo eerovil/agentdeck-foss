@@ -251,6 +251,13 @@ def test_a_planned_reset_sends_its_account_work_first_until_then(tmp_path):
     nearly = [(MAIN, 22.0, timedelta(days=6)), (ALT, 85.0, timedelta(days=5))]
     assert _place(tmp_path / "none", weekly=nearly).account == MAIN
     assert _place(tmp_path / "days", weekly=nearly).account == ALT
+    # #6894: what is left of the week is lost at the plan, so alt is used past 90% too. A plan
+    # that is past changes nothing, and the plan does not empty the five-hour window.
+    last = [(MAIN, 22.0, timedelta(days=6)), (ALT, 95.0, timedelta(days=5))]
+    assert _place(tmp_path / "cold", weekly=last).account == ALT
+    assert _place(tmp_path / "past", weekly=last).account == MAIN
+    five = {ALT: (95.0, timedelta(hours=1))}
+    assert _place(tmp_path / "cold", weekly=last, five=five).account == MAIN
 
 
 def test_a_bare_clock_time_is_the_hosts_next_one_across_a_clock_change(monkeypatch):

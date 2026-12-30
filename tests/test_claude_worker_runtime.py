@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import httpx
 import pytest
+from chat_rows import give_chats
 from fastapi import HTTPException
 from pydantic import ValidationError
 from worker_harness import HARNESSES, settle
@@ -487,7 +488,7 @@ async def test_a_spawned_worker_is_given_an_identity_it_can_resolve():
                     transport=httpx.ASGITransport(app=runtime), base_url="http://agentdeck-runtime"
                 )
                 app_state = MagicMock(
-                    bind_session_token=lambda t, k: bound.__setitem__(t, k)
+                    session_started=AsyncMock(side_effect=bound.__setitem__)
                 )
 
     result = await claude_deliver(
@@ -530,7 +531,7 @@ async def test_provider_neutral_codex_delivery_binds_the_session_token():
                     base_url="http://agentdeck-runtime",
                 )
                 app_state = MagicMock(
-                    bind_session_token=lambda token, key: bound.__setitem__(token, key)
+                    saves=None, session_started=AsyncMock(side_effect=bound.__setitem__)
                 )
 
     result = await keyed_deliver(
@@ -841,7 +842,7 @@ async def test_off_mode_noop_is_filed_under_the_chat_it_continues(
         cwd=str(tmp_path),
     )
     state.sessions_scanned("codex:codex")
-    chat = db.ensure_session_chats([source_key])[0]
+    chat = give_chats(db, [source_key])[0]
     calls = []
 
     async def proxy(_request, method, path, json=None):
@@ -1552,7 +1553,10 @@ async def _deliver_with_chat_model_preference(
         cwd=str(tmp_path),
     )
     state.session_scan_times["codex:codex"] = datetime.now(UTC)
-    db.record_chat_model_preference(state.chat_identity_key(source_key), preference)
+    db._write(
+        "INSERT INTO chat_model_preferences VALUES (?, ?, '')",
+        (state.chat_identity_key(source_key), preference),
+    )
     posts = []
 
     async def proxy(_request, method, _path, json=None):
@@ -1666,7 +1670,10 @@ async def test_a_revival_with_no_worker_still_finds_the_chats_preference(
         cwd=str(tmp_path),
     )
     state.session_scan_times["codex:codex"] = datetime.now(UTC)
-    db.record_chat_model_preference(state.chat_identity_key(source_key), "gpt-5.6-sol")
+    db._write(
+        "INSERT INTO chat_model_preferences VALUES (?, ?, '')",
+        (state.chat_identity_key(source_key), "gpt-5.6-sol"),
+    )
     posts = []
 
     async def proxy(_request, method, _path, json=None):
@@ -2401,8 +2408,6 @@ async def test_exact_provider_turn_receipt_finalizes_without_resend(
     assert stored is not None and stored.status == "completed"
     assert stored.delivery_stage == "provider_turn_identified"
     db.close()
-
-
 
 
 async def test_a_new_run_uses_the_prior_noop_delivery_for_rollover(

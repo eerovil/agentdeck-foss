@@ -532,19 +532,6 @@ class WebhookTailer:
             return None
         return _parse_received_at(state.last_delivery_at)
 
-    def last_deliveries_seen(self) -> dict[str, datetime]:
-        """`last_delivery_seen` for every stream this consumer has read, by slug.
-
-        The same warning applies: a hint for display, never a reason to skip a poll.
-        """
-        self._load()
-        seen: dict[str, datetime] = {}
-        for slug in {**self._streams, **self._pending}:
-            moment = self.last_delivery_seen(slug)
-            if moment is not None:
-                seen[slug] = moment
-        return seen
-
     # -- state -------------------------------------------------------------------
 
     def commit(self) -> None:

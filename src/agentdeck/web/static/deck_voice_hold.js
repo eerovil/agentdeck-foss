@@ -240,7 +240,7 @@
   // head must not claim it listens then. 🎤 marks itself `data-voice-hears` while it does.
   function deckMic() {
     var detail = deckDetail();
-    return detail && detail.querySelector('form.inject-form [data-voice-mic]');
+    return detail && detail.querySelector('.chat-box [data-voice-mic]');
   }
   function showListening() {
     var who = layer && layer.querySelector('[data-deck-voice-who]');

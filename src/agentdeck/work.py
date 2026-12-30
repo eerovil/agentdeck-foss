@@ -200,7 +200,11 @@ class WorkProjection:
     def get(self, ref: WorkRef | IssueRef) -> Work | None:
         if isinstance(ref, IssueRef):
             ref = WorkRef.from_issue(ref)
-        return next((work for work in self.works if work.ref == ref), None)
+        return self._by_ref.get(ref)
+
+    @cached_property
+    def _by_ref(self) -> dict[WorkRef, Work]:
+        return {work.ref: work for work in reversed(self.works)}  # the first one counts
 
     def works_for_chat(self, chat_id: str) -> tuple[WorkRef, ...]:
         return self._by_chat.get(chat_id, ())

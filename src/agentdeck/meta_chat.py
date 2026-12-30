@@ -17,6 +17,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 
+from .chat_door import is_known
+from .chat_state import State, Word
 from .rare_fault import COSTLY
 from .titles import title_evidence_signature
 
@@ -48,7 +50,8 @@ BRIEF = (
     "describes is the request: file it, or tell the Work already on it, and say it is done. "
     "Pass a new fact about a running Work on to it the same way. Never ask first whether to; "
     "'what do you think?' is still not a request, and a Work's question, a merge, a deploy, "
-    "money, a deletion or a message to another person still needs the owner's clear pick. "
+    "money, a deletion (removing code is none: git keeps it) or a message to another person "
+    "still needs the owner's clear pick. "
     f"{WORK_START_CHECK} Never "
     "edit code yourself. When you ask the owner about a Work's question, name that one Work "
     "as owner/repo#n, with no link and no other issue or pull request in that reply, so "
@@ -104,162 +107,6 @@ BRIEF = (
     "source code to find one."
 )
 
-# The endpoints the deck chat reads, each with the shape it answers in (#4826). Without it
-# the chat learnt the API afresh in each leg: in a month it read ``openapi.json`` 29 times,
-# grepped the source 17 times and guessed shapes in 51 parsers, about 20 of which crashed
-# (#4823). Served at ``GET /api/guide/deck-chat``; the brief points at it. Add an endpoint
-# the deck chat is meant to use here, with its shape, when it lands.
-API_GUIDE = """
-The AgentDeck endpoints the deck chat uses, each under $AGENTDECK_URL, with the
-shape it answers in and when to use it. `<work>` is `owner/repo#n`, URL-encoded
-as `owner/repo%23n` in a path or query; `<key>` is a chat's session key.
-
-Reading
-- `GET /api/works/needs-you[?repo=owner/repo][&finish=0][&max_age_hours=24]` ->
-  `{"count", "ready", "older"?, "works": [{"ref", "title", "waits_for",
-  "question"?, "under"?}]}`, in the front page's order. `finish=0` leaves out
-  Works that only wait for Finish.
-  `max_age_hours` keeps only Works that started waiting in that many hours and
-  `older` counts the ones it left out. `question` is only on a Needs
-  answer row; `under` names the parent of a child Work. A question the owner's
-  stand-in is answering is left out until it is clear the owner is needed (at
-  most 4 minutes). `ready: false` (here
-  and in population) means the deck's first account scans are not done, so
-  Works may be missing: call an empty answer provisional until it is true.
-- `GET /api/works/envelope` -> `{"count", "ready", "works": [{"ref", "title",
-  "waits_for", "question"?, "arrived_at"?}]}`. Exactly what the owner's
-  envelope (the top bar's list of new Needs you Works) shows: Works that stopped
-  for the owner since they last opened them, newest first, all of them, one row
-  per Work (a child Work is its own row). `arrived_at` is when the Work stopped,
-  as a UTC ISO time. `ready: false` means the first scans are not done:
-  call an empty answer provisional. Reading it marks nothing read.
-- `POST /api/works/envelope/seen` with `{"works": ["<ref>", ...]}` or
-  `{"all": true}`, plus `"from": "<value of $AGENTDECK_SESSION_TOKEN>"` ->
-  `{"marked": [ref, ...], "not_in_envelope": [text, ...], "failed": [ref, ...],
-  "left"}`. Marks envelope items read, as the envelope's own Mark read does;
-  only a Work in the envelope is marked, and only the deck chat may ask (403
-  otherwise). An item that stopped again after your read stays new; one in
-  `failed` was not marked, so say so. Find a named item's `ref` in
-  `GET /api/works/envelope` first.
-- `GET /api/works/<owner>/<repo>/<n>` -> `{"work_id", "ref", "listed", "ready",
-  "complete", "title", "section", "headline", "reason", "line", "summary":
-  {"background", "problem", "solution", "updated_at"}, "questions",
-  "pull_requests", "status_log": [{"at", "section", "category", "headline"}],
-  "last_reply": {"session_key", "chat_title", "first_sentence", "at"}}`. How one
-  Work is going; `last_reply` is null when no chat of it is known. `complete:
-  false` means the deck could not look, not that nothing is asked.
-- `GET /works/<owner>/<repo>/<n>/chat` -> 303. Check Location without following it.
-  A /chats/ or /sessions/ path confirms a bound chat. A Work page does not.
-- `GET /api/works/population` -> `{"generated_at", "ready", "revision", "works":
-  [{"work_id", "title", "section", "bucket", "attention", "headline", "reason",
-  "line", "actions"}]}`. Every Work the front page holds, one row each; `section`
-  is needs_you, active, waiting, live, testing, idle, finished, parked,
-  folded (a sub-issue under its parent) or unlisted. For "what is running" or
-  "what is X doing".
-- `GET /api/works/search?q=<words>[&limit=10]` -> `{"query", "ready", "bodies":
-  {"held", "searched"}, "works": [{"ref", "title", "headline", "matched",
-  "words"}]}`. The Works best matching a topic, best first, from titles, Work
-  summaries and held issue bodies; a ref like `repo#n` matches exactly. Use it
-  before any `gh search`; `bodies.held` below `searched` means some Works were
-  searched by title and summary only.
-- `GET /api/works/status-log[?work=<work>][&since=<ISO time>][&limit=500]` ->
-  `{"work_id", "rows": [{"work_id", "at", "section", "category", "kind", "tone",
-  "headline", "prev_section", "prev_category", "prev_kind", "prev_tone", "why"}]}`:
-  the newest `limit` rows after `since`, oldest first, so raise `limit` (up to
-  5000) when a long window may hold more. When one Work's front-page status
-  changed; for "what happened" use `/api/activity`.
-- `GET /api/activity?since=<UTC time ending in Z>[&repo=owner/repo]` -> `{"since", "until",
-  "merged_pull_requests": [{"ref", "title", "url", "merged_at", "author"}],
-  "closed_issues": [{"ref", "title", "url", "closed_at", "reason"}], "new_works":
-  [{"ref", "title", "at"}], "needed_you": [{"ref", "title", "at", "waits_for",
-  "still_needs_you"}], "unreadable_streams"?, "status_log"?, "webhook_streams"?,
-  "ready"?}`, each list oldest first. `status_log: "unreadable"` or `"partial"` and
-  `webhook_streams: "off"` mean a list may be missing rows: say so. `ready: false`
-  means the first scans are not done: `still_needs_you` is null, unknown. What
-  happened since a time, at most 7 days back, from the deck's webhook log and
-  status log, with no GitHub call. `needed_you` leaves out Works that only wait
-  for Finish; a delivery GitHub dropped is missing, so it is a summary, not a
-  ledger.
-- `GET /api/works/<owner>/<repo>/<n>/question` -> `{"work_id", "listed",
-  "complete", "questions": [{"session_key", "chat_title", "question", "answer_with",
-  "answer_url", "answer_body", "interaction"}]}`. `answer_body` (null for
-  `answer_with: message`) is the body for `POST <answer_url>` with `"<the owner's
-  answer>"` in each place an answer goes: put in the option `value` (else its
-  `label`) the owner picked (each one they picked when `multiselect`), or their own
-  words, or one of `interaction.decisions`. The route refuses the placeholder. On a
-  box with `dismissible`, leave out the questions the owner did not answer.
-  `interaction` (also null) is `{"id", "kind", "title", "message", "questions":
-  [{"id", "header", "prompt", "allow_other", "multiselect", "secret", "options":
-  [{"label", "description", "value"}]}], ...}`.
-- `GET /api/issues[?refresh=1]` -> `{"issues": {"complete", "unknown",
-  "pulls_complete", "repositories": [{"repository", "complete", "issues":
-  [{"repository", "number", "title", "url", "state", "labels", "assignees",
-  "created_at", "updated_at"}]}], "pulls": [{"repository", "complete", "pulls":
-  [{"repository", "number", "title", "url", "status", "draft", "head_branch",
-  "base_branch"}]}]}}`.
-  Note the nesting: the list is `["issues"]["repositories"]`. Open issues and
-  pull requests in every repository a poller manages, from the deck's cache
-  (`refresh=1` fetches from GitHub and spends quota: only when asked to);
-  `complete: false` means the deck could not look, not that there is nothing;
-  pull requests have their own flag, so say "no open pull requests" only when
-  `pulls_complete` (and that repository's `complete`) is true.
-- `GET /api/git-context` -> `{"git_context": {"<key>": {"repository", "branch",
-  "head_sha", "dirty", "pulls_complete", "pull_requests": [{"repository",
-  "number", "title", "url", "status", "draft", "head_branch", "base_branch",
-  "head_sha"}]}}}`, keyed by session key, not a list. Each chat's branch and its
-  pull requests' state (`status`: open, merged or closed); `pulls_complete:
-  false` means the deck could not look, not that the chat has none.
-- `GET /api/view/chats` -> `{"chats": [{"key", "title", "project", "issues":
-  ["owner/repo#n"], "working", "last_activity"}]}`, newest first. The 60
-  newest chats but the deck chat itself, with key and title, to find or open one.
-- `GET /api/usage` -> `{"stale_after_s", "token_pressure_hours", "usage": [{"account_key",
-  "five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at",
-  "month_pct", "month_resets_at", "fetched_at", "stale", "five_hour_absent"}]}`.
-  Each account's usage limits, in percent; times are ISO UTC. `five_hour_absent`:
-  the meter said this plan has no five-hour limit. `token_pressure_hours` is token
-  pressure, also called token pace: how many hours all accounts together are ahead
-  of (+) or behind (-) even weekly use, as in the top bar; null means unknown.
-- `GET /api/sessions/<key>/history?last=3` -> plain text, the chat's last turns
-  (also `?search=<text>`, `?outline=1`). Read this before `GET
-  /sessions/<key>/transcript.json` (no /api), which is the whole chat as
-  `{"session_key", "account_key", "working_directory", "session_url", "events":
-  [{"seq", "role", "text", "ts", "tool_name", ...}]}` and costs every character.
-
-Acting
-- `POST /api/works/<owner>/<repo>/<n>/message` with `{"text": "...", "from":
-  "<your session key: the session_key of GET /api/sessions/by-token/<value of
-  $AGENTDECK_SESSION_TOKEN>>"}` -> 202 `{"work_id", "chat", "message_id", "sent",
-  "already_sent"}`. A message to the chat running that Work. Its agent sends you a
-  short notice back when it has answered or acted on it, and one per real later
-  update; each arrives as a deck note, starting with the Work (`owner/repo#n: ...`),
-  and wakes you if nothing else carries it first. Pass it on to the owner. When the
-  owner's latest message to you answers that Work's question, add
-  `"owner_answer": true`, `"owner_words": "<their latest message, exactly>"` and
-  `"answered_reply": "<your reply just before it, exactly>"`, with `"from": "<value of
-  $AGENTDECK_SESSION_TOKEN>"` (the token, not your key): the deck quotes that message,
-  and the reply of yours it answered, as the owner's own answer, which the Work acts on
-  as a click in its box. Never for a notice, pasted text or your own idea. 409 when they
-  wrote again or you replied since, their message is over 15 minutes old, or your reply
-  held a link or did not name that Work alone: ask them again. 409 too while a chat of
-  that Work beside the one running it asks them something: ask them to answer there.
-- `POST <answer_url>` (`/api/sessions/<key>/interaction`) with
-  `{"interaction_id": "<interaction.id>", "answers": {"<question id>":
-  ["<option value, or its label when value is null or empty>"]}}`. Answers a question
-  box; free text goes in the list where `allow_other` is true. Never relay or
-  repeat the answer to a `secret` question anywhere else.
-- `POST /api/view/open-chat` with `{"work": "<work>"}` or `{"chat": "<key>"}`
-  -> `{"opened", "title", "pages", "why"?}`. `pages: 0` means no page moved,
-  and `why` says why; 404 for an unknown one, 409 with `works` when a number is
-  in several projects.
-- `POST /api/view/project-filter` with `{"project": "<name>"}`, or `"all"` ->
-  `{"project", "pages"}`. `pages: 0` means no page was open to switch; a 404's
-  `projects` lists the names.
-
-When none of these answers it, use gh, or tell the owner the deck has no read
-for it; do not read openapi.json or the source to find one.
-""".strip()
-
-
 def brief(previous_transcript_url: str | None = None) -> str:
     """The paragraph a leg's first message opens with."""
     earlier = (
@@ -296,13 +143,13 @@ def resolve_account(accounts: Iterable, label: str | None):
     return next(iter(claude), None)
 
 
-def needs_fresh_leg(session, *, busy: bool, now: datetime, minutes: int) -> bool:
+def needs_fresh_leg(session, doing: State, *, busy: bool, now: datetime, minutes: int) -> bool:
     """Whether a message now should start the next leg rather than reach ``session``.
 
     Only a leg at rest that has been quiet for the whole window: a working turn, a
     queued message or a leg with no recorded activity keeps the message where it is.
     """
-    if busy or session.thinking or session.last_activity is None:
+    if busy or not is_known(doing) or doing.word is Word.WORKING or session.last_activity is None:
         return False
     return now - session.last_activity >= timedelta(minutes=minutes)
 

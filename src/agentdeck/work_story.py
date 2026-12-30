@@ -31,6 +31,7 @@ from typing import Any
 
 from . import wayfinder_map, work_date, work_waits
 from .models import question_parts
+from .triage import CAUSE_UNREAD
 from .work_hidden import asked_now
 from .work_overview import (
     HANDOFF_STATES,
@@ -51,6 +52,8 @@ IDLE = "idle"
 CHAT_QUESTION = "chat_question"
 # A chat blocked on an approval or a browser step: settled on its own page, not answered.
 CHAT_ACTION = "chat_action"
+#: The same kind of wait, for a message its agent never read (#6694).
+UNREAD_NEXT = "your look at the message"
 #: A Work a person parked until they write (#4305): it waits, but on them, so the front page
 #: lists it under Parked, not Waiting. Its row's status says so, which a folded parent keeps.
 PARKED_WAIT = "parked_wait"
@@ -62,6 +65,7 @@ AGENT_IDLE = "agent_idle"
 #: (#6346, ``work_view._settled``): it could not go on, so it needs the person.
 YOUR_TURN = "your_turn"
 AGENT_STOPPED = "Agent stopped"
+NOT_TOLD_HEAD = "Not known if its chat is working"
 STOPPED_LINE = "The agent could not go on and needs your help"
 #: Its agent listed steps or questions for the person (``person-steps``, #6346).
 PERSON_STEPS = "person_steps"
@@ -224,14 +228,14 @@ def blocker_line(blocker: Any) -> str:
 
 def _other_wait(card: WorkCard, blockers: Sequence[Any]) -> str:
     """What a Work with steps for the person also waits for, in one line; "" for nothing."""
-    named = _named(card)
+    named = named_wait(card)
     deck = next((b for b in blockers if b.party == "deck"), None)
     if deck is not None and not (named and named.kind in {work_waits.REMINDER, work_waits.EVENT}):
         return f"{blocker_line(deck).rstrip('.')}."
     return named.full_line if named is not None else ""
 
 
-def _named(card: WorkCard) -> work_waits.Wait | None:
+def named_wait(card: WorkCard) -> work_waits.Wait | None:
     """The wait its line tells of: not one that is its agent's own next turn."""
     first = card.waits[0] if card.waits else None
     return None if first is None or first.who == work_waits.AGENT else first
@@ -264,7 +268,7 @@ def controller_story(card: WorkCard) -> WorkStatus:
             you=NOTHING_NEEDED,
             kind="" if busy else CONTROLLER_UNKNOWN,
         )
-    named = _named(card)
+    named = named_wait(card)
     owner = view.owner_blockers
     others = [b for b in view.blockers if b.party != "owner"]
     if owner:
@@ -305,7 +309,9 @@ def controller_story(card: WorkCard) -> WorkStatus:
         if named is None and waiting.party != "agent":
             named = work_waits.unknown()
         if named is not None:
-            headline, detail = "Waiting", named.end
+            # The front page's row shows this and the chat's last words, not the summary.
+            untold = named.kind == work_waits.NOT_TOLD
+            headline, detail = NOT_TOLD_HEAD if untold else "Waiting", named.end
             # [Help] A reminder may say less than the actual live-check report.
             if live_report and waiting.next_step not in named.line:
                 if named.kind in {work_waits.REMINDER, work_waits.EVENT}:
@@ -396,7 +402,7 @@ def close_offered(card: WorkCard) -> bool:
         return False
     if card.unsettled_registered or card.has_sub_issues or wayfinder_map.is_map(card.labels):
         return False
-    return not card.working_count and not any(
+    return not (card.working_count or card.unclear) and not any(
         item.interaction for item in waiting_attention(card)
     )
 
@@ -472,6 +478,16 @@ def _no_status(card: WorkCard) -> WorkStatus:
     """An open Work the Work Controller does not run (#6164): only a turn on it is known."""
     if _busy(card):
         return _working(card, "")
+    if card.unclear:
+        return WorkStatus(
+            tone=IDLE,
+            headline=NOT_TOLD_HEAD,
+            summary=work_waits.not_told().line,
+            detail="",
+            next="",
+            you=NOTHING_NEEDED,
+            kind=AGENT_IDLE,  # never counted as working (#5883)
+        )
     return WorkStatus(
         tone=IDLE,
         headline="No status",
@@ -526,15 +542,22 @@ def _chat_wait(card: WorkCard) -> WorkStatus | None:
     if acting:
         # An approval or a browser step: a decision the chat's own page takes, not an answer.
         first = acting[0]
+        unread = first.interaction == CAUSE_UNREAD
         what = _short(first.question) if first.question else "a pending request"
         return WorkStatus(
             tone=ATTENTION,
             headline="Chat is waiting on you",
-            summary=f"{first.chat_title} is waiting on: {what}",
+            summary=(
+                f"{first.chat_title} has not read your message"
+                if unread
+                else f"{first.chat_title} is waiting on: {what}"
+            ),
             detail=also(acting[1:]),
-            next="your approval",
+            next=UNREAD_NEXT if unread else "your approval",
             you=(
-                "Continue in the browser from the chat's page"
+                "Look at the message on the chat's page: send it again or put it away"
+                if unread
+                else "Continue in the browser from the chat's page"
                 if first.interaction == "mcp_url"
                 else "Approve or decline on the chat's page"
             ),
@@ -860,6 +883,8 @@ def _needs_you(card: WorkCard, story: WorkStatus) -> tuple[str, str, int]:
         return " · ".join(part for part in (what, more) if part), action, 0
     if story.kind == CHAT_ACTION:
         # A chat waits on a person, but not for an answer (#2224); the row never names it.
+        if story.next == UNREAD_NEXT:
+            return "The agent has not read your message", "Open", 0
         return "Waiting on a chat's own page", "Open", 0
     return "", "", -1
 

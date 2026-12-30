@@ -166,6 +166,9 @@ def test_a_config_with_removed_sections_and_keys_still_loads(tmp_path):
         "[review]\n"
         'reviewer = "chatgpt"\n'
         "chat_reviews = false\n"
+        # #6948 removed the choice between two chat pages.
+        "[chat_page]\n"
+        "new = true\n"
     )
 
     config = load_config(path)

@@ -78,12 +78,14 @@ already settled. misplaced: comes in the wrong place, as an answer after the tal
 a question after its answer. unclear_topic: a listener could not tell which task or matter the \
 line is about, as when the topic has changed or a late reply comes back to an earlier one. \
 too_long: more than the moment needed. List only faults you can point at.
-The owner has asked for two kinds of line, so it is no fault that one is said, unasked and with \
+The owner has asked for three kinds of line, so it is no fault that one is said, unasked and with \
 no other news in it: while they wait for an answer, now and then a short word on what is being \
-done; and when nothing more is coming, one short line that says so, as silence does not tell \
-them which it is. Judge how it is done. Such a line is stiff_wording when it is clumsy, misplaced \
-when it comes at a wrong moment, as "nothing more" just before more comes, and repeat when an \
-earlier such line already said the same and the owner has asked for nothing since.
+done; when nothing more is coming, one short line that says so, as silence does not tell \
+them which it is; and when the talk goes quiet while something waits for them that it has not \
+touched, one short offer to go through that. Judge how it is done. Such a line is \
+stiff_wording when it is clumsy, misplaced when it comes at a wrong moment, as "nothing more" \
+just before more comes, and repeat when an earlier such line already said the same and the owner \
+has asked for nothing since.
 missing: the numbers of the listed outcomes that did not happen, judged from the conversation and \
 from what reached the deck chat; [] when all did or none are listed."""
 

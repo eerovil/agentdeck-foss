@@ -23,6 +23,7 @@ from typing import Any, NamedTuple
 
 import httpx
 
+from .chats import ChatReads
 from .work import WorkRef
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,8 @@ CREATE TABLE IF NOT EXISTS places_handled (
 );
 """
 
+# With a matter's press after it, the secret name of its agent's first session.
+TOKEN = "wc-new:"
 MATTER = "matter:"  # before the id of a matter with no ticket (``matters``)
 PLACE = "place:"  # before a conversation's id where a Work's would stand: one with no Work
 OWNER, ADDRESS = "owner", "address"  # who linked it: a press, or an issue address in a message
@@ -248,11 +251,11 @@ class WorkThreadStore:
                 " (SELECT group_concat(state || revision) FROM message_drafts"
                 "  WHERE state IN ('waiting', 'sending', 'refused', 'uncertain')),"
                 " (SELECT max(rowid) || max(up_to) FROM places_handled),"
-                " (SELECT group_concat(start || wanted || became || named) FROM matters),"
-                " (SELECT count(*) FROM matters m JOIN session_tokens t"
-                "  ON t.token = 'wc-new:' || m.press WHERE m.press != '')"
+                " (SELECT group_concat(start || wanted || became || named) FROM matters)"
             ).fetchone()
-        return hashlib.sha1(repr(tuple(row)).encode(), usedforsecurity=False).hexdigest()[:12]
+            pressed = conn.execute("SELECT press FROM matters WHERE press != ''").fetchall()
+            started = len(ChatReads(conn).sessions_of(TOKEN + press for (press,) in pressed))
+        return hashlib.sha1(repr((*row, started)).encode(), usedforsecurity=False).hexdigest()[:12]
 
     def work_threads_mark(self, work_id: str) -> int:
         """Grows whenever the Work's conversations may look different."""

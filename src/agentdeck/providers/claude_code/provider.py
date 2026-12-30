@@ -18,7 +18,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -69,16 +69,15 @@ from .._tailcache import TranscriptTailCache
 from ..base import (
     BackgroundCommand,
     EffortChoice,
-    HeldStartText,
     ModelChoice,
     NewSessionDefaults,
     SessionProvider,
     recency_deadline,
 )
+from ..delivery import claude_refusal
 from . import history as history_mod
 from . import registry as registry_mod
 from . import transcripts as transcripts_mod
-from .held_start_text import held_start_text
 from .locked import LOCKED_ROLE
 from .rules_in_log import read_rules
 from .usage import ClaudeUsagePoller, fetch_usage_once
@@ -168,6 +167,11 @@ def _mtime(path: Path) -> datetime | None:
         return datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
     except OSError:
         return None
+
+
+def _registry_now(root: Path) -> tuple[dict, dict[str, bool]]:
+    entries = {e.session_id: e for e in registry_mod.read_registry(root)}
+    return entries, {sid: registry_mod.is_alive(e) for sid, e in entries.items()}
 
 
 def _newest_helper_write(transcript: Path | None) -> datetime | None:
@@ -406,26 +410,10 @@ class ClaudeCodeProvider(SessionProvider):
         "sonnet": "medium",
         "fable": "medium",
     }
-    # Claude Code (reproduced on 2.1.220) silently drops a prompt containing the
-    # bare word "Stuck?" from the request it sends. The CLI still writes the
-    # message to its own transcript, so the deck, the person, and the transcript
-    # all agree a question was asked while the model was handed nothing and
-    # answers "what would you like to work on?". It bites the message that opens
-    # a CLI process — a new chat, and every delivery that has to respawn an idle
-    # owned worker with --resume — which is most of what this deck sends.
-    # Narrow on purpose: "Broken?", "Stuck" without the question mark, lowercase
-    # "stuck?", "Stuck ?" and "aStuck?" all arrive intact.
-    _DROPPED_BY_CLI = re.compile(r"(?<!\w)Stuck\?")
 
     @classmethod
     def user_message_refusal(cls, text: str) -> str | None:
-        if cls._DROPPED_BY_CLI.search(text):
-            return (
-                "Claude Code drops a message containing “Stuck?” before the "
-                "model sees it, so this would be answered blind. Reword it "
-                "(“stuck?” in lower case gets through) and send again."
-            )
-        return None
+        return claude_refusal(text)
 
     def new_session_defaults(
         self, account: Account, *, model_override: str | None = None
@@ -558,6 +546,8 @@ class ClaudeCodeProvider(SessionProvider):
         # Deck-owned worker clients (one per account). Each tracks runtime
         # availability so new-chat capability can change without a web restart.
         self._workers: dict[str, ClaudeWorkerClient] = {}
+        # The app puts the new core's client here while that core is chosen (#6692).
+        self.make_client: Callable[..., ClaudeWorkerClient] = ClaudeWorkerClient
         self._states: dict[str, object] = {}
         self._watch_tasks: dict[str, asyncio.Task] = {}
         # The questions each account's chats were seen asking, by request id (#4927): only
@@ -570,15 +560,17 @@ class ClaudeCodeProvider(SessionProvider):
     # --- deck-owned workers (optional; runtime-gated) ------------------
 
     async def start_account(self, account: Account, state) -> None:
-        client = ClaudeWorkerClient(
+        client = self.make_client(
             account,
-            on_change=lambda: self._runtime_changed(account, state),
+            on_change=lambda moved=None: self._runtime_changed(account, state, moved),
             on_session_token=lambda token, session_id: state.bind_session_token(
                 token, f"{account.key}:{session_id}"
             ),
         )
         self._workers[account.key] = client
         self._states[account.key] = state
+        # The probe sweeps at once, and the sweep goes by what was read last (#6889).
+        await self.prepare_sweep(account)
         await client.probe()
         self._watch_tasks[account.key] = asyncio.create_task(
             self._watch(account, client), name=f"claude-workers:{account.key}"
@@ -590,6 +582,8 @@ class ClaudeCodeProvider(SessionProvider):
         One snapshot fetch per change rather than one a second; a runtime that predates
         the change feed, or cannot be reached, is read on the old one-second cadence.
         """
+        if (watch := getattr(client, "watch", None)) is not None:
+            return await watch()
         item = runtime_feed.workers_item(account.provider_id, account.label)
         with runtime_feed.shared().subscribe(item) as changes:
             failed = False
@@ -711,10 +705,6 @@ class ClaudeCodeProvider(SessionProvider):
             return "This chat's history is not on this host."
         return None
 
-    def held_start_text(self, account: Account, session: Session) -> HeldStartText | None:
-        path = self._transcript_path(account, session)
-        return held_start_text(path) if path is not None else None
-
     def ruled_chat(self, account: Account, session: Session) -> RuledChat | None:
         client = self._workers.get(account.key)
         role = client.told_role(session.session_id) if client is not None else None
@@ -748,7 +738,8 @@ class ClaudeCodeProvider(SessionProvider):
         path = self._transcript_path(account, session)
         if path is None:
             return None
-        return transcripts_mod.fork_ref(path, seq, turn_finished=not session.thinking)
+        finished = not (session.thinking or session.state_unknown)
+        return transcripts_mod.fork_ref(path, seq, turn_finished=finished)
 
     def fork_copy_end(self, account: Account, session: Session, cut: str) -> int:
         path = self._transcript_path(account, session)
@@ -758,14 +749,15 @@ class ClaudeCodeProvider(SessionProvider):
         path = self._transcript_path(account, session)
         if path is None:
             return None
-        return transcripts_mod.newest_fork(path, turn_finished=not session.thinking)
+        finished = not (session.thinking or session.state_unknown)
+        return transcripts_mod.newest_fork(path, turn_finished=finished)
 
     def rewind_refusal(self, account: Account, session: Session) -> str | None:
         client = self._workers.get(account.key)
         if client is None or not client.available:
             return "Claude workers are not running on this deck right now."
         if not client.supports(models_mod.SNAPSHOT_REWIND_V1):
-            return "The deck's runtime is too old to roll chats back; it needs a restart."
+            return client.NO_REWIND
         if not client.owns(session.session_id):
             return "Only a chat the deck runs can be rolled back."
         path = self._transcript_path(account, session)
@@ -830,12 +822,48 @@ class ClaudeCodeProvider(SessionProvider):
             last_ev = self._cached_last_event(path) if path is not None else None
         return bool(last_ev is not None and last_ev.question)
 
-    def _runtime_changed(self, account: Account, state) -> None:
-        sessions = state.sessions_for_account(account.key)
-        # sweep_liveness applies the refresh and publishes once through AppState
-        # if any owned worker's projection changed.
-        self.sweep_liveness(account, sessions, state)
+    def _runtime_changed(
+        self, account: Account, state, moved: set[str] | None = None
+    ) -> None:
+        """``moved`` names the session ids that changed, when the client knows them."""
+        if moved is None:
+            sessions = state.sessions_for_account(account.key)
+        else:
+            keys = (f"{account.key}:{session_id}" for session_id in moved)
+            sessions = [state.sessions[key] for key in keys if key in state.sessions]
+        if getattr(state, "chats_copied", False):
+            self._project_owned_copies(account, sessions, state)
+        else:
+            # sweep_liveness applies the refresh and publishes once through AppState
+            # if any owned worker's projection changed.
+            self.sweep_liveness(account, sessions, state)
         self._deny_voice_questions(account, state)
+
+    def _project_owned_copies(self, account: Account, sessions: list[Session], state) -> None:
+        """In the page program of a pair (#6909): what the runtime knows of its own chats. Every
+        other chat, and the process and its link, stand as the background program sent them:
+        nothing here reads again which processes run."""
+        workers = self._workers.get(account.key)
+
+        def project(session: Session) -> None:
+            path = self._transcript_path(account, session, tolerate_stale_miss=True)
+            self._project_owned_worker(
+                account,
+                session,
+                transcript_path=path,
+                last_write=_mtime(path) if path is not None else session.last_activity,
+            )
+
+        state.apply_session_changes(
+            [
+                session
+                for session in sessions
+                if session.parent_session_key is None
+                and workers is not None
+                and workers.owns(session.session_id)
+            ],
+            project,
+        )
 
     def _deny_voice_questions(self, account: Account, state) -> None:
         """Turn down a question a chat asks while its page has voice mode on (#4927).
@@ -1571,8 +1599,7 @@ class ClaudeCodeProvider(SessionProvider):
             alive: dict[str, bool] = {}
             hist: dict = {}
         else:
-            entries = {e.session_id: e for e in registry_mod.read_registry(root)}
-            alive = {sid: registry_mod.is_alive(e) for sid, e in entries.items()}
+            entries, alive = await asyncio.to_thread(_registry_now, root)
             hist = await self._read_history(root)
         if only is not None:
             transcripts, ranked, subagent_index = await asyncio.to_thread(
@@ -1975,7 +2002,8 @@ class ClaudeCodeProvider(SessionProvider):
             # slow reconciliation still runs on its own cadence.
             return []
 
-        entries = {entry.session_id: entry for entry in registry_mod.read_registry(account.root)}
+        found = await asyncio.to_thread(registry_mod.read_registry, account.root)
+        entries = {entry.session_id: entry for entry in found}
         history = await self._read_history(account.root)
         changed_paths = [path for _sid, path, _session in paths]
         root_reads, _subagent_reads = await asyncio.to_thread(
@@ -2127,6 +2155,9 @@ class ClaudeCodeProvider(SessionProvider):
         """The sweep's clocks: a working chat's write recency and its stall (#2865)."""
         return recency_deadline(sessions, (THINKING_WINDOW_S, STALL_S), time.time())
 
+    async def prepare_sweep(self, account: Account) -> None:
+        await asyncio.to_thread(registry_mod.read_registry, account.root)
+
     def sweep_liveness(
         self, account: Account, sessions: list[Session], state: AppState
     ) -> list[Session]:
@@ -2134,7 +2165,7 @@ class ClaudeCodeProvider(SessionProvider):
         chat's process exits, or ``next_liveness_deadline`` falls due (#2865): flip
         LIVE↔IDLE and refresh the activity (busy) state from the open turn, so both
         update between full scans."""
-        entries = {e.session_id: e for e in registry_mod.read_registry(account.root)}
+        entries = {e.session_id: e for e in registry_mod.known_registry(account.root)}
         workers = self._workers.get(account.key)
         transcript_paths: dict[str, Path | None] = {}
         targets: list[Session] = []

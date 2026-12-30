@@ -35,6 +35,15 @@ class HiddenLines:
         held.add((first, last))
         self._ranges[session_key] = tuple(sorted(held))
 
+    def replace(self, session_key: str, ranges: tuple[tuple[int, int], ...]) -> bool:
+        """Make these the lines hidden in one leg; whether that changed anything."""
+        if self._ranges.get(session_key, ()) == ranges:
+            return False
+        self._ranges[session_key] = ranges
+        if not ranges:
+            del self._ranges[session_key]
+        return True
+
     def hides_any(self, session_key: str) -> bool:
         return session_key in self._ranges
 

@@ -104,6 +104,23 @@ def test_a_failure_a_same_commit_rerun_passed_is_forgiven_as_flaky():
     )
 
 
+def test_only_a_run_on_the_verifications_own_lane_forgives():
+    """#6835: a test that fails in every pod and passes on this host is not flaky, and a
+    failure in a pod says nothing about one here. A row with no lane ran here."""
+    rerun = _follow("r", flaky.RERUN, [FLAKE])
+    base = _follow("b", flaky.BASE, [FLAKE], head="base-1", failures=[FLAKE])
+    for follow, kind in ((rerun, flaky.FLAKY), (base, flaky.BASE_BROKEN)):
+        for ours, theirs, forgiven in (
+            ("kube", "kube", True),
+            ("kube", "local", False),
+            ("local", "kube", False),
+            ("kube", None, False),
+            (None, "local", True),
+        ):
+            got = flaky.forgiveness(_verif(lane=ours), [dict(follow, lane=theirs)])
+            assert [item["kind"] for item in got or ()] == ([kind] if forgiven else [])
+
+
 @pytest.mark.parametrize("cwd", ["/w/backend", None])
 def test_identical_node_ids_only_forgive_runs_proven_at_the_root(cwd):
     nested = _verif(cwd=cwd)
@@ -677,7 +694,7 @@ async def test_restart_finishes_one_pending_decision(tmp_path, monkeypatch, stag
 
 
 def test_a_poller_runs_verification_is_followed_up_whatever_its_work_queues_next():
-    """Its card waits on every follow-up's message (``awaited_run_job``, #5187 review)."""
+    """Its card waits on every follow-up's message (#5187 review)."""
     verification = _verif(work_id=REPO_WORK, run_id="gen-1", submitted_at=1.0)
 
     assert flaky.superseded_by(verification, [verification, _later()]) is None
@@ -736,19 +753,7 @@ def test_an_ordinary_failure_or_a_crash_on_start_is_not_resubmitted():
     ) is None
     # Exit 74 that the queue did not trace to the pod runner is the command's own (#5676).
     own = {"state": "failed", "exit_code": flaky.TMP_FULL_EXIT, "result_class": "failure"}
-    assert not flaky.no_test_result(own)
     assert flaky.follow_up({"id": "v", "purpose": VERIFICATION, **own}, []) is None
-
-
-def test_the_run_is_still_waiting_while_a_follow_up_runs_and_a_rejection_cancels_it():
-    from agentdeck.poller_engine.verification import awaited_run_job, unfinished_jobs
-
-    done = {**_verif(), "notified": True, "session_key": "s"}
-    rerun = _follow("r1", flaky.RERUN, [FLAKE], state="running", session_key="s")
-    elsewhere = _follow("x", flaky.RERUN, [FLAKE], of="someone-else", state="running")
-
-    assert awaited_run_job([done, rerun, elsewhere], run_id="gen-1") == ("r1", "")
-    assert unfinished_jobs([done, rerun, elsewhere], run_id="gen-1") == ["r1"]
 
 
 def _once_flaky_pytest(tmp_path: Path) -> Path:
@@ -850,8 +855,8 @@ async def test_the_queue_reruns_a_failed_verification_by_itself_and_forgives_it(
     assert rerun.command == [
         "env", SLOW, str(pytest_bin), "--gate-skipped", "-rA", "-q", FLAKE,
     ]
-    # #3040: as free to move as the verification was, so a full slot here sends it to a pod.
-    assert (rerun.lane, rerun.lane_defaulted) == (failed.lane, True)
+    # #6835: pinned where the verification ran, as a pass anywhere else proves nothing.
+    assert (rerun.lane, rerun.lane_defaulted) == (failed.lane, False)
     assert f"as job {rerun.id}" in queue.get(failed.id).note
     head = forgiven.tested_workspace["head"]
     assert credited_head(queue.get(failed.id).to_dict(), run_id="gen-1", jobs=rows()) == head

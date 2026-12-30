@@ -20,7 +20,7 @@ import os
 import random
 import tempfile
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ..models import Account, UsageSnapshot
@@ -80,8 +80,12 @@ def _write_cache_file(target: Path, payload: dict) -> None:
             os.unlink(tmp)
 
 
-def write_shared_cache(snapshot: UsageSnapshot, account: Account, cache_dir: Path) -> None:
-    """Atomically publish a snapshot other host tools (e.g. kanban_poll.sh) can read."""
+def write_shared_cache(
+    snapshot: UsageSnapshot, account: Account, cache_dir: Path, asked_at: datetime | None = None
+) -> None:
+    """Atomically publish a snapshot other host tools (e.g. kanban_poll.sh) can read.
+
+    ``asked_at``: when the read began, where the answer came later than that (#6894)."""
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -108,6 +112,8 @@ def write_shared_cache(snapshot: UsageSnapshot, account: Account, cache_dir: Pat
         # Keep the old path during migration. New readers accept it only when its embedded
         # provider-qualified identity matches, so equal labels can no longer cross-contaminate.
         _write_cache_file(legacy_usage_cache_path(account, cache_dir), payload)
+        # Codex's plans differ in which windows they have, so those it reports decide (#6894).
+        windows = tuple(snapshot.percentages())
         if account.provider_id == "claude_code":
             # Claude's hard circuit is opened by CLI evidence about either current usage window.
             # A later meter read proves health only when every window the account has is present
@@ -117,12 +123,12 @@ def write_shared_cache(snapshot: UsageSnapshot, account: Account, cache_dir: Pat
             windows = (snapshot.seven_day_pct,)
             if snapshot.five_hour_pct is not None:
                 windows = (snapshot.five_hour_pct, snapshot.seven_day_pct)
-            account_health.reconcile_healthy_usage(
-                cache_dir,
-                account.key,
-                fetched_at=snapshot.fetched_at,
-                percentages=windows,
-            )
+        account_health.reconcile_healthy_usage(
+            cache_dir,
+            account.key,
+            fetched_at=asked_at or snapshot.fetched_at,
+            percentages=windows,
+        )
     except OSError as exc:
         log.warning("could not write shared usage cache for %s: %s", account.key, exc)
 
@@ -202,7 +208,7 @@ def read_shared_cache(account: Account, cache_dir: Path) -> UsageSnapshot | None
 def warm_usage_state(state, accounts: list[Account], cache_dir: Path) -> None:
     """Seed each account's usage bars at startup from its last persisted snapshot:
     the shared cache first (full fidelity, incl. reset times), else the history
-    DB (percentages only — reset times aren't stored). Age-based staleness then
+    DB (no reset times in rows from before #6894). Age-based staleness then
     renders anything old as "stale · updated …" on its own. Runs before the live
     poller starts, so a restart never blanks the bars."""
     for account in accounts:
@@ -252,9 +258,10 @@ class UsagePoller:
         raise NotImplementedError
 
     async def _publish_once(self, resource: object) -> None:
+        asked_at = datetime.now(UTC)
         snapshot = await self._fetch(resource)
         self.state.set_usage(snapshot)
-        write_shared_cache(snapshot, self.account, self.cache_dir)
+        write_shared_cache(snapshot, self.account, self.cache_dir, asked_at)
         self._backoff = None
 
     async def _on_error(self, exc: Exception, resource: object) -> float:

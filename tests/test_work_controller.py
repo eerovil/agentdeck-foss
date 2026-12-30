@@ -18,9 +18,11 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
-from agentdeck.agent_guide.first_message import write as write_first_message
+from agentdeck.agent_guide.first_message import write
 from agentdeck.agent_review import token_tag
 from agentdeck.config import WorkControllerConfig, WorkControllerRepository, WorkControllerTest
+from agentdeck.core import records as core_records
+from agentdeck.core.door import Door, OtherContent
 from agentdeck.db import Db
 from agentdeck.work_controller import policy as p
 from agentdeck.work_controller.controller import Controller, Unreachable
@@ -38,6 +40,12 @@ TARGET = "t" * 40
 START = p.start_intent(WORK)
 FIRST = p.first_review_intent(WORK, PULL)
 MAIN = "claude_code:alt:main-1"
+
+
+def _flat(text: str) -> str:
+    """Its paragraphs, each on one line."""
+    return "\n\n".join(" ".join(part.split()) for part in text.split("\n\n"))
+
 
 
 class FakeGitHub:
@@ -167,13 +175,15 @@ class FakeWeb:
         self.bind = True
         self.unreachable = False
         self.chats: dict[str, str] = {}
+        #: The time the web writes as it marks a start sent (#6917); None: as before that.
+        self.sent_at: float | None = 1000.0
 
     async def start_chat(self, attempt, account, cwd, text, role, token="", model="", effort=""):
         if self.unreachable:
             raise Unreachable("down")
         if self.answer and self.answer.get("refused"):
             return dict(self.answer)
-        if not self.store.mark_sent(attempt):
+        if not self.store.mark_sent(attempt, self.sent_at and {"sent_at": self.sent_at}):
             return {"sent": False, "started": None, "why": "already sent"}
         self.starts.append((attempt, account, role))
         self.texts.append(text)
@@ -326,7 +336,8 @@ def test_6614_only_the_writes_that_stop_a_second_agent_wait_for_the_disk(tmp_pat
 
 
 @pytest.fixture
-def deck(tmp_path):
+def deck(tmp_path, monkeypatch):
+    monkeypatch.setattr("agentdeck.work_controller.first_message._writer", write)
     path = tmp_path / "deck.db"
     Db(path, 30)  # the deck's own tables: the outbox a delivery writes into
     store = WorkStore(path)
@@ -597,9 +608,8 @@ async def test_a1_a2_a_labelled_issue_starts_one_agent_across_repeats_and_restar
     deck, tmp_path, monkeypatch
 ):
     controller, github, web, reviewer = deck
-    monkeypatch.setattr("agentdeck.work_controller.first_message._writer", write_first_message)
     events = await started(deck)
-    assert web.texts == [write_first_message(ISSUE, controller.repos[REPO])]
+    assert web.texts == [write(ISSUE, controller.repos[REPO])]
     assert [e.event for e in events] == ["started"]
     assert events[0].detail["session_key"] == MAIN
     assert web.starts == [(START, "claude_code:alt", "work")]
@@ -869,6 +879,7 @@ async def test_a3_an_unreachable_web_leaves_the_start_new_and_sends_it_later(dec
     await controller.scan()
     assert controller.store.attempt(START)[1].phase == "new"
     web.unreachable = False
+    controller.now[0] += 60
     await controller.scan()
     assert [s[0] for s in web.starts] == [START]
 
@@ -892,11 +903,12 @@ async def test_a_start_refused_while_the_runtime_restarts_waits_on_the_deck(deck
     controller, github, web, _ = deck
     for why in (RUNTIME_UNREACHABLE, ALREADY_STARTING, AT_CAPACITY):
         web.answer = {"sent": False, "refused": True, "started": False, "why": why}
+        controller.now[0] += 60
         await controller.scan()
-        await controller.scan()  # the view shows the decision before the pass's own refusal
         blocker = controller.view(WORK)["blockers"][-1]
         assert blocker["party"] == "deck" and why in blocker["next_step"]
     web.answer = None
+    controller.now[0] += 60
     await controller.scan()
     assert [s[0] for s in web.starts] == [START]
 
@@ -906,7 +918,7 @@ async def test_a4_a_runtime_refusal_after_the_send_settles_failed(deck):
     web.answer = {"sent": True, "started": False, "why": "over budget"}
     await controller.scan()
     assert controller.store.attempt(START)[1].outcome == "failed"
-    assert "by hand" in controller.view(WORK)["blockers"][0]["next_step"]
+    assert "Try the start again" in controller.view(WORK)["blockers"][0]["next_step"]
 
 
 # --- the account of a start (#5928) ---------------------------------------------------------
@@ -962,18 +974,32 @@ async def test_a_start_skips_an_account_over_its_limit(choosing):
     assert web.starts == [(START, C_ALT, "work")]
 
 
+async def test_with_every_account_signed_out_the_start_waits_and_says_so(choosing):
+    """#6894: it said "out of quota", which nobody can act on."""
+    from agentdeck.providers import account_health
+
+    controller, _github, web, _reviewer, cache = choosing
+    for account in (C_MAIN, C_ALT, CODEX):
+        account_health.trip_signed_out(cache, account, "Failed to authenticate")
+    await controller.scan()
+    assert web.starts == []
+    order = [C_MAIN, C_ALT, CODEX]
+    assert "must be signed in again" in controller.chooser.pick(order)[1]
+
+
 async def test_with_every_account_full_the_start_waits_and_says_why(choosing):
     controller, _github, web, _reviewer, cache = choosing
     for account in (C_MAIN, C_ALT, CODEX):
         _usage(cache, account, 100.0)
     await controller.scan()
-    await controller.scan()  # the view shows the decision before the pass's own wait
     assert web.starts == []
     attempt = controller.store.attempt(START)[1]
     assert (attempt.phase, attempt.result.get("account")) == ("new", None)
     blocker = controller.view(WORK)["blockers"][-1]
     assert blocker["cause"] == "no account has room" and "is full" in blocker["next_step"]
     _usage(cache, CODEX, 30.0)
+    assert controller.next_look_in() == 60
+    controller.now[0] += 60
     await controller.scan()
     assert web.starts == [(START, CODEX, "work")]
     assert "no account has room" not in str(controller.view(WORK)["blockers"])
@@ -987,6 +1013,7 @@ async def test_a_pinned_repository_starts_only_on_its_pin(choosing):
     await controller.scan()
     assert web.starts == []  # full, and alt is not its to use: it waits
     _usage(cache, C_MAIN, 50.0)
+    controller.now[0] += 60
     await controller.scan()
     assert web.starts == [(START, C_MAIN, "work")]
 
@@ -1002,6 +1029,7 @@ async def test_a_retried_start_reuses_the_recorded_account(choosing):
     _usage(cache, C_MAIN, 10.0)
     _usage(cache, C_ALT, 95.0)
     web.unreachable = False
+    controller.now[0] += 60
     await controller.scan()
     assert web.starts == [(START, C_ALT, "work")]
 
@@ -1017,6 +1045,84 @@ async def test_a_start_refused_before_the_send_chooses_again(choosing):
     web.answer = None
     await controller.scan()
     assert web.starts[0][1] != C_MAIN
+
+
+def picked(controller, press="p1", **choice):
+    """A New work press that picked ``choice`` and started nothing itself (#6838)."""
+    blank = {"account_key": "", "model": "", "effort": ""}
+    detail = {"early": "none", "choice": blank | choice}
+    assert controller.store.note_new_work(press, REPO, detail)
+    return controller.store.link_new_work(press, ISSUE)
+
+
+async def test_a_picked_account_is_waited_for_and_no_other_is_used(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    _usage(cache, C_MAIN, 10.0)
+    _usage(cache, C_ALT, 100.0)
+    assert picked(controller, account_key=C_ALT) == ""
+    await controller.scan()
+    await controller.scan()
+    assert web.starts == []
+    assert "claude_code:alt is full" in str(controller.view(WORK)["blockers"])
+    _usage(cache, C_ALT, 30.0)
+    controller.now[0] += 60
+    await controller.scan()
+    assert web.starts == [(START, C_ALT, "work")]
+    # Sent: a later pick changes nothing, and is not shown as what the Work runs on.
+    assert "already started" in picked(controller, "p2", account_key=C_MAIN)
+    assert controller.store.start_choice(WORK).account_key == C_ALT
+
+
+async def test_a_picked_model_keeps_the_start_on_claude(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    for account, pct in ((C_MAIN, 60.0), (C_ALT, 50.0), (CODEX, 10.0)):
+        _usage(cache, account, pct)
+    picked(controller, model="opus")
+    await controller.scan()
+    assert web.starts == [(START, C_ALT, "work")]
+
+
+async def test_a_pick_that_comes_during_the_checkout_is_followed(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    for account, pct in ((C_MAIN, 10.0), (C_ALT, 60.0), (CODEX, 60.0)):
+        _usage(cache, account, pct)
+    prepare = controller._prepare
+
+    async def pressed_meanwhile(repo, number):
+        controller._prepare = prepare
+        assert controller.store.attempt(START)[1].result["account"] == C_MAIN
+        assert picked(controller, account_key=C_ALT) == ""
+        return await prepare(repo, number)
+
+    controller._prepare = pressed_meanwhile
+    await controller.scan()
+    await controller.scan()
+    assert web.starts == [(START, C_ALT, "work")]
+
+
+async def test_an_unread_pick_starts_nothing(choosing, monkeypatch):
+    controller, _github, web, _reviewer, _cache = choosing
+    picked(controller, account_key=C_ALT)
+
+    def broken(work_id):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller.store, "start_choice", broken)
+        await controller.scan()
+    assert web.starts == []
+    await controller.scan()
+    assert web.starts == [(START, C_ALT, "work")]
+
+
+async def test_a_pick_its_repository_no_longer_allows_waits_and_says_so(choosing):
+    controller, _github, web, _reviewer, _cache = choosing
+    picked(controller, account_key=C_ALT)
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"accounts": [C_MAIN]})
+    await controller.scan()
+    await controller.scan()
+    assert web.starts == []
+    assert "claude_code:alt may not run its jobs" in str(controller.view(WORK)["blockers"])
 
 
 def test_the_reviewer_takes_the_claude_account_with_room(tmp_path):
@@ -1048,6 +1154,7 @@ def test_the_reviewer_takes_the_claude_account_with_room(tmp_path):
 async def test_a_reviewer_records_its_account_and_a_resend_reuses_it(deck, tmp_path):
     from types import SimpleNamespace
 
+    from agentdeck.inject import AT_CAPACITY
     from agentdeck.work_controller.runner import Settings, _reviewer
     from agentdeck.work_controller.store import new_token
 
@@ -1071,9 +1178,9 @@ async def test_a_reviewer_records_its_account_and_a_resend_reuses_it(deck, tmp_p
             placed.append(store.attempt(attempt)[1].result["cwd"])
             if chat_runs:
                 store.mark_sent(attempt)
-            return {"sent": False, "refused": True, "why": "busy"}
+            return {"sent": False, "refused": True, "why": why}
 
-    designs, placed, chat_runs = [], [], False
+    designs, placed, chat_runs, why = [], [], False, "busy"
 
     repos = {REPO: WorkControllerRepository(repository=REPO, account=C_MAIN, checkout="~/c")}
     reviewer = _reviewer(Settings(config, None), store, Web(), lambda: repos)
@@ -1088,6 +1195,13 @@ async def test_a_reviewer_records_its_account_and_a_resend_reuses_it(deck, tmp_p
     _usage(cache, C_ALT, 95.0)
     await reviewer._start("claude", tmp_path, "review", token)
     assert sent == [C_ALT, C_ALT]
+    # #6887: refused for a full account, its account is chosen again for the next start.
+    why = f"{C_ALT} has every chat place taken ({AT_CAPACITY})"
+    await reviewer._start("claude", tmp_path, "review", token)
+    assert store.attempt(FIRST)[1].result["account"] == ""
+    why = "busy"
+    await reviewer._start("claude", tmp_path, "review", token)
+    assert sent == [C_ALT, C_ALT, C_ALT, C_MAIN]
     assert designs[-1] == ("reviewer", {})
     # A design reviewer (#5943) starts on its row's Astra choice, with its model and effort.
     design = p.design_intent(WORK, "d1")
@@ -1888,8 +2002,6 @@ async def test_a_review_only_project_merges_on_the_review_and_the_press_alone(de
 
 async def test_an_issue_only_repository_works_in_its_workspace(deck):
     """Issue-only repositories hold cards worked in another managed checkout (#5827)."""
-    from agentdeck.work_controller.controller import agent_brief
-
     controller, github, *_ = deck
     widgets = controller.repos[REPO].model_copy(update={"base": "develop"})
     notes = WorkControllerRepository(
@@ -1912,7 +2024,7 @@ async def test_an_issue_only_repository_works_in_its_workspace(deck):
     github.issues[card] = IssueFact("open", frozenset({"agent"}))
     await controller.scan()  # acme/widgets#7 starts too: the names keep the two apart
     assert sorted(prepared) == [("acme/notes", 7), (REPO, 7)]
-    brief = agent_brief(card, notes, widgets)
+    brief = _flat(write(card, notes, widgets))
     assert "branch agent/issue-7-notes" in brief and f"into `{REPO}`'s `develop`" in brief
     assert "required checks (ci)" in brief
     # The issue repository decides who reads questions, even before filing (#6000).
@@ -1920,7 +2032,7 @@ async def test_an_issue_only_repository_works_in_its_workspace(deck):
         for copy in (False, True):
             source = notes.model_copy(update={"copy_questions": copy})
             target = widgets.model_copy(update={"copy_questions": not copy})
-            text = agent_brief(issue, source, target, branch="agent/example", asked="Help")
+            text = _flat(write(issue, source, target, branch="agent/example", asked="Help"))
             assert text.count("compare the wait with your own time on the change") == 1
             assert ("Shop staff" in text) is copy
             if copy:
@@ -2993,7 +3105,34 @@ def test_a_late_start_of_a_replaced_checkout_starts_nothing(tmp_path):
         store.note_unsent(FIRST, {"head": HEAD2, "cwd": named})
         assert start(old)["sent"] is False and calls == []
         assert store.attempt(FIRST)[1].phase == "new"
+    before = time.time()
     assert start(new)["sent"] is True and len(calls) == 1
+    # The time a lost start is counted from (#6917).
+    assert before <= store.attempt(FIRST)[1].result["sent_at"] <= time.time()
+    store.close()
+
+
+def test_the_start_route_follows_the_pick_and_no_start_it_replaced(tmp_path):
+    """#6838: the web held a start on one account while a person's pick named another."""
+    from agentdeck.work_controller.runner import KEY_HEADER
+
+    client, key, calls, config = _web_app(tmp_path)
+    store = client.app.state.controller_store = WorkStore(config.history.db_path)
+    client.app.state.db = Db(config.history.db_path, 30)
+    store.reserve(START, WORK, "wc_start", {"account": C_ALT})
+    choice = {"account_key": C_ALT, "model": "opus", "effort": "high"}
+    store.note_new_work("p1", REPO, {"early": "none", "choice": choice})
+    assert store.link_new_work("p1", ISSUE) == ""
+    body = {"attempt": START, "account": C_ALT, "cwd": str(tmp_path), "text": "b", "role": "work"}
+
+    def start():
+        headers = {KEY_HEADER: key}
+        return client.post("/internal/controller/start_chat", json=body, headers=headers).json()
+
+    assert start()["sent"] is False and calls == []
+    store.note_unsent(START, {"account": C_ALT})
+    assert start()["sent"] is True
+    assert (calls[0][2]["model"], calls[0][2]["effort"]) == ("opus", "high")
     store.close()
 
 
@@ -3022,6 +3161,28 @@ def test_the_start_route_keeps_the_attempt_while_the_runtime_restarts(tmp_path):
     assert answer.json()["refused"] is True and calls == []
     assert answer.json()["why"] == RUNTIME_UNREACHABLE
     assert store.attempt(START)[1].phase == "new"
+    store.close()
+
+
+def test_6887_a_review_the_full_account_refused_is_sent_again(tmp_path):
+    from agentdeck.models import InjectResult
+    from agentdeck.work_controller.runner import KEY_HEADER
+
+    answers = [InjectResult(False, "at_capacity"), InjectResult(True, session_id="s")]
+    client, key, calls, config = _web_app(tmp_path, answers=answers)
+    store = WorkStore(config.history.db_path)
+    store.reserve(FIRST, WORK, "wc_review", {"token": "one-time"})
+    body = {"attempt": FIRST, "account": "claude_code:alt", "cwd": str(tmp_path), "text": "b"}
+    body |= {"role": "reviewer", "token": "one-time"}
+
+    def start():
+        url = "/internal/controller/start_chat"
+        return client.post(url, json=body, headers={KEY_HEADER: key}).json()
+
+    refused = start()
+    assert refused["refused"] is True and "at_capacity" in refused["why"]
+    assert store.attempt(FIRST)[1].phase == "new"
+    assert start()["started"] is True and len(calls) == 2
     store.close()
 
 
@@ -3151,6 +3312,7 @@ async def test_reviews_refused_while_the_runtime_restarts_are_sent_later(deck):
     first = controller.store.attempt(FIRST)[1]
     assert (first.outcome, first.phase) == (None, "new")
     controller.reviewer.errors = []
+    controller.now[0] += 60
     await controller.scan()
     assert controller.reviewer.started[-1] == (PULL, HEAD, FIRST)
     # A design review waits the same way.
@@ -3188,23 +3350,215 @@ async def test_a_start_refused_for_now_is_tried_again_soon_and_once(deck, kind):
     await controller.reconcile(WORK)
     await controller.reconcile(WORK)
     # However many passes met the refusal, one more is coming, and within the minute.
-    assert controller.next_retry_in() == module.REFUSED_RETRY_S <= 30
-    assert controller.retry_added.is_set()
-    controller.wake_refused()  # not due yet
+    assert controller.next_look_in() == module.REFUSED_RETRY_S <= 30
+    assert controller.look_sooner.is_set()
+    controller.wake_due()  # not due yet
     assert not controller._tasks
 
     async def due() -> None:
         controller.now[0] += module.REFUSED_RETRY_S
-        controller.wake_refused()  # what the runner's loop calls
+        controller.wake_due()  # what the runner's loop calls
         await settle_tasks()
 
     await due()  # still refused: asked for once more
-    assert list(controller._retries) == [WORK] and len(web.starts) == began
+    assert list(controller._again) == [WORK] and len(web.starts) == began
     refuse(False)
     await due()
-    assert len(web.starts) == began + 1 and not controller._retries
+    assert len(web.starts) == began + 1
+    # The code review's own wait for the revised design is what is left to look at (#6887).
+    left = controller.next_look_in()
+    assert left == (p.DESIGN_WAIT_S - 60 if kind == "design" else None)
     await controller.reconcile(WORK)
     assert len(web.starts) == began + 1
+
+
+async def refused_start(deck, why="over budget"):
+    """The Work's start, refused by the runtime after the send."""
+    controller, _github, web, _ = deck
+    web.answer = {"sent": True, "started": False, "why": why}
+    await controller.scan()
+    await settle_tasks()
+    web.answer = None
+    assert blockers(controller)[p.START_FAILED]["party"] == "owner"
+
+
+async def test_6887_a_refused_start_is_tried_again_once_by_the_owner(deck):
+    controller, _github, web, _ = deck
+    await refused_start(deck)
+    assert len(web.starts) == 1
+    # Two presses at once: one takes the row.
+    answers = await asyncio.gather(
+        *(controller.start_again(WORK) for _ in range(2)), return_exceptions=True
+    )
+    assert sorted(type(x).__name__ for x in answers) == ["Refused", "dict"]
+    await settle_tasks()
+    await controller.scan()
+    assert [s[0] for s in web.starts] == [START] * 2  # the same ticket
+    assert controller.store.lifecycle(WORK)[0].event == "started"
+    with pytest.raises(Refused, match="not a refused one"):
+        await controller.start_again(WORK)
+
+
+async def test_6887_a_start_nobody_knows_about_is_neither_tried_again_nor_joined(deck):
+    controller, _github, web, _ = deck
+    bind(controller.store, "hand", "codex:codex:hand")
+    web.bind = False
+    await controller.scan()  # sent, and no chat appeared
+    with pytest.raises(Refused, match="not a refused one"):
+        await controller.start_again(WORK)
+    with pytest.raises(Refused, match="cannot join it: its start was not refused"):
+        await controller.create_pull("codex:codex:hand", "agent/issue-7", "W", work_id=WORK)
+    # Refused, and yet its chat turned up: that chat is the agent.
+    controller.store.settle(START, "failed", {"reason": "over budget"})
+    bind(controller.store, START, MAIN)
+    with pytest.raises(Refused, match="not a refused one"):
+        await controller.start_again(WORK)
+    await controller.scan()
+    assert controller.store.work_of_session(MAIN) == WORK and len(web.starts) == 1
+
+
+async def test_6887_after_a_ticket_conflict_the_start_stays_on_its_account(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    _usage(cache, C_MAIN, 100.0)
+    _usage(cache, C_ALT, 10.0)
+    await refused_start(choosing[:4], "client_action_conflict")
+    _usage(cache, C_MAIN, 0.0)
+    _usage(cache, C_ALT, 95.0)
+    # Refused before the send too: still the one runtime that knows the ticket.
+    web.answer = {"sent": False, "refused": True, "started": False, "why": "no folder"}
+    await controller.start_again(WORK)
+    await settle_tasks()
+    web.answer = None
+    await controller.scan()
+    assert [s[1] for s in web.starts] == [C_ALT, C_ALT]
+
+
+@pytest.mark.parametrize("sent", [True, False])
+async def test_6887_a_chat_started_by_hand_joins_the_work_whose_start_was_refused(deck, sent):
+    controller, github, web, _ = deck
+    hand = "codex:codex:hand"
+    web.answer = {"sent": sent, "refused": not sent, "started": False, "why": "no folder"}
+    await controller.scan()
+    bind(controller.store, "hand-token", hand)
+    bind(controller.store, "wc-review:x#abc", "claude_code:alt:rev")
+    web.chats["hand-token"] = "chat-hand"
+    with pytest.raises(Refused, match="name that issue as `work_id`"):
+        await controller.create_pull(hand, "agent/issue-7", "Widgets")
+    reviewer = "claude_code:alt:rev"
+    for key, named in ((hand, f"{REPO}#99"), (hand, "elsewhere/x#7"), (reviewer, ISSUE)):
+        with pytest.raises(Refused, match="not part of"):
+            await controller.create_pull(key, "agent/issue-7", "Widgets", work_id=named)
+    with pytest.raises(Refused, match="not part of"):  # only a hand-over joins
+        await controller.review_request(hand, "again", [PULL], work_id=ISSUE)
+    assert controller.store.lifecycle(WORK) == () and github.count("create") == 0
+
+    await controller.create_pull(hand, "agent/issue-7", "Widgets", "", "chat-hand", work_id=ISSUE)
+    await settle_tasks()
+    web.answer = None
+    await controller.scan()
+    await controller.scan()
+    ((intent, chat, text),) = outbox(controller)
+    assert intent == p.delivery_intent(WORK, "joined", "brief") and chat == "chat-hand"
+    assert ISSUE in text and "pre-review-done" in text
+    assert len(web.starts) == sent  # none after the join
+    with pytest.raises(Refused, match="not a refused one"):
+        await controller.start_again(WORK)
+    # The Work has its agent now: a second chat naming it is refused and changes nothing.
+    bind(controller.store, "second-token", "codex:codex:second")
+    with pytest.raises(Refused, match="cannot join it: its start was not refused"):
+        await controller.attach_pull("codex:codex:second", PULL, "chat-second", work_id=ISSUE)
+    assert controller.store.work_of_session(hand) == WORK
+    assert [e.event for e in controller.store.lifecycle(WORK)] == ["started"]
+    # An ordinary main chat from now on: it needs no name, and findings come to it.
+    github.checks_by_sha[HEAD] = {"ci": "success"}
+    await controller.ready(hand, {PULL: {"head": HEAD}}, "checked", "chat-hand")
+    await settle_tasks()
+    await verdict(deck, "changes-needed", body="1. x")
+    await controller.scan()
+    assert {c for _i, c, _t in outbox(controller)} == {"chat-hand"} and len(outbox(controller)) == 2
+
+
+async def test_6887_each_wait_names_when_it_is_over(deck):
+    controller, github, *_ = deck
+    await with_pull(deck)
+    await ready(deck)
+    snap = await controller.snapshot(WORK)
+    at = 5000.0
+    named = replace(snap.ready, at=at)
+    assert p.decide(replace(snap, now=at)).again_at is None  # nothing waits on a time
+
+    def look(now, **facts):
+        decision = p.decide(replace(snap, ready=named, now=now, **facts))
+        assert decision.again_at is None or decision.again_at > now
+        return decision.again_at
+
+    lost = {"checks": {PULL: {}}}
+    assert look(at + 1, **lost) == at + p.CHECK_START_S
+    assert look(at + p.CHECK_START_S, **lost) is None
+    assert look(at + 1, checks={PULL: {"ci": "pending"}}) is None
+
+    def attempt(intent, **result):
+        return {intent: p.Attempt(intent, None, result.pop("phase", "sent"), result)}
+
+    update = attempt(p.update_intent(WORK, PULL, HEAD, snap.ready.seq), sent_at=at)
+    update_waits = {"attempts": {**snap.attempts, **update}}
+    assert look(at + 1, **update_waits) == at + p.UPDATE_GRACE_S
+    assert look(at + p.UPDATE_GRACE_S, **update_waits) is None
+    design = attempt(p.design_intent(WORK, "d"), asked_at=at, comment="c")
+    both = {"attempts": {**snap.attempts, **design, **update}, **lost}
+    assert look(at + 1, **both) == at + p.CHECK_START_S  # the earliest
+    assert look(at + p.UPDATE_GRACE_S, **both) == at + p.DESIGN_WAIT_S
+    held = attempt(FIRST, phase="new", retry_at=at + 30)
+    decision = p.decide(replace(snap, ready=named, now=at, attempts=held))
+    assert decision.again_at == at + 30
+    assert not any(isinstance(a, p.RequestReview) for a in decision.actions)
+
+
+async def test_6887_an_earlier_look_wakes_the_loop_and_a_newer_decision_replaces_it(deck):
+    controller, *_ = deck
+    controller._look_again("a", 1100.0)
+    assert controller.look_sooner.is_set() and controller.next_look_in() == 100
+    controller.look_sooner.clear()
+    controller._look_again("b", 1200.0)
+    assert not controller.look_sooner.is_set() and controller.next_look_in() == 100
+    controller._look_again("b", 1050.0)
+    assert controller.look_sooner.is_set() and controller.next_look_in() == 50
+    controller._look_again("b", None)
+    controller._look_again("a", None)
+    assert controller.next_look_in() is None
+
+
+@pytest.mark.parametrize("heals", [True, False])
+@pytest.mark.parametrize("kind", ["review", "design"])
+async def test_6887_a_git_fault_is_tried_again_for_ten_minutes_then_told_once(deck, kind, heals):
+    from agentdeck.review_refs import ReviewFault
+    from agentdeck.work_controller import controller as module
+
+    controller, _github, web, _ = deck
+    fault = ReviewFault("could not fetch o/r#1: cannot lock ref")
+    reviewer = controller.reviewer = _BusyThenStart(web, [fault] * 99 if kind == "review" else [])
+    reviewer.design_error = fault if kind == "design" else None
+    await with_pull(deck)
+    if kind == "review":
+        await ready(deck)
+    else:
+        await ask_design(deck)
+    intent = FIRST if kind == "review" else p.design_intent(WORK, "d1")
+    for _ in range(int(module.CHECKOUT_RETRY_S / module.REFUSED_RETRY_S)):
+        assert controller.store.attempt(intent)[1].phase == "new"
+        assert controller.store.attempt(intent)[1].outcome is None
+        controller.now[0] += module.REFUSED_RETRY_S
+        if heals:
+            reviewer.errors, reviewer.design_error = [], None
+        controller.wake_due()
+        await settle_tasks()
+        if heals:
+            break
+    row = controller.store.attempt(intent)[1]
+    assert (row.outcome, row.phase) == ((None, "sent") if heals else ("failed", "new"))
+    await controller.scan()
+    await controller.scan()
+    assert len(outbox(controller)) == (0 if heals else 1)
 
 
 async def test_the_loop_tries_a_refused_start_again_without_a_scan(deck, monkeypatch):
@@ -3245,10 +3599,20 @@ async def test_the_loop_tries_a_refused_start_again_without_a_scan(deck, monkeyp
 
 
 async def test_a_scan_visits_a_work_with_an_unsent_start_first(deck, monkeypatch):
-    """A restart forgets the retry time of a refused start (#6368)."""
+    """A restarted loop has no retry times until its scan reads the rows again (#6368, #6887)."""
     controller, github, web, _ = deck
     web.unreachable = True
     await controller.scan()
+    again = Controller(
+        controller.store, github, web, controller.repos, clock=lambda: controller._clock() + 10
+    )
+    assert again.next_look_in() is None
+    await again.scan()  # still inside the wait: not tried, and looked at when it ends
+    assert again.next_look_in() == 20
+    # A start that only waits is no refused one: no other chat takes the Work.
+    bind(controller.store, "hand", "codex:codex:hand")
+    with pytest.raises(Refused, match="cannot join it: its start was not refused"):
+        await again.create_pull("codex:codex:hand", "agent/issue-7", "W", work_id=WORK)
     for n in (1, 2):
         github.issues[f"{REPO}#{n}"] = github.issues[ISSUE]
         github.deps[f"{REPO}#{n}"] = ((f"{REPO}#9", "open"),)
@@ -3265,7 +3629,7 @@ async def test_a_start_refused_for_good_or_unanswered_is_not_tried_again_soon(de
     else:
         web.answer = {"sent": False, "refused": True, "started": False, "why": "no account"}
     await controller.scan()
-    assert not controller._retries
+    assert not controller._again
 
 
 async def test_a_review_that_cannot_start_is_failed_and_told_once(deck):
@@ -4119,6 +4483,146 @@ async def test_only_a_start_that_was_not_sent_is_unsent(deck):
     assert store.unsent(token) is False
 
 
+# --- a review whose start was lost on the way to the agents (#6917) ---
+
+
+async def core_of(controller, mode=core_records.NEW) -> Door:
+    """The agent core's own tables beside the Controller's, as on the live deck."""
+    door = Door(controller.store.path)
+    await asyncio.to_thread(door.saver.save, core_records.choose_mode(mode))
+    return door
+
+
+async def core_start(door, attempt, state="waiting", text="review"):
+    names = {"account": "claude_code:alt", "worker_key": "w", "sender": "deck", "why": "start"}
+    fate = await asyncio.to_thread(door.start, attempt, text=text, **names)
+    with sqlite3.connect(door.database) as c:
+        c.execute("UPDATE core_sends SET state = ? WHERE id = ?", (state, attempt))
+    return fate
+
+
+async def lost_review(deck, sent_at=1000.0):
+    """The web answered "started" and closed: the row is ``sent`` and no chat ever came."""
+    controller, _github, web, _ = deck
+    await with_pull(deck)
+    web.bind, web.sent_at = False, sent_at
+    await ready(deck)
+    assert controller.store.attempt(FIRST)[1].phase == "sent"
+
+
+def review_starts(deck, attempt=FIRST):
+    return [s for s in deck[2].starts if s[0] == attempt]
+
+
+@pytest.mark.parametrize("sent_at", [1000.0, None], ids=["timed", "a row from before the deploy"])
+async def test_6917_a_lost_review_start_is_sent_again_once_after_five_minutes(deck, sent_at):
+    controller, _github, web, _ = deck
+    await lost_review(deck, sent_at)
+    await core_of(controller)
+    if sent_at is None:
+        # Its age is then its reservation's: a start sent during the deploy itself is not taken.
+        await controller.reconcile(WORK)
+        assert len(review_starts(deck)) == 1
+        with controller.store._tx() as c:
+            c.execute("UPDATE work_actions SET reserved_at = '2026-12-30T07:45:32+00:00'")
+    else:
+        controller.now[0] = sent_at + p.LOST_START_S - 1
+        decision = await controller.reconcile(WORK)
+        assert len(review_starts(deck)) == 1
+        assert decision.again_at == sent_at + p.LOST_START_S  # it wakes by itself
+        controller.now[0] += 1
+    web.bind = True
+    await controller.reconcile(WORK)
+    assert len(review_starts(deck)) == 2
+    controller.now[0] += 10 * p.LOST_START_S  # a reviewer that works long is left alone
+    await controller.reconcile(WORK)
+    assert len(review_starts(deck)) == 2
+    await verdict(deck, "pass")
+    assert controller.store.attempt(FIRST)[1].result["verdict"] == "pass"
+
+
+async def test_6917_a_review_start_lost_twice_is_told_to_the_agent_once(deck):
+    controller, _github, web, _ = deck
+    await lost_review(deck)
+    await core_of(controller)
+    for _ in range(4):
+        controller.now[0] += p.LOST_START_S
+        web.sent_at = controller.now[0]
+        await controller.reconcile(WORK)
+    assert len(review_starts(deck)) == 2
+    assert controller.store.attempt(FIRST)[1].outcome == "failed"
+    told = [m for i, _c, m in outbox(controller) if ":blocker:review did not start:" in i]
+    assert len(told) == 1 and "lost twice" in told[0]
+
+
+@pytest.mark.parametrize(
+    ("state", "again"),
+    [
+        ("waiting", False),
+        ("handing over", False),
+        ("taken", False),
+        ("read", False),
+        ("not known", False),
+        ("not sent", True),
+    ],
+)
+async def test_6917_the_cores_record_decides_whether_a_start_was_lost(deck, state, again):
+    controller, *_ = deck
+    await lost_review(deck)
+    await core_start(await core_of(controller), FIRST, state)
+    controller.now[0] += p.LOST_START_S
+    await controller.reconcile(WORK)
+    assert len(review_starts(deck)) == 1 + again
+
+
+@pytest.mark.parametrize("mode", [None, core_records.OLD])
+async def test_6917_without_the_new_core_no_start_is_taken_for_lost(deck, mode):
+    controller, *_ = deck
+    await lost_review(deck)
+    if mode:
+        await core_of(controller, mode)
+    controller.now[0] += 10 * p.LOST_START_S
+    await controller.reconcile(WORK)
+    assert len(review_starts(deck)) == 1
+
+
+async def test_6917_a_chat_bound_just_before_the_take_back_keeps_its_review(deck):
+    controller, *_ = deck
+    await lost_review(deck)
+    await core_of(controller)
+    bind(controller.store, token_of(controller, FIRST), "rev:late")
+    assert controller.store.take_back_lost(FIRST) is False
+
+
+@pytest.mark.parametrize("late_text", ["review", "review of another head"])
+async def test_6917_a_lost_start_that_turns_up_late_makes_no_second_one(deck, late_text):
+    controller, *_ = deck
+    door = await core_of(controller)
+    await core_start(door, FIRST)
+    if late_text == "review":
+        assert (await core_start(door, FIRST)).state == "waiting"
+    else:
+        with pytest.raises(OtherContent):
+            await core_start(door, FIRST, text=late_text)
+    with sqlite3.connect(door.database) as c:
+        assert c.execute("SELECT COUNT(*) FROM core_sends").fetchone() == (1,)
+
+
+async def test_6917_a_lost_design_start_is_sent_again_too(deck):
+    controller, _github, web, _ = deck
+    await started(deck)
+    await core_of(controller)
+    web.bind = False
+    await ask_design(deck)
+    design = p.design_intent(WORK, "d1")
+    controller.now[0] = 1000.0 + p.LOST_START_S - 1
+    await controller.reconcile(WORK)
+    assert len(review_starts(deck, design)) == 1
+    controller.now[0] += 1
+    await controller.reconcile(WORK)
+    assert len(review_starts(deck, design)) == 2
+
+
 async def test_a_review_checkout_stays_while_its_record_is_open(tmp_path):
     from agentdeck import agent_review
 
@@ -4224,6 +4728,138 @@ async def test_findings_already_delivered_count_as_handled_by_the_next_ready(dec
     await ready(deck, head="b" * 40)  # names no result: the delivered one still counts
     first = FIRST
     assert first in controller.store.ready(WORK).considered
+
+
+OLDER = "pass is for an older commit"
+
+
+@pytest.mark.parametrize("press", [False, True])
+async def test_6887_a_late_pass_for_an_older_commit_merges_only_after_another_ready(deck, press):
+    controller, github, *_ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": press})
+    await with_pull(deck)
+    await ready(deck)
+    await controller.scan()  # the review of HEAD runs
+    github.pulls[PULL] = replace(github.pulls[PULL], head=HEAD2)
+    github.checks_by_sha[HEAD2] = {"ci": "success"}
+    await ready(deck, head=HEAD2)
+    if press:
+        await controller.press_merge(WORK, controller.store.ready(WORK).seq)
+    await verdict(deck, "pass")
+    await controller.scan()
+    await controller.scan()
+    assert github.count("merge") == 0 and blockers(controller)[OLDER]["party"] == "agent"
+    (text,) = [m for i, _c, m in outbox(controller) if f":{OLDER}:" in i]
+    assert HEAD[:12] in text and HEAD2[:12] in text and "review-request" in text
+    await ready(deck, head=HEAD2)  # the agent's word on what came after the pass
+    await controller.scan()
+    assert github.calls.count(("merge", PULL, HEAD2, "merge")) == 1
+
+
+async def test_6887_a_new_review_of_the_named_commit_needs_no_other_ready(deck):
+    controller, github, *_ = deck
+    await with_pull(deck)
+    await ready(deck)
+    await controller.scan()
+    github.pulls[PULL] = replace(github.pulls[PULL], head=HEAD2)
+    github.checks_by_sha[HEAD2] = {"ci": "success"}
+    await ready(deck, head=HEAD2)
+    await verdict(deck, "pass")
+    await controller.review_request(MAIN, "again", [PULL])
+    await controller.scan()
+    assert github.count("merge") == 0
+    await verdict(deck, "pass", token=p.ask_review_intent(WORK, "again", PULL), head=HEAD2)
+    await controller.scan()
+    assert github.count("merge") == 1
+
+
+async def test_6887_a_small_fix_after_the_pass_counts_on_the_agents_word(deck):
+    controller, github, *_ = deck
+    github.checks_by_sha[HEAD2] = {"ci": "success"}
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await passed(deck)
+    github.pulls[PULL] = replace(github.pulls[PULL], head=HEAD2)
+    await ready(deck, head=HEAD2)
+    await controller.scan()
+    assert set(blockers(controller)) == {p.NEEDS_PRESS}
+
+
+async def test_6887_the_decks_own_updates_of_the_passed_commit_are_the_same_code(deck):
+    controller, *_ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await passed(deck)
+    snap = await controller.snapshot(WORK)
+    head3, seq = "c" * 40, snap.ready.seq
+
+    def after(*updates):
+        made = {
+            (i := p.update_intent(WORK, PULL, old, seq + n)): p.Attempt(
+                i, "done", "sent", {"carried_to": new} if new else {}
+            )
+            for n, (old, new) in enumerate(updates)
+        }
+        moved = replace(snap.pulls[PULL], head=head3)
+        return p.decide(
+            replace(
+                snap,
+                pulls={PULL: moved},
+                checks={PULL: {"ci": "success"}},
+                ready=replace(snap.ready, seq=seq + 9, pulls={PULL: (head3, "main")}),
+                attempts={**snap.attempts, **made},
+            )
+        )
+
+    assert FIRST not in snap.ready.considered
+    assert [b.cause for b in after((HEAD, HEAD2), (HEAD2, head3)).blockers] == [p.NEEDS_PRESS]
+    # An update the agent pushed over, or one of another commit, proves nothing.
+    assert OLDER in [b.cause for b in after((HEAD, HEAD2)).blockers]
+    assert OLDER in [b.cause for b in after((HEAD, ""), (HEAD2, head3)).blockers]
+
+
+async def test_6887_a_pass_that_lands_while_ready_reads_github_is_no_word_on_a_fix(deck):
+    controller, github, *_ = deck
+    await with_pull(deck)
+    await ready(deck)
+    await controller.scan()
+    github.pulls[PULL] = replace(github.pulls[PULL], head=HEAD2)
+    github.checks_by_sha[HEAD2] = {"ci": "success"}
+    read = github.pull
+
+    async def pull(name):
+        github.pull = read
+        await verdict(deck, "pass")
+        return await read(name)
+
+    github.pull = pull
+    await ready(deck, head=HEAD2)
+    assert github.pull is read
+    await controller.scan()
+    await controller.scan()
+    assert github.count("merge") == 0 and OLDER in blockers(controller)
+    assert len([i for i, _c, _m in outbox(controller) if f":{OLDER}:" in i]) == 1
+    await ready(deck, head=HEAD2)
+    await controller.scan()
+    assert github.calls.count(("merge", PULL, HEAD2, "merge")) == 1
+
+
+async def test_6887_findings_of_a_replaced_ask_stop_a_merge_already_decided(deck):
+    controller, github, *_ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await with_pull(deck)
+    await ready(deck)
+    for command in ("one", "two"):
+        await controller.review_request(MAIN, command, [PULL])
+        await controller.scan()
+    await verdict(deck, "pass", token=p.ask_review_intent(WORK, "two", PULL))
+    snap = await controller.snapshot(WORK)
+    controller.store.record_verdict(
+        p.ask_review_intent(WORK, "one", PULL),
+        token_of(controller, p.ask_review_intent(WORK, "one", PULL)),
+        "findings",
+    )
+    merge = p.MergePR(p.merge_intent(PULL, HEAD, "main", snap.ready.seq), PULL, HEAD, "main")
+    assert await controller._merge(snap, merge) is True
+    assert github.count("merge") == 0
 
 
 async def test_a_verdict_is_read_leniently_and_strange_text_gets_the_form(deck):
@@ -4422,11 +5058,9 @@ async def test_b9_a_codex_repository_starts_its_agent(deck):
 
 
 def test_b11_the_brief_asks_for_no_wake_on_or_polling_and_names_every_pull():
-    from agentdeck.work_controller.controller import agent_brief
-
-    brief = agent_brief(ISSUE, WorkControllerRepository(repository=REPO, required_checks=["ci"]))
-    assert "need no wake-on and no polling" in brief
-    assert "/wake-on" not in brief and "Name every open pull request" in brief
+    brief = _flat(write(ISSUE, WorkControllerRepository(repository=REPO, required_checks=["ci"])))
+    assert "needs no wake-on. End the turn." in brief
+    assert "naming every open pull request and its full head SHA" in brief
     assert "reopened" in brief
     assert "Shop staff" not in brief
     assert "/api/guide/show-before-merge" in brief  # #6124
@@ -4434,18 +5068,18 @@ def test_b11_the_brief_asks_for_no_wake_on_or_polling_and_names_every_pull():
     assert f"`head` is always `{p.work_branch(ISSUE, None)}`, in another repository" in brief
     # Cutover keeps the brief after the opening paragraph.
     copied = WorkControllerRepository(repository=REPO, agent_tests=True, copy_questions=True)
-    assert "Shop staff" in agent_brief(ISSUE, copied).partition("\n\n")[2]
+    assert "Shop staff" in write(ISSUE, copied).partition("\n\n")[2]
     assert "The deck runs the tests itself" in brief
     deck_run = brief
     own = WorkControllerRepository(repository=REPO, agent_tests=True)
-    brief = agent_brief(ISSUE, own)
+    brief = _flat(write(ISSUE, own))
     assert "The deck runs no tests here" in brief
     assert "When unsure what your change can reach, run the whole suite" in brief
     assert "set to review only" in brief and "or to agent tests (your Ready" in brief
     assert "The deck runs the tests itself" not in brief
     # #5924: only a repository with a nightly run is told one catches misses.
     assert "nightly" not in brief and "the only ones before merge" in brief
-    nightly = agent_brief(ISSUE, own.model_copy(update={"nightly_tests": True}))
+    nightly = _flat(write(ISSUE, own.model_copy(update={"nightly_tests": True})))
     assert "A nightly run of every test on the base" in nightly
     assert "the only ones before merge" not in nightly
     # #6066: with a nightly run behind it, doubt adds test files, never the whole suite.
@@ -5302,218 +5936,41 @@ async def test_d11_a_malformed_parents_answer_is_unknown_as_a_whole():
         assert await GhGitHub.parents(client(bad), REPO, "c" * 40) is None
 
 
-# --- the cutover's import (#5827) -------------------------------------------------------------
+# --- a Work imported at the cutover (#5827) --------------------------------------------------
 
 OLD_START = "work-start-0123456789abcdef0123"
 CHAT = "chat-7"
 LEG1 = "codex:codex:leg-1"
 LEG2 = "claude_code:alt:leg-2"
-OTHER_ISSUE = f"{REPO}#8"
 MERGED_PULL = f"{REPO}#41"
-LEGACY = (
-    "works",
-    "work_actions",
-    "session_tokens",
-    "chat_legs",
-    "session_pull_requests",
-    "review_events",
-    "review_events_kept",
-    "scheduled_messages",
-)
 
 
-def legacy_work(store: WorkStore) -> None:
-    """Today's open Work as the legacy deck stores it: a start whose token names its first
-    leg, a continued second leg, a pull request registered for the Work by name and one
-    registered by the chat with no Work (the legacy implicit placement), the same pull
-    request registered twice, and finished and unfinished review rows."""
-    at = "2026-12-01T00:00:00+00:00"
-    with store._tx() as c:
-        c.execute(
-            "INSERT INTO work_actions(action_id, work_id, action, reserved_at, settled_at,"
-            " outcome, result) VALUES (?, ?, 'new_chat', ?, ?, 'done', 'started')",
-            (OLD_START, WORK, at, at),
-        )
-        c.execute(
-            "INSERT INTO session_tokens(token, session_key, created_at) VALUES (?, ?, ?)",
-            (OLD_START, LEG1, at),
-        )
-        for position, (key, added) in enumerate([(LEG1, at), (LEG2, "2026-12-02T00:00:00Z")]):
-            c.execute(
-                "INSERT INTO chat_legs(chat_id, position, session_key, added_at) VALUES (?,?,?,?)",
-                (CHAT, position, key, added),
-            )
-        for key, number, work, added in [
-            (LEG1, 40, WORK, "2026-12-01T01:00:00Z"),
-            (LEG2, 40, WORK, "2026-12-02T01:00:00Z"),
-            (LEG2, 41, "", "2026-12-02T02:00:00Z"),
-        ]:
-            c.execute(
-                "INSERT INTO session_pull_requests(session_key, repository, number, added_at,"
-                " work_id) VALUES (?, ?, ?, ?, ?)",
-                (key, REPO, number, added, work),
-            )
-        for table in ("review_events", "review_events_kept"):
-            for kind in ("verdict", "started"):
-                c.execute(
-                    f"INSERT INTO {table}(pull, head, at, kind, key, data) VALUES (?,?,?,?,?,?)",
-                    (PULL, HEAD, 1.0, kind, f"{table}-{kind}", "{}"),
-                )
-
-
-def dump(store: WorkStore, tables=LEGACY) -> dict:
-    with sqlite3.connect(store.path) as c:
-        return {t: sorted(c.execute(f"SELECT * FROM {t}").fetchall()) for t in tables}
-
-
-async def imported(deck) -> list:
-    from agentdeck.work_controller import cutover
-
+def imported(deck) -> None:
+    """An open Work as the import left it: its start, its chat's two legs and its pulls."""
     controller, github, *_ = deck
+    store, at = controller.store, "2026-12-01T00:00:00+00:00"
     github.pulls[PULL] = p.PullFact(PULL, "OPEN", False, HEAD, "main")
     github.pulls[MERGED_PULL] = p.PullFact(MERGED_PULL, "MERGED", False, HEAD2, "main", "m" * 40)
-    with sqlite3.connect(controller.store.path) as c:
-        works, left = await cutover.plan(c, github, controller.repos)
-        cutover.apply(c, works)
-    return works
-
-
-async def test_f1_the_import_copies_issue_links_and_main_chat_and_nothing_else(deck):
-    controller, github, *_ = deck
-    github.issues[OTHER_ISSUE] = IssueFact("open", frozenset({"agent"}))  # no chat: left alone
-    # Either start label makes a Work (owner, 2026-12-19): this one carries only `claude`.
-    github.issues[ISSUE] = IssueFact("open", frozenset({"claude"}))
-    legacy_work(controller.store)
-    # An open issue without the label keeps its old chat out of the Controller, as at intake.
-    unlabelled = f"{REPO}#9"
-    github.issues[unlabelled] = IssueFact("open", frozenset())
-    with controller.store._tx() as c:
-        c.execute(
-            "INSERT INTO session_run_bindings(session_key, work_id, run_id, bound_at)"
-            " VALUES ('codex:codex:nine', ?, 'r9', '2026-12-01')",
-            (p.work_id_of(unlabelled),),
-        )
-    before = dump(controller.store)
-    works = await imported(deck)
-
-    assert [w.work_id for w in works] == [WORK]
-    (event,) = controller.store.lifecycle(WORK)
-    assert event.event == "started"
-    assert event.detail == {
-        "session_key": LEG2,
-        "attempt": OLD_START,
-        "chat_id": CHAT,
-        "migrated": True,
-        "merged_before": [MERGED_PULL],
-    }
-    links, _ = controller.store.links(WORK)
-    assert links == (
-        p.Link(PULL, "main"),
-        p.Link(MERGED_PULL, "main"),
-    )  # one link each, merged kept
-    assert controller.store.work_of_session(LEG2) == WORK
-    assert controller.store.work_of_session("claude_code:alt:leg-3", CHAT) == WORK
-    after = dump(controller.store)
-    assert {k: v for k, v in after.items() if k != "works"} == {
-        k: v for k, v in before.items() if k != "works"
-    }  # legacy rows, review history and the platform stores are unchanged
-    assert dump(controller.store, ("work_ready", "work_claims")) == {
-        "work_ready": [],
-        "work_claims": [],
-    }
-    assert controller.store.attempts(WORK) == {}  # no Ready, review, release or hold moved
-    assert controller.store.lifecycle(p.work_id_of(OTHER_ISSUE)) == ()
-    assert controller.store.lifecycle(p.work_id_of(unlabelled)) == ()
-
-
-async def test_f2_an_unreadable_pull_or_a_conflicting_placement_writes_nothing(
-    deck, tmp_path, monkeypatch
-):
-    from agentdeck.work_controller import cutover
-
-    controller, github, *_ = deck
-    legacy_work(controller.store)
-    tables = (*LEGACY, "work_lifecycle", "work_pull_links")
-    before = dump(controller.store, tables)
-    github.pulls[PULL] = None
-    readonly = f"{controller.store.path.as_uri()}?mode=ro"  # the dry run's connection
-    with (
-        sqlite3.connect(readonly, uri=True) as c,
-        pytest.raises(cutover.Stop, match=PULL),
-    ):
-        await cutover.plan(c, github, controller.repos)
-    # A second open Work whose Run chat registered the same pull request by name.
-    github.issues[OTHER_ISSUE] = IssueFact("open", frozenset({"agent"}))
-    other = p.work_id_of(OTHER_ISSUE)
-    with controller.store._tx() as c:
-        c.execute(
-            "INSERT INTO session_run_bindings(session_key, work_id, run_id, bound_at)"
-            " VALUES ('codex:codex:other', ?, 'r1', '2026-12-01')",
-            (other,),
-        )
-        c.execute(
-            "INSERT INTO session_tokens(token, session_key, created_at)"
-            " VALUES ('tok-other', 'codex:codex:other', '2026-12-01')"
-        )
-        c.execute(
-            "INSERT INTO session_pull_requests(session_key, repository, number, added_at,"
-            " work_id) VALUES ('codex:codex:other', ?, 40, '2026-12-03', ?)",
-            (REPO, other),
-        )
-    before = dump(controller.store, tables)
-    with pytest.raises(cutover.Stop, match=f"{PULL}: placed in both"):
-        await imported(deck)
-    assert dump(controller.store, tables) == before
-    # The same when that Work has no chat yet: its registration by name still holds it.
-    with controller.store._tx() as c:
-        c.execute("DELETE FROM session_run_bindings")
-    with pytest.raises(cutover.Stop, match=f"{PULL}: placed in both"):
-        await imported(deck)
-    # And when the Controller holds that Work already, by its active link, even after a
-    # third Work added and removed the same pull later.
-    with controller.store._tx() as c:
-        c.execute("DELETE FROM session_pull_requests WHERE work_id = ?", (other,))
-        for work_id, event in [(other, "add"), ("github_issue:o/r#99", "add")]:
+    detail = {"session_key": LEG2, "attempt": OLD_START, "chat_id": CHAT, "migrated": True}
+    detail["merged_before"] = [MERGED_PULL]
+    bind(store, OLD_START, LEG1)
+    with store._tx() as c:
+        for position, key in enumerate([LEG1, LEG2]):
             c.execute(
-                "INSERT INTO work_pull_links(work_id, pull, target, event, at, by_chat)"
-                " VALUES (?, ?, 'main', ?, '2026-12-03', 'x')",
-                (work_id, PULL, event),
+                "INSERT INTO chat_legs(chat_id, position, session_key, added_at) VALUES (?,?,?,?)",
+                (CHAT, position, key, at),
             )
         c.execute(
-            "INSERT INTO work_pull_links(work_id, pull, target, event, at, by_chat)"
-            " VALUES ('github_issue:o/r#99', ?, 'main', 'remove', '2026-12-04', 'x')",
-            (PULL,),
+            "INSERT INTO work_lifecycle(work_id, event, at, detail) VALUES (?, 'started', ?, ?)",
+            (WORK, at, json.dumps(detail)),
         )
-    before = dump(controller.store, tables)
-    with pytest.raises(cutover.Stop, match=f"{PULL}: placed in both"):
-        await imported(deck)
-    assert dump(controller.store, tables) == before
-    # A committing run that stops adds not even the new code's tables.
-    from types import SimpleNamespace
-
-    legacy = tmp_path / "legacy.db"
-    sqlite3.connect(legacy).close()
-    settings = SimpleNamespace(
-        work_controller=SimpleNamespace(repositories=list(controller.repos.values())),
-        history=SimpleNamespace(db_path=str(legacy)),
-    )
-
-    class Unreadable:
-        async def labelled_open_issues(self, repository, label):
-            return None
-
-    monkeypatch.setattr("agentdeck.config.load_config", lambda _path: settings)
-    monkeypatch.setattr("agentdeck.work_controller.github.GhGitHub", Unreadable)
-    assert await cutover._main(["--config", "x", "--commit"]) == 2
-    with sqlite3.connect(legacy) as c:
-        assert c.execute("SELECT count(*) FROM sqlite_master").fetchone() == (0,)
+    for pull in (PULL, MERGED_PULL):
+        store.add_pull(WORK, pull, "main", LEG2, check=lambda: "")
 
 
 async def test_f3_dispatch_off_reads_and_decides_then_on_asks_for_ready_once(deck, monkeypatch):
     controller, github, web, reviewer = deck
-    monkeypatch.setattr("agentdeck.work_controller.first_message._writer", write_first_message)
-    legacy_work(controller.store)
-    await imported(deck)
+    imported(deck)
     web.chats[OLD_START] = CHAT
     github.checks_by_sha[HEAD] = {"ci": "success"}
     controller.dispatch = False
@@ -5536,7 +5993,7 @@ async def test_f3_dispatch_off_reads_and_decides_then_on_asks_for_ready_once(dec
         (p.delivery_intent(WORK, p.CUTOVER_KIND, "ready"), CHAT),
     ]  # a pull merged before the cutover gets no note: live check only (owner, 2026-12-19)
     assert "report Ready again" in sent[0][2] and "pre-review-done" in sent[0][2]
-    message = write_first_message(ISSUE, controller.repos[REPO])
+    message = write(ISSUE, controller.repos[REPO])
     assert sent[0][2].endswith(message.partition("\n\n")[2])  # in the rule folder's words
     assert "agentdeck bookkeep` prints" in sent[0][2]  # where its session key comes from
     assert web.starts == [] and reviewer.started == []  # the agent stays; no review yet
@@ -5562,7 +6019,7 @@ async def test_a_moved_chat_keeps_its_work(deck):
     with sqlite3.connect(controller.store.path) as c:
         c.executemany(
             "INSERT INTO chat_legs(chat_id, position, session_key, added_at) VALUES (?,?,?,?)",
-            [("c1", 0, MAIN, at), ("c1", 1, moved, at), ("c2", 0, aliased, at)],
+            [("c1", 0, MAIN, at), ("c1", 1, moved, at), ("c1", 2, aliased, at)],
         )
         c.execute("INSERT INTO chat_aliases(alias_chat_id, chat_id) VALUES ('c2', 'c1')")
     assert controller.store.work_of_session(moved) == WORK
@@ -6094,6 +6551,102 @@ async def test_standin_requires_fresh_ready_and_a_press_only_where_due(deck, man
     await controller.press_merge(WORK, store.ready(WORK).seq)
     await controller.scan()
     assert github.count("update") == 1
+    await controller.scan()
+    assert github.count("merge") == 1
+
+
+def standin_answer(controller, name, floor, *, big=False):
+    """A stand-in answer delivered while Ready ``floor`` was the latest; None is uncertain."""
+    intent = f"wc-standin:auto:helper:{name}"
+    assert controller.store.reserve(intent, WORK, "wc_standin", {"big": big})
+    if floor is not None:
+        controller.store.settle(intent, "done", {"ready_floor": floor})
+
+
+@pytest.mark.parametrize(
+    "case,offered",
+    [
+        ("older", True),
+        ("failed", True),
+        ("newer", False),
+        ("one newer", False),
+        ("uncertain", False),
+        ("no reviewer", False),
+    ],
+)
+async def test_early_merge_is_offered_when_every_standin_answer_is_older(deck, case, offered):
+    # #6833: one old answer hid "Merge when ready" for good.
+    controller, github, web, _ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await with_pull(deck)
+    github.checks_by_sha[HEAD] = {"ci": "pending"}
+    for name in () if case == "newer" else ("a", "b"):
+        standin_answer(controller, name, 0)
+    web.bind = case != "no reviewer"
+    await ready(deck)
+    seq = controller.store.ready(WORK).seq
+    if case == "failed":
+        controller.store.reserve("wc-standin:lost", WORK, "wc_standin", {"big": True})
+        controller.store.settle("wc-standin:lost", "failed", {})
+    elif case in ("newer", "one newer"):
+        standin_answer(controller, "c", seq)
+    elif case == "uncertain":
+        standin_answer(controller, "c", None)
+    await controller.scan()
+    assert controller.view(WORK)["early_merge"] is offered
+    if not offered:
+        with pytest.raises(Refused):
+            await controller.press_merge(WORK, seq)
+        if case in ("newer", "one newer"):
+            await ready(deck)
+            await controller.scan()
+            assert controller.view(WORK)["early_merge"]
+        return
+    assert not (await controller.press_merge(WORK, seq))["already"]
+    await controller.scan()
+    assert not github.count("merge")
+    github.checks_by_sha[HEAD] = {"ci": "success"}
+    await controller.scan()
+    assert not github.count("merge")
+    await verdict(deck, "pass", body="")
+    await controller.scan()
+    assert github.count("merge") == 1
+
+
+@pytest.mark.parametrize("pressed", [True, False])
+async def test_an_older_big_answer_is_pressed_early_where_merging_is_automatic(deck, pressed):
+    controller, github, *_ = deck
+    await with_pull(deck)
+    standin_answer(controller, "a", 0, big=True)
+    await ready(deck)
+    await controller.scan()
+    assert controller.view(WORK)["early_merge"]
+    if pressed:
+        await controller.press_merge(WORK, controller.store.ready(WORK).seq)
+    await controller.scan()
+    assert not github.count("merge")
+    await verdict(deck, "pass", body="")
+    await controller.scan()
+    assert github.count("merge") == (1 if pressed else 0)
+
+
+async def test_a_standin_answer_after_an_early_press_needs_a_new_ready_and_press(deck):
+    controller, github, *_ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await with_pull(deck)
+    standin_answer(controller, "a", 0)
+    await ready(deck)
+    await controller.scan()
+    seq = controller.store.ready(WORK).seq
+    await controller.press_merge(WORK, seq)
+    standin_answer(controller, "b", seq)
+    await verdict(deck, "pass", body="")
+    await controller.scan()
+    assert not github.count("merge") and "stand-in reply" in blockers(controller)
+    await ready(deck)
+    await controller.scan()
+    assert not github.count("merge") and list(blockers(controller)) == ["needs Merge press"]
+    await controller.press_merge(WORK, controller.store.ready(WORK).seq)
     await controller.scan()
     assert github.count("merge") == 1
 

@@ -1,0 +1,259 @@
+/* The chat page's own look (#6121): answers sit straight on the page, your messages are soft
+   bubbles, steps are one quiet line and the message box is one card. It is scoped to `.calm`,
+   which only the chat page carries: the kitchen screen, the front page and the new-chat form
+   keep app.css's shared rules. */
+.calm, body.session-page:not(.mobile-list-open):has(.calm) .topbar {
+  --bg: #111318; --panel: #191c23; --panel2: #20242d; --fg: #e4e7ed; --muted: #8d96a6;
+  --line: #2a2f3a; --mine: #1f2b45; --remote: #7ea4ff; --live: #4cc07c; --warn: #d8a64a;
+  --crit: #ef6f68; }
+@media (prefers-color-scheme: light) {
+  .calm, body.session-page:not(.mobile-list-open):has(.calm) .topbar {
+    --bg: #fff; --panel: #fff; --panel2: #f1f3f6; --fg: #171a21; --muted: #667080;
+    --line: #e3e6ec; --mine: #eaf0fb; --remote: #2f5fd0; --live: #1a7f3f; --warn: #935f05;
+    --crit: #c93a34; }
+}
+.calm { --chat-head-line: 42px; color: var(--fg); background: var(--bg); }
+
+/* the pinned header: the same buttons without their frames */
+.calm .session-detail-head { gap: 2px; font-size: 14px; }
+.calm .session-detail-head :is(.last-user-jump, .chat-more-open, .choices-open, .session-work-link, .session-helper-link, .session-extra-add) {
+  height: 34px; min-width: 34px; border-color: transparent; border-radius: 8px; background: none; }
+.calm .session-detail-head :is(.last-user-jump, .chat-more-open, .choices-open, .session-work-link, .session-helper-link, .session-extra-add):is(:hover, :focus-visible) {
+  background: var(--panel2); }
+.calm :is(.session-work-link, .session-helper-link) { color: var(--remote); font-size: 13px; }
+.calm .status-tag { font-size: 12px; text-transform: none; letter-spacing: 0; }
+
+/* messages */
+.calm .transcript { gap: 0; }
+.calm .transcript > * { margin-top: 10px; }
+.calm .ev { padding: 0; border: 0; border-radius: 0; background: none; }
+.calm .ev:is(.user, .assistant, .system):not(.ev-folded) { display: flex; flex-direction: column;
+  margin-top: 16px; }
+.calm .ev-text { font-size: 15.5px; line-height: 1.62; }
+.calm .ev.message-collapse-ready:not(.message-expanded) > .ev-message-body {
+  max-height: calc(3 * 15.5px * 1.62 + 10px + var(--quote-room, 0px)); }
+.calm .ev.user:not(.ev-folded) { align-items: flex-end; width: fit-content; max-width: 86%;
+  margin: 26px 0 0 auto; }
+.calm .ev.user > :is(.ev-message-body, .ev-text) { max-width: 100%; padding: 10px 14px;
+  border-radius: 12px; background: var(--mine); }
+.calm .ev.user > .ev-text + .ev-text { margin-top: 4px; }
+/* A table is a size container and adds no width of its own, so its bubble takes the full share. */
+.calm .ev.user:not(.ev-folded):has(.md-table-scroll) { width: 86%; }
+.calm .ev.user > :is(.ev-message-body, .ev-text):has(.md-table-scroll) { width: 100%; }
+.calm .ev.unsent-message > :is(.ev-message-body, .ev-text) {
+  box-shadow: inset 0 0 0 1px var(--crit); }
+.calm .ev.user .message-error { text-align: right; }
+/* The time and a message's buttons stand under it. Who wrote it is plain to see, so the name is
+   for screen readers, except on a turn that failed and on a system message. */
+.calm .ev:not(.ev-folded) > .ev-head { order: 5; align-items: center; justify-content: flex-start;
+  gap: 8px; margin: 4px 0 0; font-size: 12px; text-transform: none; letter-spacing: 0; }
+.calm .ev-head-meta { align-items: center; margin-left: 0; }
+.calm .message-state { margin-left: 0; font-size: 12px; }
+.calm .ev:not(.failed, .system) .ev-role { position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); }
+.calm .ev-model { display: none; }
+.calm .ev-head button { margin-right: 0; }
+/* a question the agent asked: the text of a reply under the open question box's own heading */
+.calm .ev-question { display: block; margin: 0; color: var(--fg); font-size: 15.5px; line-height: 1.62; }
+.calm .ev-question::before { content: "Question"; display: block; color: var(--remote);
+  font-size: 13px; font-weight: 600; }
+.calm .ev-question .q-dot { display: none; }
+.calm .ev-question .q-text { font-weight: 400; }
+/* a GitHub comment: a thin-edged card, as the agent never sees it, with a reply's text */
+.calm details.ev.chat-note { margin-top: 16px; padding: 10px 14px; border: 1px solid var(--line);
+  border-radius: 8px; background: none; }
+.calm .chat-note-icon { display: none; }
+.calm .chat-note-label a { color: var(--fg); text-decoration: none; }
+.calm .chat-note-badge { padding: 0; border: 0; font-size: 12px; }
+.calm .chat-note-badge::before { content: "· "; }
+.calm .chat-note-body { margin-top: 8px; font-size: 14.5px; line-height: 1.55; }
+.calm .chat-note-md li { margin: 4px 0; }
+.calm .chat-note-md pre { padding: 10px 12px; border-radius: 8px; }
+.calm .chat-note-md table { font-size: 13px; }
+.calm .chat-note-md :is(th, td) { padding: 6px 12px 6px 0; border-width: 0 0 1px; text-align: left;
+  vertical-align: top; }
+.calm .chat-note-md th { color: var(--muted); font-weight: 600; }
+.calm .chat-note-foot { margin-top: 8px; font-size: 12px; }
+.calm .chat-note-foot a { text-decoration: none; }
+.calm .ev.assistant.failed .ev-text { color: var(--crit); }
+
+/* text: a little more air around lists, code and tables */
+.calm .ev-text[data-md] ul { margin: 8px 0; padding-left: 20px; }
+.calm .ev-text[data-md] li { margin: 4px 0; }
+.calm .ev-text[data-md] .md-h { margin: 14px 0 4px; font-size: 1.08em; }
+.calm .ev-text[data-md] > :first-child { margin-top: 0; }
+.calm .ev-text .md-code { margin: 4px 0; }
+.calm .ev-text[data-md] pre { padding: 12px 36px 12px 14px; border-radius: 8px; line-height: 1.5; }
+.calm .ev-text .md-table-scroll { margin: 2px 0; border-radius: 8px; }
+.calm .ev-text :is(th, td) { border-right: 0; }
+.calm .ev-text th { color: var(--muted); background: none; font-weight: 600; }
+
+/* steps: one quiet line, and quiet rows when it is open */
+.calm .transcript > .ev:is(.tool, .ev-folded):not(.subagent-update) { margin-top: 0; }
+.calm .transcript > :not(.tool, .ev-folded, .tool-block-summary) + .ev.tool { margin-top: 10px; }
+.calm .tool-block-summary { padding: 4px 0; border: 0; background: none; font-size: 13px; }
+.calm .tool-block-summary .tool-block-count, .calm .ev.tool:not(.subagent-update) .tool-name { color: var(--fg);
+  font-size: 13px; font-weight: 600; }
+.calm :is(.tool-block-summary, details.ev.tool > summary, .ev.ev-folded)::before { content: "";
+  flex: none; align-self: center; box-sizing: border-box; width: 7px; height: 7px; margin: 0 4px 0 2px;
+  border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.calm :is(.tool-block-summary.open, details.ev.tool[open] > summary, .ev.ev-folded.ev-unfolded)::before {
+  content: ""; transform: rotate(45deg); }
+.calm details.ev.tool > summary, .calm .tool-call-head { align-items: center; min-height: 28px;
+  font-size: 13px; text-transform: none; letter-spacing: 0; }
+.calm .ev.tool-call > .tool-call-head { padding-left: 21px; }
+.calm .ev.tool-call.tool-run-item > :is(summary, .tool-call-head) > .tool-name { display: inline; }
+.calm .tool-run-count { display: none; }
+.calm .tool-peek { flex: 1; }
+.calm details.ev.tool > .ev-text { margin: 2px 0 8px 21px; padding: 10px 12px; border-radius: 8px;
+  background: var(--panel2); font-size: 12px; line-height: 1.5; }
+.calm .ev.ev-folded, .calm .ev.ev-folded.tool-quiet:not(.ev-unfolded) { padding: 5px 0 5px 21px; }
+.calm .ev.ev-folded::before, .calm .ev.ev-folded.tool-quiet:not(.ev-unfolded)::before { left: 0; top: 11px; }
+.calm .ev.ev-folded:not(.ev-unfolded) > .ev-text { font-size: 13px; }
+.calm details.ev.deck-notice > .ev-text, .calm details.deck-notes > .ev-text { padding: 8px 12px; border: 0;
+  border-radius: 8px; background: var(--panel2); line-height: 1.5; }
+
+/* working now: a plain line with a dot, not a floating card */
+.calm #tool-activity { right: 0; bottom: 4px; left: 0; max-width: none; }
+.calm .ev.tool-wait { padding: 4px 0; background: var(--bg); box-shadow: none; font-size: 13px; }
+.calm .ev.tool-wait::before { content: ""; flex: none; width: 8px; height: 8px; margin: 0 9px 0 2px;
+  border-radius: 50%; background: var(--remote); animation: calm-working 1.4s ease-in-out infinite; }
+@media (hover: none) and (pointer: coarse) {
+  .calm .ev.tool-wait::before { animation: none; }
+}
+@media (prefers-reduced-motion: reduce) { .calm .ev.tool-wait::before { animation: none; } }
+@keyframes calm-working { 50% { opacity: .3; } }
+
+/* the message box: one card, the text on top and the tools under it. The form keeps the page's
+   colour round the card, so the chat never shows through below it. */
+.calm .chat-writer { --card-gap: calc(8px + env(safe-area-inset-bottom, 0)); --edge: var(--line);
+  container: calm-box / inline-size; gap: 0; margin: 10px 0 0; padding: 0 0 var(--card-gap); border: 0; border-radius: 0;
+  background: var(--bg); box-shadow: 0 -14px 14px -4px var(--bg), 0 16px 0 var(--bg); backdrop-filter: none; }
+.calm .chat-writer::before { content: ""; position: absolute; inset: 0 0 var(--card-gap); z-index: -1;
+  border: 1px solid var(--edge); border-radius: 8px; background: var(--panel); }
+.calm .chat-writer:focus-within { --edge: var(--remote); }
+.calm .chat-writer.side-mode { --edge: var(--wt-cloud); }
+.calm .chat-writer .paste-previews:not(:empty) { margin: 0; padding: 4px 10px 10px; }
+.calm .chat-writer .composer-box { border: 0; background: none; }
+.calm .chat-writer .composer-box textarea { min-height: 42px; padding: 10px 12px 8px 4px; font-size: 16px;
+  line-height: 1.45; }
+.calm .chat-box .composer-box :is(.image-picker, .clipboard-image-button) { align-self: flex-start;
+  width: 34px; height: 34px; margin: 4px 0 0 4px; color: var(--muted); font-size: 0; }
+.calm .chat-box .composer-box .clipboard-image-button { margin-left: 0; }
+.calm .chat-writer .composer-actions { gap: 2px; margin: 0; padding: 0 6px 6px; }
+.calm .side-switch { border: 0; background: var(--panel2); }
+.calm .chat-writer .side-switch :is(button, a) { padding: 5px 9px; }
+.calm .chat-writer .side-switch :is(button, a):is([aria-selected="true"], [aria-current]):not([data-side-mode="side"]) {
+  background: var(--bg); box-shadow: 0 1px 2px rgb(0 0 0 / .14); }
+.calm .chat-box :is(.speech-button, .phrase-menu summary) { width: 34px; height: 34px;
+  font-size: 0; }
+.calm .chat-box :is(.speech-button:not([aria-pressed="true"], [data-voice-hears], [data-voice-state]), .phrase-menu summary) {
+  border-color: transparent; background: none; }
+.calm .chat-box :is(.speech-button, .phrase-menu summary, .clipboard-image-button)::before { content: "";
+  flex: none; width: 19px; height: 19px; background: currentColor;
+  -webkit-mask: var(--icon) center / contain no-repeat; mask: var(--icon) center / contain no-repeat; }
+.calm .speech-button { --icon: url("../icon-mic.svg"); }
+.calm .voice-button { --icon: url("../icon-headphones.svg"); }
+.calm .pocket-button { --icon: url("../icon-moon.svg"); }
+.calm .phrase-menu { --icon: url("../icon-bolt.svg"); }
+.calm .clipboard-image-button { --icon: url("../icon-clipboard.svg"); }
+.calm .chat-writer .composer-controls :is(button[type="submit"], .stop-button) { width: 34px; height: 34px;
+  color: var(--bg); background: var(--remote); }
+.calm .chat-writer.side-mode .composer-controls button[type="submit"]:not(.stop-button) { color: #fff; background: var(--wt-cloud); }
+.calm .chat-writer .composer-controls button.stop-button { color: var(--crit); background: var(--panel2); }
+
+/* the agent's question: each option is a row to press */
+.calm .pending-interaction { border-color: var(--remote); border-radius: 8px; background: var(--panel); }
+.calm .pending-interaction h2 { color: var(--remote); font-size: 14px; }
+.calm .interaction-option { padding: 11px 12px; }
+.calm .interaction-option input { accent-color: var(--remote); }
+.calm .interaction-option:has(:checked) { border-color: var(--remote);
+  background: color-mix(in srgb, var(--remote) 10%, transparent); }
+.calm .interaction-actions { align-items: stretch; }
+.calm .pending-interaction button:not(.interaction-dismiss, .secondary, .danger) { min-height: 38px;
+  color: var(--bg); }
+
+@media (max-width: 999px) {
+  .session-detail.calm.keyboard-up .chat-writer .composer-actions { margin: 0 4px 4px 0; padding: 0; }
+}
+@media (min-width: 1000px) {
+  /* The shadow carries the pane's colour over the gap to the column line on its left. */
+  body.session-page .calm { padding: 0 12px 20px 4px; box-shadow: -12px 0 0 var(--bg); }
+}
+/* The fullest tools row needs smaller buttons to keep Send inside a narrow box: on a phone, and in
+   the middle-sized window's third column. So it asks the box's width, not the screen's. */
+@container calm-box (max-width: 440px) {
+  .calm .chat-box :is(.speech-button, .phrase-menu summary) { width: 30px; }
+  .calm .chat-writer .side-switch :is(button, a) { padding: 5px 7px; }
+  .calm .chat-writer .side-switch-more { display: none; }
+}
+
+/* The rewritten page's own parts (#6735). */
+
+/* reader.js keeps the reader's place itself, also where the browser cannot (iOS, the top). */
+.chat-page { overflow-anchor: none; }
+.chat-working { color: var(--muted); font-size: 13px; }
+.chat-page .chat-trouble:empty { display: none; }
+.calm .ev:not(.failed, .system) .ev-role.ev-from { position: static; width: auto; height: auto;
+  overflow: visible; clip-path: none; text-transform: none; }
+
+.chat-earlier { display: block; margin: 8px auto; padding: 8px 14px; border: 1px solid var(--line);
+  border-radius: 8px; color: var(--fg); background: var(--panel2); font: inherit; font-size: 13px;
+  cursor: pointer; }
+.chat-earlier:disabled { color: var(--muted); }
+
+.chat-bubble .ev-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-bubble-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end;
+  gap: 8px; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.chat-bubble.bad .chat-bubble-foot { color: var(--crit); }
+.calm .chat-bubble.bad > .ev-text { box-shadow: inset 0 0 0 1px var(--crit); }
+.chat-bubble-foot button { padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px;
+  color: var(--fg); background: var(--panel2); font: inherit; cursor: pointer; }
+
+.chat-trouble, .chat-read-only { margin: 8px 0; color: var(--muted); font-size: 13px; }
+.chat-trouble { color: var(--crit); }
+
+/* The chat page's own box is `.chat-writer`, in app.css. The small one under a Work
+   or a row keeps everything on one line. */
+.chat-box-head { padding: 0 0 6px; font-size: 13px; }
+.chat-writer .chat-box-head { padding: 10px 12px 0; }
+.chat-box-says { margin: 0 0 6px; color: var(--crit); font-size: 13px; }
+.chat-writer .chat-box-says { margin: 0; padding: 10px 12px 0; }
+.chat-box .side-switch a { color: var(--muted); font-size: 12px; font-weight: 600;
+  text-decoration: none; white-space: nowrap; }
+.chat-box .side-switch a[aria-current] { color: var(--fg); }
+.chat-box .side-switch a[data-side-mode="side"][aria-current] { color: #fff; }
+.chat-box:not(.chat-writer) { position: sticky; bottom: 0; z-index: 5; margin: 4px 0 0;
+  padding: 8px 0; padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px)); background: var(--bg); }
+.chat-box:not(.chat-writer) textarea { box-sizing: border-box; flex: 1; min-width: 0; min-height: 38px;
+  max-height: 40vh; padding: 8px 6px; border: 0; border-radius: 8px; color: var(--fg);
+  background: transparent;
+  /* 16px: a smaller text makes iOS zoom the page when the box is tapped. */
+  font: inherit; font-size: 16px; resize: none; overflow-y: auto; field-sizing: content; }
+.chat-box:not(.chat-writer) textarea:focus { outline: none; }
+.chat-box:not(.chat-writer) .composer-box { flex-wrap: wrap; }
+.chat-box:not(.chat-writer) .composer-actions { flex: none; gap: 4px; margin: 0; padding: 2px; }
+.chat-box:not(.chat-writer) .paste-previews { flex: 1 0 100%; padding: 0 8px 8px; }
+.chat-box:not(.chat-writer) .chat-send { flex: none; width: 34px; height: 34px; padding: 0; border: 0;
+  border-radius: 8px; color: var(--on-live); background: var(--live); font-size: 19px; line-height: 1;
+  cursor: pointer; }
+
+@media (max-width: 999px) {
+  .chat-writer > .chat-box-top { grid-row: 1; grid-column: 1 / -1; }
+  .chat-writer .composer-input, .chat-page.keyboard-up .chat-writer .composer-actions { grid-row: 2; }
+  .chat-writer .composer-actions { grid-row: 3; }
+  .chat-writer .paste-previews { grid-row: 4; }
+}
+
+/* The bubble's two edges take 20px before the first and last lines. */
+.chat-page.calm .ev.user.message-collapse-ready:not(.message-expanded) > .ev-message-body {
+  max-height: calc(3 * 15.5px * 1.62 + 20px + var(--quote-room, 0px));
+}
+
+[data-closed-answers] p, [data-private-answered] p { padding: 10px 12px; margin: 6px 0;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  overflow-wrap: anywhere; font-size: 14px; }
+[data-closed-answers] button { padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px;
+  color: var(--fg); background: var(--panel2); font: inherit; cursor: pointer; }
+.chat-question .interaction-submitting:empty { margin: 0; }
+.chat-question :is([data-outcome], [data-suggestion]) { color: var(--muted); font-size: 13px; }

@@ -876,7 +876,7 @@
   // `retry` asks the host again even after it failed, for the audio it kept.
   function start(button, note, retry) {
     var form = button.closest('form');
-    var input = form && form.querySelector('textarea[name="message"]');
+    var input = form && form.querySelector('textarea[name="message"], [data-chat-box] textarea');
     if (!input) return;
     dropDraining();
     var control = button.closest('.speech-control');

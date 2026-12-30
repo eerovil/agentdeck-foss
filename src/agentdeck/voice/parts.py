@@ -37,8 +37,12 @@ class History(NamedTuple):
 
 class Ear(Protocol):
     received: int  # frames of sound so far: compare with an entry's or a line's frame
+    speaking: bool  # somebody is, now
 
     def quiet(self, since: int) -> float | None: ...
+
+    def dozes(self, now: float) -> bool:
+        """Whether it has only just fallen asleep, in quiet."""
 
 
 class Line(Protocol):
@@ -65,6 +69,10 @@ class Host(Protocol):
         """Have the quick model answer what is unanswered, or only ``note``. Its lines have
         ``source``, also when it has to be asked twice."""
 
+    def talk_over(self) -> None:
+        """What waits to be said, and what is given to say next, goes though somebody speaks,
+        and only a tap stops it. Their words meanwhile are answered after it."""
+
     def drop(self, source: str) -> None:
         """Say nothing of ``source`` of which no line has begun; one that has goes on."""
 
@@ -75,6 +83,9 @@ class Host(Protocol):
         """The talk's last lines, with who said each."""
 
     def line(self, entry: Entry) -> str: ...
+
+    def waiting(self) -> list[str]:
+        """What waits for the owner, a line for each with its question; none where not known."""
 
     def work(self, job: Awaitable[Any], then: Callable[[Any], None]) -> None:
         """Run ``job`` outside; its result, or the exception it ended with, comes back to
@@ -95,6 +106,10 @@ class Part:
 
     def take_up(self) -> None:
         """The talk begins or goes on, perhaps from a process that ended half-way."""
+
+    def line_breaks(self, clean: bool) -> None:
+        """The page is gone, and nothing is cut or dropped for it yet. ``clean``: an update of
+        the deck cut it off, and no words of theirs were lost or left without an answer."""
 
     def line_lost(self) -> None:
         """The page is gone; what it was playing was cut."""

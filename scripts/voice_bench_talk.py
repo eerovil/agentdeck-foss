@@ -197,12 +197,21 @@ class Stage:
         )
 
     async def facts(self) -> talk.Facts:
-        return talk.Facts(tuple(self.case["facts"]), frozenset({"waiting", "running", "merged"}))
+        lines = self.case["facts"]
+        waits = [line for line in lines if re.match(r"- \S+#\d+ .*\?$", line)]
+        rows = frozenset(("asks", line.removeprefix("- ")) for line in waits)
+        return talk.Facts(tuple(lines), frozenset({"waiting", "running", "merged"}), rows)
 
     async def check(self, text: str) -> str:
-        checker = mind.Mind(lambda: Model.at(self.door, self.model, chat.CHECK_PROMPT))
+        return await self._once(chat.CHECK_PROMPT, text, chat.CHECK_S)
+
+    async def finnish(self, text: str) -> str:
+        return await self._once(chat.FINNISH_PROMPT, text, chat.FINNISH_S)
+
+    async def _once(self, prompt: str, text: str, within: float) -> str:
+        checker = mind.Mind(lambda: Model.at(self.door, self.model, prompt))
         try:
-            async with asyncio.timeout(chat.CHECK_S):
+            async with asyncio.timeout(within):
                 return " ".join([piece.text async for piece in checker.ask(mind.Ask(text))])
         finally:
             await checker.close()

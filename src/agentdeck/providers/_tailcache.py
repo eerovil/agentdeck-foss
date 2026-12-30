@@ -130,6 +130,8 @@ class TranscriptTailCache:
                 if event.role == "assistant" and event.model is None:
                     event.model = state.line_model
         state.line_model = read.model or state.line_model
+        if read.ids_before is not None and state.window:
+            state.window[-1] = read.ids_before.give(state.window[-1])
         state.window = (state.window + new)[-self.window_size :]
         added = token_totals(new)
         state.tokens = TokenTotals(

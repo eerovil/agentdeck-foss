@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agentdeck.db import Db
 from agentdeck.deck_notices import KEEP_WARM_TEXT
 from agentdeck.gh_shim.classify import target_owner
 from agentdeck.note_text import with_notes
@@ -217,27 +218,26 @@ def test_a_transcript_counts_one_call_per_request_and_each_tool_it_asks_for(tmp_
 
 def test_a_chat_belongs_to_a_work_only_on_evidence_the_deck_accepts(tmp_path):
     path = tmp_path / "deck.db"
+    Db(path).close()
     db = sqlite3.connect(path)
     db.executescript(
         """
-        create table session_run_bindings (session_key, work_id, bound_at);
-        create table session_work_bindings (session_key, work_id, evidence, bound_at);
-        create table session_issues (session_key, repository, number, added_at);
-        insert into session_run_bindings values
+        insert into session_run_bindings (session_key, work_id, bound_at, run_id)
+        select *, 'r' from (values
             ('claude_code:main:run-only', 'github_issue:A/b#1', '1'),
             ('claude_code:main:both', 'github_issue:a/b#2', '2'),
             ('claude_code:main:two-runs', 'github_issue:a/b#11', '2026-11-01T00:00:00+00:00'),
-            ('claude_code:main:two-runs', 'github_issue:a/b#12', '2026-11-02T00:00:00+00:00');
-        insert into session_work_bindings values
+            ('claude_code:main:two-runs', 'github_issue:a/b#12', '2026-11-02T00:00:00+00:00'));
+        insert into session_work_bindings (session_key, work_id, evidence, bound_at) values
             ('claude_code:main:both', 'github_issue:a/b#3', 'side_chat', '1'),
             ('claude_code:main:delegated', 'github_issue:a/b#4', 'delegated', '1'),
             ('claude_code:main:candidates', 'github_issue:a/b#5', 'ambiguous', '1'),
             ('claude_code:main:candidates', 'github_issue:a/b#6', 'ambiguous', '2'),
             ('claude_code:main:unbound', 'github_issue:a/b#7', 'none', '1'),
             ('claude_code:main:issue', 'github_issue:a/b#8', 'ambiguous', '1');
-        insert into session_issues values
-            ('claude_code:main:issue', 'a/b', 9, '1'),
-            ('claude_code:main:issue', 'a/b', 10, '2');
+        insert into session_issues (session_key, repository, number, added_at) values
+            ('claude_code:main:issue', 'a/b', 9, '2026-11-01'),
+            ('claude_code:main:issue', 'a/b', 10, '2026-11-02');
         """
     )
     db.commit()
@@ -704,14 +704,15 @@ def test_the_report_prints_its_own_splits(tmp_path):
 
     # the heaviest Works: units with their helpers' runs, by pull request (#4728)
     db_path = tmp_path / "deck.db"
+    Db(db_path).close()
     db = sqlite3.connect(db_path)
-    db.execute("create table session_pull_requests (session_key, repository, number, work_id)")
     db.executemany(
-        "insert into session_pull_requests values (?, ?, ?, ?)",
+        "insert into session_pull_requests (session_key, repository, number, work_id, added_at)"
+        " values (?, ?, ?, ?, '2026-11-01')",
         [
             ("claude_code:main:s", "A/B", 7, "github_issue:A/B#2"),  # the Work it names
             ("claude_code:main:s", "a/b", 8, ""),  # else the one most of the chat's calls were on
-            ("claude_code:main:s", "a/b", 9, None),
+            ("claude_code:main:s", "a/b", 9, ""),
             ("claude_code:main:gone", "a/b", 10, ""),  # a chat with no call names no Work
             # two chats on one pull request: the Work a registration names wins, in either order
             ("claude_code:main:s", "a/b", 11, ""),
@@ -724,8 +725,9 @@ def test_the_report_prints_its_own_splits(tmp_path):
     pulls = token_report.work_pulls(str(db_path), {("s", ""): calls})
     assert {pulls.pop("a/b#11"), pulls.pop("a/b#12")} == {"a/b#1"}
     assert pulls == {"a/b#7": "a/b#2", "a/b#8": "a/b#2", "a/b#9": "a/b#2"}
+    Db(tmp_path / "bad.db").close()
     with sqlite3.connect(tmp_path / "bad.db") as bad:  # any other failure is not "no table"
-        bad.execute("create table session_pull_requests (session_key)")
+        bad.execute("alter table session_pull_requests rename column number to n")
     with pytest.raises(sqlite3.OperationalError):
         token_report.work_pulls(str(tmp_path / "bad.db"), {})
     assert token_report.work_pulls(str(tmp_path / "none.db"), {}) == {}

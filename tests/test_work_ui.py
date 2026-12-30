@@ -22,7 +22,9 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 import pytest
+from chat_rows import with_box
 from deck_chat_guide import guide_holds
+from older_deck import OlderDeck
 
 from agentdeck.chat_use import ChatUse
 from agentdeck.config import WorkControllerConfig
@@ -40,6 +42,7 @@ from agentdeck.poller_ops import BoardScope, BoardView
 from agentdeck.triage import AssistantInsight, AssistantView
 from agentdeck.web.render import SESSION_FRAGMENTS_BY_NAME, SessionView
 from agentdeck.work import WorkRef
+from agentdeck.work_chats import chat_rows
 from agentdeck.work_controller.view import Blocker, ControllerView
 from agentdeck.work_overview import (
     VerificationSummary,
@@ -51,7 +54,14 @@ from agentdeck.work_overview import (
     summarize_verification,
     work_href,
 )
-from agentdeck.work_story import ATTENTION, CHAT_ACTION, CHAT_QUESTION, work_status
+from agentdeck.work_story import (
+    ATTENTION,
+    CHAT_ACTION,
+    CHAT_QUESTION,
+    NOT_TOLD_HEAD,
+    close_offered,
+    work_status,
+)
 from agentdeck.work_workspace import (
     RepositoryRole,
     RunVerification,
@@ -950,7 +960,7 @@ async def test_the_work_page_reads_only_its_own_rows_of_the_queue(tmp_path):
 
     asked.clear()
     await load_work_detail(app, WORK)
-    assert asked == [WORK.work_id]
+    assert set(asked) == {WORK.work_id}
 
 
 # --- activity no Work owns ----------------------------------------------------------------------
@@ -1140,7 +1150,7 @@ async def test_a_work_opens_from_the_last_front_page_pass(tmp_path, monkeypatch,
 
     await app.state.work_overview.refresh()
     built.clear()
-    app.state.control_db.set_work_title(WORK.work_id, "Renamed since")
+    record = {**record, "title": "Renamed since"}  # on GitHub, so no press here
     monkeypatch.setattr(routes_works, "SLOW_WORK_PAGE_MS", -1)
     page = client.get(url)
     assert "held.tree=" in caplog.text and "held.sections=" in caplog.text
@@ -1190,6 +1200,23 @@ async def test_a_work_opens_from_the_last_front_page_pass(tmp_path, monkeypatch,
     app.state.control_db.reserve_work_action("press-5785", WORK.work_id, "later")
     client.get(url)
     assert len(built) == 4
+    # Nor is a name given or a date set since (#6910).
+    control = app.state.control_db
+    control.settle_work_action("press-5785", "done")
+    after = replace(held, began=datetime.now(UTC) + timedelta(seconds=1))
+    for change, whole in (
+        (lambda: control.set_work_title(WORK.work_id, "Mine"), 5),
+        (lambda: control.set_work_title(WORK.work_id, ""), 5),
+        (lambda: control.set_work_date(
+            WORK.work_id, datetime.now(UTC) + timedelta(days=1), (), ""), 6),
+    ):
+        change()
+        app.state.work_held_pass = after
+        client.get(url)
+        assert len(built) == whole
+    control._conn.execute("DELETE FROM work_hidden")
+    control._conn.commit()
+    del built[4:]
     # Nor is one made before the pass that had not ended when it began.
     app.state.control_db.settle_work_action("press-5785", "done")
     press = app.state.control_db.load_work_actions(WORK.work_id, limit=1)[0]
@@ -2012,7 +2039,6 @@ def test_the_older_slices_routes_are_the_work_page_now(tmp_path):
         "/works",
         "/works/finished",
         "/works/{work_id:path}",
-        "/works/{work_id:path}/message",
         "/works/{work_id:path}/action",  # the one Work action route (#2237)
         "/works/finish-all",  # Finish all (#4623); this deck's record only, no workspace
         "/works/{work_id:path}/visibility",  # Later (#5341) and Finish (#2510)
@@ -2052,7 +2078,6 @@ def test_the_older_slices_routes_are_the_work_page_now(tmp_path):
         "/works/new",  # file a new Work's issue from the deck (#2415)
         "/works/new/retry",  # file it again once its agent started (#5868)
         "/works/new/guess-project",  # New work's project guessed from its text (#3367)
-        "/works/new/warm",  # an open New work form keeps a Work spare (#3590)
         "/works/{work_id:path}/chat",  # the New work receipt's link to the Work's chat (#3590)
         "/works/seen",  # mark Works read from the top bar's list (#3246)
         "/api/works/close-check",
@@ -2331,7 +2356,7 @@ def _backfilled_inventory(app, monkeypatch, tmp_path, *works: WorkRef):
     from agentdeck.state import AppState
 
     path = tmp_path / "upgraded.db"
-    old = Db(path)
+    old = OlderDeck(path)
     for work in works:
         old.record_session_issue(
             f"claude_code:old:{work.number}", IssueRef(work.repository, work.number)
@@ -4613,7 +4638,7 @@ async def test_the_chat_page_shows_the_dot_and_its_numbers_with_no_more_height(t
     head = page.split('id="session-status"', 1)[1].split("</div>", 1)[0]
     assert 'popovertarget="session-use-info"' in head and "use-dot use-expensive" in head
     panel = page.split('id="session-use-info"', 1)[1].split("</div>\n</div>", 1)[0]
-    assert 'sse-swap="use-info"' in panel and "170k in context." in panel
+    assert 'data-panel="use-info"' in panel and "170k in context." in panel
     assert "Last 24 hours: 0.8 % of the week." in panel
 
 
@@ -4987,31 +5012,15 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
 @pytest.mark.browser
 @pytest.mark.asyncio
 async def test_a_phone_answers_a_chats_question_in_its_open_row(tmp_path, monkeypatch):
-    """#5341: a chat's question is answered from its open row. Send waits for an answer, a
-    quick word only fills the field, a live push keeps what was typed and where, and the
-    answer reaches the asking chat once."""
+    """#5341: a chat's question is answered from its open row. A live push keeps what was
+    typed and where, and an answer to a question that changed is refused and kept."""
 
     from conftest import async_playwright
-    from fastapi.responses import HTMLResponse
     from test_web import _live_server
 
     from agentdeck.models import Capability
     from agentdeck.questions import OpenQuestion
-    from agentdeck.web import routes_actions
 
-    sent: list[tuple[str, str]] = []
-    slow = threading.Event()
-    slow.set()
-
-    async def fake_inject(request, session_key):
-        form = await request.form()
-        await asyncio.to_thread(slow.wait, 10)
-        sent.append((session_key, form["message"]))
-        return HTMLResponse(
-            "chat status", status_code=202, headers={"X-AgentDeck-Action-State": "accepted"}
-        )
-
-    monkeypatch.setattr(routes_actions, "inject_message", fake_inject)
     app = _browser_app(tmp_path)
     app.state.config.inject.enabled = True
     worker = _add(app, "claude_code:test:worker", WORK, title="Promote Work to the UI",
@@ -5019,6 +5028,7 @@ async def test_a_phone_answers_a_chats_question_in_its_open_row(tmp_path, monkey
     app.state.app_state.open_questions[worker] = OpenQuestion(
         worker, "Which branch?", NOW, "interaction", 3, 3
     )
+    with_box(app, worker)
     _attention(app, _insight(worker, "waiting"))
     await app.state.work_overview.refresh()
     screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
@@ -5033,18 +5043,10 @@ async def test_a_phone_answers_a_chats_question_in_its_open_row(tmp_path, monkey
         await page.wait_for_function("() => window.__sseOpen === true")
         row = page.locator(f'article[data-inbox][data-work-id="{WORK.work_id}"]').first
         await row.locator("a.fr-body").click()
-        field = row.locator("[data-fr-panel] textarea[name=message]")
+        field = row.locator("[data-chat-compact] textarea")
         await field.wait_for()
-        send = row.locator(".fr-reply-send")
-        assert await send.is_disabled()
-        await row.locator('[data-fr-quick="Yes"]').click()
-        assert await field.input_value() == "Yes" and sent == []
-        # A temporary secret is never saved for a later opening.
-        draft = f"() => sessionStorage.getItem('agentdeck:row-draft:{WORK.work_id}')"
-        await field.fill("/secret TOKEN abc")
-        assert await page.evaluate(draft) is None
+        send = row.locator(".chat-send")
         await field.fill("Use main")
-        assert await send.is_enabled()
         await field.focus()
         if screenshot_dir:
             await page.screenshot(path=str(Path(screenshot_dir) / "issue-5341-reply.png"))
@@ -5068,14 +5070,13 @@ async def test_a_phone_answers_a_chats_question_in_its_open_row(tmp_path, monkey
             worker, "Which branch?", NOW, "interaction", 4, 4
         )
         await send.click()
-        await row.locator("#fr-reply-result", has_text="the question changed").wait_for()
-        assert sent == [] and await field.input_value() == "Use main"
+        await row.get_by_text("The question changed.", exact=False).wait_for()
+        assert await field.input_value() == "Use main"  # put back
         if screenshot_dir:
             await page.screenshot(path=str(Path(screenshot_dir) / "issue-5341-refused.png"))
 
         # A push never touches an open row: one that drops the row keeps it, marked gone,
         # with its text; one that lists it again clears the mark.
-        assert "Use main" in await page.evaluate(draft)
         asked = app.state.app_state.open_questions.pop(worker)
         # Its source line nearly full (a long size), so a status added after it would wrap.
         await row.evaluate("el => el.querySelector('.ib-line').insertAdjacentHTML('beforeend',"
@@ -5317,124 +5318,17 @@ async def test_a_phone_answers_a_chats_question_in_its_open_row(tmp_path, monkey
         await app.state.work_overview.refresh()
         await new.wait_for(state="detached")
         await page.set_viewport_size({"width": 390, "height": 844})
-        # Reopened, it shows the new question; the words typed for the old one are not put
-        # back here, and are dropped, since that question cannot come back.
+        # Reopened, it shows the new question, and the answer reaches the asking chat once.
         await row.locator("a.fr-body").click()
-        await field.wait_for()
-        assert await field.input_value() == "" and await send.is_disabled()
-        assert await page.evaluate(draft) is None
-
-        # Taken by the chat, its answer lost on the way back: the words may be with the chat,
-        # so no write path saves them again, not the same quick word, nor an edit put back.
-        async def taken_then_lost(route):
-            await route.fetch()
-            await route.abort()
-
-        await page.route("**/message", taken_then_lost)
-        await row.locator('[data-fr-quick="Yes"]').click()
-        await send.click()
-        retry = row.locator("#fr-reply-result .wd-message-retry")
-        await retry.wait_for(timeout=10000)
-        await page.unroute("**/message")
-        assert sent == [(worker, "Yes")]
-        # Retry is the only way out meanwhile: Send is off, and a submit not from the button
-        # sends nothing (#5341, the owner's pick).
-        assert await send.is_disabled()
-        await row.locator("form[data-work-message]").evaluate("f => f.requestSubmit()")
-        await page.wait_for_timeout(300)
-        assert sent == [(worker, "Yes")]
-        await row.locator('[data-fr-quick="Yes"]').click()
-        assert await page.evaluate(draft) is None
-        await field.fill("Yes!")
-        assert "Yes!" in await page.evaluate(draft)  # new words, not sent: kept
-        assert await send.is_disabled()
-        await field.fill("Yes")
-        assert await page.evaluate(draft) is None
-        # Only end spaces or a new line added: the server trims them, so it is the same
-        # message, and it is not saved either (#5341, review r-5916326f55a9).
-        await field.fill("Yes \n")
-        assert await page.evaluate(draft) is None
-        await row.locator("a.fr-body").click()
-        await row.locator("[data-fr-panel]").wait_for(state="detached")
-        await row.locator("a.fr-body").click()
-        await field.wait_for()
-        assert await field.input_value() == ""  # the question is still the current one
-
-        # A lost reply: its words are not saved for a later opening, where they could go
-        # again under a new action id. Its field is changed before Retry: Retry sends the
-        # first words, and the changed field stays, saved, and says it was not sent.
-        lost: list[str | None] = []
-
-        async def once_lost(route):
-            lost.append(route.request.headers.get("x-agentdeck-action-id"))
-            if len(lost) == 1:
-                await route.abort()
-            else:
-                await route.continue_()
-
-        await page.route("**/message", once_lost)
         await field.fill("Use dev")
-        await send.click()
-        retry = row.locator("#fr-reply-result .wd-message-retry")
-        await retry.wait_for(timeout=10000)
-        assert await page.evaluate(draft) is None
-        await field.fill("Use dev, then rebase")
-        await retry.click()
-        await row.locator("#fr-reply-result [data-wd-kept]").wait_for(timeout=10000)
-        await page.unroute("**/message")
-        assert sent[1:] == [(worker, "Use dev")] and lost[0] == lost[1]
-        assert await field.input_value() == "Use dev, then rebase"
-        assert await field.evaluate("el => !el.readOnly")
-        assert await row.locator('[data-fr-quick="No"]').is_enabled()
-        assert await send.is_enabled()  # the Retry went through: the field is free again
-        await row.locator("a.fr-body").click()
-        await row.locator("[data-fr-panel]").wait_for(state="detached")
-        await row.locator("a.fr-body").click()
-        await field.wait_for()
-        assert await field.input_value() == "Use dev, then rebase"
-        assert await send.is_enabled()  # a restored answer can be sent at once
-
-        # It then answers once more, and the sent field is gone.
-        await field.fill("Use main")
-        # While it goes, the field cannot change: what a success removes is what was sent.
-        slow.clear()
-        await send.click()
-        await row.locator("form.htmx-request").wait_for()
-        assert await field.evaluate("el => el.readOnly")
-        assert await row.locator('[data-fr-quick="No"]').is_disabled()
-        await field.press("End")
-        await page.keyboard.type(" please")
-        assert await field.input_value() == "Use main"
-        # A tap while it goes does not shut the row: its receipt or Retry is still to come.
-        await row.locator("a.fr-body").click()
-        assert await row.locator("[data-fr-panel]").count() == 1
-        slow.set()
-        await row.locator("#fr-reply-result [data-wd-receipt]").wait_for()
-        assert sent == [(worker, "Yes"), (worker, "Use dev"), (worker, "Use main")]
-        assert await field.count() == 0 and await send.count() == 0
-        assert await page.evaluate(draft) is None
-        kept = await row.locator("form[data-work-message]").evaluate(
-            "f => Object.keys(f).filter(k => String(f[k]).includes('Use main'))"
-        )
-        assert kept == []
-
-        # A question box answered in a row says so: the receipt is not hidden as an empty box.
-        template = app.state.templates.env.get_template("partials/pending_interaction.html")
-        receipt = template.render(scoped=True, interaction=None, session_key=worker, advice=None)
-        await row.locator("[data-fr-panel]").evaluate(
-            "(el, html) => el.insertAdjacentHTML('beforeend', html)", receipt
-        )
-        assert await row.locator("[data-fr-answered]").is_visible()
-        await row.locator("a.fr-body").click()
-        await page.wait_for_function("!document.querySelector('[data-fr-panel]')")
-        # Answered here and then dropped, the greyed card says so on the line a reader sees
-        # (#5349 review r-2be505f43271): the label is read where the CSS draws it.
-        assert await row.get_attribute("data-fr-did") == "Answered"
-        app.state.app_state.open_questions.pop(worker)
-        _attention(app)
-        await app.state.work_overview.refresh()
-        await page.wait_for_function(gone, arg=WORK.work_id)
-        assert await row.evaluate(age) == '"✓ Answered"'
+        async with page.expect_response("**/messages") as said:
+            await send.click()
+        assert (await said.value).status == 200
+        assert await field.input_value() == ""
+        door = app.state.chat_pages.door
+        chat = app.state.app_state.chat_identity_key(worker)
+        waiting = await asyncio.to_thread(door.open_sends, chat)
+        assert [message.text for message in waiting] == ["Use dev"]
         await browser.close()
 
 
@@ -6561,3 +6455,89 @@ async def test_show_older_rows_survive_a_push_and_follow_the_project_tab(tmp_pat
         assert await page.locator('[data-project-tab="trailhead"]').get_attribute(
             "aria-pressed") == "true"
         await browser.close()
+
+
+@pytest.mark.parametrize("shows", ["today", "new"])
+async def test_a_work_stays_listed_while_nobody_can_tell_what_its_chat_does(tmp_path, shows):
+    """#6869: the core was silent for too long, so the new state knows of no working chat."""
+    from agentdeck.chat_state import State, Why, Word
+
+    app = _app(tmp_path)
+    state = app.state.app_state
+    works = [WorkRef("eerovil/agentdeck", n) for n in (1, 3, 5)]
+    names = "working", "rested", "old"
+    ages = timedelta(hours=1), timedelta(hours=1), timedelta(hours=25)
+    keys = [f"claude_code:test:{name}" for name in names]
+    for key, work, age in zip(keys, works, ages, strict=True):
+        _add(app, key, work, thinking=key == keys[0], last_activity=NOW - age)
+    _add(app, "claude_code:test:alone", last_activity=NOW - timedelta(hours=1))
+    rested = State(Word.RESTING, Why.FINISHED, None)
+    says = {keys[0]: State(Word.WORKING, Why.TURN, keys[0], turn_open=True)}
+    if shows == "new":
+        state.told_for_pages = lambda *_: lambda session: says.get(session.key, rested)
+
+    async def sections():
+        front = (await _overview(app)).front
+        return [[row.card.work_id for row in rows] for rows in (front.active, front.waiting)], front
+
+    assert (await sections())[0] == [[works[0].work_id], []]
+    silent = State(Word.NOT_KNOWN, Why.NO_CORE, None, confirmed=False)
+    says = dict.fromkeys((keys[0], keys[2], "claude_code:test:alone"), silent)
+    says[keys[1]] = replace(rested, confirmed=False)
+    state.sessions_changed()
+    listed, front = await sections()
+    if shows == "today":  # goes by the chats' files, whatever the core does
+        assert listed == [[works[0].work_id], []]
+        return
+    # Listed, but neither counted nor told as working; nothing is asked or offered.
+    assert listed == [[], [works[0].work_id]] and not front.needs_you
+    (row,) = front.waiting
+    assert (row.status.headline, row.line) == (NOT_TOLD_HEAD, "What its chat is doing is not known")
+    assert chat_rows(front)[0].label == NOT_TOLD_HEAD
+    assert not row.card.working_count and row.card.ask_stopped is None
+    assert not close_offered(row.card)
+    (other,) = (await _overview(app)).other
+    assert other.unknown and not other.working
+    # The lists of chats keep every one of them.
+    assert {*keys, "claude_code:test:alone"} <= set(state.shown_sessions())
+
+    says[keys[0]] = State(Word.WORKING, Why.TURN, keys[0], turn_open=True)
+    state.sessions_changed()
+    assert (await sections())[0] == [[works[0].work_id], []]
+
+
+@pytest.mark.parametrize("age, name", [(-1, "active"), (0, "active"), (1, "recent")])
+def test_a_chat_nobody_can_tell_of_keeps_its_work_for_a_day(tmp_path, age, name):
+    """#6869: just before, at and just after the limit. An old chat is no sign of any work."""
+    from agentdeck.chat_state import State, Why, Word
+    from agentdeck.web.work_view import gather_pass
+    from agentdeck.work_overview import RECENT_CHAT, classify_work, work_candidates
+
+    app = _app(tmp_path)
+    _add(app, "claude_code:test:x", WORK, last_activity=NOW - RECENT_CHAT - timedelta(seconds=age))
+    silent = State(Word.NOT_KNOWN, Why.NOT_READ, None, confirmed=False)
+    app.state.app_state.told_for_pages = lambda *_: lambda session: silent
+    found = gather_pass(app)
+    (one,) = work_candidates(
+        found.state, found.projection, legs_by_chat=found.legs, presentation=found.presentation,
+        now=NOW,
+    )  # fmt: skip
+    assert classify_work(one, now=NOW) == name
+
+
+async def test_a_chat_that_can_never_be_read_again_holds_nothing_for_good(tmp_path):
+    """#6869: its file is gone, so it stays unread; its Work may be closed here all the same."""
+    from agentdeck.chat_state import State, Why, Word
+
+    app = _app(tmp_path)
+    ended = State(Word.NOT_KNOWN, Why.NOT_READ, None, confirmed=False)
+    app.state.app_state.told_for_pages = lambda *_: lambda session: ended
+    app.state.issues.cached_issues = lambda refs: {
+        (r, n): {"title": "Issue", "state": "open", "is_pr": False} for r, n in refs
+    }
+    for number, hours in ((1, 25), (3, 23)):
+        _add(app, f"claude_code:test:{number}", WorkRef("eerovil/agentdeck", number),
+             last_activity=NOW - timedelta(hours=hours))
+    cards = {card.work_id[-1]: card for card in (await _overview(app)).cards}
+    assert (cards["1"].unclear, cards["3"].unclear) == (False, True)
+    assert close_offered(cards["1"]) and not close_offered(cards["3"])

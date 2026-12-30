@@ -27,10 +27,14 @@ import asyncio
 import logging
 from collections.abc import Callable, Collection, Iterable, Sequence
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from .chat_door import Doing, is_known
+from .chat_state import State, Word
 from .deck_notices import KEEP_WARM_TEXT
 from .models import Session, SessionStatus
+from .providers.account_health import full_now
 from .wake_on import KIND_NEEDS_YOU, KIND_TIME, KIND_WATCH
 
 logger = logging.getLogger(__name__)
@@ -118,7 +122,7 @@ def waits_only_on_a_far_time(waits: Iterable[Any], last_turn: datetime) -> bool:
     )
 
 
-def window(session: Session) -> tuple[datetime, datetime] | None:
+def window(session: Session, doing: State) -> tuple[datetime, datetime] | None:
     """When this chat's next ping may go, as (from, before); None when it gets none.
 
     Counted from the time of the chat's newest model call, the one whose cache a ping would
@@ -128,9 +132,9 @@ def window(session: Session) -> tuple[datetime, datetime] | None:
     last = session.last_message_at
     if call is None or last is None or call.lifetime != CACHE_LIFETIME:
         return None
-    if session.status is SessionStatus.REMOTE or session.thinking or session.question:
+    if session.status is SessionStatus.REMOTE or doing.question or not is_known(doing):
         return None  # a stopped process is no reason: the runtime may resume it (#4752)
-    if session.turn_failed or session.turn_cut_off or session.automatic_retry_at is not None:
+    if doing.word is not Word.RESTING or session.turn_cut_off or session.automatic_retry_at:
         return None  # stopped by a failure or its account's limit: its wake is the retry
     if session.keep_warm_turn and call.missed:
         return None  # the last ping wrote the cache anew: the series is over
@@ -140,7 +144,7 @@ def window(session: Session) -> tuple[datetime, datetime] | None:
     return opens, call.at + PING_BEFORE
 
 
-def at_limit(usage: Any) -> bool:
+def at_limit(usage: Any, cache_dir: Path | None = None) -> bool:
     """Whether an account's last usage reading says a window is used up, or there is none.
 
     No reading means no ping: a ping is a saving, and an account whose state is not known
@@ -149,8 +153,7 @@ def at_limit(usage: Any) -> bool:
     """
     if usage is None or getattr(usage, "stale", False):
         return True  # no reading, or an old one kept after a failed read
-    meters = usage.percentages()
-    return not meters or max(meters) >= 100.0
+    return not usage.percentages() or bool(full_now(cache_dir, usage.account_key, usage))
 
 
 def has_pending(status: Any) -> bool:
@@ -172,12 +175,14 @@ class KeepWarmService:
         *,
         queued: Callable[[str], bool],
         at_limit: Callable[[str], bool],
+        doing: Doing,
         on_change: Callable[[str], None] | None = None,
     ) -> None:
         self._store = store
         self._resolve_target = resolve_target
         self._queued = queued
         self._at_limit = at_limit
+        self._doing = doing
         self._on_change = on_change or (lambda _chat_id: None)
         self._tasks: set[asyncio.Task] = set()
         self._ended: set[str] = set()
@@ -193,7 +198,7 @@ class KeepWarmService:
                 if target is None:
                     continue
                 session = target.session
-                span = window(session)
+                span = window(session, self._doing(session))
                 self._note_series_end(chat_id, session)
                 if span is None:
                     continue
@@ -265,12 +270,19 @@ class KeepWarmService:
 
 
 def tend_waiting_chats(
-    app: Any, cards: Sequence[Any], *, degraded: Sequence[str] = (), now: datetime
+    app: Any,
+    cards: Sequence[Any],
+    *,
+    degraded: Sequence[str] = (),
+    now: datetime,
+    projection: Any = None,
 ) -> datetime | None:
     """One Work pass's keep-warm step: ping what is due, and return the next due moment.
 
     Nothing on a pass that failed a read (``degraded``), as ``ask_for_next_steps``: a job
     queue that did not answer shows a waiting Work as ended, and the reverse.
+
+    ``projection`` is the pass's own: with two programs the pages would build it anew (#6911).
     """
     service = getattr(app.state, "keep_warm", None)
     if service is None:
@@ -282,7 +294,7 @@ def tend_waiting_chats(
     from .work import WorkRef
 
     state = app.state.app_state
-    projection = state.work_projection()
+    projection = projection if projection is not None else state.work_projection()
 
     def owner(work_id: str) -> str | None:
         ref = WorkRef.from_work_id(work_id)

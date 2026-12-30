@@ -421,7 +421,7 @@ def test_the_map_lives_where_the_2274_code_never_looks():
     """The #2274 code reads `github-accounts.toml` or `$AGENTDECK_GITHUB_ACCOUNTS`; staging the
     App map anywhere it reads would let it misread `app:` before this code deploys."""
     assert github_authority.DEFAULT_ACCOUNTS_FILE != github_authority.LEGACY_ACCOUNTS_FILE
-    assert github_authority.ACCOUNTS_FILE_ENV != github_authority.LEGACY_ACCOUNTS_FILE_ENV
+    assert github_authority.ACCOUNTS_FILE_ENV != "AGENTDECK_GITHUB_ACCOUNTS"
 
 
 def test_the_authority_stamped_into_a_child_is_not_read_as_the_map(tmp_path, monkeypatch):
@@ -442,7 +442,7 @@ def test_a_staged_map_is_read_on_first_start_and_the_old_file_is_ignored(tmp_pat
     # What a host running #2274 may still hold, and the variable it may still export.
     (config / "github-accounts.toml").write_text('[owners]\nacmecorp = "operator"\n')
     legacy = str(config / "github-accounts.toml")
-    monkeypatch.setenv(github_authority.LEGACY_ACCOUNTS_FILE_ENV, legacy)
+    monkeypatch.setenv("AGENTDECK_GITHUB_ACCOUNTS", legacy)
 
     assert github_authority.authority_for("acmecorp").name == "app:acmecorp"
     assert github_authority.authority_for("eerovil").name == "agent"

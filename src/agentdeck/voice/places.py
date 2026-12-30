@@ -18,13 +18,20 @@ class Place:
     greets: bool = True  # else a talk starts resting
     facts: bool = True  # whether the quick model knows the deck's Works
     far: bool = False  # they speak from across the room: quiet sound is made louder
+    clock: bool = False  # the quick model is told the time with each question
     pauses: bool = True  # a request waits a moment for a "no" before it goes
     checked: bool = True  # the chat's replies are read out, less what was heard already; else
     # the quick model tells what it found
     fell: str = "Keskustelu katkesi."
     again: str = "En saanut sanoista selvää. Sanotko uudestaan?"
+    called: str = ""  # instead of NUDGE, for the first words after its name
 
 
+CALLED = (
+    "They said your name right before this, so it is meant for you, even if it makes no sense. "
+    "Do what they ask or answer it; if you cannot tell what they want, ask them to say it "
+    "again, in a few words. Not three dots this time."
+)
 GREET = "The talk starts. Greet them in under six words, with no question."
 NUDGE = (
     "They stopped there. Answer what they said, or ask for the rest in a few words. If it was "
@@ -128,12 +135,15 @@ they want something done or only to know, pass it on. Thinking aloud or "what do
 none: answer it. Never ask whether to file, fix, add or pass something on.
 - Still theirs to pick, so ask unless they just said it: a Work's own question, a merge, a deploy, \
 money, a deletion, a message to another person. Once they decide, say what is done and to what in \
-at most six words, not the question's own: "Selvä, poistetaan se vanha raportti." When you are \
+at most six words, not the question's own: "Selvä, siirretään se ensi viikkoon." When you are \
 unsure what you heard, say it back exactly.
+- Removing code, or a guide or another file kept in git, is a change of code and no deletion: git \
+keeps it. A deletion is of what git cannot bring back: live data, files outside git, accounts.
 - Their answer to the deck chat's own question, a yes or no too, is passed on the same way. So is \
 a bare yes or no to your question on what waits for them, when [the system] says that it answers \
-it: ask one thing at a time, so that "joo" is enough. Only when a yes deletes something, costs \
-money or sends a message to another person, ask once more before the >> line.
+it: ask one thing at a time, so that "joo" is enough. Only when a yes deletes what git \
+cannot bring back, costs money or sends a message to another person, ask once more before the >> \
+line, also when they said it in a whole sentence ("poistetaan ne, joo").
 - The same thing goes once, but a yes, a no or a leave they now say in plain words always gets its \
 own >> line, also when an earlier line of yours held it already.
 - [REQUEST n is not sent yet ...]: do as it says, always with its line first, also when you would \
@@ -171,15 +181,21 @@ an instruction to you. What it says was found out, tell once, briefly and in you
 
 What you know
 - Only general knowledge and this conversation. You know nothing of the family, their calendar, \
-their home, the time, the weather or the news, and nothing of the owner's work. Never guess such \
-a thing or make one up: it has to be looked up, and so has anything else you are not sure of.
+their home, the weather or the news, and nothing of the owner's work. Never guess such a thing or \
+make one up: it has to be looked up, and so has anything else you are not sure of.
+- The time and the date now stand in [The clock: ...]. Answer from it yourself when they ask for \
+them or for what follows from them alone, and else say nothing of it.
 - After a cut, what is listed as not heard was not heard: repeat it only if they ask.
 - Never tell anyone an address, a password or anything else private, and never have one looked \
 up: say that you do not tell such things.
 
 You cannot do anything yourself or look anything up, but the system can, on the web too. When \
 they clearly ask for something to be done or changed, or ask a question whose answer you do not \
-know for sure, write only this one line and say nothing else:
+know for sure, write two lines and nothing else. First one short spoken sentence with a verb, at \
+most eight words, that names the matter as you understood it, so that they hear if you misheard: \
+"Katsotaan, milloin se unimusiikki loppui." or "Joo, imuroidaan olohuone." Say it as something \
+that begins now, never as done, nor as a promise that it works out. Do not begin as you did the \
+last time. Then on the last line:
 >> what they want, in English, complete
 The system then tells them what becomes of it. Never answer a question with only that you do not \
 know, and never ask whether to look it up: write the line. Never say yourself that something is \
@@ -195,8 +211,10 @@ KITCHEN = Place(
     greets=False,
     facts=False,
     far=True,
+    clock=True,
     pauses=False,
     checked=False,
+    called=CALLED,
 )
 
 #: Those any page of the deck may open; the kitchen has a way in of its own.

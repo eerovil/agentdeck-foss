@@ -52,7 +52,7 @@
        chat's is: almost every Work wants the deck's own choice, and the phone needs the room.
        `new_work.js` shows only the accounts the chosen repository's Work may run on, and
        the models and efforts of the chosen account's provider (Auto is Claude), and hides
-       the whole box, clearing its picks, for a repository whose Work a Poller starts. #}
+       the whole box, clearing its picks, for a repository where this deck starts no Work. #}
     {% if new_work.accounts %}
     <details class="advanced-settings new-work-advanced" data-new-work-advanced data-repositories="{{ new_work.advanced_repositories | join(' ') }}" data-auto-provider="{{ new_work.auto_provider }}">
       <summary>
@@ -89,10 +89,10 @@
     </details>
     {% endif %}
     <label class="new-work-check" data-new-work-spec-only>
-      <input type="checkbox" name="spec_only" value="1" checked> Spec only — write a spec first
+      <input type="checkbox" name="spec_only" value="1"> Spec only — write a spec first
     </label>
     <label class="new-work-check">
-      <input type="checkbox" name="draft_only" value="1"> Draft only — build it, then wait for my go-ahead
+      <input type="checkbox" name="draft_only" value="1" checked> Draft only — build it, then wait for my go-ahead
     </label>
     <label class="new-work-check">
       <input type="checkbox" name="show_first" value="1"> Show me the changes before merge

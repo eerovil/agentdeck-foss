@@ -22,7 +22,7 @@ from agentdeck.agent_guide.publish import publish
 from agentdeck.models import Account, InjectResult
 from agentdeck.providers.claude_code import locked, transcripts
 from agentdeck.providers.claude_code.rules_in_log import UNNAMED, read_rules
-from agentdeck.providers.instructions import GUIDE_OPENING, LOCKED_SYSTEM_PROMPT
+from agentdeck.providers.session_roles import GUIDE_OPENING, LOCKED_SYSTEM_PROMPT
 from agentdeck.rule_shelf import (
     EMERGENCY,
     HOOK_CHARS,

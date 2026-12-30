@@ -492,15 +492,6 @@ class WorkWorkspace:
             found.extend(repository.problems)
         return tuple(found)
 
-    @property
-    def unresolved_problem(self) -> bool:
-        """Whether any unresolved observation carries a problem, not just information."""
-        paths = {
-            item.cwd if isinstance(item, CwdObservation) else item.path
-            for item in self.unresolved_observations
-        }
-        return any(issue.problem for issue in self.issues if issue.path in paths)
-
     def repository(self, name: str) -> WorkRepositoryContext | None:
         wanted = name.lower()
         return next((item for item in self.repositories if item.repository == wanted), None)

@@ -7,11 +7,11 @@ store keeps only the outcome, which is what lets a restarted Runtime still say h
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from chat_rows import reserve_next
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck import run_execution as rx
@@ -19,6 +19,9 @@ from agentdeck.config import AccountConfig, AppConfig
 from agentdeck.db import Db, DeliveryRoute
 from agentdeck.models import SNAPSHOT_BOOTED_AT_KEY
 from agentdeck.providers.delivery import DeliverResult
+from agentdeck.saving import NotRead
+from agentdeck.state import AppState
+from agentdeck.web.chat_successor import reserve_successor
 
 pytestmark = pytest.mark.anyio
 
@@ -820,7 +823,7 @@ def _alt_db(tmp_path) -> Db:
 
 def _continue(db: Db, *, link: bool = True, token: str = "a" * 32) -> None:
     """What Continue in new chat writes: reserve, then link once the new chat names itself."""
-    assert db.reserve_chat_successor(token, ALT_SESSION) == "new"
+    assert reserve_next(db, token, ALT_SESSION) == "new"
     if link:
         db.record_session_token(token, NEW_SESSION)
 
@@ -877,7 +880,7 @@ async def test_a_continuation_still_starting_holds_the_run_until_it_goes_stale(t
     db = _alt_db(tmp_path)
     _continue(db, link=False)
     alt, main = Host({KEY: _limited()}), Host({})
-    reserved = db.chat_successor(ALT_SESSION)[1].timestamp()
+    reserved = db.chats.start_of(source=ALT_SESSION).at.timestamp()
 
     starting = _two_accounts(tmp_path, alt, main, db, now=reserved + 5).outcome(WORK, "run-1")
     assert (starting.execution_state, starting.reason_code) == (
@@ -962,7 +965,7 @@ async def test_a_continuation_still_starting_blocks_a_new_run_rather_than_parkin
     db = _alt_db(tmp_path)
     _continue(db, link=False)
     alt, main = Host({KEY: _limited()}), Host({})
-    reserved = db.chat_successor(ALT_SESSION)[1].timestamp()
+    reserved = db.chats.start_of(source=ALT_SESSION).at.timestamp()
     executions = _two_accounts(tmp_path, alt, main, db, now=reserved + 5)
 
     blocking = await executions.admit(WORK, "run-2", worker_key=KEY)
@@ -976,7 +979,7 @@ def _chain(db: Db, legs: int) -> None:
     source = ALT_SESSION
     for index in range(legs):
         token = f"{index:032d}"
-        assert db.reserve_chat_successor(token, source) == "new"
+        assert reserve_next(db, token, source) == "new"
         target = f"claude_code:main:gone{index}"
         db.record_session_token(token, target)
         source = target
@@ -1004,10 +1007,10 @@ async def test_an_unreadable_continuation_store_is_uncertain(tmp_path):
     """Review of #2863: a store error is not "nobody continued it"."""
     db = _alt_db(tmp_path)
 
-    def broken(_source, **_kwargs):
-        raise sqlite3.OperationalError("database is locked")
+    def broken(**_kwargs):
+        raise NotRead("database is locked")
 
-    db.chat_successor = broken
+    db.chats.start_of = broken
     outcome = _two_accounts(tmp_path, Host({KEY: _limited()}), Host({}), db).outcome(
         WORK, "run-1"
     )
@@ -1018,7 +1021,7 @@ async def test_an_unreadable_continuation_store_is_uncertain(tmp_path):
     assert not outcome.safe
 
 
-def test_a_continue_after_a_new_runs_route_froze_is_superseded(tmp_path):
+async def test_a_continue_after_a_new_runs_route_froze_is_superseded(tmp_path):
     """The other order of that race: the route froze first, so the reservation refuses."""
     db = _alt_db(tmp_path)
     assert db.freeze_delivery_route(
@@ -1028,13 +1031,14 @@ def test_a_continue_after_a_new_runs_route_froze_is_superseded(tmp_path):
         )
     )
 
-    assert db.reserve_chat_successor(
-        "a" * 32, ALT_SESSION, newest_run=(WORK, "run-1")
-    ) == "superseded"
-    assert db.chat_successor(ALT_SESSION) is None
-    assert db.reserve_chat_successor(
-        "a" * 32, ALT_SESSION, newest_run=(WORK, "run-2")
-    ) == "new"
+    async def reserve(run):
+        return await reserve_successor(
+            AppState(db=db), lambda: None, ALT_SESSION, "a" * 32, newest_run=(WORK, run)
+        )
+
+    assert await reserve("run-1") == "superseded"
+    assert db.chats.start_of(source=ALT_SESSION) is None
+    assert await reserve("run-2") == "new"
 
 
 async def test_a_new_run_stops_the_continuation_before_it_starts(tmp_path):

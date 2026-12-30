@@ -7,27 +7,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import unquote, urlsplit
 
+from .chats import ChatIdentity as ChatIdentity
+
 #: Sorts before every real activity stamp, so a leg that has never been seen
 #: working loses to one that has.
 _NEVER = datetime.min.replace(tzinfo=UTC)
-
-
-@dataclass(frozen=True)
-class ChatIdentity:
-    """One chat and its ordered provider/account session legs, oldest first."""
-
-    chat_id: str
-    legs: tuple[str, ...]
-
-    @property
-    def newest_session_key(self) -> str:
-        """The leg appended last — chain history, not necessarily the live one.
-
-        This answers "where did this chat grow last", which is what the linear
-        append rules need. It is *not* the answer to "which leg is working";
-        that is ``working_leg`` below, and confusing the two is #1501.
-        """
-        return self.legs[-1]
 
 
 @dataclass(frozen=True)
@@ -93,10 +77,6 @@ def working_leg(standings: Sequence[LegStanding]) -> LegStanding | None:
     if not candidates:
         return end
     return max(candidates, key=lambda pair: (pair[1].activity or _NEVER, pair[0]))[1]
-
-
-class ChatLinkConflict(ValueError):
-    """A requested successor would fork or merge a linear chat."""
 
 
 def published_chat_reference(url: object) -> tuple[str, str] | None:

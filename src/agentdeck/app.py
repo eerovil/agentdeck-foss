@@ -9,8 +9,10 @@ import secrets
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -21,11 +23,13 @@ from jinja2 import BytecodeCache, FunctionLoader
 
 from . import (
     deck_bug,
+    github_silence,
     github_suspension,
     keep_warm,
     live_chats,
     mac_runner,
     runtime_feed,
+    saving,
     services_link,
     shutdown,
     wayfinder_map,
@@ -33,12 +37,16 @@ from . import (
 )
 from .action_context import client_action_context
 from .agent_guide import first_message as work_first_message
+from .agent_guide.composer import Composer
 from .agent_guide.pages import fingerprints as page_fingerprints
 from .agent_guide.publish import publish
 from .assistant import AssistantService
 from .auth_watch import AuthWatch
 from .auto_dream import AutoDream, settled
+from .background import LastWorks
 from .board_watch import BoardWatch
+from .chat_door import ChatDoor
+from .chat_facts import Follower
 from .chat_jump import ChatJumps
 from .chat_notes import TOPIC as CHAT_NOTES_TOPIC
 from .chat_notes import ChatNotesService
@@ -46,9 +54,10 @@ from .chat_owners import configured_own_logins
 from .chat_owners import owner_of_issue as work_owner_of_issue
 from .chat_owners import owner_of_pull as work_owner_of_pull
 from .chat_start import session_start_choice, work_accounts
+from .chats import Refused
 from .collector import Collector
 from .config import AppConfig, owned_session_base_url
-from .db import NotSaved, open_db
+from .db import open_db
 from .deployment import current_deployment_status, skills_sha
 from .epic_preview import EpicPreviewService
 from .epic_preview import layout as epic_preview_layout
@@ -66,6 +75,8 @@ from .memory_retry import death_at as memory_death_at
 from .memory_retry import wake_wanted as memory_wake_wanted
 from .meta_chat import deck_chat_session_key
 from .old_version import OldVersion
+from .page_copy import CopiedAssistant, CopiedCollector, CopiedWorks, PageCopy
+from .pair_link import NotLive
 from .pending_events import PendingEvents
 from .providers import PROVIDERS, chat_target_for, delivery_target_for
 from .providers.codex.runtime_client import runtime_socket_path
@@ -80,16 +91,22 @@ from .run_execution import MAX_CONTINUATIONS
 from .scheduled_messages import ScheduledMessage, ScheduledMessageService
 from .staging_deploys import StagingDeployService
 from .state import AppState
-from .usage_move import UsageMoveService, start_moved_leg
+from .usage_move import TOPIC as USAGE_MOVES_TOPIC
+from .usage_move import Move, MovePlanner, UsageMoveService, start_moved_leg
 from .view_commands import ViewCommands
 from .voice_lines import deck_line
 from .wake_on import WakeOnService, check_account_env, read_live
+from .wayfinder_map import TOPIC as MAP_TOPIC
 from .web import render as render_mod
 from .web import standin, standin_helper
 from .web.account_settings import saved_chat_defaults
+from .web.action_ids import action_id
 from .web.action_timing import ActionTiming, identify_action
+from .web.chat.page import ChatPages
+from .web.chat.page import router as chat_page_router
 from .web.compression import RangeSafeGZipMiddleware
 from .web.container_sweep import ContainerSweep
+from .web.core_page import BothPrograms, CoreClient, CoreCodex, CoreMessages, open_door, watch_waits
 from .web.routes_actions import router as actions_router
 from .web.routes_api import router as api_router
 from .web.routes_auth import router as auth_router
@@ -110,10 +127,9 @@ from .web.routes_partials import router as partials_router
 from .web.routes_push import router as push_router
 from .web.routes_pwa import cache_stamp
 from .web.routes_pwa import router as pwa_router
-from .web.routes_rollback import router as rollback_router
-from .web.routes_side_chat import router as side_chat_router
 from .web.routes_speech import router as speech_router
 from .web.routes_sse import router as sse_router
+from .web.routes_trial_chats import router as trial_chats_router
 from .web.routes_voice import router as voice_router
 from .web.routes_webhook import router as webhook_router
 from .web.routes_work_threads import router as work_threads_router
@@ -195,10 +211,10 @@ def hold_templates(app: FastAPI) -> None:
     env.loader = FunctionLoader(held.get)
 
 
-# How often the web checks for session tokens and card registrations the runtime wrote (#2144)
-# when the runtime cannot say they moved: one from before its change feed, or none reachable
-# (#2865). A worker resolves its own key by token within seconds of starting.
-RUNTIME_RELATION_FOLLOW_S = 5.0
+# How often the web looks for saves about chats that nobody rang for: by the runtime (#2144) when
+# it cannot say so either, and by a web process of an older version. A look that finds nothing is
+# one short query. A worker resolves its own key by token within seconds of starting.
+UNRUNG_SAVES_LOOK_S = 5.0
 # How long the release's start sweep waits for the first chat scans, which tell each Work's
 # pull requests (#2982); past it the sweep runs anyway and a Work it cannot place waits.
 START_SCAN_WAIT_SECONDS = 300.0
@@ -237,13 +253,21 @@ def _revision() -> str | None:
         return None
 
 
-def create_app(config: AppConfig) -> FastAPI:
+#: Which program of a pair an app is for (#6909). ``ALONE``: one program does both parts.
+ALONE, PAGES, BACKGROUND = "alone", "pages", "background"
+
+
+def create_app(
+    config: AppConfig, part: str = ALONE, background_socket: Path | None = None
+) -> FastAPI:
     db = open_db(
         config.history.db_path,
         config.history.usage_retention_days,
         config.context_management.retention_days,
     )
     state = AppState(db=db, budget_db=db)
+    chat_door = ChatDoor(state, config)
+    chat_facts = Follower(state, db.saves, chat_door.heard)
     # Keep only recent chats, and those still in use, live in memory (#2841).
     state.live_window = LiveWindow(config.polling.live_window_days)
     start_signoff_cutoff(db)  # before any Work is classified (#2510)
@@ -265,6 +289,7 @@ def create_app(config: AppConfig) -> FastAPI:
     # Beside it in the same topbar slot: an identity GitHub has suspended (#2682).
     templates.env.globals["github_suspensions"] = github_suspension.suspensions
     templates.env.globals["github_suspension_sentence"] = github_suspension.sentence
+    templates.env.globals["github_silences"] = github_silence.silences
     # And a services process the web cannot reach (#4454); set once its follower exists.
     templates.env.globals["services_unreachable"] = lambda: None
     # Same shape for the job-queue pill (#1301): the collector keeps the last
@@ -287,7 +312,9 @@ def create_app(config: AppConfig) -> FastAPI:
     worker = (_STATIC_DIR / "sw.js").read_bytes()
     asset_version = cache_stamp({"app.css": css, "sw.js": worker})
     templates.env.globals["asset_ver"] = asset_version
-    collector = Collector(config, state)
+    templates.env.globals["not_live_since"] = lambda: None
+    collector = (CopiedCollector if part == PAGES else Collector)(config, state)
+    collector.samples = part != BACKGROUND
 
     def chats_of(session_key: str) -> list[str]:
         # A session's pending notes are kept under its chat's id, or its own key while no
@@ -295,22 +322,30 @@ def create_app(config: AppConfig) -> FastAPI:
         chat = state.chat_for_session(session_key)
         return [chat.chat_id, session_key] if chat is not None else [session_key]
 
-    pending_events = PendingEvents(db, chats_of, db.token_of_session)
-    # Delivered notes are kept a week for the record; waiting ones stay until they go.
-    pending_events.prune()
-    # A separate guide this deploy changed is told to each older chat with its next message.
-    db.record_guide_texts(page_fingerprints())
+    pending_events = PendingEvents(db, chats_of)
     first_message.use(work_first_message.write)
-    # The start texts for whoever starts a chat, and what running chats lack of them (#6674).
-    publish(config.history.rules_path)
+    if part != BACKGROUND:
+        # Delivered notes are kept a week for the record; waiting ones stay until they go.
+        pending_events.prune()
+        # A separate guide this deploy changed is told to each older chat with its next message.
+        db.record_guide_texts(page_fingerprints())
+        # The start texts for whoever starts a chat, and what running chats lack of them (#6674).
+        publish(config.history.rules_path)
     rule_teller = RuleTeller(
         Shelf(config.history.rules_path),
         db,
-        token_of=db.token_of_session,
+        token_of=db.chats.token_of,
         mac_on=mac_runner.switched_on,
     )
-    rule_teller.prune()
-    injector = InjectionService(
+    if part != BACKGROUND:
+        rule_teller.prune()
+    core_door = open_door(config)
+    make_injector: Callable[..., InjectionService] = InjectionService
+    if core_door is not None:
+        make_injector = partial(CoreMessages, core_door, state.chat_identity_key)
+        PROVIDERS["claude_code"].make_client = partial(CoreClient, core_door)
+        PROVIDERS["codex"].make_client = partial(CoreCodex, core_door)
+    injector = make_injector(
         config.inject,
         on_change=lambda session_key: state.sessions_changed((session_key,)),
         on_sent=state.note_session_sent,
@@ -321,8 +356,8 @@ def create_app(config: AppConfig) -> FastAPI:
         on_delegation_started=state.mark_delegated_session,
         delegation_ready=state.delegation_cutover_ready,
         on_session_token=state.bind_session_token,
-        on_new_session_dispatch=db.mark_continued_chat_dispatched,
-        on_new_session_refused=db.release_chat_successor,
+        on_new_session_dispatch=state.hand_over_start,
+        on_new_session_refused=lambda token: state.let_go_start(token, handed_over=True),
         session_busy=state.session_has_a_turn_running,
         on_dismissed=db.record_dismissed_delivery,
         was_dismissed=db.delivery_was_dismissed,
@@ -334,7 +369,7 @@ def create_app(config: AppConfig) -> FastAPI:
     # Web Push keys, subscriptions and mode are operational configuration, not history.
     push = PushService(config.push, db)
 
-    assistant = AssistantService(config, state)
+    assistant = (CopiedAssistant if part == PAGES else AssistantService)(config, state)
 
     def current_chat_session(chat_id: str):
         chat = state.chat_by_id(chat_id)
@@ -376,6 +411,11 @@ def create_app(config: AppConfig) -> FastAPI:
         deck_key = deck_chat_session_key(state, db)
         return deck_key is not None and state.chat_identity_key(deck_key) == chat_id
 
+    def chat_rows_changed(chat_id: str) -> None:
+        state.sessions_changed((chat_id,))
+        if part == BACKGROUND:  # a planned retry: the page program sends it
+            state.bus.publish("scheduled")
+
     made: dict[str, object] = {}
     scheduled_messages = ScheduledMessageService(
         db,
@@ -385,7 +425,8 @@ def create_app(config: AppConfig) -> FastAPI:
         has_receipt=has_receipt,
         current_session=current_chat_session,
         session_known=lambda key: key in state.sessions,
-        on_change=lambda chat_id: state.sessions_changed((chat_id,)),
+        doing=chat_door.of,
+        on_change=chat_rows_changed,
         # Another Work's agent's message (#3908) leaves the owner's open question standing.
         on_delivered=work_message_delivered(state, assistant),
         # While voice mode is on in the chat, the deck's own messages ask for a spoken
@@ -402,7 +443,7 @@ def create_app(config: AppConfig) -> FastAPI:
         # A Work notice's wake goes only while its note still waits (#5333).
         still_wanted=lambda message, session: (
             notice_wake_wanted(db, message)
-            and stopped_ask_wanted(message, session)
+            and stopped_ask_wanted(message, state.told(session))
             and memory_wake_wanted(
                 message,
                 session,
@@ -428,6 +469,7 @@ def create_app(config: AppConfig) -> FastAPI:
         state.chat_current_session_key,
         scheduled_messages.schedule,
         scheduled_messages.exists,
+        look=chat_door.look,
         bus=state.bus,
     )
 
@@ -463,6 +505,7 @@ def create_app(config: AppConfig) -> FastAPI:
         scheduled_messages.schedule,
         scheduled_messages.exists,
         scheduled_messages.ids_with_prefix_since,
+        look=chat_door.look,
         bus=state.bus,
     )
 
@@ -481,16 +524,29 @@ def create_app(config: AppConfig) -> FastAPI:
             return None
         return refs[0].repository if len(refs) == 1 else None
 
-    usage_moves = UsageMoveService(
+    move_planner = MovePlanner(
         lambda: tuple(state.sessions.values()),
         state.chat_current_session_key,
         usage_move_repository,
         lambda repository: work_accounts(app, repository),
         lambda: shared_cache_dir(config.usage.shared_cache_dir),
         db,
-        lambda move: start_moved_leg(app, move),
+        look=chat_door.look,
         start_choice=lambda session: session_start_choice(app, session.key),
+    )
+
+    async def planned_moves(now: datetime, but: frozenset[str]) -> list[Move]:
+        if part == PAGES:  # which chats: the background program goes through them (#6911)
+            return await app.state.page_copy.ask("usage_moves", but)
+        return move_planner.plan(now, but)
+
+    usage_moves = UsageMoveService(
+        planned_moves,
+        move_planner.still,
+        db,
+        lambda move: start_moved_leg(app, move),
         bus=state.bus,
+        topic=USAGE_MOVES_TOPIC if part == PAGES else "sessions",
     )
     # The deck's own issue reader (#821): one shared, rate-limited GitHub read
     # layer that every in-process consumer goes through over the local API,
@@ -498,10 +554,20 @@ def create_app(config: AppConfig) -> FastAPI:
     issues = IssueResolver(poller_root=config.poller.root)
     # Publishes ``board`` when a poller instance republishes its files (#2865).
     board_watch = BoardWatch(config.poller.root, state.bus)
+    def quiet_pulls_read() -> None:
+        assistant.freshen_pull_requests()
+        state.bus.publish(WORK_INPUTS_TOPIC)
+
     # The board strip reads the shared GitHub cache and never refreshes it, so
     # somebody has to keep it warm. That is the deck's own job, because the
     # front page must stay fresh with no background agent behind it (#1115).
-    issue_refresh = IssueRefreshService(issues, interval_s=config.poller.issue_refresh_interval_s)
+    issue_refresh = IssueRefreshService(
+        issues,
+        interval_s=config.poller.issue_refresh_interval_s,
+        notices=config.github_webhook.path if config.github_webhook.enabled else None,
+        on_pulls=quiet_pulls_read,
+        on_silence=state.deployment_changed,
+    )
     # First webhook consumer (#1642): pull_request deliveries write through into the
     # shared status cache and issues deliveries invalidate the repo's list, so the
     # pills stay fresh without spending GitHub quota. Rides the same streams the
@@ -517,7 +583,11 @@ def create_app(config: AppConfig) -> FastAPI:
         on_pull_change=assistant.freshen_pull_requests,
         on_tree_change=lambda: state.bus.publish(WORK_INPUTS_TOPIC),
         # A wayfinder map's drawn reads changed (#3627): its open Work pages build again.
-        on_map_change=lambda: (wayfinder_map.bump_generation(), state.bus.publish(WORKS_TOPIC)),
+        on_map_change=(
+            (lambda: state.bus.publish(MAP_TOPIC))
+            if part == BACKGROUND
+            else (lambda: (wayfinder_map.bump_generation(), state.bus.publish(WORKS_TOPIC)))
+        ),
         watcher=webhook_watcher,
     )
     # Each issue's newest comment id, so a deck link to an issue opens at it (#2424). Its
@@ -712,36 +782,114 @@ def create_app(config: AppConfig) -> FastAPI:
         # Accepted only queues the spawn: record the run once the provider answered it.
         return await settled(injector.new_start_answer(account.key))
 
-    auto_dream = AutoDream(readings=auto_dream_readings, start=auto_dream_start)
+    auto_dream = AutoDream(
+        readings=auto_dream_readings,
+        start=auto_dream_start,
+        usage_cache=shared_cache_dir(config.usage.shared_cache_dir),
+    )
 
-    async def follow_runtime_relations_forever() -> None:
-        # The runtime binds tokens and registers cards for the Poller's direct deliveries
-        # (#2144); this is how the web learns about them without a restart. Read when the
-        # runtime's change feed says they moved (#2865), and once at start as the catch-up.
+    async def follow_older_programs() -> None:
+        # Programs of an older version save without ringing: the runtime, which tells of it by
+        # its own change feed (#2144, #2865), and a web process that this one replaces.
         with runtime_feed.shared().subscribe(runtime_feed.RELATIONS) as changes:
             while True:
-                state.follow_runtime_relations()
-                await changes.wait(RUNTIME_RELATION_FOLLOW_S)
+                await changes.wait(UNRUNG_SAVES_LOOK_S)
+                chat_facts.wake()
+
+    async def follow_saves() -> list[asyncio.Task]:
+        # Not ready before the copies are what is saved: an update leaves the old version
+        # serving until then.
+        await chat_facts.catch_up()
+        with suppress(saving.NotRead):  # then the first to ask reads it
+            # The first read is of every chat there ever was. The main loop would stand still for
+            # it, for seconds beside the first scan of the files (#6722).
+            await asyncio.to_thread(db.chats.members)
+        return [
+            asyncio.create_task(chat_facts.follow(), name="chat-facts"),
+            asyncio.create_task(follow_older_programs(), name="older-programs"),
+        ]
+
+    def runtime_client() -> httpx.AsyncClient:
+        # Proxy channel to the long-lived runtime service (deck-owned Claude
+        # workers). Lazy per-request use; unreachable → the route returns 503.
+        return httpx.AsyncClient(
+            transport=(
+                BothPrograms()
+                if core_door is not None
+                else httpx.AsyncHTTPTransport(uds=str(runtime_socket_path()))
+            ),
+            base_url="http://agentdeck-runtime",
+            timeout=httpx.Timeout(30.0, read=None),
+        )
+
+    # The jobs that only look, note and plan (#6911): the background program's in a pair.
+    noting = (
+        quota_retries,
+        memory_retries,
+        issue_refresh,
+        webhook_status_cache,
+        latest_comments,
+        issue_marks,
+        staging_deploys,
+        chat_notes,
+    )
+
+    async def start_noting() -> list[asyncio.Task]:
+        for job in noting:
+            job.start()
+        # Stops the containers agent chats leave running, and lists unowned ones (#4884).
+        app.state.container_sweep.start()
+        await assistant.start()
+        return [
+            asyncio.create_task(work_status_log.prune_forever(db), name="work-status-log-pruner")
+        ]
+
+    async def stop_noting(tasks: list[asyncio.Task]) -> None:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await assistant.stop()
+        await app.state.container_sweep.stop()
+        for job in reversed(noting):
+            await job.stop()
+
+    @asynccontextmanager
+    async def background_lifespan(app: FastAPI):
+        """What follows the chats and what looks, notes and plans, and nothing that sends or
+        starts something: that has one home, the page program (#6909, #6911)."""
+        followers = await follow_saves()
+        app.state.runtime_http = runtime_client()
+        await collector.start()
+        noted = await start_noting()
+        noted.append(asyncio.create_task(move_planner.watch(state.bus), name="usage-move-plans"))
+        try:
+            yield
+        finally:
+            await stop_noting(noted)
+            await webhook_watcher.stop()
+            for follower in followers:
+                follower.cancel()
+            await asyncio.gather(*followers, return_exceptions=True)
+            await chat_door.close()
+            await collector.stop()
+            await app.state.runtime_http.aclose()
+            await asyncio.to_thread(db.close)  # after what is still to be saved about chats
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         sweep_abandoned_uploads()
-        relation_follower = asyncio.create_task(
-            follow_runtime_relations_forever(), name="runtime-relation-follower"
-        )
+        if app.state.page_copy is not None:
+            # Before the saves are followed: the chats' table is the copy, and none starts here.
+            chat_door.table = app.state.page_copy.table
+        followers = await follow_saves()
+        if core_door is not None:
+            wait_follower = asyncio.create_task(
+                watch_waits(core_door, lambda: state.bus.publish(WORK_INPUTS_TOPIC))
+            )
         upload_sweeper = asyncio.create_task(
             sweep_abandoned_uploads_periodically(), name="upload-ttl-sweeper"
         )
-        status_log_pruner = asyncio.create_task(
-            work_status_log.prune_forever(db), name="work-status-log-pruner"
-        )
-        # Proxy channel to the long-lived runtime service (deck-owned Claude
-        # workers). Lazy per-request use; unreachable → the route returns 503.
-        app.state.runtime_http = httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(runtime_socket_path())),
-            base_url="http://agentdeck-runtime",
-            timeout=httpx.Timeout(30.0, read=None),
-        )
+        app.state.runtime_http = runtime_client()
         # Warm the usage bars from the last persisted snapshot before the live
         # poller starts, so a web restart shows aged bars instead of blank "no
         # usage data yet" until the first poll lands (minutes, under 429 backoff).
@@ -752,24 +900,17 @@ def create_app(config: AppConfig) -> FastAPI:
         )
         push.start()
         await collector.start()
+        if app.state.page_copy is not None:
+            app.state.page_copy.start()
         # After the collector, so the provider clients a taken-over wait uses exist (#2582).
         injector.start_delegation_takeover(lambda: collector.accounts, PROVIDERS)
-        quota_retries.start()
-        memory_retries.start()
-        issue_refresh.start()
-        webhook_status_cache.start()
-        latest_comments.start()
-        issue_marks.start()
-        staging_deploys.start()
-        # Stops the containers agent chats leave running, and lists unowned ones (#4884).
-        app.state.container_sweep = ContainerSweep(
-            app, config.containers, config.claude_workers.state_path
-        )
-        app.state.container_sweep.start()
-        chat_notes.start()
+        if part == ALONE:
+            noted = await start_noting()
+        else:
+            noted = []
+            await assistant.start()  # ends the mutes; its cards come from the other program
         if services_follower is not None:
             services_follower.start()
-        await assistant.start()
         board_watch.start()
         app.state.work_overview.start()
         # When the deck started, for drafts that wait until the owner has been away.
@@ -784,7 +925,6 @@ def create_app(config: AppConfig) -> FastAPI:
         # Every job that sends or starts something goes here, never above: an update runs
         # the old version beside this one, still doing the same jobs (#6659).
         acting = [
-            state.reload_pull_requests,  # what chats registered with the old one (#3244)
             app.state.start_spares.start,
             scheduled_messages.start,
             usage_moves.start,
@@ -798,7 +938,7 @@ def create_app(config: AppConfig) -> FastAPI:
             acting.append(auto_dream.start)
         if app.state.helpers is not None:
             acting.append(app.state.helpers.start)
-        waiting = [app.state.old_version.start_jobs(acting)]
+        waiting = [app.state.old_version.start_jobs(acting, chat_facts.catch_up)]
         if waiting[0] is not None and app.state.helpers is not None:
             waiting.append(asyncio.create_task(app.state.helpers.show_saved()))
 
@@ -807,6 +947,8 @@ def create_app(config: AppConfig) -> FastAPI:
             await check_new_chat_cwds(app.state.accounts, state)
 
         waiting.append(asyncio.create_task(check_cwds(), name="new-chat-cwds"))
+        if core_door is not None:
+            waiting.append(asyncio.create_task(app.state.chat_pages.follow(), name="chat-pages"))
         try:
             yield
         finally:
@@ -824,33 +966,28 @@ def create_app(config: AppConfig) -> FastAPI:
                 adviser.cancel()
                 with suppress(asyncio.CancelledError):
                     await adviser
-            status_log_pruner.cancel()
-            with suppress(asyncio.CancelledError):
-                await status_log_pruner
-            relation_follower.cancel()
-            with suppress(asyncio.CancelledError):
-                await relation_follower
-            await assistant.stop()
+            for follower in followers:
+                follower.cancel()
+            await asyncio.gather(*followers, return_exceptions=True)
+            await chat_door.close()
+            if core_door is not None:
+                wait_follower.cancel()
+                with suppress(asyncio.CancelledError):
+                    await wait_follower
+            await stop_noting(noted)
             await auto_dream.stop()
             if app.state.helpers is not None:
                 await app.state.helpers.stop()
             if services_follower is not None:
                 services_follower.stop()
             await wake_on.stop()
-            await latest_comments.stop()
-            await issue_marks.stop()
-            await staging_deploys.stop()
             await epic_preview.stop()
-            await app.state.container_sweep.stop()
-            await chat_notes.stop()
-            await webhook_status_cache.stop()
             await webhook_watcher.stop()
-            await issue_refresh.stop()
-            await quota_retries.stop()
-            await memory_retries.stop()
             await usage_moves.stop()
             await scheduled_messages.stop()
             await injector.stop()
+            if app.state.page_copy is not None:
+                await app.state.page_copy.stop()
             await collector.stop()
             if state.observe_questions is not None:
                 changes, state.observe_questions = state.observe_questions, None
@@ -859,9 +996,13 @@ def create_app(config: AppConfig) -> FastAPI:
             # drain already-started writes, then close the runtime channel they were using.
             # Ordinary SSE/HTTP connections still get uvicorn's short grace independently.
             await shutdown.drain_then_close(app.state.runtime_http.aclose)
-            db.close()
+            await asyncio.to_thread(db.close)  # after what is still to be saved about chats
 
-    app = FastAPI(title="agentdeck", version=VERSION, lifespan=lifespan)
+    app = FastAPI(
+        title="agentdeck",
+        version=VERSION,
+        lifespan=background_lifespan if part == BACKGROUND else lifespan,
+    )
     app.state.service_worker = worker
     made["app"] = app
     # Session pages are dominated by server-rendered transcript/sidebar text.
@@ -876,17 +1017,29 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.deck_bug_limiter = deck_bug.Limiter()
     app.state.app_state = state
     app.state.accounts = config.build_accounts()
-    if config.work_controller.enabled and config.github_webhook.enabled:
+    questions = config.work_controller.enabled and config.github_webhook.enabled
+    if questions and part != BACKGROUND:
         from .web.question_mirror import QuestionChanges
 
         state.observe_questions = QuestionChanges(app)
     app.state.templates = templates
+    app.state.chat_pages = ChatPages(app, core_door)
     app.state.collector = collector
+    app.state.page_copy = None
+    if part == PAGES:
+        app.state.page_copy = PageCopy(app, background_socket)
+        collector.bind(app.state.page_copy)
+        assistant.bind(app.state.page_copy)
+        templates.env.globals["not_live_since"] = app.state.page_copy.not_live_since
     app.state.injector = injector
     app.state.pending_events = pending_events
     app.state.scheduled_messages = scheduled_messages
     app.state.quota_retries = quota_retries
     app.state.usage_moves = usage_moves
+    app.state.move_planner = move_planner
+    app.state.container_sweep = ContainerSweep(
+        app, config.containers, config.claude_workers.state_path
+    )
     app.state.assistant = assistant
     app.state.issues = issues
     app.state.issue_refresh = issue_refresh
@@ -894,6 +1047,8 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.staging_deploys = staging_deploys
     app.state.epic_preview = epic_preview
     app.state.chat_notes = chat_notes
+    app.state.chat_door = chat_door
+    app.state.chat_facts = chat_facts
     app.state.github_image_cache = config.github_webhook.store_path / "github-images"
     app.state.wake_on = wake_on
     app.state.services_follower = services_follower
@@ -906,7 +1061,10 @@ def create_app(config: AppConfig) -> FastAPI:
             db,
             resolve_scheduled_target,
             queued=lambda key: keep_warm.has_pending(injector.status(key)),
-            at_limit=lambda key: keep_warm.at_limit(state.usage.get(key)),
+            at_limit=lambda key: keep_warm.at_limit(
+                state.usage.get(key), shared_cache_dir(config.usage.shared_cache_dir)
+            ),
+            doing=chat_door.of,
             on_change=lambda chat_id: state.sessions_changed((chat_id,)),
         )
         if config.github_webhook.enabled
@@ -926,6 +1084,7 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.helpers = (
         helper_service(
             app,
+            rules=Composer().entries["helper-rules"].text,
             pressure=token_pressure,
             usage_cache=lambda: shared_cache_dir(config.usage.shared_cache_dir),
             ready=lambda: collector.wait_initial_scans(START_SCAN_WAIT_SECONDS),
@@ -943,7 +1102,8 @@ def create_app(config: AppConfig) -> FastAPI:
     # browser had just built byte for byte (#1357).
     app.state.shared_fragments = SharedFragments(state.bus)
     # The dashboard's Work cards (#2147): rebuilt off the request path, published on change.
-    app.state.work_overview = WorkOverviewService(app)
+    service = {PAGES: CopiedWorks, BACKGROUND: LastWorks}.get(part, WorkOverviewService)
+    app.state.work_overview = service(app)
     # The deck chat's page moved to another chat by asking (#3816).
     app.state.chat_jumps = ChatJumps(state.bus)
     # View changes the deck chat asks every open page to make (#3814).
@@ -962,7 +1122,7 @@ def create_app(config: AppConfig) -> FastAPI:
     templates.env.globals["usage_chart"] = lambda: render_mod.usage_chart(app.state.accounts, state)
     # Claude login health, and the recovery flow when it is broken (#298). Web-process
     # owned: a login is a minute of a human's attention, not a durable agent turn.
-    app.state.auth_watch = AuthWatch()
+    app.state.auth_watch = AuthWatch(cache_dir=shared_cache_dir(config.usage.shared_cache_dir))
     # Ephemeral signing key for directory-scoped preview bundle capabilities. File
     # links point at a stable wrapper URL; each web-process lifetime has new tokens.
     app.state.preview_secret = secrets.token_bytes(32)
@@ -984,6 +1144,7 @@ def create_app(config: AppConfig) -> FastAPI:
         else None
     )
 
+    @app.exception_handler(NotLive)
     @app.exception_handler(services_link.ServicesUnavailable)
     async def services_unavailable(_request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=503)
@@ -992,12 +1153,20 @@ def create_app(config: AppConfig) -> FastAPI:
     async def services_uncertain(_request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=504)
 
-    @app.exception_handler(NotSaved)
-    async def not_saved(_request, _exc):
-        return JSONResponse(
-            {"detail": "not saved: the deck's store refused the write; send the same call again"},
-            status_code=503,
-        )
+    @app.exception_handler(saving.SaveError)
+    @app.exception_handler(saving.NotRead)
+    @app.exception_handler(Refused)
+    async def chats_answer(_request, exc):
+        # What `Chats` says when a save or a read did not simply succeed (#6721).
+        if isinstance(exc, (saving.NotMatched, Refused, saving.AlreadySaved)):
+            return JSONResponse({"detail": f"not saved: {exc}"}, status_code=409)
+        if isinstance(exc, saving.NotSaved):
+            why = "not saved: the deck's store refused the write; send the same call again"
+        elif isinstance(exc, saving.NotRead):
+            why = "the deck's store could not be read"
+        else:
+            why = "it may have been saved: read it back before you send it again"
+        return JSONResponse({"detail": why}, status_code=503)
 
     # A real request is the only place this deck learns the address people
     # actually reach it on, and sessions started by the runtime never see one
@@ -1020,7 +1189,10 @@ def create_app(config: AppConfig) -> FastAPI:
         app_state = request.app.state.app_state
         legs, missing = live_chats.chat_legs(app_state, request.scope.get("path", ""))
         if missing:
-            await live_chats.load(app_state, request.app.state.collector, legs)
+            try:
+                await live_chats.load(app_state, request.app.state.collector, legs)
+            except NotLive as error:  # a handler of errors does not see a middleware's
+                return JSONResponse({"detail": str(error)}, status_code=503)
         elif legs:
             # Opening a chat keeps it live for an hour, even once its Work finishes.
             app_state.live_window.request(legs)
@@ -1031,13 +1203,20 @@ def create_app(config: AppConfig) -> FastAPI:
         action, session_key = identify_action(request)
         if action is None:
             return await call_next(request)
-        timing = ActionTiming.from_request(request, action, session_key)
-        request.state.action_timing = timing
-        with client_action_context(timing.client_action_id):
+        press = action_id(request)
+        try:
+            request.state.action_timing = ActionTiming.from_request(request, action, session_key)
+        except Exception:
+            log.exception("could not start action timing")
+        with client_action_context(press):
             response = await call_next(request)
-        server_timing, _ = timing.finish(response.status_code)
-        response.headers["Server-Timing"] = server_timing
-        response.headers["X-AgentDeck-Action-ID"] = timing.client_action_id
+        response.headers["X-AgentDeck-Action-ID"] = press
+        if timing := getattr(request.state, "action_timing", None):
+            try:
+                server_timing, _ = timing.finish(response.status_code)
+                response.headers["Server-Timing"] = server_timing
+            except Exception:
+                log.exception("could not finish action timing")
         return response
 
     # Registered last, so it runs first: when the request reached the app. A Work page
@@ -1062,6 +1241,7 @@ def create_app(config: AppConfig) -> FastAPI:
     app.include_router(actions_router)
     app.include_router(partials_router)
     app.include_router(sse_router)
+    app.include_router(chat_page_router)
     app.include_router(pwa_router)
     app.include_router(push_router)
     app.include_router(auth_router)
@@ -1076,14 +1256,14 @@ def create_app(config: AppConfig) -> FastAPI:
     app.include_router(speech_router)
     app.include_router(voice_router)
     app.include_router(meta_chat_router)
-    app.include_router(rollback_router)
-    app.include_router(side_chat_router)
     app.include_router(live_prototype_router)
     app.include_router(guide_router)
     app.include_router(helpers_router)
     app.include_router(browser_router)
     # Deliberately last: the local-file route is a catch-all for absolute paths
     # such as /tmp/report.md:12 and must never shadow AgentDeck's own routes.
+    if config.server.trial_chats:
+        app.include_router(trial_chats_router)
     app.include_router(standin.router)
     app.include_router(standin_helper.router)
     app.include_router(files_router)

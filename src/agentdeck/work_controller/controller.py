@@ -5,7 +5,9 @@ Runs in the services process. One pass over a Work reads GitHub and the store, a
 the store (``WorkStore.reserve``), flipped to ``sent`` right before it goes out
 (``WorkStore.mark_sent``), and settled from GitHub's or the runtime's answer. An attempt left
 ``sent`` with no answer is never sent again (#5827): a create is looked for once more as the
-open pull request from the Work's branch (#5842); otherwise the Work shows it for a person.
+open pull request from the Work's branch (#5842), and a review whose start the agent core proves
+never ran goes back to ``new`` once (#6917, ``WorkStore.take_back_lost``); otherwise the Work
+shows it for a person.
 
 A pass over a Work holds a claim row with an expiry (``WorkStore.claim``), so two processes
 rarely run one Work at once; the new-to-sent flip, not the claim, stops a double send.
@@ -33,10 +35,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..chat_jobs import NoJob, NotCertain, choose_job
+from ..chat_jobs import NoJob, NotCertain, choose_job, named_job
 from ..config import WorkControllerRepository
+from ..db import StartChoice
 from ..inject import temporary_refusal
-from ..review_refs import ReviewBusy
+from ..review_refs import ReviewBusy, ReviewFault
 from . import policy as p
 from .first_message import first_message
 from .github import GhGitHub, WriteOutcome
@@ -73,8 +76,13 @@ BOUND_START_WINDOW_S = 3600.0
 #: scan passes over it.
 WAKE_BUSY_RETRY_S = 5.0
 WAKE_BUSY_LIMIT_S = 600.0
-#: A start refused only for now gets its Work another pass this soon (#6368).
+#: A start refused only for now is tried again this soon (#6368), and one for which no
+#: account has room this soon (#6887).
 REFUSED_RETRY_S = 30.0
+NO_ROOM_RETRY_S = 60.0
+#: A review whose checkout git refused is tried again for this long, then the agent is told
+#: (#6887): each of the three seen was a passing fault, such as a lock another fetch held.
+CHECKOUT_RETRY_S = 600.0
 #: Finished Works with nothing left to do that one scan visits (#6368): each costs a GitHub
 #: read, and all of them took 86 % of a scan. 784 of them take about 20 scans.
 FINISHED_PER_SCAN = 40
@@ -161,10 +169,11 @@ class Controller:
         self._let_go: dict[str, asyncio.Event] = {}
         #: ``release slot -> the latest round`` that offers it to the waiting Works (#6376).
         self._handing: dict[str, object] = {}
-        #: When each Work whose start was refused only for now gets its next pass (#6368). The
-        #: runner's loop reads it; ``retry_added`` ends the loop's wait to look again.
-        self._retries: dict[str, float] = {}
-        self.retry_added = asyncio.Event()
+        #: When each Work is passed over again without a scan or an event: its last decision's
+        #: ``again_at`` (#6887). The runner's loop is the one clock that reads it;
+        #: ``look_sooner`` ends the loop's wait when an earlier time comes in.
+        self._again: dict[str, float] = {}
+        self.look_sooner = asyncio.Event()
         #: Finished Works the slow round has still to visit, in random order (#6368).
         self._finished: list[str] = []
         #: Why the last saved config.toml was not applied (#5918), "" when it was: every
@@ -226,7 +235,7 @@ class Controller:
             )
 
         over = {w for w in self.store.completed_works() - listed if not owes(w)}
-        # A start a restart left unsent goes first: its retry time was in memory only.
+        # A start a restart left unsent goes first: the loop learns its retry time from this pass.
         unsent = self.store.unsent_starts()
         first = sorted(
             (listed | set(self.store.active_works())) - over, key=lambda w: (w not in unsent, w)
@@ -372,6 +381,7 @@ class Controller:
                     for a in decision.actions
                 ):
                     self._wake(work_id)
+            self._look_again(work_id, decision.again_at)
             return decision
         finally:
             self.store.drop(claim, holder)
@@ -585,6 +595,8 @@ class Controller:
                 return True
             case p.RequestReview():
                 return await self._review(s, action)
+            case p.TakeBackLost():
+                return self.store.take_back_lost(action.attempt_id)
             case p.StartDesignReview():
                 return await self._design(s, action)
             case p.Deliver():
@@ -625,10 +637,9 @@ class Controller:
         # a start sent again after a crash or an unreachable web goes to the same account.
         account = str(found[1].result.get("account") or "") if found else ""
         if not account:
-            account, waits = self._choose(repo)
+            account, waits = self._choose(repo, self.store.start_choice(s.work_id))
             if not account:
-                self.store.note_unsent(action.attempt_id, {"waits": waits})
-                return False
+                return self._wait(action.attempt_id, NO_ROOM_RETRY_S, waits=waits)
             self.store.note_unsent(action.attempt_id, {"account": account, "waits": ""})
         try:
             cwd = await self._prepare(repo, int(s.issue.partition("#")[2]))
@@ -639,6 +650,8 @@ class Controller:
         if found is None or found[1].outcome is not None or found[1].phase != "new":
             # New work's early agent took the start while the checkout was made (#5868).
             return True
+        if found[1].result.get("account") != account:
+            return True  # a person's pick came in meanwhile (#6838): decide again
         try:
             answer = await self.web.start_chat(
                 action.attempt_id,
@@ -648,8 +661,7 @@ class Controller:
                 "work",
             )
         except Unreachable:
-            self._retry_soon(s.work_id)
-            return False  # still ``new``: the next pass sends it
+            return self._wait(action.attempt_id)  # still ``new``: sent on a later pass
         why = str(answer.get("why") or "")
         if answer.get("refused"):
             # The deck refused before the send: still ``new``, tried again each pass, on an
@@ -657,24 +669,37 @@ class Controller:
             # One refused only for now asks nothing of the owner (#6003).
             party = "deck" if temporary_refusal(why) else "owner"
             detail = {"reason": why or "refused", "account": "", "party": party}
-            self.store.note_unsent(action.attempt_id, detail)
+            if found[1].result.get("pinned"):
+                detail["account"] = account  # only its runtime knows the ticket (#6887)
             if party == "deck":
-                self._retry_soon(s.work_id)
+                return self._wait(action.attempt_id, **detail)
+            self.store.note_unsent(action.attempt_id, detail)
             return False
         if answer.get("sent") and answer.get("started") is False:
-            # The runtime refused it after the send: a person starts it (known limit).
+            # The runtime refused it after the send: the owner has it tried again (#6887).
             self.store.settle(action.attempt_id, "failed", {"reason": why})
             return True
         # Started, or uncertain: the token's binding settles it, so read again once.
         return bool(answer.get("sent"))
 
-    def _choose(self, repo) -> tuple[str, str]:
-        """The account a Work of ``repo`` starts on now, or ``("", why it waits)``."""
+    def _wait(self, attempt: str, seconds: float = 0, **detail) -> bool:
+        """[Help] Nothing was sent: the attempt is tried again after ``seconds``, by the time
+        on its own row (#6887). True, so the next pass reads that wait."""
+        at = self._clock() + (seconds or REFUSED_RETRY_S)
+        self.store.note_unsent(attempt, {**detail, "retry_at": at})
+        return True
+
+    def _choose(self, repo, choice: StartChoice | None = None) -> tuple[str, str]:
+        """The account a Work of ``repo`` starts on now, or ``("", why it waits)``. A picked
+        account that is full is waited for, never swapped for another (#4181)."""
         if self.chooser is None:
             return repo.account, ("" if repo.account else "the repository names no account")
         from .accounts import candidates
 
-        return self.chooser.pick(candidates(repo, self.chooser.accounts()))
+        order = candidates(repo, self.chooser.accounts(), choice)
+        if choice is not None and not order:
+            return "", f"{choice.account_key or 'the picked model'} may not run its jobs any more"
+        return self.chooser.pick(order)
 
     async def _review(self, s: p.Snapshot, action: p.RequestReview) -> bool:
         if self.reviewer is None:
@@ -698,16 +723,24 @@ class Controller:
                 expected_head=action.head,
                 token=token,
             )
-        except ReviewBusy as exc:
-            # A place frees up later, or the head moved: still ``new``, sent on a later pass.
-            log.info("work controller: review of %s waits: %s", action.pull, exc)
-            return False
-        except Exception as exc:  # noqa: BLE001 - settled failed; the agent is told once
-            log.info("work controller: review of %s not started: %s", action.pull, exc)
-            if WEB_UNREACHABLE in str(exc) or temporary_refusal(str(exc)):
-                self._retry_soon(s.work_id)
-                return False
-            self.store.settle_unsent(attempt, "failed", {"reason": str(exc)[:300]})
+        except Exception as exc:  # noqa: BLE001 - kept on the review's own row
+            return self._review_not_started(attempt, f"review of {action.pull}", exc)
+        return True
+
+    def _review_not_started(self, attempt: str, what: str, exc: Exception) -> bool:
+        """A code or design reviewer that did not start: tried again when the fault passes by
+        itself, else settled failed, and the agent is told once."""
+        log.info("work controller: %s not started: %s", what, exc)
+        if isinstance(exc, ReviewBusy):
+            return False  # a place frees up later, or the head moved: sent on a later pass
+        if WEB_UNREACHABLE in str(exc) or temporary_refusal(str(exc)):
+            return self._wait(attempt, fault_at=0)
+        if isinstance(exc, ReviewFault):
+            row = self.store.attempt(attempt)
+            since = float((row[1].result.get("fault_at") if row else 0) or self._clock())
+            if self._clock() < since + CHECKOUT_RETRY_S:
+                return self._wait(attempt, fault_at=since)
+        self.store.settle_unsent(attempt, "failed", {"reason": str(exc)[:300]})
         return True
 
     async def _design(self, s: p.Snapshot, action: p.StartDesignReview) -> bool:
@@ -733,15 +766,8 @@ class Controller:
                 token=str(row.result.get("token") or ""),
                 astra=row.result.get("astra") or None,
             )
-        except ReviewBusy as exc:
-            log.info("work controller: design review of %s waits: %s", s.issue, exc)
-            return False
-        except Exception as exc:  # noqa: BLE001 - settled failed; the agent is told once
-            log.info("work controller: design review of %s not started: %s", s.issue, exc)
-            if WEB_UNREACHABLE in str(exc) or temporary_refusal(str(exc)):
-                self._retry_soon(s.work_id)
-                return False
-            self.store.settle_unsent(action.attempt_id, "failed", {"reason": str(exc)[:300]})
+        except Exception as exc:  # noqa: BLE001 - kept on the review's own row
+            return self._review_not_started(action.attempt_id, f"design review of {s.issue}", exc)
         return True
 
     async def _test(self, s: p.Snapshot, action: p.RunTest) -> bool:
@@ -945,9 +971,11 @@ class Controller:
     # --- commands --------------------------------------------------------------------------
 
     def _work_of_chat(
-        self, session_key: str, chat_id: str = "", named: str = ""
+        self, session_key: str, chat_id: str = "", named: str = "", *, join: bool = False
     ) -> tuple[str, WorkControllerRepository]:
-        """The Work a hand-over is for: the one rule, over the Works started in this chat."""
+        """The Work a hand-over is for: the one rule, over the Works started in this chat.
+        With ``join``, a chat started by hand becomes the main chat of the Work it names,
+        when that Work's own start was refused (#6887)."""
         try:
             started = self.store.works_of_session(session_key, chat_id)
         except sqlite3.Error as exc:
@@ -958,9 +986,17 @@ class Controller:
         try:
             work_id = choose_job(started, named)
         except NoJob:
-            raise Refused("this chat is not the main chat of a Work the Controller runs") from None
+            why = "this chat is not the main chat of a Work the Controller runs"
+            if join:
+                why += "; if you started it by hand for one, name that issue as `work_id`"
+            raise Refused(why) from None
         except NotCertain as exc:
-            raise Refused(str(exc)) from None
+            work_id = named_job(named) if join else ""
+            if not work_id or p.issue_of(work_id).partition("#")[0] not in self.repos:
+                raise Refused(str(exc)) from None
+            if why := self.store.join(work_id, session_key, chat_id):
+                raise Refused(f"{exc}, and cannot join it: {why}") from None
+            self._wake(work_id)
         repository = p.issue_of(work_id).partition("#")[0]
         repo = self.repos.get(repository)
         if repo is None:
@@ -1000,7 +1036,7 @@ class Controller:
         epic branch the issue is a part of (``base``, #6372). Its branch comes from
         the Work's issue, so a create with no answer is found again as the open pull request
         from that branch (#5842)."""
-        work_id, own = self._work_of_chat(session_key, chat_id, work_id)
+        work_id, own = self._work_of_chat(session_key, chat_id, work_id, join=True)
         # An issue-only repository's pull request goes into its workspace by default (#5827).
         repo = self._repo_named(repository or own.workspace) if repository or own.workspace else own
         branch = self._start_detail(work_id, "branch") or p.work_branch(p.issue_of(work_id), own)
@@ -1106,7 +1142,7 @@ class Controller:
     async def attach_pull(
         self, session_key: str, pull: str, chat_id: str = "", work_id: str = ""
     ) -> dict:
-        work_id, _own = self._work_of_chat(session_key, chat_id, work_id)
+        work_id, _own = self._work_of_chat(session_key, chat_id, work_id, join=True)
         pull = pull.strip().lower()
         repo = self._repo_named(pull.partition("#")[0])
 
@@ -1146,14 +1182,17 @@ class Controller:
     ) -> dict:
         """The agent's Ready: every open pull request of the Work at the head it names. The
         latest Ready counts, so a repeated one is harmless (#5838). Findings delivered to the
-        agent's chat before it count as handled; the attestation says how."""
-        work_id, repo = self._work_of_chat(session_key, chat_id, work_id)
+        agent's chat before it count as handled; the attestation says how. A pass stored before
+        it covers a small fix after the pass, on the agent's word (#6887)."""
+        work_id, repo = self._work_of_chat(session_key, chat_id, work_id, join=True)
         named = {
             str(k).strip().lower(): str((v.get("head") if isinstance(v, Mapping) else v) or "")
             for k, v in (pulls or {}).items()
         }
         links, membership = self.store.links(work_id)
         prior = self.store.ready(work_id)
+        # Before GitHub is waited for: the agent did not know a review that lands meanwhile.
+        attempts = self.store.attempts(work_id)
         open_links: dict[str, p.PullFact] = {}
         verified = True
         for link in links:
@@ -1177,11 +1216,11 @@ class Controller:
             actual = open_links[pull].head
             if head.lower() != actual.lower():
                 raise Refused(f"{pull} is at {actual[:12]} on GitHub, not {head[:12]}")
-        attempts = self.store.attempts(work_id)
         considered = frozenset(
             intent
             for intent, a in attempts.items()
-            if a.result.get("verdict")
+            if a.result.get("verdict") == "pass"
+            or a.result.get("verdict")
             and (told := attempts.get(p.delivery_intent(work_id, "findings", intent))) is not None
             and told.outcome == "done"
         )
@@ -1300,6 +1339,14 @@ class Controller:
         self._wake(work_id)
         return {"pressed": p.press_intent(work_id, ready_seq), "already": not fresh}
 
+    async def start_again(self, work_id: str) -> dict:
+        """The owner's "Try the start again" on the Work page (#6887)."""
+        work_id = p.work_id_of(p.issue_of(work_id))
+        if not self.store.start_again(work_id):
+            raise Refused("its start is not a refused one any more; open the Work page again")
+        self._wake(work_id)
+        return {"again": True}
+
     async def note_bound_starts(self) -> list[str]:
         """A token was bound: pass once over each Work whose start a bind just recorded
         (#5880), so its page shows the start at once rather than at the next scan. Each start
@@ -1383,22 +1430,24 @@ class Controller:
             except Exception:  # noqa: BLE001 - the next Work may still use the slot
                 log.exception("work controller: reconcile of %s failed", work_id)
 
-    def _retry_soon(self, work_id: str) -> None:
-        """[Help] A start refused only for now: one ordinary pass soon, not at the next scan
-        (#6368). The row is still ``new``, so the pass sends it at most once."""
-        if work_id not in self._retries:
-            self._retries[work_id] = self._clock() + REFUSED_RETRY_S
-            self.retry_added.set()
+    def _look_again(self, work_id: str, at: float | None) -> None:
+        """Keep when the Work's newest decision asks for another pass; none drops the old."""
+        self._again.pop(work_id, None)
+        if at is not None:
+            sooner = at < min(self._again.values(), default=float("inf"))
+            self._again[work_id] = at
+            if sooner:
+                self.look_sooner.set()
 
-    def next_retry_in(self) -> float | None:
-        """Seconds until the next refused start is due; None when none waits."""
-        return min(self._retries.values()) - self._clock() if self._retries else None
+    def next_look_in(self) -> float | None:
+        """Seconds until the next Work is due another pass; None when none waits."""
+        return min(self._again.values()) - self._clock() if self._again else None
 
-    def wake_refused(self) -> None:
+    def wake_due(self) -> None:
         """The runner's loop, between Works and while idle: pass over each Work now due."""
         now = self._clock()
-        for work_id in [w for w, due in self._retries.items() if due <= now]:
-            del self._retries[work_id]
+        for work_id in [w for w, at in self._again.items() if at <= now]:
+            del self._again[work_id]
             self._wake(work_id)
 
     async def _wake_passes(self, work_id: str) -> None:
@@ -1633,7 +1682,11 @@ def _local_facts(links, membership: int, ready: p.Ready | None, attempts: Mappin
         tuple(link.pull for link in links),
         tuple((i, a.outcome) for i, a in attempts.items() if i.startswith("wc-standin:")),
         ready.seq if ready else 0,
-        tuple(i for i, a in attempts.items() if a.result.get("verdict") or ":ask:" in i),
+        tuple(
+            (i, a.result.get("verdict"))
+            for i, a in attempts.items()
+            if a.result.get("verdict") or ":ask:" in i
+        ),
     )
 
 
@@ -1793,148 +1846,3 @@ async def remove_retest_checkout(repo: WorkControllerRepository, issue: str) -> 
     path = retest_path(repo, issue)
     if path.is_dir():
         await _git(root, "worktree", "remove", "--force", str(path))
-
-
-def agent_brief(
-    issue: str,
-    repo: WorkControllerRepository,
-    into: WorkControllerRepository | None = None,
-    *,
-    branch: str = "",
-    asked: str = "",
-) -> str:
-    """The Work agent's first message: the issue and the Controller's three commands. ``into``
-    is the repository its pull request goes into by default, when not ``repo`` (#5827).
-
-    New work's early agent (#5868) starts before its issue exists: ``issue`` is then empty,
-    ``asked`` is the issue's body and ``branch`` its own branch."""
-    into = into or repo
-    api = "$AGENTDECK_URL/api/sessions/<your session key>"
-    branch = branch or p.work_branch(issue, repo)
-    if issue:
-        opening = f"""You are the Work agent for {issue}. Read the issue, labels and comments with \
-`gh`, then do what it asks"""
-        refs = issue
-    else:
-        opening = f"""You are the Work agent for a new Work in {repo.repository}. Its GitHub \
-issue is being filed right now; the deck sends you its number in a message once it exists, and \
-your pull request and Ready are accepted from then on. What was asked, as the issue will say:
-
-{asked.strip()}
-
-Do what it asks"""
-        refs = "<the issue the deck names>"
-    question_note = ""
-    if repo.copy_questions:
-        question_note = (
-            "The deck copies your choice questions to the issue. Shop staff read them and "
-            "the person who filed the issue answers them. Write questions and options in plain "
-            "words. Leave out customer details and never quote private chat.\n\n"
-        )
-    return f"""{opening} in this checkout, on branch {branch}, committing as you go.
-
-{question_note}\
-For a spec-only Work, investigate and post the proposal first. Open it with a short part the \
-owner can decide from, in plain words, and fold the rest under "Details for the agent"; \
-`GET $AGENTDECK_URL/api/guide/plan-check` gives its four headings. Only after publication, if \
-implementation awaits approval, link the proposal and ask in the chat question box: \
-"Do you approve this spec for implementation?" Put the short part in the question. Offer \
-approval and revision. If the box is \
-unavailable, end your reply with that question. An issue comment alone leaves the Work waiting \
-for you. Stop until the owner answers. Only explicit approval permits removing the spec-only \
-label and implementing. A request for changes means revise the spec and ask again.
-
-A Work is draft-only while its issue's text has a line that starts "Draft-only Work:", or \
-while the owner's latest word is to keep it a draft. Then add `"draft": true` when you open a \
-pull request and do not report Ready, whatever the steps below say. When the draft is \
-finished, link it and ask in the chat question box: "Let this draft go ahead?" Offer Go ahead \
-and Change something. Say that after Go ahead it is reviewed and then merged. Silence is not a \
-yes. On Go ahead, note the answer on the issue, remove that line from its text, take the pull \
-requests out of draft with `gh pr ready` and report Ready.
-
-When the issue's text has a line that starts "Show changes before merge:", or the owner asks \
-to see the changes before the merge, follow `GET $AGENTDECK_URL/api/guide/show-before-merge` \
-before you report Ready.
-
-Before waiting, compare the wait with your own time on the change. Before repeating a run, \
-ask what new evidence it adds. Keep every required check. Verify how success or failure will \
-reach this chat. When asking another agent for help, ask it to reply here with the result \
-or blocker. Don't add a backup timer to a working notification. Use the gap only for \
-independent work already needed.
-
-The deck's \
-Work Controller runs the rest; talk to it with these calls (your session key is the \
-`session_key` that `~/agentdeck/.venv/bin/agentdeck bookkeep` prints):
-
-1. Open the pull request once your branch is pushed:
-   `POST {api}/work/pull-requests` with `{{"head": "<branch>", "title": "...", \
-"body": "Refs {refs}"}}`. It is created ready for review into \
-`{into.repository}`'s `{into.base}` and joined to \
-this Work. If the answer is lost, send it again: the deck finds it from your branch first. \
-A Work may have several pull requests. For one in another repository the deck manages, add \
-`"repository": "<owner/repo>"`; it targets that repository's base. \
-`head` is always `{branch}`, in another repository and for a later pull request too. Open one \
-from any other branch with `gh pr create` and join it with `attach` as below. \
-A part of an epic labelled `epic-branch` starts from \
-`origin/epic/<epic number>` and adds `"base": "epic/<epic number>"`. To join one that \
-exists, send `{{"attach": "<owner/repo#n>"}}`. Once the Work has completed, a new pull request \
-waits until its issue is reopened.
-2. When the pull request is finished, report Ready: `POST {api}/pre-review-done` with \
-`{{"pulls": {{"<owner/repo#n>": {{"head": "<full sha>"}}}}, "attestation": "<what you \
-checked>"}}`. The first review starts by itself. Findings come to this chat: fix or justify \
-each, push, and report Ready again, saying in the attestation how you handled each. That Ready \
-starts no new review by itself: `next` in its answer says what the Work waits for now, often \
-the owner's Merge press, so tell the owner that and not that a review is coming. Reporting \
-Ready twice is harmless; the latest one counts. Name every open pull request of the Work \
-in one Ready.
-3. For another review after your first Ready, `POST {api}/review-request` with \
-`{{"command_id": "<a new id>", "pulls": ["<owner/repo#n>"], "note": "<why>"}}`; it replaces \
-the review that is open. You get one extra review per Work; for a third, ask the owner on \
-the issue first. If a review has given no verdict after about 30 minutes, ask for a new one \
-the same way; that does not count as your extra review.
-
-Fix each finding or say in your Ready why you leave it, and take serious security, data-loss \
-or correctness findings to the owner on the issue. A small safe fix after a pass is fine if \
-your Ready says why it needs no new review. End your turn while you wait: the deck wakes you \
-only for something you need to act on (findings, a failed check, a refused merge, a review \
-that could not start) and for messages from people or other Works, so you need no wake-on \
-and no polling.
-
-The deck merges when the latest Ready, the review, the required checks \
-({", ".join(into.required_checks) or "none"}) and the required tests \
-({", ".join(t.name for t in into.tests) or "none"}) all hold, and closes the issue; with \
-neither checks nor tests configured it does not merge, unless the repository is set to \
-review only (the review and the owner's Merge press are enough) or to agent tests (your \
-Ready and the review are enough). Never merge yourself. {_tests_paragraph(into)}
-"""
-
-
-def _tests_paragraph(into: WorkControllerRepository) -> str:
-    """Who runs the tests: the deck after each Ready, or the agent itself (#5908)."""
-    if into.agent_tests and not into.tests:
-        return (
-            "The deck runs no tests here: you pick and run the tests that show your change "
-            "works and breaks nothing near it, and the deck trusts your Ready. Name the "
-            "command you ran and its result in the attestation. "
-            # Agents split runs expecting them to overlap; 123 of 123 did not (#6406).
-            "Test commands sent in one message can run one after another, with no result "
-            "until the last ends: put the files in one command with its normal worker count, "
-            "or send the run most likely to fail alone first. "
-            + (
-                "Run the test files your change can reach, not the whole suite; when unsure, "
-                "add files. Run the whole suite only when you change something every test runs "
-                "through, such as the shared test setup or dependencies. After a fix, rerun "
-                "only what the fix can reach. A nightly run of every test on the base catches "
-                "what a pick missed."
-                if into.nightly_tests
-                else "When unsure what your change can reach, run the whole suite. No test "
-                "runs after yours: besides any required checks, your tests are "
-                "the only ones before merge and nothing runs on the base later, so pick wider "
-                "rather than narrower."
-            )
-        )
-    return (
-        "The deck runs the tests itself after each Ready, in this checkout, so have it at the "
-        "pushed head before you report Ready. To rerun a failed or flaky test, report Ready "
-        "again: tests that passed on that head are not run again."
-    )

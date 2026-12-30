@@ -472,8 +472,8 @@ class TreeLine:
 @dataclass(frozen=True)
 class EpicLine:
     """The line on top of an epic's Work and of each of its parts' (#6187): the epic, and its
-    parts in GitHub's order, so the list never moves under a finger. ``epic`` is None on the
-    epic's own page; ``parts`` is empty while its list is not known."""
+    parts. ``epic`` is None on the epic's own page; ``parts`` is empty while its list is not
+    known."""
 
     epic: TreeLine | None
     parts: tuple[TreeLine, ...]
@@ -482,6 +482,13 @@ class EpicLine:
     @property
     def done(self) -> str:
         return _issues_closed(self.counts)
+
+    @property
+    def listed(self) -> tuple[TreeLine, ...]:
+        """The parts that need the owner first and the done ones last (owner, #6881), each
+        group in GitHub's order. Working and waiting are one group: a part changes between
+        them often, and an open list must not move under a finger for that."""
+        return tuple(sorted(self.parts, key=lambda p: (p.kind == PART_DONE) - p.needs_you))
 
     @property
     def asks(self) -> str:

@@ -25,8 +25,8 @@ from ...models import (
     InjectResult,
     open_questions_id,
 )
-from ..instructions import SESSION_ROLES, SessionRole
 from ..runtime_socket_client import RuntimeSocketClient
+from ..session_roles import SESSION_ROLES, SessionRole
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +39,8 @@ WAKE_TIMEOUT_S = 10.0
 
 class ClaudeWorkerClient(RuntimeSocketClient):
     _runtime_label = "claude worker runtime"
+    # Why a chat cannot be rolled back, while its program does not offer it.
+    NO_REWIND = "The deck's runtime is too old to roll chats back; it needs a restart."
     # How long the runtime may stay continuously unreachable during a turn wait
     # before the wait gives up. A long delegation polls thousands of times, so a
     # single dropped connection must not be mistaken for a failed turn.
@@ -49,7 +51,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         self,
         account: Account,
         *,
-        on_change: Callable[[], None] | None = None,
+        on_change: Callable[..., None] | None = None,
         on_session_token: Callable[[str, str], None] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -57,7 +59,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         # The change feed rides the runtime socket; a client given its own transport
         # (a test's in-process runtime) has none and waits on the old cadence.
         self._use_feed = transport is None
-        self._on_change = on_change or (lambda: None)
+        self._on_change = on_change or (lambda *_: None)
         self._on_session_token = on_session_token or (lambda _token, _session_id: None)
         # session_id -> worker snapshot fields used by provider capabilities.
         self._owned: dict[str, dict] = {}
@@ -165,56 +167,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
                     session_token = worker.get("session_token")
                     if isinstance(session_token, str) and session_token:
                         self._on_session_token(session_token, session_id)
-                    pending = worker.get("pending_interaction")
-                    owned[session_id] = {
-                        "key": key,
-                        "cwd": worker.get("cwd"),
-                        "live": bool(worker.get("live")),
-                        "turn_active": bool(worker.get("turn_active")),
-                        # Newer runtimes include Claude-native background agents
-                        # in effective activity. Fall back to the outer turn for
-                        # compatibility while the web and runtime restart apart.
-                        "effective_activity": bool(
-                            worker.get(
-                                "effective_activity", worker.get("turn_active")
-                            )
-                        ),
-                        "stalled": bool(worker.get("stalled")),
-                        # Why this chat's worker died, when the runtime could
-                        # name it (#1546). Older runtimes omit it; absent means
-                        # "nothing to say", never a wrong reason.
-                        "exit_reason": str(worker.get("exit_reason") or ""),
-                        "exit_at": _stamp(worker.get("exit_at")),
-                        "last_result_at": worker.get("last_result_at", 0.0),
-                        # The durable "owes an answer" marker revival reads, and the
-                        # stamps that can cancel it (#3008). Older runtimes omit them,
-                        # which reads as no cut-off turn.
-                        "turn_open_at": _stamp(worker.get("turn_open_at")),
-                        "turn_closed_at": _stamp(worker.get("turn_closed_at")),
-                        "last_delivery_at": _stamp(worker.get("last_delivery_at")),
-                        "last_result_limit_reset_at": worker.get(
-                            "last_result_limit_reset_at", 0.0
-                        ),
-                        "pending_interaction": pending if isinstance(pending, dict) else None,
-                        # Older runtimes omit it; then a question shows only while the
-                        # turn is inside it, as before #3451.
-                        "open_questions": (
-                            questions
-                            if isinstance(questions := worker.get("open_questions"), dict)
-                            else None
-                        ),
-                        "bypass_permissions": bool(worker.get("bypass_permissions")),
-                        # Older runtimes omit the field; absence means the switch
-                        # is simply not offered yet, never that it is on.
-                        "bypass_permissions_available": bool(
-                            worker.get("bypass_permissions_available")
-                        ),
-                        # What a side chat of this one starts on (#2485).
-                        "model": worker.get("model"),
-                        "effort": worker.get("effort"),
-                        # The role the deck started it with; ``work`` may move (#3362).
-                        "role": worker.get("role"),
-                    }
+                    owned[session_id] = _entry(key, worker)
         revival = data.get("revival") if isinstance(data, dict) else None
         changed = (
             owned != self._owned
@@ -753,6 +706,60 @@ def _without_questions(box: object, closed: set[str]) -> dict | None:
         **box,
         "id": open_questions_id(str(question.get("id")) for question in left),
         "questions": left,
+    }
+
+
+def _entry(key: str, worker: dict) -> dict:
+    """What the web keeps of one worker in the runtime's picture."""
+    pending = worker.get("pending_interaction")
+    return {
+        "key": key,
+        "cwd": worker.get("cwd"),
+        "live": bool(worker.get("live")),
+        "turn_active": bool(worker.get("turn_active")),
+        # Newer runtimes include Claude-native background agents
+        # in effective activity. Fall back to the outer turn for
+        # compatibility while the web and runtime restart apart.
+        "effective_activity": bool(
+            worker.get(
+                "effective_activity", worker.get("turn_active")
+            )
+        ),
+        "stalled": bool(worker.get("stalled")),
+        # Why this chat's worker died, when the runtime could
+        # name it (#1546). Older runtimes omit it; absent means
+        # "nothing to say", never a wrong reason.
+        "exit_reason": str(worker.get("exit_reason") or ""),
+        "exit_at": _stamp(worker.get("exit_at")),
+        "last_result_at": worker.get("last_result_at", 0.0),
+        # The durable "owes an answer" marker revival reads, and the
+        # stamps that can cancel it (#3008). Older runtimes omit them,
+        # which reads as no cut-off turn.
+        "turn_open_at": _stamp(worker.get("turn_open_at")),
+        "turn_closed_at": _stamp(worker.get("turn_closed_at")),
+        "last_delivery_at": _stamp(worker.get("last_delivery_at")),
+        "last_result_limit_reset_at": worker.get(
+            "last_result_limit_reset_at", 0.0
+        ),
+        "pending_interaction": pending if isinstance(pending, dict) else None,
+        # Older runtimes omit it; then a question shows only while the
+        # turn is inside it, as before #3451.
+        "open_questions": (
+            questions
+            if isinstance(questions := worker.get("open_questions"), dict)
+            else None
+        ),
+        "bypass_permissions": bool(worker.get("bypass_permissions")),
+        # Older runtimes omit the field; absence means the switch
+        # is simply not offered yet, never that it is on.
+        "bypass_permissions_available": bool(
+            worker.get("bypass_permissions_available")
+        ),
+        # What a side chat of this one starts on (#2485).
+        "model": worker.get("model"),
+        "effort": worker.get("effort"),
+        # The role the deck started it with; ``work`` may move (#3362).
+        "role": worker.get("role"),
     }
 
 

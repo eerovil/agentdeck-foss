@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PROCEDURE = ROOT / "skills" / "review-fix-pr" / "PROCEDURE.md"
 
 
-def test_the_full_review_runs_once_and_the_fixes_get_one_cheap_lane():
+def test_the_full_review_runs_once_and_the_fixes_get_one_cheap_recheck():
     """#1002: nothing capped the review, so a worker re-reviewed its own fixes until a
     round came back empty. On #994 that was four rounds and 14 reviewers over a one-line
     label, for $43. The cap and the one thing that replaces the extra rounds both have to
@@ -14,18 +14,18 @@ def test_the_full_review_runs_once_and_the_fixes_get_one_cheap_lane():
     procedure = PROCEDURE.read_text()
 
     assert "The full review runs once per turn" in procedure
-    assert "## 2.5. Re-check the fixes — one lane" in procedure
+    assert "## 2.5. Re-check the fixes — once" in procedure
     assert "the fix re-check" in procedure
-    # The re-check is bounded in both directions: one lane, and no fix-of-the-fix round.
+    # The re-check is bounded in both directions: one re-check, and no fix-of-the-fix round.
     # It runs in the same chat at every effort (#5510).
     assert "run **exactly one**\nre-check yourself, in this chat" in procedure
     assert "do not run this step a second time on the fix-of-the-fix" in procedure
 
 
-def test_a_fix_that_adds_a_new_entry_point_gets_the_strong_lane():
+def test_a_fix_that_adds_a_new_entry_point_is_rechecked_as_new_code():
     """#1148: on store PR #2876 a pass fixed a missed export by adding a cron rescue command
     selecting on status="new" — also an unpaid order's state — which would have posted
-    abandoned orders as paid. The cheap lane's question ("is this fix broken?") cannot find
+    abandoned orders as paid. The fix re-check's question ("is this fix broken?") cannot find
     that; only reading the new command as new code can, and a whole second pass is an
     expensive way to buy that read."""
     procedure = PROCEDURE.read_text()
@@ -34,15 +34,15 @@ def test_a_fix_that_adds_a_new_entry_point_gets_the_strong_lane():
     assert "its re-check is the new-code\none instead" in procedure
     # The escalation is scoped by what the fix added, not by how large it is.
     assert "Editing the body of one that already exists is not a new entry point" in procedure
-    # It widens the lane, never the count — the #1002 cap and the dispatch briefs still hold.
-    assert "This is still **one** lane and still one full review this turn" in procedure
+    # It widens the question, never the count — the #1002 cap and the dispatch briefs still hold.
+    assert "This is still **one** re-check and still one full review this turn" in procedure
 
 
-def test_a_later_pass_reads_what_the_last_one_decided_and_lanes_do_not():
+def test_a_later_pass_reads_what_the_last_one_decided_and_the_review_does_not():
     """#1148: reruns kept re-arguing the same sub-threshold notes — missing locks, flag
     races, PII in debug logs — from scratch, because every pass starts blank. The Review
-    note is already written; reading it back is what stops the churn. Briefing the lanes
-    with it instead would blind the fresh pass that is the whole point of rerunning."""
+    note is already written; reading it back is what stops the churn. Bringing it
+    into the review instead would blind the fresh pass that is the whole point of rerunning."""
     procedure = PROCEDURE.read_text()
 
     assert "### What earlier passes already decided" in procedure
@@ -50,18 +50,20 @@ def test_a_later_pass_reads_what_the_last_one_decided_and_lanes_do_not():
         "## 1. Review"
     )
     assert "### Reconcile against the prior record" in procedure
-    # Orchestrator-only, and after the lanes report.
-    assert "not into any lane's brief" in procedure
-    assert "Step 1 uses the\nrecord after the lanes report, never before." in procedure
+    # Kept apart from the review, and used only after its findings are listed.
+    assert "**out of the review itself**" in procedure
+    assert (
+        "Step 1 uses the\nrecord after the review's findings are listed, never before." in procedure
+    )
     # It reports rather than suppresses.
     assert "still open — skipped in an earlier pass" in procedure
-    assert "nothing here suppresses a finding a lane can" in procedure
+    assert "nothing here suppresses a finding the review can" in procedure
     # And the note has to be written to be read back.
     assert "is also what a **later pass reads in step 0**" in procedure
 
 
 def test_the_branch_is_synced_onto_its_base_before_the_review_pins_a_sha():
-    """A rebase after the lanes ran invalidates the reviewed sha and buys a whole second
+    """A rebase after the review ran invalidates the reviewed sha and buys a whole second
     pass — which is exactly how #994 got its third round."""
     procedure = PROCEDURE.read_text()
     sync = procedure.index("Sync onto the base now")
@@ -116,7 +118,7 @@ def test_work_the_card_never_asked_for_is_reported_and_not_deleted():
     assert "### Beyond the card" in procedure
     assert "Beyond the card: nothing" in procedure
     # The architecture pass runs at every effort now, so the dimension is always there —
-    # but a lane can still come back unusable, and the line is not allowed to vanish with it.
+    # but a pass can still come back unusable, and the line is not allowed to vanish with it.
     assert "which is always there" in flat
     assert "came back unusable, compare the ask against the diff yourself" in flat
     # Reported whatever the dimension rated, and never fixed by unwinding the work.

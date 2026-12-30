@@ -63,7 +63,7 @@
   }
 
   // Where closing a chat goes, and over which stream. A chat page's own sidebar holds no
-  // list (#2603) and says `/` (session.html); a page a chat was opened over in-page — the
+  // list (#2603) and says `/` (chat_page.html); a page a chat was opened over in-page — the
   // Works, a Work, the chats view — is recorded as it is promoted (#2256).
   function listLayer() {
     var sidebar = document.querySelector('.session-layout > .session-sidebar');

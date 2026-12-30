@@ -24,6 +24,7 @@ from ..session_guide_markers import strip_session_guide
 from ..transcript_reader import (
     AGENT_TEXT,
     PROMPT,
+    IdsBefore,
     LineParser,
     NewestMessages,
     TranscriptMeta,
@@ -305,6 +306,7 @@ def _is_noise_user(text: str | None) -> bool:
             "<subagent_notification>",
             "<turn_aborted>",
             "# agents.md instructions for ",
+            "# agents.md instructions\n",
             "<instructions>",
         )
     ):
@@ -749,9 +751,33 @@ def _newest_models(path: Path) -> tuple[str | None, str | None]:
     return turn, saved or turn
 
 
+def _ids_before(seq: int, obj: dict) -> IdsBefore | None:
+    """Codex writes a person's message as a ``response_item`` and, on the very next line, as an
+    ``item_completed`` that carries the id it was sent with. So it was for all 6,607 messages of
+    two weeks (0.177.3 to 0.180.0, December 2026). One sent without an id has none here."""
+    payload = obj.get("payload")
+    if obj.get("type") != "event_msg" or not isinstance(payload, dict):
+        return None
+    item = payload.get("item")
+    if payload.get("type") != "item_completed" or not isinstance(item, dict):
+        return None
+    given, content = item.get("client_id"), item.get("content")
+    if item.get("type") != "UserMessage" or not isinstance(given, str) or not given:
+        return None
+    words = [
+        part | {"type": "input_text"}
+        for part in (content if isinstance(content, list) else ())
+        if isinstance(part, dict) and part.get("type") == "text"
+    ]
+    return IdsBefore(seq - 1, (given,), _text_content(words))
+
+
 class _CodexLineParser(LineParser):
     def event_from_line(self, seq: int, obj: dict) -> TranscriptEvent | None:
         return _event_from_line(seq, obj)
+
+    def ids_before(self, seq: int, obj: dict) -> IdsBefore | None:
+        return _ids_before(seq, obj)
 
     def model_from_line(self, obj: dict) -> str | None:
         return _named_model(obj, "turn_context")

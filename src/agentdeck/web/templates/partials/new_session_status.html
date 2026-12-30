@@ -35,9 +35,8 @@
     The chat started. <a href="{{ chat_url or ('/sessions/' ~ session_key) }}">Open it</a>.
   </span>
   {% elif starting_state == 'failed' %}
-  {# The refusal sentences already say the message survived, so this adds nothing
-     but the fact that it never reached a provider. #}
-  <span role="alert">{{ starting_message }} Nothing was sent.</span>
+  {# Said only of a start proven to have given the agent nothing (#6838). #}
+  <span role="alert">{{ starting_message }}{% if start.status.unsent %} Nothing was sent.{% else %} The chat may still have started — look in the chat list before you try again.{% endif %}</span>
   {% elif starting_state == 'lost' and lost_keep_looking %}
   <span role="status">The deck restarted while the chat was starting — still watching for it.</span>
   {% elif starting_state == 'lost' %}

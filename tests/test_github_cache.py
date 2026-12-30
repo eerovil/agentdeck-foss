@@ -872,3 +872,96 @@ def test_an_invalidation_outside_the_shim_keeps_its_whole_wait_after_the_queue(t
     threading.Timer(0.05, cache._write_lock.release).start()
     with cache._writing(budgeted=False) as wait:
         assert wait == cache.LOOP_WAIT_S
+
+
+# --- a notice against an answer (#6840) ---------------------------------------------------------
+
+
+def _at(minute, **fields):
+    return {"url": "u1", "updatedAt": f"2026-12-30T12:{minute:02}:00Z", **fields}
+
+
+OPEN = {"state": "OPEN", "mergedAt": None}
+MERGED = {"state": "MERGED", "mergedAt": "2026-12-30T12:05:00Z"}
+
+
+@pytest.mark.parametrize(
+    ("held", "answer", "stands"),
+    [
+        (_at(5, title="new"), _at(1, title="old"), "held"),
+        (_at(1, title="old"), _at(5, title="new"), "answer"),
+        (_at(5, title="a"), _at(5, title="b"), "answer"),
+        (_at(5, title="a"), {"title": "b"}, "answer"),
+        ({"title": "a"}, _at(5, title="b"), "answer"),
+        (_at(5, **MERGED), _at(9, **OPEN), "held"),
+        (_at(5, **MERGED), OPEN, "held"),
+        (_at(5, state="closed", is_pr=True, merged=True), _at(9, **OPEN), "held"),
+        (_at(5, **MERGED), _at(9, **MERGED), "answer"),
+        (_at(5, state="closed"), _at(9, **OPEN), "answer"),  # reopened
+    ],
+)
+async def test_the_newer_of_a_notice_and_an_answer_stands(tmp_path, held, answer, stands):
+    """B1-B3: by GitHub's own time, whichever arrived last; a merge is final."""
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    key = "pr-ref:v1:o/r:1"
+    cache.offer(key, GitHubMetadata(held))
+
+    async def fetch():
+        return GitHubMetadata(answer)
+
+    found = await cache.resolve(key, fetch, force=True)
+    assert found.value == cache.peek(key).value == {"held": held, "answer": answer}[stands]
+
+
+@pytest.mark.parametrize("stale_already", [False, True])
+@pytest.mark.parametrize(
+    ("notice", "left"),
+    [
+        (lambda cache, key: cache.update(key, lambda held: Revise(_at(5))), _at(5)),
+        (lambda cache, key: cache.offer(key, GitHubMetadata(_at(5))), _at(5)),
+        (lambda cache, key: cache.update(key, lambda held: Drop()), None),
+        (lambda cache, key: cache.expire(key), _at(1)),
+        (lambda cache, key: cache.invalidate(key), None),
+    ],
+    ids=["revise", "offer", "drop", "expire", "invalidate"],
+)
+async def test_a_notice_lets_go_of_a_question_under_way(tmp_path, notice, left, stale_already):
+    """B4: the late answer, here without a time to compare, does not write over it, and the
+    next reader asks at once."""
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    key = "issue:v1:o/r#1"
+    cache.offer(key, GitHubMetadata(_at(1)))
+    if stale_already:
+        cache.expire(key)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow():
+        started.set()
+        await release.wait()
+        return GitHubMetadata({"title": "late"})
+
+    async def fresh():
+        return GitHubMetadata(_at(9))
+
+    asking = asyncio.create_task(cache.resolve(key, slow, force=True))
+    await started.wait()
+    notice(cache, key)
+    release.set()
+    await asking
+    assert cache.peek(key).value == left
+    assert (await cache.resolve(key, fresh, force=True)).value == _at(9)
+
+
+async def test_a_list_keeps_the_rows_that_are_newer_than_its_answer(tmp_path):
+    """B5: item by item; which items there are is the answer's to say."""
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    key = "issue-list:v1:o/r"
+    one, two, three = _at(5, title="one"), _at(1, url="u2"), _at(1, url="u3")
+    cache.offer(key, GitHubMetadata([one, two, three]))
+    changed = _at(3, url="u2", title="two")
+
+    async def fetch():
+        return GitHubMetadata([_at(1, title="old"), changed])
+
+    await cache.resolve(key, fetch, force=True)
+    assert cache.peek(key).value == [one, changed]

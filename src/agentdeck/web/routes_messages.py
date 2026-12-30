@@ -21,7 +21,7 @@ from ..services_link import MESSAGES
 from ..work_claims import own_assignee
 from ..work_controller import policy
 from ..work_controller.first_message import first_message
-from ..work_drafts import MOST, TOPIC, Refused, clients_in, may_read
+from ..work_drafts import MESSAGES_COMMAND, MOST, TOPIC, Refused, clients_in, may_read
 from ..work_overview import work_href
 from ..work_threads import MATTER, OWNER, PLACE, ThreadLink, Unavailable, ask, fetch
 from . import new_work_start
@@ -471,8 +471,6 @@ def ask_about(
 
 
 async def _start(request: Request, repo: Any, into: Any, matter: matters.Matter, places: list):
-    from ..providers.instructions import MESSAGES_COMMAND
-
     text = matters.brief(matter, places, matter.asked, MESSAGES_COMMAND)
     try:
         outcome = await new_work_start.start_agent(
@@ -625,6 +623,7 @@ async def matter_work(request: Request, session_key: str, body: WorkRequest) -> 
     from .routes_works import _new_work_targets
 
     matter, store = _own_matter(request, session_key), controller_store(request)
+    account, _session, _provider = resolve_current_leg(request, session_key)
     if matter.became:
         own = store.new_work(matter.press)
         issue = str(own.result.get("issue") or "") if own and own.outcome == "done" else ""
@@ -654,7 +653,7 @@ async def matter_work(request: Request, session_key: str, body: WorkRequest) -> 
             ),
             "body": new_work.compose_body(body.body, press=matter.press),
             "early": "started",
-            **new_work_start.start_detail(repo, matter.press),
+            **new_work_start.start_detail(repo, matter.press, account.key),
         },
     )
     issue, wrong = await _file(request, matter)

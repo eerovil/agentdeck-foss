@@ -57,10 +57,6 @@ from .ports import (
 log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_S = 45
-# The runtime's Work workspace routes (#2149); `agentdeck.work_workspace_claims` owns them
-# and a test pins the spelling. A release removes worktrees, so it gets longer.
-WORK_WORKSPACE_ENSURE_PATH = "/work-workspaces/ensure"
-WORK_WORKSPACE_RELEASE_PATH = "/work-workspaces/release"
 WORK_WORKSPACE_CLAIMS_PATH = "/work-workspaces/claims"
 
 
@@ -122,9 +118,6 @@ def github_pull_request_url(value: object) -> str:
     return text if parts[3].isdigit() else ""
 
 
-# The deck publishes one usage snapshot per account and refuses new workers at its own ceiling;
-# these mirror that so the engine does not dispatch into an account the deck will turn away.
-USAGE_CEILING_PCT = 90.0
 USAGE_MAX_AGE_S = 1800.0
 # The reading at which an account stops being expensive and starts being unable. A window
 # reported this full, with its reset still ahead, will refuse the next turn rather than run
@@ -153,7 +146,6 @@ BOT_MARKER = "<!-- claude-bot -->"
 # posts a fresh findings list, and only the newest is what a worker still has to act on. The
 # reviewer skill in the review-chat repository ends each one with this marker; the heading is how
 # the ones posted before that marker existed are recognised.
-# The same spelling as ``issue_post.FINDINGS_MARKER``, which the deck appends to a review it posts.
 CHATGPT_REVIEW_MARKER = "<!-- chatgpt-review -->"
 _REVIEW_HEADING_RE = re.compile(r"\A/claude\s+Review findings for PR #\d")
 # How far back one retirement pass looks for the poller's own superseded comments (#2116). A
@@ -218,10 +210,6 @@ class Gh:
     env: dict = field(default_factory=dict)
     authority: str = ""
     token_source: Callable[[], str] | None = None
-    # What GitHub answered this instance's last failed call, and whether it looked like a
-    # hiccup a repeat may not meet (#2714). Cleared by the next call that succeeds.
-    last_failure: str = field(default="", repr=False, compare=False)
-    last_failure_transient: bool = field(default=False, repr=False, compare=False)
 
     def _environment(self) -> dict[str, str]:
         """The child environment. Raises ``github_authority.Refusal`` with no credential."""
@@ -271,7 +259,6 @@ class Gh:
         if args[:2] == ("api", "user") and done.returncode == 0:
             store.bind(credential, rate_limits.user_id(done.stdout or ""))
         store.record_headers(credential, readings)
-        self.last_failure, self.last_failure_transient = "", False
         if done.returncode != 0:
             # Name the missing grant or App permission in what the wake logs (#2289), and
             # only when GitHub's answer shows one; otherwise say what it did answer (#2714).
@@ -283,9 +270,6 @@ class Gh:
             for line in (hint, summary):
                 if line:
                     clean_stderr = f"{clean_stderr.rstrip()}\n{line}\n".lstrip("\n")
-            failed = github_authority.failed_responses(done.stderr or "")
-            self.last_failure = summary or hint or clean_stderr.strip()[-500:]
-            self.last_failure_transient = bool(failed) and all(r.transient for r in failed)
         return done.returncode, done.stdout or "", clean_stderr
 
     def json(self, *args: str) -> object | None:
@@ -427,7 +411,7 @@ def _before(stamp: str, other: str) -> bool:
 
 
 def _usage_snapshot(
-    usage_cache: Path | None, account: str, *, now: datetime | None = None
+    usage_cache: Path | None, account: str, *, now: datetime | None = None, any_age: bool = False
 ) -> dict | None:
     """This account's current published usage reading, or ``None`` when there isn't one.
 
@@ -455,20 +439,10 @@ def _usage_snapshot(
         fetched = datetime.fromisoformat(str(raw.get("fetched_at", "")))
     except ValueError:
         return None
-    if ((now or datetime.now(UTC)) - fetched).total_seconds() > USAGE_MAX_AGE_S:
+    age = ((now or datetime.now(UTC)) - fetched).total_seconds()
+    if age > USAGE_MAX_AGE_S and not any_age:
         return None  # a stale snapshot is not evidence of anything
     return raw
-
-
-def _reported_percentages(raw: dict) -> list[float]:
-    return [
-        value
-        # ``month_pct`` is the billing-cycle meter (#730) and is absent from
-        # every cache file written before it existed, which reads as "no such
-        # window" rather than as zero.
-        for _window, key, _resets in USAGE_WINDOW_KEYS
-        if isinstance(value := raw.get(key), int | float)
-    ]
 
 
 def account_window_readings(
@@ -480,11 +454,10 @@ def account_window_readings(
 ) -> tuple[tuple[str, float, datetime], ...]:
     """Every window this account reports with **both** a percentage and a reset boundary.
 
-    ``account_usage_pct`` answers "how full", which needs no boundary. A caller asking how
-    fast a window is being spent needs the boundary too, and a window missing one is left
-    out rather than paired with a guessed one. ``planned_reset`` is a person's planned reset
-    of this account (#3379), which the caller reads from the deck's database; it ends the
-    budget windows early.
+    A caller asking how fast a window is being spent needs the boundary, and a window missing
+    one is left out rather than paired with a guessed one. ``planned_reset`` is a person's
+    planned reset of this account (#3379), which the caller reads from the deck's database; it
+    ends the budget windows early.
     """
     raw = _usage_snapshot(usage_cache, account, now=now)
     if raw is None:
@@ -496,12 +469,9 @@ def account_window_readings(
         pct = raw.get(pct_key)
         if not isinstance(pct, int | float) or isinstance(pct, bool):
             continue
-        try:
-            resets_at = datetime.fromisoformat(str(raw.get(resets_key, "")))
-        except ValueError:
+        resets_at = _placed(raw.get(resets_key))
+        if resets_at is None:
             continue
-        if resets_at.tzinfo is None:
-            continue  # an instant we cannot place is not a boundary
         if planned is not None and window in _BUDGET_WINDOW_SECONDS:
             resets_at = min(resets_at, planned)
         readings.append((window, float(pct), resets_at))
@@ -609,22 +579,6 @@ def account_budget_pace(
     return pace
 
 
-def account_usage_pct(
-    usage_cache: Path | None, account: str, *, now: datetime | None = None
-) -> float | None:
-    """The fullest window this account actually reports, or ``None`` when unknown.
-
-    This is the measured number only — never an estimate of what running sessions might go on
-    to spend. A caller comparing accounts to each other needs the reading it can defend, and
-    ``account_has_room`` deliberately blends in a forward-looking reserve that this must not.
-    """
-    raw = _usage_snapshot(usage_cache, account, now=now)
-    if raw is None:
-        return None
-    percentages = _reported_percentages(raw)
-    return max(percentages) if percentages else None
-
-
 def account_refusal_detail(
     usage_cache: Path | None, account: str, *, now: datetime | None = None
 ) -> tuple[str, datetime | None]:
@@ -638,18 +592,32 @@ def account_refusal_detail(
     cannot run a turn until every one of them has reset. It is ``None`` when the account is
     not refusing at all, and also when it refuses for a reason with no readable boundary —
     the two are told apart by the reason string, which is empty only in the first case.
+
+    The rule itself is ``account_health.full_windows``, shared with everyone who picks an
+    account (#6894). A window that is full until a known time stays full however old the
+    reading gets.
     """
+    from ..providers import account_health  # not at the top: every engine command would pay
+
     moment = now or datetime.now(UTC)
-    reason = ""
-    clears_at: datetime | None = None
-    for window, pct, resets_at in account_window_readings(usage_cache, account, now=moment):
-        if pct < REFUSAL_PCT or resets_at <= moment:
-            continue
-        if not reason:
-            reason = f"{window} window at {pct:.0f}% until {resets_at.isoformat()}"
-        if clears_at is None or resets_at > clears_at:
-            clears_at = resets_at
-    return reason, clears_at
+    raw = _usage_snapshot(usage_cache, account, now=moment, any_age=True)
+    if raw is None:
+        return "", None
+    windows = [
+        (window, raw.get(pct_key), _placed(raw.get(resets_key)))
+        for window, pct_key, resets_key in USAGE_WINDOW_KEYS
+    ]
+    fetched_at = datetime.fromisoformat(str(raw["fetched_at"]))
+    return account_health.full_windows(windows, fetched_at=fetched_at, now=moment)
+
+
+def _placed(value: object) -> datetime | None:
+    """A reset time, or None: an instant we cannot place is not a boundary."""
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
 
 
 def account_refusal(usage_cache: Path | None, account: str, *, now: datetime | None = None) -> str:
@@ -663,23 +631,10 @@ def account_refusal(usage_cache: Path | None, account: str, *, now: datetime | N
     (#1519). Skipping such an account withholds nothing; it moves the same work somewhere it
     can actually run.
 
-    Ignorance answers ``""``. A missing, unparseable or stale cache is not evidence that an
-    account is blocked, and ``_usage_snapshot`` already refuses to read a stale one.
+    Ignorance answers ``""``. A missing or unparseable cache is not evidence that an account
+    is blocked, and an old one is only for a window it says is full until a later time.
     """
     return account_refusal_detail(usage_cache, account, now=now)[0]
-
-
-def account_has_room(
-    usage_cache: Path | None,
-    account: str,
-    *,
-    ceiling: float = USAGE_CEILING_PCT,
-    five_hour_reserve_pct: float = 0.0,
-    now: datetime | None = None,
-) -> bool:
-    """Compatibility helper: model usage no longer withholds work (#1497)."""
-    del usage_cache, account, ceiling, five_hour_reserve_pct, now
-    return True
 
 
 @dataclass
@@ -736,9 +691,6 @@ class GitHubAdapter:
 
     def _slug(self, repo: str) -> str:
         return f"{self.org}/{repo}"
-
-    def _moment(self) -> datetime:
-        return self.now or datetime.now(UTC)
 
     # --- authorization input (#110: the engine decides what this means) ---
 

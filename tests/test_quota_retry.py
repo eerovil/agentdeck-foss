@@ -2,10 +2,14 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+from chat_rows import save
+from scan_state import from_scan, retry_for
+
+from agentdeck.chats import Kind
 from agentdeck.db import Db
 from agentdeck.inject import InjectionStatus, QueuedMessage
 from agentdeck.models import Capability, InjectResult, Session, SessionStatus
-from agentdeck.quota_retry import QuotaRetryService, message_for
+from agentdeck.quota_retry import QuotaRetryService
 from agentdeck.scheduled_messages import ScheduledMessageService
 
 
@@ -27,9 +31,13 @@ def test_quota_retry_is_one_durable_message_for_the_provider_boundary(tmp_path):
     reset = now + timedelta(hours=1)
     session = _session(reset)
     store = Db(tmp_path / "agentdeck.db")
-    scheduled = ScheduledMessageService(store, None, lambda _chat: None)
+    scheduled = ScheduledMessageService(store, None, lambda _chat: None, doing=from_scan)
     service = QuotaRetryService(
-        lambda: (session,), lambda key: key, scheduled.schedule, scheduled.exists
+        lambda: (session,),
+        lambda key: key,
+        scheduled.schedule,
+        scheduled.exists,
+        look=lambda: from_scan,
     )
 
     assert service.reconcile(now=now) == 1
@@ -45,24 +53,51 @@ def test_quota_retry_is_one_durable_message_for_the_provider_boundary(tmp_path):
     # #4074: the person's cancel stands, through the next pass and a restart.
     assert message.id in scheduled.cancelled_retry_ids()
     assert service.reconcile(now=now + timedelta(minutes=2)) == 0
-    restarted = ScheduledMessageService(store, None, lambda _chat: None)
+    restarted = ScheduledMessageService(store, None, lambda _chat: None, doing=from_scan)
     assert message.id in restarted.cancelled_retry_ids()
     # A later limit stop is a new retry, which the old cancel says nothing about.
-    later = message_for(_session(reset + timedelta(hours=5)), now=now)
+    later = retry_for(_session(reset + timedelta(hours=5)), now=now)
     assert later is not None and scheduled.schedule(later) is not None
     assert later.id in scheduled.pending_ids()
     assert later.id not in scheduled.cancelled_retry_ids()
 
 
+def test_j9_two_programs_that_plan_the_same_retry_at_once_save_one(tmp_path):
+    """#6911: at an update the old background program and the new one both plan."""
+    now = datetime(2026, 10, 12, 16, 10, tzinfo=UTC)
+    session = _session(now + timedelta(hours=1))
+    stores = [Db(tmp_path / "agentdeck.db") for _ in range(3)]
+    programs = [ScheduledMessageService(store, None, lambda _chat: None) for store in stores]
+
+    def plans(scheduled, exists):
+        return QuotaRetryService(
+            lambda: (session,),
+            lambda key: key,
+            scheduled.schedule,
+            exists,
+            look=lambda: from_scan,
+        )
+
+    # Neither sees the other's row before it saves its own.
+    for scheduled in programs[:2]:
+        plans(scheduled, lambda _id: False).reconcile(now=now)
+    (message,) = stores[2].load_visible_scheduled_messages("chat-1")
+    assert programs[2].cancel(message.id, message.chat_id)
+    for exists in (lambda _id: False, programs[2].exists):  # a restarted one
+        plans(programs[2], exists).reconcile(now=now)
+    assert message.id not in programs[0].pending_ids()
+
+
 def test_quota_retry_is_only_scheduled_for_the_current_chat_leg(tmp_path):
     session = _session(datetime(2026, 10, 12, 17, 10, tzinfo=UTC))
     store = Db(tmp_path / "agentdeck.db")
-    scheduled = ScheduledMessageService(store, None, lambda _chat: None)
+    scheduled = ScheduledMessageService(store, None, lambda _chat: None, doing=from_scan)
     service = QuotaRetryService(
         lambda: (session,),
         lambda _key: "claude_code:main:newer-leg",
         scheduled.schedule,
         scheduled.exists,
+        look=lambda: from_scan,
     )
 
     assert service.reconcile() == 0
@@ -74,13 +109,15 @@ def test_a_chat_without_a_retry_is_never_looked_up(tmp_path):
     failed = _session(datetime(2026, 10, 12, 17, 10, tzinfo=UTC))
     quiet = _session(failed.automatic_retry_at, key="claude_code:main:quiet")
     quiet.turn_failed = False
-    scheduled = ScheduledMessageService(Db(tmp_path / "agentdeck.db"), None, lambda _chat: None)
+    store = Db(tmp_path / "agentdeck.db")
+    scheduled = ScheduledMessageService(store, None, lambda _chat: None, doing=from_scan)
     looked_up = []
     service = QuotaRetryService(
         lambda: (quiet, failed),
         lambda key: looked_up.append(key) or key,
         scheduled.schedule,
         scheduled.exists,
+        look=lambda: from_scan,
     )
 
     assert service.reconcile() == 1
@@ -90,8 +127,8 @@ def test_a_chat_without_a_retry_is_never_looked_up(tmp_path):
 def test_only_scheduled_or_dispatching_quota_rows_are_pending(tmp_path):
     session = _session(datetime(2026, 10, 12, 17, 10, tzinfo=UTC))
     store = Db(tmp_path / "agentdeck.db")
-    scheduled = ScheduledMessageService(store, None, lambda _chat: None)
-    retry = message_for(session)
+    scheduled = ScheduledMessageService(store, None, lambda _chat: None, doing=from_scan)
+    retry = retry_for(session)
     assert retry is not None
     assert scheduled.schedule(retry) is not None
     assert retry.id in scheduled.pending_ids()
@@ -109,6 +146,8 @@ def test_only_scheduled_or_dispatching_quota_rows_are_pending(tmp_path):
 
 
 class _Injector:
+    saves_at_once = False
+
     def __init__(self) -> None:
         self.calls = []
 
@@ -136,6 +175,7 @@ async def _dispatch(store, target):
         store,
         injector,
         lambda _chat: SimpleNamespace(account=object(), session=target, provider=object()),
+        doing=from_scan,
     )
     await service.dispatch_due(datetime.now(UTC) + timedelta(days=2))
     await asyncio.gather(*service._chat_tasks.values())
@@ -146,7 +186,7 @@ async def test_due_quota_retry_continues_the_same_still_failed_chat(tmp_path):
     reset = datetime.now(UTC) - timedelta(seconds=1)
     session = _session(reset)
     store = Db(tmp_path / "agentdeck.db")
-    assert store.record_scheduled_message(message_for(session)) is not None
+    assert store.record_scheduled_message(retry_for(session)) is not None
 
     injector = await _dispatch(store, session)
 
@@ -159,7 +199,7 @@ async def test_due_quota_retry_is_cancelled_after_the_chat_moves_on(tmp_path):
     source = _session(reset)
     successor = _session(reset, key="claude_code:alt:successor")
     store = Db(tmp_path / "agentdeck.db")
-    assert store.record_scheduled_message(message_for(source)) is not None
+    assert store.record_scheduled_message(retry_for(source)) is not None
 
     injector = await _dispatch(store, successor)
 
@@ -174,7 +214,7 @@ def test_a_retry_that_would_not_be_sent_is_hidden_but_kept(tmp_path):
 
     reset = datetime.now(UTC) + timedelta(hours=1)
     source = _session(reset)
-    retry = message_for(source)
+    retry = retry_for(source)
     store = Db(tmp_path / "agentdeck.db")
     current = [source]
     unscanned = set()
@@ -185,6 +225,7 @@ def test_a_retry_that_would_not_be_sent_is_hidden_but_kept(tmp_path):
         lambda _chat: None,
         current_session=lambda _chat: current[0],
         session_known=lambda key: key not in unscanned,
+        doing=from_scan,
     )
     assert scheduled.schedule(retry) is not None
     held = ScheduledMessage(
@@ -213,9 +254,7 @@ def test_a_retry_that_would_not_be_sent_is_hidden_but_kept(tmp_path):
         (None, both),
         # Found on disk before its runtime has reported it.
         (
-            replace(
-                source, turn_failed=False, automatic_retry_at=None, capabilities=frozenset()
-            ),
+            replace(source, turn_failed=False, automatic_retry_at=None, capabilities=frozenset()),
             both,
         ),
         # A moved chat's new leg is known by its key alone.
@@ -258,27 +297,35 @@ def _account(key: str):
 
 
 def _moves(tmp_path, session, accounts, *, repository="owner/repo", started=None, choice=None):
-    from agentdeck.usage_move import UsageMoveService
+    from agentdeck.usage_move import MovePlanner, UsageMoveService
 
     started = [] if started is None else started
     store = Db(tmp_path / "agentdeck.db")
 
     async def start(move):
         # As ``start_moved_leg`` does at the provider boundary.
-        store.mark_continued_chat_dispatched(move.token)
+        source = move.session.key
+        save(store, lambda chats: chats.claim(Kind.CONTINUATION, move.token, source))
+        save(store, lambda chats: chats.hand_over(move.token))
         started.append(move)
         return "started"
 
-    service = UsageMoveService(
+    planner = MovePlanner(
         lambda: (session,),
         lambda key: key,
         lambda _session: repository,
         lambda _repository: [_account(key) for key in accounts],
         lambda: tmp_path / "usage",
         store,
-        start,
         start_choice=lambda _session: choice,
+        look=lambda: from_scan,
     )
+
+    async def plan(now, but):
+        return planner.plan(now, but)
+
+    service = UsageMoveService(plan, planner.still, store, start)
+    service.planner = planner
     return service, started
 
 
@@ -315,7 +362,12 @@ async def test_a_work_chat_the_limit_stopped_moves_once_to_the_next_listed_accou
     from agentdeck.usage_move import move_token
 
     later = replace(session, automatic_retry_at=now + timedelta(hours=3))
-    Db(tmp_path / "agentdeck.db").reserve_continued_chat_start(move_token(later), later.key)
+    save(
+        Db(tmp_path / "agentdeck.db"),
+        lambda chats: chats.claim(
+            Kind.CONTINUATION, move_token(later, from_scan(later)), later.key
+        ),
+    )
     resumed, started_resumed = _moves(tmp_path, later, accounts)
     assert await resumed.reconcile(now=now) == 1
     assert len(started_resumed) == 1
@@ -349,6 +401,13 @@ async def test_a_stopped_chat_waits_when_it_cannot_usefully_move(tmp_path, monke
     service, started = _moves(tmp_path, far, both, choice=StartChoice("claude_code:alt"))
     assert await service.reconcile(now=now) == 0
     assert started == []
+    # A pick that cannot be read is not "no pick" (#6838): the next pass asks again.
+    unread = replace(far, automatic_retry_at=now + timedelta(hours=4))
+    service, started = _moves(tmp_path, unread, both)
+    read, service.planner._start_choice = service.planner._start_choice, lambda _session: 1 / 0
+    assert await service.reconcile(now=now) == 0
+    service.planner._start_choice = read
+    assert await service.reconcile(now=now) == 1
     later = replace(far, automatic_retry_at=now + timedelta(hours=3))
     picked = StartChoice(model="opus", effort="high")
     service, started = _moves(tmp_path, later, both, choice=picked)
@@ -375,7 +434,7 @@ async def test_a_move_that_started_nothing_is_tried_again_after_a_pause(tmp_path
         await start(move)
         outcome = outcomes.pop(0)
         if outcome == RETRY:  # as ``start_moved_leg`` frees its fence when nothing started
-            service._db.release_continued_chat_start(move.token)
+            save(service._db, lambda chats: chats.let_go(move.token))
         return outcome
 
     service._start = flaky
@@ -402,7 +461,7 @@ async def test_a_retry_is_made_at_its_time_with_no_chat_changing(tmp_path, monke
         if outcome == usage_move.RETRY:
             # A refusal slower than the retry pause: its deadline counts from here.
             await asyncio.sleep(0.05)
-            service._db.release_continued_chat_start(move.token)
+            save(service._db, lambda chats: chats.let_go(move.token))
         else:
             moved.set()
         return outcome

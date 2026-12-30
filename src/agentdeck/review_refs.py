@@ -60,6 +60,10 @@ class ReviewBusy(ReviewError):
     """No review could start now, though nothing is wrong with the request. Ask again later."""
 
 
+class ReviewFault(ReviewError):
+    """Git failed on the review's checkout, often only for a moment (#6887)."""
+
+
 def normalise(target: str) -> tuple[str, int]:
     """`owner/repo` and an issue number, or a refusal naming what was given.
 

@@ -15,16 +15,16 @@ import json
 import logging
 import sqlite3
 import threading
-import uuid
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from .chat_identity import ChatIdentity, ChatLinkConflict
+from .chat_facts import SaveLine
+from .chats import By, ChatIdentity, ChatReads, Chats, ChatSnapshot, Kind, Refused
 from .composer_phrases import ComposerPhrase
 from .context_delivery import ContextDelivery
 from .db_migrations import apply_ordered_migrations
@@ -34,18 +34,14 @@ from .host_stats import HostStats
 from .matters import SCHEMA as _MATTERS_SCHEMA
 from .matters import MatterStore
 from .models import (
-    AttentionReport,
-    GeneratedTitle,
     IssueRef,
     PollerReviewVerdict,
-    PullRequestRef,
-    Session,
     UsageSnapshot,
 )
 from .question_answer_store import SCHEMA as _QUESTION_SCHEMA
 from .question_answer_store import QuestionAnswerStore
-from .questions import OpenQuestion
 from .review_history import ShippedHead
+from .saving import NotRead, Statement
 from .scheduled_messages import (
     AGENT_NOT_LOADED_REASON,
     MAYBE_SENT_REASON,
@@ -69,7 +65,6 @@ from .work_threads import SCHEMA as _WORK_THREADS_SCHEMA
 from .work_threads import WorkThreadStore
 
 if TYPE_CHECKING:
-    from .start_text import StartText
     from .work_actions import WorkActionPress
     from .work_date import WorkDate
     from .work_resolution import LiveCheck, WorkResolution
@@ -83,17 +78,11 @@ class _BatchRaced(Exception):
     """A batch member moved on before its batch was stored: roll the batch back."""
 
 
-# A chat message the operator also posted to the Work's issue (#2416). It is reserved in the
-# ``work_actions`` ledger under the same at-most-once rules as a press, but it is not a Work
-# action, so the Work's own reads leave it out.
-ISSUE_POST_ACTION = "post_to_issue"
 # A Claude or Codex reviewer's plain comment the deck posted on its card (#2814). The same
 # ledger and rules, and likewise not a press on the Work.
 REVIEWER_COMMENT_ACTION = "reviewer_comment"
 #: The start of a pending note's id when it says a separate guide changed (#6012).
 GUIDE_NOTE_PREFIX = "guide-changed:"
-#: A changed start text's note (#6669): base, held text, the change told before, today's text.
-START_NOTE_PREFIX = "start-text:"
 
 
 def _escape_like(value: str) -> str:
@@ -160,13 +149,6 @@ _DELIVERABLE_SCHEDULED_MESSAGE = (
 )
 
 
-#: The agent stored last in the chain of the chat ``{chat}`` names, its alias followed (#5625).
-_NEWEST_LEG = (
-    "(SELECT session_key FROM chat_legs WHERE chat_id = COALESCE("
-    "(SELECT chat_id FROM chat_aliases WHERE alias_chat_id = {chat}), {chat})"
-    " ORDER BY position DESC LIMIT 1)"
-)
-
 
 def _held_attachments(value: object) -> tuple[HeldAttachment, ...]:
     """Decode a held message's uploads, which this module wrote itself."""
@@ -232,18 +214,6 @@ class _WorkLinks(NamedTuple):
     starts: dict[str, tuple[str, str]]  # Work id -> (chat id, session key) of its first start
 
 
-# Each Work's own agent chat (#3597): the chat its start token names, else, for a start that
-# took a chat begun before its issue (#3590), the first side chat bound after the start.
-_OWN_CHAT_CTE = (
-    "WITH own AS ("
-    " SELECT a.work_id, COALESCE(t.session_key, ("
-    "  SELECT b.session_key FROM session_work_bindings b"
-    "  WHERE b.work_id = a.work_id AND b.evidence = 'side_chat'"
-    "  AND b.bound_at >= a.reserved_at ORDER BY b.bound_at LIMIT 1"
-    " )) AS session_key"
-    " FROM work_actions a LEFT JOIN session_tokens t ON t.token = a.action_id"
-    " WHERE a.action_id LIKE 'work-start-%')"
-)
 
 
 class StartChoice(NamedTuple):
@@ -296,10 +266,6 @@ def _json_strings(text: Any) -> list[str]:
     return [str(item).lower() for item in value if isinstance(item, str)]
 
 
-class NotSaved(sqlite3.Error):
-    """A write its caller asked to be sure of did not land; nothing of it was stored."""
-
-
 class RoutingStoreError(Exception):
     """The routing store could not answer. Never read as "nothing is frozen"."""
 
@@ -312,7 +278,11 @@ CREATE TABLE IF NOT EXISTS usage_history (
     seven_day_pct REAL,
     -- Billing-cycle meter (#730, Cursor). Added after this table shipped, so
     -- ordered migration 6 is what puts it on an existing database.
-    month_pct REAL
+    month_pct REAL,
+    -- When each window was to reset (#6894, migration 35). Empty on older rows.
+    five_hour_resets_at TEXT,
+    seven_day_resets_at TEXT,
+    month_resets_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_usage_acct_ts
     ON usage_history(account_key, ts);
@@ -627,7 +597,7 @@ CREATE TABLE IF NOT EXISTS session_work_bindings (
     bound_at TEXT NOT NULL,
     PRIMARY KEY (session_key, work_id)
 );
--- ``_OWN_CHAT_CTE`` asks once per started Work for its first side chat (#4639).
+-- ``Db._own_chats`` asks once per started Work for its first side chat (#4639).
 CREATE INDEX IF NOT EXISTS idx_session_work_bindings_work
     ON session_work_bindings(work_id, evidence, bound_at);
 -- Empty and unused since #6700: side chats are started from a chat's page, not a Work's.
@@ -1322,12 +1292,6 @@ CREATE TABLE IF NOT EXISTS guide_texts (
     fingerprint TEXT NOT NULL,
     changed_at TEXT
 );
--- Start texts a running chat was told the changes of (#6669), by fingerprint, so its next
--- change is compared with what it was told. Kept while such a note is.
-CREATE TABLE IF NOT EXISTS start_texts (
-    fingerprint TEXT PRIMARY KEY,
-    text TEXT NOT NULL
-);
 -- The rules each message to a chat carried (#6674), empty when none, so a retry under the same
 -- id carries the same and the next message knows of one still on its way. Written before the
 -- hand-over; deleted when the message was surely not sent.
@@ -1468,69 +1432,6 @@ def _is_schema_error(exc: sqlite3.Error) -> bool:
     )
 
 
-@dataclass(frozen=True)
-class SideChatFork:
-    """A chat's side chat in its message box (#4313), as ``chat_forks`` records it.
-
-    ``session_key`` is None until the provider names the started chat.
-    """
-
-    token: str
-    source_session_key: str
-    source_seq: int
-    action_id: str | None
-    reserved_at: str
-    cut_ref: str | None
-    seen_session_key: str | None
-    seen_seq: int | None
-    session_key: str | None
-
-
-@dataclass
-class ChatSnapshot:
-    """In-memory mirror of ``chat_legs`` and ``chat_aliases`` (#1291).
-
-    ``legs_by_chat`` holds each chat's legs in position order, ``chat_by_session``
-    is the reverse lookup, and ``aliases`` maps an absorbed chat id to the one
-    that swallowed it — the same three facts the two SELECTs used to fetch.
-
-    A caller that walks every session takes one of these from ``chat_snapshot``
-    and reads it directly, so the whole pass pays one freshness check rather
-    than one per session. It is a view, not a copy: it stays valid for the
-    synchronous pass that took it, and is not something to hold across an await.
-    """
-
-    legs_by_chat: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    chat_by_session: dict[str, str] = field(default_factory=dict)
-    aliases: dict[str, str] = field(default_factory=dict)
-    # Same-process writers update this view in place, while a commit from the
-    # runtime's chat-table commit replaces it (``chat_index_stamp``). Readers that
-    # retain derived state can therefore key on object identity plus revision
-    # without copying all three maps (#1347).
-    revision: int = 0
-
-    def chat_by_id(self, chat_id: str) -> ChatIdentity | None:
-        """Resolve a chat id, following an absorbed chat's alias to its owner."""
-        seen: set[str] = set()
-        current = chat_id
-        while current not in seen:
-            seen.add(current)
-            legs = self.legs_by_chat.get(current)
-            if legs:
-                return ChatIdentity(current, legs)
-            alias_target = self.aliases.get(current)
-            if alias_target is None:
-                return None
-            current = alias_target
-        return None
-
-    def chat_for_session(self, session_key: str) -> ChatIdentity | None:
-        chat_id = self.chat_by_session.get(session_key)
-        if chat_id is None:
-            return None
-        return ChatIdentity(chat_id, self.legs_by_chat[chat_id])
-
-
 class _ReadConnection(sqlite3.Connection):
     """A thread's read connection; a subclass so ``Db`` can hold it by weak reference, and so
     ``close`` waits for a read under way: its thread holds ``busy`` for each read. Closing
@@ -1635,7 +1536,6 @@ class Db(
         self.context_retention_days = context_retention_days
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._saving = threading.local()  # set inside ``saving``
         self._conn = sqlite3.connect(str(path), timeout=OPEN_LOCK_WAIT_S, check_same_thread=False)
         # Each thread's own read-only connection, for plain reads that touch no in-memory
         # mirror (#4881). Under WAL they never wait on each other or on the writer, where on
@@ -1655,12 +1555,7 @@ class Db(
         # dispatching scheduled message), so after a power cut a message sent in its last
         # seconds may be sent again. The owner chose this trade on #4894, that risk included.
         use_wal(self._conn)
-        # Read-mostly mirror of chat_legs/chat_aliases; see the chat identity
-        # section for why it exists and how it stays fresh (#1291).
-        self._chat_index: ChatSnapshot | None = None
-        self._chat_index_version: int | None = None
-        self._chat_index_stamp: int | None = None
-        self._chat_index_rowid = 0
+        self._saves: SaveLine | None = None
         # Work ids already in ``works``, so a repeated sighting costs no write.
         self._known_work_ids: set[str] = set()
         # What ``session_work_bindings`` last read.
@@ -1676,7 +1571,6 @@ class Db(
             # Upgrade the tables that already exist first; ``_SCHEMA`` then
             # creates any missing table directly in its current shape.
             ensure_deck_schema(self._conn)
-            self._backfill_chat_identities()
         self._prune_usage_history()
         self.prune_context_deliveries(self.context_retention_days)
 
@@ -2160,62 +2054,6 @@ class Db(
             self._log_failure("context delivery prune", exc)
             return 0
 
-    def _backfill_chat_identities(self) -> None:
-        """Give every session already known to this database one stable chat."""
-        missing = self._conn.execute(
-            "SELECT s.session_key FROM sessions_seen AS s"
-            " LEFT JOIN chat_legs AS l ON l.session_key = s.session_key"
-            " WHERE l.session_key IS NULL ORDER BY s.first_seen, s.session_key"
-        ).fetchall()
-        for (session_key,) in missing:
-            self._ensure_session_chat_conn(str(session_key))
-
-    def reserve_continued_chat_start(self, token: str, source_session_key: str) -> str | None:
-        """Reserve a callback, or return the state a prior attempt reached."""
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    "INSERT OR IGNORE INTO continued_chat_starts"
-                    " (token, source_session_key, state, reserved_at)"
-                    " VALUES (?, ?, 'reserved', ?)",
-                    (token, source_session_key, datetime.now(UTC).isoformat()),
-                )
-                if cursor.rowcount == 1:
-                    return "new"
-                row = self._conn.execute(
-                    "SELECT state FROM continued_chat_starts WHERE token = ?", (token,)
-                ).fetchone()
-                return str(row[0]) if row else None
-        except sqlite3.Error as exc:
-            self._log_failure("continued_chat_starts write", exc)
-            return None
-
-    def mark_continued_chat_dispatched(self, token: str) -> bool:
-        """Fence an attempt immediately before provider I/O becomes uncertain.
-
-        True only when this call moved a ``reserved`` row to ``dispatched``, so a caller that
-        must not start without the fence (the usage move, #3362) can fail closed.
-        """
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    "UPDATE continued_chat_starts SET state = 'dispatched'"
-                    " WHERE token = ? AND state = 'reserved'",
-                    (token,),
-                )
-                return cursor.rowcount == 1
-        except sqlite3.Error as exc:
-            self._log_failure("continued_chat_starts write", exc)
-            return False
-
-    def release_continued_chat_start(self, token: str) -> None:
-        """Release only after start_new proves it wrote nothing."""
-        try:
-            with self._lock, self._conn:
-                self._conn.execute("DELETE FROM continued_chat_starts WHERE token = ?", (token,))
-        except sqlite3.Error as exc:
-            self._log_failure("continued_chat_starts write", exc)
-
     # --- durability seam ------------------------------------------------
     # Every persisting method funnels through these, so the lock, the transaction,
     # and the "a DB error is non-fatal — log at debug and degrade" policy live in
@@ -2238,26 +2076,7 @@ class Db(
             level = logging.DEBUG
         log.log(level, "db %s failed: %s", what, exc)
 
-    @contextmanager
-    def saving(self) -> Iterator[None]:
-        """Make the ``_write`` calls inside land together or not at all, and raise ``NotSaved``
-        when they did not (#6732): an agent is told "saved" only after this. Only ``_write``
-        may be called inside; anything else that takes the lock would wait for itself."""
-        try:
-            with self._lock, self._conn:
-                self._saving.on = True
-                try:
-                    yield
-                finally:
-                    self._saving.on = False
-        except sqlite3.Error as exc:
-            self._log_failure("grouped write", exc)
-            raise NotSaved(str(exc)) from exc
-
     def _write(self, sql: str, params: tuple = ()) -> bool:
-        if getattr(self._saving, "on", False):
-            self._conn.execute(sql, params)
-            return True
         try:
             with self._lock, self._conn:
                 self._conn.execute(sql, params)
@@ -2350,14 +2169,23 @@ class Db(
     def record_usage(self, snapshot: UsageSnapshot) -> None:
         self._write(
             "INSERT INTO usage_history"
-            "(account_key, ts, five_hour_pct, seven_day_pct, month_pct)"
-            " VALUES (?, ?, ?, ?, ?)",
+            "(account_key, ts, five_hour_pct, seven_day_pct, month_pct,"
+            " five_hour_resets_at, seven_day_resets_at, month_resets_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 snapshot.account_key,
                 snapshot.fetched_at.isoformat(),
                 snapshot.five_hour_pct,
                 snapshot.seven_day_pct,
                 snapshot.month_pct,
+                *(
+                    at.astimezone(UTC).isoformat() if at is not None else None
+                    for at in (
+                        snapshot.five_hour_resets_at,
+                        snapshot.seven_day_resets_at,
+                        snapshot.month_resets_at,
+                    )
+                ),
             ),
         )
 
@@ -2394,29 +2222,32 @@ class Db(
         )
 
     def latest_usage(self, account_key: str) -> UsageSnapshot | None:
-        """Most recent persisted snapshot for warming state on startup. Reset
-        times aren't stored in history, so they come back ``None`` — the live
-        poller fills them on its first success."""
+        """Most recent persisted snapshot for warming state on startup. A row from before
+        reset times were kept (#6894) has none; the live poller fills them on its first
+        success."""
         rows = self._query(
-            "SELECT ts, five_hour_pct, seven_day_pct, month_pct FROM usage_history"
+            "SELECT ts, five_hour_pct, seven_day_pct, month_pct,"
+            " five_hour_resets_at, seven_day_resets_at, month_resets_at FROM usage_history"
             " WHERE account_key = ? ORDER BY ts DESC LIMIT 1",
             (account_key,),
         )
         if not rows:
             return None
-        ts, five, seven, month = rows[0]
+        ts, five, seven, month, *kept = rows[0]
         try:
             fetched = datetime.fromisoformat(ts)
+            resets = [datetime.fromisoformat(at) if at else None for at in kept]
         except (TypeError, ValueError):
             return None
         return UsageSnapshot(
             account_key=account_key,
             five_hour_pct=five,
-            five_hour_resets_at=None,
+            five_hour_resets_at=resets[0],
             seven_day_pct=seven,
-            seven_day_resets_at=None,
+            seven_day_resets_at=resets[1],
             fetched_at=fetched,
             month_pct=month,
+            month_resets_at=resets[2],
         )
 
     def week_usage_since(
@@ -2457,18 +2288,26 @@ class Db(
 
     def week_usage_zeroed(self, account_key: str, since: datetime) -> list[datetime]:
         """When the week meter went back to zero since ``since``, oldest first: the resets
-        the week chart's even-use line starts again at (#5710). It may already read 1%."""
+        the week chart's even-use line starts again at (#5710). It may already read 1%.
+
+        Where both readings kept their reset time, a reset that moved on by over an hour says
+        exactly when the new week began, also when the meter hardly fell (#6894)."""
         rows = self._query(
-            "SELECT ts FROM (SELECT ts, seven_day_pct AS pct,"
-            " LAG(seven_day_pct) OVER (ORDER BY ts) AS was FROM usage_history"
-            " WHERE account_key = ? AND ts >= ? AND seven_day_pct IS NOT NULL)"
-            " WHERE pct <= 1 AND was - pct >= 2 ORDER BY ts",
+            "SELECT ts, resets, moved FROM (SELECT ts, pct, was, resets,"
+            " julianday(resets) - julianday(due) > 1 / 24.0 AS moved FROM"
+            " (SELECT ts, seven_day_pct AS pct, seven_day_resets_at AS resets,"
+            " LAG(seven_day_pct) OVER (ORDER BY ts) AS was,"
+            " LAG(seven_day_resets_at) OVER (ORDER BY ts) AS due FROM usage_history"
+            " WHERE account_key = ? AND ts >= ? AND seven_day_pct IS NOT NULL))"
+            " WHERE moved OR (pct <= 1 AND was - pct >= 2) ORDER BY ts",
             (account_key, since.astimezone(UTC).isoformat()),
         )
         out = []
-        for (ts,) in rows:
+        for ts, resets, moved in rows:
             try:
                 at = datetime.fromisoformat(ts)
+                if moved:
+                    at = min(at, datetime.fromisoformat(resets) - timedelta(days=7))
             except (TypeError, ValueError):
                 continue
             out.append(at if at.tzinfo is not None else at.replace(tzinfo=UTC))
@@ -2498,493 +2337,154 @@ class Db(
         )
         return [float(r[0]) for r in reversed(rows)]
 
-    def upsert_sessions_seen(self, sessions: list[Session]) -> None:
-        now = datetime.now(UTC).isoformat()
-        self._write_many(
-            "INSERT INTO sessions_seen(session_key, account_key, title, cwd,"
-            " first_seen, last_seen, kind) VALUES (?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(session_key) DO UPDATE SET"
-            " title=excluded.title, cwd=excluded.cwd, last_seen=excluded.last_seen,"
-            " kind=excluded.kind",
-            (
-                (
-                    s.key,
-                    s.account_key,
-                    s.title,
-                    str(s.cwd) if s.cwd else None,
-                    now,
-                    now,
-                    s.kind,
-                )
-                for s in sessions
-            ),
-        )
+    # --- chats (#6721) -------------------------------------------------
+    # ``chats.py`` has the tables. A chat's records reach the others in this file through
+    # ``ChatReads`` on the connection of the read or step they are part of.
 
-    # --- durable chat identity ---------------------------------------
+    @property
+    def saves(self) -> SaveLine:
+        """This program's one way to save about chats without holding up its main loop."""
+        with self._readers_guard:
+            if self._closed:
+                raise sqlite3.ProgrammingError("the database is closed")
+            if self._saves is None:
+                self._saves = SaveLine(self.path)
+            return self._saves
 
-    # Chat identity is read once per session per pass, by three separate hot
-    # callers — the spend projection's budget key, the visible-session
-    # projection, and session admission — over every session the deck holds. On
-    # a deck with a few thousand sessions that was two indexed SELECTs several
-    # thousand times per liveness sweep, per full scan, and per SSE tick, which
-    # measured as ~48% of the web worker's event-loop thread (#1291). The two
-    # tables are small and only this deck writes them, so the whole mapping is
-    # held in memory and the lookups become dictionary reads.
-    #
-    # Staleness is the real risk, not size: the runtime is a *separate process*
-    # on the same file (``open_db``) and links chat legs of its own, so
-    # an in-process cache that only its own writers invalidate would serve a
-    # continued chat's old identity until restart. ``PRAGMA data_version``
-    # changes exactly when some other connection commits and never for this
-    # one's own writes, so it is the cheap, correct freshness check: one pragma
-    # per lookup instead of two table reads, and a reload only after a foreign
-    # commit actually lands.
-
-    def _load_chat_index_conn(self) -> ChatSnapshot:
-        legs: dict[str, list[str]] = {}
-        chat_by_session: dict[str, str] = {}
-        for chat_id, session_key in self._conn.execute(
-            "SELECT chat_id, session_key FROM chat_legs ORDER BY chat_id, position"
-        ):
-            legs.setdefault(str(chat_id), []).append(str(session_key))
-            chat_by_session[str(session_key)] = str(chat_id)
-        aliases = {
-            str(alias_chat_id): str(chat_id)
-            for alias_chat_id, chat_id in self._conn.execute(
-                "SELECT alias_chat_id, chat_id FROM chat_aliases"
-            )
-        }
-        return ChatSnapshot(
-            legs_by_chat={chat_id: tuple(keys) for chat_id, keys in legs.items()},
-            chat_by_session=chat_by_session,
-            aliases=aliases,
-        )
-
-    # ``data_version`` moves on a foreign commit to *any* table, though, and the
-    # runtime and the deck's other connections commit about once a second. Reloading
-    # some 50,000 legs (~200 ms) on each one, and with it dropping every view keyed on
-    # the snapshot's identity, kept the web worker busy on an idle deck (#2665). So a
-    # moved ``data_version`` only prompts a read of ``chat_index_stamp``, which triggers
-    # on the two chat tables bump, and the mirror takes in a change only when that moved.
-    #
-    # A chat starts about twice a minute, and each one used to reload all 97,000 legs
-    # (#6358). The stamp moves by one for every row inserted, changed or deleted, so when it
-    # moved by exactly the number of legs above the highest rowid held, those inserts are
-    # all that happened, and only they are taken in. Anything else, such as two chats merged
-    # (a delete, an alias and an insert; about two a day), reloads in full.
-
-    def _chat_index_conn(self) -> ChatSnapshot:
-        version = self._conn.execute("PRAGMA data_version").fetchone()[0]
-        if self._chat_index is not None and self._chat_index_version == version:
-            return self._chat_index
-        row = self._conn.execute("SELECT stamp FROM chat_index_stamp WHERE id = 0").fetchone()
-        if self._chat_index is None or row is None or self._chat_index_stamp != row[0]:
-            # One statement, so the stamp and the highest rowid are of the same moment.
-            row = self._conn.execute(
-                "SELECT stamp, (SELECT MAX(rowid) FROM chat_legs)"
-                " FROM chat_index_stamp WHERE id = 0"
-            ).fetchone()
-            stamp, rowid = (row[0], row[1] or 0) if row is not None else (None, 0)
-            self._chat_index = (
-                self._with_new_legs_conn(stamp, rowid) or self._load_chat_index_conn()
-            )
-            self._chat_index_stamp = stamp
-            self._chat_index_rowid = rowid
-        self._chat_index_version = version
-        return self._chat_index
-
-    def _with_new_legs_conn(self, stamp: int | None, rowid: int) -> ChatSnapshot | None:
-        """The index with the legs added since it was read, or None when more than that
-        happened and only a full reload is right.
-
-        The same object when it holds them all already (this process added them); else a new
-        one, as a reload gives, so no reader walking the old one sees it change."""
-        index, held = self._chat_index, self._chat_index_stamp
-        if index is None or held is None or stamp is None:
-            return None
-        rows = self._conn.execute(
-            "SELECT chat_id, position, session_key FROM chat_legs"
-            " WHERE rowid > ? AND rowid <= ? ORDER BY rowid",
-            (self._chat_index_rowid, rowid),
-        ).fetchall()
-        if len(rows) != stamp - held:
-            return None
-        new = [row for row in rows if index.chat_by_session.get(row[2]) != row[0]]
-        if not new:
-            return index
-        legs, chat_of = dict(index.legs_by_chat), dict(index.chat_by_session)
-        for chat_id, position, session_key in new:
-            before = legs.get(chat_id, ())
-            if position != len(before) or session_key in chat_of:
-                return None
-            legs[chat_id] = (*before, session_key)
-            chat_of[session_key] = chat_id
-        return ChatSnapshot(
-            legs_by_chat=legs, chat_by_session=chat_of, aliases=dict(index.aliases)
-        )
-
-    def _invalidate_chat_index(self) -> None:
-        self._chat_index = None
-        self._chat_index_version = None
-        self._chat_index_stamp = None
-
-    @contextmanager
-    def _chat_index_writes(self) -> Iterator[None]:
-        """Drop the in-memory index if the transaction that updated it does not commit.
-
-        The two conn-level writers keep the index in step with their own inserts
-        so a scan that creates many chats stays linear. A rollback would leave
-        those updates describing rows that no longer exist, so anything that
-        escapes — a ``sqlite3.Error`` or a ``ChatLinkConflict`` raised after an
-        ``_ensure_session_chat_conn`` already ran — throws the index away and
-        the next read rebuilds it from disk.
-        """
-        try:
-            yield
-        except BaseException:
-            self._invalidate_chat_index()
-            raise
-
-    def _chat_by_id_conn(self, chat_id: str) -> ChatIdentity | None:
-        return self._chat_index_conn().chat_by_id(chat_id)
-
-    def _chat_for_session_conn(self, session_key: str) -> ChatIdentity | None:
-        return self._chat_index_conn().chat_for_session(session_key)
-
-    def _ensure_session_chat_conn(self, session_key: str) -> ChatIdentity:
-        existing = self._chat_for_session_conn(session_key)
-        if existing is not None:
-            return existing
-        chat_id = uuid.uuid4().hex
-        now = datetime.now(UTC).isoformat()
-        self._conn.execute("INSERT INTO chats(chat_id, created_at) VALUES (?, ?)", (chat_id, now))
-        cursor = self._conn.execute(
-            "INSERT OR IGNORE INTO chat_legs(chat_id, position, session_key, added_at)"
-            " VALUES (?, 0, ?, ?)",
-            (chat_id, session_key, now),
-        )
-        if cursor.rowcount == 0:
-            # Another connection won the race while this transaction waited.
-            self._conn.execute("DELETE FROM chats WHERE chat_id = ?", (chat_id,))
-            self._invalidate_chat_index()
-            existing = self._chat_for_session_conn(session_key)
-            if existing is None:
-                raise sqlite3.IntegrityError("session chat creation lost without a winner")
-            return existing
-        index = self._chat_index_conn()
-        index.legs_by_chat[chat_id] = (session_key,)
-        index.chat_by_session[session_key] = chat_id
-        index.revision += 1
-        return ChatIdentity(chat_id, (session_key,))
-
-    def ensure_session_chats(self, session_keys: Iterable[str]) -> tuple[ChatIdentity, ...]:
-        try:
-            with self._lock, self._conn, self._chat_index_writes():
-                return tuple(
-                    self._ensure_session_chat_conn(str(session_key)) for session_key in session_keys
-                )
-        except sqlite3.Error as exc:
-            self._log_failure("chat identity ensure", exc)
-            return ()
+    @property
+    def chats(self) -> Chats:
+        """What is saved about chats. Its saves block, so on an event loop use ``saves``."""
+        return self.saves.chats
 
     def chat_for_session(self, session_key: str) -> ChatIdentity | None:
-        try:
-            with self._lock:
-                return self._chat_for_session_conn(session_key)
-        except sqlite3.Error as exc:
-            self._log_failure("chat identity read", exc)
-            return None
-
-    def chat_work_links(self, session_key: str) -> tuple[ChatIdentity | None, tuple[str, ...]]:
-        """This session's chat, and the Works its sessions registered or were opened from.
-        Raises when unread, so a report is never told "in no Work" for it (#6734)."""
-        with self._lock:
-            chat = self._chat_for_session_conn(session_key)
-            legs = chat.legs if chat is not None else (session_key,)
-            marks = ",".join("?" * len(legs))
-            rows = self._conn.execute(
-                "SELECT 'github_issue:' || lower(repository) || '#' || number"
-                f" FROM session_issues WHERE session_key IN ({marks})"
-                " UNION SELECT work_id FROM session_work_bindings"
-                f" WHERE evidence = 'side_chat' AND session_key IN ({marks})",
-                (*legs, *legs),
-            ).fetchall()
-        return chat, tuple(str(row[0]) for row in rows)
-
-    def chat_leg_added_at(self, session_key: str) -> datetime | None:
-        """When ``session_key`` became a leg of its chat, or None when it is none (#4556)."""
-        try:
-            with self._reading() as conn:
-                row = conn.execute(
-                    "SELECT added_at FROM chat_legs WHERE session_key = ?", (session_key,)
-                ).fetchone()
-        except sqlite3.Error as exc:
-            self._log_failure("chat identity read", exc)
-            return None
-        try:
-            return datetime.fromisoformat(row[0]) if row else None
-        except (TypeError, ValueError):
-            return None
+        return self.chats.members().chat_for_session(session_key)
 
     def chat_by_id(self, chat_id: str) -> ChatIdentity | None:
-        try:
-            with self._lock:
-                return self._chat_by_id_conn(chat_id)
-        except sqlite3.Error as exc:
-            self._log_failure("chat identity read", exc)
-            return None
+        return self.chats.members().chat_by_id(chat_id)
 
     def chat_snapshot(self) -> ChatSnapshot:
-        """The whole chat mapping, for a caller about to walk every session.
+        """Take it once for a pass over many sessions."""
+        return self.chats.members()
 
-        One freshness check for the pass instead of one per lookup. The check is
-        a ``PRAGMA`` rather than a table read, but at a few thousand sessions
-        several times a second even that was the dominant remaining cost (#1291).
-        """
+    def record_session_token(self, token: str, session_key: str) -> None:
+        """``tie_session``, for one that goes on without waiting: the agent runs already."""
+        self.saves.later((), lambda _: self.tie_session(token, session_key))
+
+    def settled_session_tokens(self) -> dict[str, str]:
+        """For a worker program's start, which nothing here may stop: empty when unread."""
         try:
-            with self._lock:
-                return self._chat_index_conn()
-        except sqlite3.Error as exc:
-            self._log_failure("chat identity read", exc)
-            return ChatSnapshot()
+            return self.chats.settled_tokens()
+        except NotRead as exc:
+            log.warning("could not read which sessions have their chat: %s", exc)
+            return {}
 
-    def _append_chat_leg_conn(
-        self, source_session_key: str, target_session_key: str
-    ) -> ChatIdentity:
-        if source_session_key == target_session_key:
-            raise ChatLinkConflict("a session cannot succeed itself")
-        source = self._ensure_session_chat_conn(source_session_key)
-        target = self._chat_for_session_conn(target_session_key)
-        if target is not None and target.chat_id == source.chat_id:
-            source_position = source.legs.index(source_session_key)
-            if (
-                source_position + 1 < len(source.legs)
-                and source.legs[source_position + 1] == target_session_key
-            ):
-                return source
-            raise ChatLinkConflict("the target is already another leg of this chat")
-        if source.newest_session_key != source_session_key:
-            raise ChatLinkConflict("the source already has a successor")
-        if target is not None:
-            if len(target.legs) != 1:
-                raise ChatLinkConflict("the target already belongs to another chat")
-            reserved = self._conn.execute(
-                "SELECT 1 FROM chat_successors WHERE source_session_key = ?",
-                (target_session_key,),
-            ).fetchone()
-            if reserved:
-                raise ChatLinkConflict("the target has already reserved a successor")
-            self._conn.execute("DELETE FROM chat_legs WHERE session_key = ?", (target_session_key,))
-            self._conn.execute(
-                "INSERT INTO chat_aliases(alias_chat_id, chat_id) VALUES (?, ?)",
-                (target.chat_id, source.chat_id),
+    def still_newest_run(self, work_id: str, run_id: str) -> list[Statement]:
+        """For a save that must not happen once a later Run took the Work (#2862)."""
+        newest = (
+            "SELECT rowid FROM delivery_routes WHERE work_id = ?"
+            " ORDER BY decided_at DESC, rowid DESC LIMIT 1"
+        )
+        if not self._query_or_raise(newest, (work_id,)):
+            return []
+        return [
+            Statement(
+                f"UPDATE delivery_routes SET run_id = run_id WHERE rowid = ({newest})"
+                " AND run_id = ?",
+                (work_id, run_id),
+                1,
             )
-            self._conn.execute("DELETE FROM chats WHERE chat_id = ?", (target.chat_id,))
-            index = self._chat_index_conn()
-            index.legs_by_chat.pop(target.chat_id, None)
-            index.aliases[target.chat_id] = source.chat_id
-        now = datetime.now(UTC).isoformat()
-        self._conn.execute(
-            "INSERT INTO chat_legs(chat_id, position, session_key, added_at) VALUES (?, ?, ?, ?)",
-            (source.chat_id, len(source.legs), target_session_key, now),
-        )
-        legs = (*source.legs, target_session_key)
-        index = self._chat_index_conn()
-        index.legs_by_chat[source.chat_id] = legs
-        index.chat_by_session[target_session_key] = source.chat_id
-        index.revision += 1
-        return ChatIdentity(source.chat_id, legs)
+        ]
 
-    def append_chat_leg(self, source_session_key: str, target_session_key: str) -> ChatIdentity:
-        with self._lock, self._conn, self._chat_index_writes():
-            return self._append_chat_leg_conn(source_session_key, target_session_key)
+    def tie_session(self, token: str, session_key: str) -> str:
+        """``Chats.tie``, and what follows from it for Works: the session joins the Run that its
+        chat last served (#2881), and a Work's start token is that Work's start (#5880)."""
+        from .run_execution import MAX_CONTINUATIONS
 
-    def reserve_chat_successor(
-        self,
-        token: str,
-        source_session_key: str,
-        *,
-        newest_run: tuple[str, str] | None = None,
-    ) -> str | None:
-        """Fence one linear successor before provider I/O starts.
-
-        ``newest_run`` — the (Work, Run) the continued chat served — answers ``superseded``
-        when another Run of that Work has frozen a route since. The check and the insert
-        are one transaction, and a Run's admission looks for reservations again after it
-        freezes its route, so a Continue and a new Run cannot both pass (#2862).
-        """
-        try:
-            with self._lock, self._conn, self._chat_index_writes():
-                # A deferred transaction lets two connections both pass the
-                # conflict reads before either writes. Serialize the decision
-                # so the loser observes the winner and returns conflict.
-                self._conn.execute("BEGIN IMMEDIATE")
-                source = self._ensure_session_chat_conn(source_session_key)
-                existing = self._conn.execute(
-                    "SELECT token, target_session_key FROM chat_successors"
-                    " WHERE source_session_key = ?",
-                    (source_session_key,),
-                ).fetchone()
-                if existing:
-                    if str(existing[0]) != token:
-                        return "conflict"
-                    return "linked" if existing[1] is not None else "reserved"
-                if source.newest_session_key != source_session_key:
-                    return "conflict"
-                token_owner = self._conn.execute(
-                    "SELECT source_session_key FROM chat_successors WHERE token = ?",
-                    (token,),
-                ).fetchone()
-                if token_owner:
-                    return "conflict"
-                if newest_run is not None:
-                    newest = self._conn.execute(
-                        "SELECT run_id FROM delivery_routes WHERE work_id = ?"
-                        " ORDER BY decided_at DESC, rowid DESC LIMIT 1",
-                        (newest_run[0],),
-                    ).fetchone()
-                    if newest is not None and str(newest[0]) != newest_run[1]:
-                        return "superseded"
-                self._conn.execute(
-                    "INSERT INTO chat_successors(source_session_key, token, reserved_at)"
-                    " VALUES (?, ?, ?)",
-                    (source_session_key, token, datetime.now(UTC).isoformat()),
+        start = self.chats.start(token)
+        run = None
+        if start is not None and start.kind is Kind.NEXT:
+            try:
+                run = self.chat_run_binding(start.source, max_legs=MAX_CONTINUATIONS)
+            except LookupError:
+                log.warning("not copying a Run onto %s: chain too long", session_key)
+        also = (
+            [
+                Statement(
+                    "INSERT OR IGNORE INTO session_run_bindings"
+                    "(session_key, work_id, run_id, first_delivery_id, bound_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (
+                        session_key,
+                        run.work_id,
+                        run.run_id,
+                        run.first_delivery_id,
+                        datetime.now(UTC).isoformat(),
+                    ),
+                    None,
                 )
-                return "new"
-        except sqlite3.Error as exc:
-            self._log_failure("chat successor reservation", exc)
-            return None
-
-    def pending_chat_successor(self, source_session_key: str) -> tuple[str, datetime] | None:
-        """The reservation blocking this source, while no chat has claimed it yet.
-
-        A reservation is deleted when its start is refused outright, and given a
-        target once the new chat appears. Anything else — a start that failed
-        later, or one whose in-memory record a web restart dropped — leaves a row
-        that refuses every future continuation of that chat. The caller is the
-        one that can tell a live start from a dead one, so hand it both the token
-        it would have to ask about and when the row was written (#1620).
-        """
-        rows = self._query(
-            "SELECT token, reserved_at FROM chat_successors"
-            " WHERE source_session_key = ? AND target_session_key IS NULL",
-            (source_session_key,),
+            ]
+            if run is not None
+            else []
         )
-        if not rows:
-            return None
-        reserved_at = _parse_dt(rows[0][1]) or datetime.now(UTC)
-        return str(rows[0][0]), reserved_at
+        try:
+            chat_id = self.chats.tie(token, session_key, also=also)
+        except Refused as exc:
+            # The agent runs already, so it is not lost but goes on as a chat of its own (#1267).
+            log.warning("chat link refused for %s: %s", session_key, exc)
+            return self.chats.own_chat(session_key)
+        if token.startswith("wc-"):
+            from .work_controller.store import start_on_bind
 
-    def chat_successor(
-        self, source_session_key: str, *, excluding: str | None = None
-    ) -> tuple[str | None, datetime] | None:
-        """The chat this leg was continued into, or None when nobody continued it.
+            try:
+                with self._lock, self._conn:
+                    start_on_bind(self._conn, token, session_key, chat_id)
+            except sqlite3.Error as exc:
+                # The Controller's next pass records the start from the tie.
+                self._log_failure("work start on bind", exc)
+        return chat_id
 
-        The target is None while the new chat is still starting and has not named itself.
-        ``excluding`` is the asking delivery's own token: the successor it reserved to carry
-        the chat on is its own leg, not a Continue of the leg before (#2884). A store that
-        cannot be read raises rather than answering "nobody" (#2862).
-        """
-        rows = self._query_or_raise(
-            "SELECT target_session_key, reserved_at FROM chat_successors"
-            " WHERE source_session_key = ? AND token IS NOT ?",
-            (source_session_key, excluding),
-        )
-        if not rows:
-            return None
-        target = str(rows[0][0]) if rows[0][0] is not None else None
-        return target, _parse_dt(rows[0][1]) or datetime.now(UTC)
+    def chat_work_links(self, session_key: str) -> tuple[str | None, tuple[str, ...]]:
+        """This session's chat, and the Works its sessions registered or were opened from.
+        Raises when unread, so a report is never told "in no Work" for it (#6734)."""
+        with self._reading() as conn:
+            chat = ChatReads(conn).chat_of(session_key)
+            legs = [s.key for s in chat.sessions] if chat is not None else [session_key]
+            rows = conn.execute(
+                "SELECT work_id FROM session_work_bindings WHERE evidence = 'side_chat'"
+                " AND session_key IN (SELECT value FROM json_each(?))",
+                (json.dumps(legs),),
+            ).fetchall()
+        issues = chat.issues if chat is not None else ()
+        works = [f"github_issue:{ref.repository.lower()}#{ref.number}" for ref in issues]
+        works += [str(row[0]) for row in rows]
+        return chat.id if chat is not None else None, tuple(sorted(set(works)))
 
     def chat_run_binding(self, session_key: str, *, max_legs: int) -> SessionRunBinding | None:
         """The Run this chat last served: the newest of its legs a delivery bound (#2862).
 
         A Continue copies its source's Run onto the new leg (#2881), but a leg linked
-        before that has none, so the walk goes back along the chat's Continues. None when
+        before that has none, so the walk goes back along the chat's sessions. None when
         no leg was ever bound, however long the chat is: a helper's or the deck chat's
         one chat gains a leg on every look or reset (#6334). Raises when the store cannot
         be read or the Run is ``max_legs`` or more legs back — neither proves the chat
         serves no Run.
         """
-        with self._lock:
-            return self._chat_run_binding_conn(session_key, max_legs=max_legs)
-
-    def _chat_run_binding_conn(
-        self, session_key: str, *, max_legs: int
-    ) -> SessionRunBinding | None:
-        leg = session_key
-        seen: set[str] = set()
-        while leg not in seen:
-            seen.add(leg)
-            row = self._conn.execute(
-                "SELECT session_key, work_id, run_id, first_delivery_id, bound_at"
-                " FROM session_run_bindings WHERE session_key = ?"
-                " ORDER BY bound_at DESC, rowid DESC LIMIT 1",
-                (leg,),
-            ).fetchone()
-            if row:
-                if len(seen) > max_legs:
-                    raise LookupError(f"{session_key} served a Run over {max_legs} legs back")
-                return SessionRunBinding(str(row[0]), str(row[1]), str(row[2]), row[3], str(row[4]))
-            predecessor = self._conn.execute(
-                "SELECT source_session_key FROM chat_successors WHERE target_session_key = ?",
-                (leg,),
-            ).fetchone()
-            if predecessor is None:
-                return None
-            leg = str(predecessor[0])
-        raise LookupError(f"{session_key} is continued from itself")
-
-    def release_chat_successor(self, token: str) -> None:
-        self._write(
-            "DELETE FROM chat_successors WHERE token = ? AND target_session_key IS NULL",
-            (token,),
-        )
-
-    def reserve_chat_fork(
-        self,
-        token: str,
-        source_session_key: str,
-        source_seq: int,
-        action_id: str | None,
-        *,
-        kind: str | None = None,
-        cut_ref: str | None = None,
-    ) -> str | None:
-        """Record a side chat's source before provider I/O; answer the token that owns it.
-
-        A resend of the same press (same ``action_id``) gets the token its first
-        attempt reserved, so the caller can send the browser to that start instead of
-        starting a second side chat. ``kind='side'`` marks the chat's one side chat in
-        its message box (#4313), which starts having heard of the main chat up to its cut.
-        """
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "INSERT INTO chat_forks(token, source_session_key, source_seq,"
-                    " action_id, reserved_at, kind, cut_ref, seen_session_key, seen_seq)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    " ON CONFLICT DO NOTHING",
-                    (
-                        token,
-                        source_session_key,
-                        source_seq,
-                        action_id,
-                        datetime.now(UTC).isoformat(),
-                        kind,
-                        cut_ref,
-                        source_session_key if kind else None,
-                        source_seq if kind else None,
-                    ),
-                )
-                if action_id is None:
-                    return token
-                row = self._conn.execute(
-                    "SELECT token FROM chat_forks WHERE action_id = ?", (action_id,)
+        with self._reading() as conn:
+            legs = ChatReads(conn).sessions_beside(session_key)
+            for back, leg in enumerate(reversed(legs[: legs.index(session_key) + 1])):
+                row = conn.execute(
+                    "SELECT session_key, work_id, run_id, first_delivery_id, bound_at"
+                    " FROM session_run_bindings WHERE session_key = ?"
+                    " ORDER BY bound_at DESC, rowid DESC LIMIT 1",
+                    (leg,),
                 ).fetchone()
-                return str(row[0]) if row else None
-        except sqlite3.Error as exc:
-            self._log_failure("chat fork reservation", exc)
-            return None
+                if row:
+                    if back >= max_legs:
+                        raise LookupError(f"{session_key} served a Run over {max_legs} legs back")
+                    return SessionRunBinding(
+                        str(row[0]), str(row[1]), str(row[2]), row[3], str(row[4])
+                    )
+        return None
 
     def claim_start_spare(
         self, action_id: str, token: str, worker_key: str
@@ -3015,10 +2515,6 @@ class Db(
             return None
         return (str(row[0]), str(row[1])) if row else None
 
-    def forget_start_spare_claim(self, action_id: str) -> None:
-        """Drop a claim whose start never ran, so nothing reads its token as the chat's."""
-        self._write("DELETE FROM start_spare_claims WHERE action_id = ?", (action_id,))
-
     def start_spare_claim(self, action_id: str) -> tuple[str, str] | None:
         """The token and worker key an earlier attempt of this press took, if any."""
         rows = self._query(
@@ -3026,291 +2522,6 @@ class Db(
             (action_id,),
         )
         return (str(rows[0][0]), str(rows[0][1])) if rows else None
-
-    def release_chat_fork(self, token: str) -> None:
-        """Forget a side chat's reservation whose start never named a session.
-
-        A start refused or failed before the provider answered leaves a row that
-        would answer every resend of that press with a start that does not exist.
-        A row whose token already names a session is the side chat's link, kept.
-        """
-        self._write(
-            "DELETE FROM chat_forks WHERE token = ?"
-            " AND token NOT IN (SELECT token FROM session_tokens)",
-            (token,),
-        )
-
-    def record_transcript_rollback(self, session_key: str, first_seq: int, last_seq: int) -> bool:
-        """Record lines ``first_seq..last_seq`` of a leg as rolled out of its chat (#3474)."""
-        return self._write(
-            "INSERT INTO transcript_rollbacks(session_key, first_seq, last_seq, rolled_back_at)"
-            " VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-            (session_key, first_seq, last_seq, datetime.now(UTC).isoformat()),
-        )
-
-    def load_transcript_rollbacks(self) -> list[tuple[str, int, int]]:
-        return [
-            (str(key), int(first), int(last))
-            for key, first, last in self._query(
-                "SELECT session_key, first_seq, last_seq FROM transcript_rollbacks"
-            )
-        ]
-
-    def side_chat_forks(self, source_session_keys: Sequence[str]) -> list[SideChatFork]:
-        """The message-box side chats cut from any of these legs, newest first (#4313)."""
-        keys = [key for key in source_session_keys if key]
-        if not keys:
-            return []
-        marks = ", ".join("?" for _ in keys)
-        rows = self._query(
-            "SELECT f.token, f.source_session_key, f.source_seq, f.action_id, f.reserved_at,"
-            " f.cut_ref, f.seen_session_key, f.seen_seq, t.session_key FROM chat_forks f"
-            " LEFT JOIN session_tokens t ON t.token = f.token"
-            f" WHERE f.kind = 'side' AND f.source_session_key IN ({marks})"
-            " ORDER BY f.reserved_at DESC, f.rowid DESC",
-            tuple(keys),
-        )
-        return [
-            SideChatFork(
-                token=str(token),
-                source_session_key=str(source),
-                source_seq=int(seq),
-                action_id=str(action) if action else None,
-                reserved_at=str(reserved),
-                cut_ref=str(cut) if cut else None,
-                seen_session_key=str(seen_key) if seen_key else None,
-                seen_seq=int(seen_seq) if seen_seq is not None else None,
-                session_key=str(key) if key else None,
-            )
-            for token, source, seq, action, reserved, cut, seen_key, seen_seq, key in rows
-        ]
-
-    def chat_fork_by_action(self, action_id: str) -> str | None:
-        """The token of the side chat this press started, or None (#4313)."""
-        rows = self._query("SELECT token FROM chat_forks WHERE action_id = ?", (action_id,))
-        return str(rows[0][0]) if rows else None
-
-    def note_side_chat_seen(self, token: str, session_key: str, seq: int) -> bool:
-        """Record the main chat's leg and line a side chat has now heard of (#4313)."""
-        return self._write(
-            "UPDATE chat_forks SET seen_session_key = ?, seen_seq = ? WHERE token = ?",
-            (session_key, seq, token),
-        )
-
-    def chat_fork_source(self, session_key: str) -> tuple[str, int] | None:
-        """The session and line a side chat was cut from, or None for any other chat."""
-        rows = self._query(
-            "SELECT f.source_session_key, f.source_seq FROM chat_forks f"
-            " JOIN session_tokens t ON t.token = f.token WHERE t.session_key = ?",
-            (session_key,),
-        )
-        return (str(rows[0][0]), int(rows[0][1])) if rows else None
-
-    def load_session_last_opened(self) -> dict[str, datetime]:
-        return {
-            str(session_key): opened_at
-            for session_key, raw_opened_at in self._query(
-                "SELECT session_key, opened_at FROM session_last_opened"
-            )
-            if (opened_at := _parse_dt(raw_opened_at)) is not None
-        }
-
-    def record_session_opened(
-        self, session_key: str, opened_at: datetime | None = None
-    ) -> datetime:
-        opened_at = opened_at or datetime.now(UTC)
-        self._write(
-            "INSERT INTO session_last_opened(session_key, opened_at) VALUES (?, ?)"
-            " ON CONFLICT(session_key) DO UPDATE SET opened_at=excluded.opened_at",
-            (session_key, opened_at.isoformat()),
-        )
-        return opened_at
-
-    def load_generated_titles(self) -> dict[str, GeneratedTitle]:
-        rows = self._query(
-            "SELECT session_key, title, evidence_signature, updated_at, source"
-            " FROM generated_titles"
-        )
-        try:
-            return {
-                str(session_key): GeneratedTitle(
-                    str(title),
-                    str(signature),
-                    datetime.fromisoformat(str(updated_at)),
-                    str(source or "deckhand"),
-                )
-                for session_key, title, signature, updated_at, source in rows
-            }
-        except ValueError as exc:  # a stored timestamp that won't parse
-            log.debug("load_generated_titles decode failed: %s", exc)
-            return {}
-
-    def record_generated_title(
-        self, session_key: str, title: str, evidence_signature: str, source: str = "deckhand"
-    ) -> GeneratedTitle:
-        updated_at = datetime.now(UTC)
-        self._write(
-            "INSERT INTO generated_titles(session_key, title, evidence_signature,"
-            " updated_at, source) VALUES (?, ?, ?, ?, ?)"
-            " ON CONFLICT(session_key) DO UPDATE SET"
-            " title=excluded.title, evidence_signature=excluded.evidence_signature,"
-            " updated_at=excluded.updated_at, source=excluded.source",
-            (session_key, title, evidence_signature, updated_at.isoformat(), source),
-        )
-        return GeneratedTitle(title, evidence_signature, updated_at, source)
-
-    def delete_generated_title(self, session_key: str) -> None:
-        self._write("DELETE FROM generated_titles WHERE session_key = ?", (session_key,))
-
-    # --- session identity tokens --------------------------------------
-    # Minted before a session exists and bound to its key once the provider
-    # returns one, so an agent can resolve which chat it is.
-
-    def load_session_cwds(self) -> dict[str, str]:
-        """Every chat leg's last seen working directory, loaded or not (#4884)."""
-        return {
-            str(key): str(cwd)
-            for key, cwd in self._query(
-                "SELECT session_key, cwd FROM sessions_seen WHERE cwd IS NOT NULL AND cwd != ''"
-            )
-        }
-
-    def load_session_tokens(self) -> dict[str, str]:
-        return {
-            str(token): str(session_key)
-            for token, session_key in self._query("SELECT token, session_key FROM session_tokens")
-        }
-
-    def settled_session_tokens(self) -> dict[str, str]:
-        """Each token's session, where binding it again would change nothing: a token a
-        Continue still waits on is left out. Empty when the read fails."""
-        return {
-            str(token): str(session_key)
-            for token, session_key in self._query(
-                "SELECT token, session_key FROM session_tokens WHERE token NOT IN"
-                " (SELECT token FROM chat_successors WHERE target_session_key IS NULL)"
-            )
-        }
-
-    def record_session_token(self, token: str, session_key: str) -> ChatIdentity | None:
-        """Bind a provider leg and consume any armed Continue relation atomically."""
-        try:
-            with self._lock, self._conn, self._chat_index_writes():
-                self._conn.execute(
-                    "INSERT INTO session_tokens(token, session_key, created_at)"
-                    " VALUES (?, ?, ?)"
-                    " ON CONFLICT(token) DO UPDATE SET session_key=excluded.session_key",
-                    (token, session_key, datetime.now(UTC).isoformat()),
-                )
-                successor = self._conn.execute(
-                    "SELECT source_session_key, target_session_key FROM chat_successors"
-                    " WHERE token = ?",
-                    (token,),
-                ).fetchone()
-                if successor is None:
-                    own = self._ensure_session_chat_conn(session_key)
-                    self._start_work_on_bind_conn(token, session_key, own.chat_id)
-                    return None
-                source_session_key = str(successor[0])
-                existing_target = successor[1]
-                if existing_target is not None and str(existing_target) != session_key:
-                    raise ChatLinkConflict("a successor token resolved to two sessions")
-                chat = self._append_chat_leg_conn(source_session_key, session_key)
-                self._conn.execute(
-                    "UPDATE chat_successors SET target_session_key = ?, linked_at = ?"
-                    " WHERE token = ? AND target_session_key IS NULL",
-                    (session_key, datetime.now(UTC).isoformat(), token),
-                )
-                # A Continue carries the chat on under the Run it served, so the new leg
-                # joins that Run too: every reader of a leg's Run, ``--verification``
-                # included, then answers the same for it (#2881). The source may be a leg
-                # linked before that, with no Run of its own, so walk the chat back; a
-                # chain past the cap copies nothing, as a Run it cannot name is not proof.
-                from .run_execution import MAX_CONTINUATIONS
-
-                try:
-                    run = self._chat_run_binding_conn(
-                        source_session_key, max_legs=MAX_CONTINUATIONS
-                    )
-                except LookupError:
-                    log.warning("not copying a Run onto %s: chain too long", session_key)
-                    run = None
-                if run is not None:
-                    self._conn.execute(
-                        "INSERT OR IGNORE INTO session_run_bindings"
-                        "(session_key, work_id, run_id, first_delivery_id, bound_at)"
-                        " VALUES (?, ?, ?, ?, ?)",
-                        (
-                            session_key,
-                            run.work_id,
-                            run.run_id,
-                            run.first_delivery_id,
-                            datetime.now(UTC).isoformat(),
-                        ),
-                    )
-                self._start_work_on_bind_conn(token, session_key, chat.chat_id)
-                return chat
-        except ChatLinkConflict:
-            raise
-        except sqlite3.Error as exc:
-            self._log_failure("session token/chat link", exc)
-            return None
-
-    def _start_work_on_bind_conn(self, token: str, session_key: str, chat_id: str) -> None:
-        """A Work's start token bound: its Work's start, in the bind's transaction (#5880).
-
-        Helps the agent: its Work routes accept it from the bind, not from the Controller's
-        next pass. A failure undoes this part alone (a savepoint), so the bind still lands and
-        the Controller's next pass records the start from it as before."""
-        if not token.startswith("wc-"):
-            return
-        from .work_controller.store import start_on_bind
-
-        self._conn.execute("SAVEPOINT work_start_on_bind")
-        try:
-            start_on_bind(self._conn, token, session_key, chat_id)
-        except sqlite3.Error as exc:
-            self._conn.execute("ROLLBACK TO SAVEPOINT work_start_on_bind")
-            self._log_failure("work start on bind", exc)
-        finally:
-            self._conn.execute("RELEASE SAVEPOINT work_start_on_bind")
-
-    def session_key_for_token(self, token: str, *, strict: bool = False) -> str | None:
-        """``strict`` raises a read error instead of reading it as "no such token"."""
-        query = self._query_or_raise if strict else self._query
-        rows = query("SELECT session_key FROM session_tokens WHERE token = ?", (token,))
-        return str(rows[0][0]) if rows else None
-
-    def session_key_has_token(self, session_key: str, *, strict: bool = False) -> bool:
-        query = self._query_or_raise if strict else self._query
-        rows = query("SELECT 1 FROM session_tokens WHERE session_key = ? LIMIT 1", (session_key,))
-        return bool(rows)
-
-    def token_of_session(self, session_key: str) -> str | None:
-        """The session token a chat was started with; raises when it cannot be read (#5703).
-
-        The oldest, which its first instructions named, when later ones were bound to it too.
-        """
-        rows = self._query_or_raise(
-            "SELECT token FROM session_tokens WHERE session_key = ? ORDER BY created_at, rowid"
-            " LIMIT 1",
-            (session_key,),
-        )
-        return str(rows[0][0]) if rows else None
-
-    def runtime_relation_stamp(self) -> tuple[int, ...] | None:
-        """A cheap stamp of the session-token and session-issue rows, for the web's follower.
-
-        The runtime writes both rows itself when the Poller delivers straight to it (#2144).
-        The web keeps them in memory, so it compares this stamp and reloads only after it moves.
-        The runtime only ever adds rows, and an added row always changes a count.
-        """
-        rows = self._query(
-            "SELECT (SELECT count(*) FROM session_tokens),"
-            " (SELECT count(*) FROM session_issues),"
-            " (SELECT coalesce(max(rowid), 0) FROM session_issues)"
-        )
-        return tuple(int(value) for value in rows[0]) if rows else None
 
     # --- per-session permission prompts -------------------------------
 
@@ -3434,205 +2645,6 @@ class Db(
             (session_key, datetime.now(UTC).isoformat()),
         )
 
-    # --- session pull requests ----------------------------------------
-    # Registered by the session's own agent through the local API; the only
-    # source of a chat's PRs.
-
-    def load_session_pull_requests(self) -> dict[str, tuple[PullRequestRef, ...]]:
-        return self._session_pull_requests(self._query)
-
-    def load_session_pull_requests_or_raise(self) -> dict[str, tuple[PullRequestRef, ...]]:
-        """``load_session_pull_requests`` for a read whose failure must not read as "none
-        registered": the published label (#4794) would come off and its intent go."""
-        return self._session_pull_requests(self._query_or_raise)
-
-    def _session_pull_requests(self, query) -> dict[str, tuple[PullRequestRef, ...]]:
-        rows = query(
-            "SELECT session_key, repository, number, work_id FROM session_pull_requests"
-            " ORDER BY session_key, added_at, rowid"
-        )
-        registered: dict[str, tuple[PullRequestRef, ...]] = {}
-        for session_key, repository, number, work_id in rows:
-            try:
-                ref = PullRequestRef(str(repository), int(number), str(work_id or ""))
-            except (TypeError, ValueError):
-                log.debug("skipping malformed session pull request for %r", session_key)
-                continue
-            registered[str(session_key)] = registered.get(str(session_key), ()) + (ref,)
-        return registered
-
-    def record_session_pull_request(self, session_key: str, ref: PullRequestRef) -> None:
-        self._write(
-            "INSERT INTO session_pull_requests"
-            "(session_key, repository, number, added_at, work_id) VALUES (?, ?, ?, ?, ?)"
-            " ON CONFLICT(session_key, repository, number) DO NOTHING",
-            (
-                session_key,
-                ref.repository,
-                ref.number,
-                datetime.now(UTC).isoformat(),
-                ref.work_id,
-            ),
-        )
-
-    def register_chat_pull_requests(
-        self, current: str, keys: Iterable[str], refs: Iterable[PullRequestRef]
-    ) -> bool:
-        try:
-            self.edit_chat_pulls(current, keys, refs, "register")
-            return True
-        except sqlite3.Error as exc:
-            self._log_failure("session_pull_requests write", exc)
-            return False
-
-    def edit_chat_pulls(self, current, keys, refs, mode, *, infer=False):
-        """Read and edit the committed list under one lock, including all older legs."""
-        from dataclasses import replace
-
-        keys = tuple(dict.fromkeys((*keys, current)))
-        marks = ",".join("?" for _ in keys)
-        with self._lock, self._conn as c:
-            c.execute("BEGIN IMMEDIATE")
-            legs = {
-                r[0]
-                for r in c.execute(
-                    f"SELECT session_key FROM chat_legs WHERE chat_id IN "
-                    f"(SELECT chat_id FROM chat_legs WHERE session_key IN ({marks}))",
-                    keys,
-                )
-            }
-            if legs and legs != set(keys):
-                raise sqlite3.IntegrityError("Chat legs changed during registration")
-            rows = list(
-                c.execute(
-                    f"SELECT session_key,repository,number,work_id FROM session_pull_requests "
-                    f"WHERE session_key IN ({marks}) ORDER BY added_at,rowid",
-                    keys,
-                )
-            )
-            before = {}
-            for key, repo, number, work in rows:
-                ref = PullRequestRef(repo, number, work)
-                prior = before.get(ref.identity)
-                if not prior or not prior.work_id or (key == current and work):
-                    before[ref.identity] = ref
-            after = {} if mode == "replace" else before.copy()
-            touched = set()
-            for ref in refs:
-                if ref.identity in touched:
-                    continue
-                touched.add(ref.identity)
-                if mode == "remove":
-                    after.pop(ref.identity, None)
-                    continue
-                if ref.identity in before and (
-                    not ref.work_id
-                    or (infer and (mode == "replace" or before[ref.identity].work_id))
-                ):
-                    ref = replace(ref, work_id=before[ref.identity].work_id)
-                after[ref.identity] = ref
-
-            def values(items):
-                return [(ref.identity, ref.work_id) for ref in items.values()]
-
-            if mode != "register" and values(before) == values(after):
-                return tuple(before.values()), tuple(after.values())
-            affected = set(before) | set(after) if mode == "replace" else touched
-            if mode != "replace" or list(after) == list(before):
-                affected = {
-                    identity
-                    for identity in affected
-                    if identity not in before
-                    or identity not in after
-                    or before[identity].work_id != after[identity].work_id
-                    or any(
-                        key != current and (repo.lower(), number) == identity
-                        for key, repo, number, _ in rows
-                    )
-                }
-            retained = set()
-            for key, repo, number, _ in rows:
-                identity = (repo.lower(), number)
-                if (
-                    identity in affected
-                    and key == current
-                    and identity in after
-                    and (mode != "replace" or list(after) == list(before))
-                ):
-                    # An assignment change keeps the registration's original order.
-                    c.execute(
-                        "UPDATE session_pull_requests SET work_id=? "
-                        "WHERE session_key=? AND repository=? AND number=?",
-                        (after[identity].work_id, key, repo, number),
-                    )
-                    retained.add(identity)
-                elif identity in affected:
-                    c.execute(
-                        "DELETE FROM session_pull_requests WHERE session_key=? "
-                        "AND repository=? AND number=?",
-                        (key, repo, number),
-                    )
-            for identity, ref in after.items():
-                if identity in affected and identity not in retained:
-                    c.execute(
-                        "INSERT INTO session_pull_requests"
-                        "(session_key,repository,number,added_at,work_id) VALUES(?,?,?,?,?)",
-                        (
-                            current,
-                            ref.repository,
-                            ref.number,
-                            datetime.now(UTC).isoformat(),
-                            ref.work_id,
-                        ),
-                    )
-            return tuple(before.values()), tuple(after.values())
-
-    def delete_session_pull_request(self, session_key: str, ref: PullRequestRef) -> None:
-        self._write(
-            "DELETE FROM session_pull_requests"
-            " WHERE session_key = ? AND repository = ? AND number = ?",
-            (session_key, ref.repository, ref.number),
-        )
-
-    def delete_session_pull_requests(self, session_key: str) -> None:
-        self._write("DELETE FROM session_pull_requests WHERE session_key = ?", (session_key,))
-
-    # --- session issues -----------------------------------------------
-    # Explicit issue relationships survive provider scans and web restarts,
-    # just like the PRs a session declares as its own work.
-
-    def load_session_issues(self) -> dict[str, tuple[IssueRef, ...]]:
-        rows = self._query(
-            "SELECT session_key, repository, number FROM session_issues"
-            " ORDER BY session_key, added_at, rowid"
-        )
-        registered: dict[str, tuple[IssueRef, ...]] = {}
-        for session_key, repository, number in rows:
-            try:
-                ref = IssueRef(str(repository), int(number))
-            except (TypeError, ValueError):
-                log.debug("skipping malformed session issue for %r", session_key)
-                continue
-            registered[str(session_key)] = registered.get(str(session_key), ()) + (ref,)
-        return registered
-
-    def record_session_issue(self, session_key: str, ref: IssueRef) -> None:
-        self._write(
-            "INSERT INTO session_issues(session_key, repository, number, added_at)"
-            " VALUES (?, ?, ?, ?)"
-            " ON CONFLICT(session_key, repository, number) DO NOTHING",
-            (session_key, ref.repository, ref.number, datetime.now(UTC).isoformat()),
-        )
-
-    def delete_session_issue(self, session_key: str, ref: IssueRef) -> None:
-        self._write(
-            "DELETE FROM session_issues WHERE session_key = ? AND repository = ? AND number = ?",
-            (session_key, ref.repository, ref.number),
-        )
-
-    def delete_session_issues(self, session_key: str) -> None:
-        self._write("DELETE FROM session_issues WHERE session_key = ?", (session_key,))
-
     # --- work inventory (#2140) ---------------------------------------
     # One row per Work, keyed by its source-derived work_id. Inserts are
     # idempotent, so a restart or a repeated sighting never mints a second row
@@ -3743,6 +2755,12 @@ class Db(
         The start is recorded only in ``work_lifecycle``. A Continue's later legs join by the
         chat. The poller's old Run bindings, last made on 19 Oct 2026, are not read (#6734)."""
         return list(self._work_links().runs)
+
+    def work_link_rows(self) -> tuple[tuple, tuple]:
+        """The two above and below as the very same tuples while nothing was written, so that
+        a comparison of them costs nothing (#6889)."""
+        links = self._work_links()
+        return links.runs, links.bindings
 
     def _work_links(self) -> _WorkLinks:
         """The saved links between chats and Works, read again only when one was written.
@@ -3899,111 +2917,6 @@ class Db(
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             tuple(route),
         )
-
-    # --- session attention reports -----------------------------------
-
-    def load_session_attention_reports(self) -> dict[str, AttentionReport]:
-        reports: dict[str, AttentionReport] = {}
-        for session_key, state, updated_at, detail in self._query(
-            "SELECT session_key, state, updated_at, detail FROM session_attention_reports"
-        ):
-            if state not in {"waiting", "finished"}:
-                log.debug("skipping invalid attention state for %r: %r", session_key, state)
-                continue
-            try:
-                reports[str(session_key)] = AttentionReport(
-                    str(state),
-                    datetime.fromisoformat(str(updated_at)),
-                    str(detail or ""),
-                )
-            except ValueError:
-                log.debug("skipping invalid attention timestamp for %r", session_key)
-        return reports
-
-    def record_session_attention_report(
-        self, session_key: str, state: str, detail: str = ""
-    ) -> AttentionReport:
-        report = AttentionReport(state, datetime.now(UTC), detail)
-        self._write(
-            "INSERT INTO session_attention_reports(session_key, state, updated_at, detail)"
-            " VALUES (?, ?, ?, ?) ON CONFLICT(session_key) DO UPDATE SET"
-            " state=excluded.state, updated_at=excluded.updated_at, detail=excluded.detail",
-            (session_key, state, report.updated_at.isoformat(), detail),
-        )
-        return report
-
-    def delete_session_attention_report(self, session_key: str) -> None:
-        self._write("DELETE FROM session_attention_reports WHERE session_key = ?", (session_key,))
-
-    # --- deck-derived open questions ---------------------------------
-
-    def load_open_questions(self) -> dict[str, OpenQuestion]:
-        questions: dict[str, OpenQuestion] = {}
-        rows = self._query(
-            "SELECT session_key, question, asked_at, source, asked_seq,"
-            " observed_seq, answered_seq, observed_session_key, answered_session_key"
-            " FROM session_open_questions"
-            # Rows an older deck read from a question mark in a reply (#6106).
-            " WHERE source <> 'trailing'"
-        )
-        for (
-            key,
-            text,
-            asked_at,
-            source,
-            asked_seq,
-            observed_seq,
-            answered_seq,
-            observed_session_key,
-            answered_session_key,
-        ) in rows:
-            try:
-                questions[str(key)] = OpenQuestion(
-                    session_key=str(key),
-                    question=str(text),
-                    asked_at=datetime.fromisoformat(str(asked_at)),
-                    source=str(source),
-                    asked_seq=int(asked_seq),
-                    observed_seq=int(observed_seq),
-                    answered_seq=int(answered_seq) if answered_seq is not None else None,
-                    observed_session_key=(
-                        str(observed_session_key) if observed_session_key is not None else None
-                    ),
-                    answered_session_key=(
-                        str(answered_session_key) if answered_session_key is not None else None
-                    ),
-                )
-            except (TypeError, ValueError):
-                log.debug("skipping invalid open question for %r", key)
-        return questions
-
-    def record_open_question(self, question: OpenQuestion) -> None:
-        self._write(
-            "INSERT INTO session_open_questions"
-            " (session_key, question, asked_at, source, asked_seq, observed_seq,"
-            " answered_seq, observed_session_key, answered_session_key)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(session_key) DO UPDATE SET"
-            " question=excluded.question, asked_at=excluded.asked_at, source=excluded.source,"
-            " asked_seq=excluded.asked_seq, observed_seq=excluded.observed_seq,"
-            " answered_seq=excluded.answered_seq,"
-            " observed_session_key=excluded.observed_session_key,"
-            " answered_session_key=excluded.answered_session_key",
-            (
-                question.session_key,
-                question.question,
-                question.asked_at.isoformat(),
-                question.source,
-                question.asked_seq,
-                question.observed_seq,
-                question.answered_seq,
-                question.observed_session_key,
-                question.answered_session_key,
-            ),
-        )
-
-    def delete_open_question(self, session_key: str) -> None:
-        self._write("DELETE FROM session_open_questions WHERE session_key = ?", (session_key,))
 
     def controller_starts(self) -> dict[str, tuple[str, str]]:
         """``controller_start`` of every Work the Work Controller started, by Work id: one
@@ -4438,8 +3351,8 @@ class Db(
     def newest_chat_leg(self, chat_id: str) -> str | None:
         """The last agent stored for a chat, read from disk: another process may have
         moved the chat a moment ago (#5625)."""
-        rows = self._query(f"SELECT {_NEWEST_LEG.format(chat='?')}", (chat_id, chat_id))
-        return str(rows[0][0]) if rows and rows[0][0] is not None else None
+        chat = self.chat_by_id(chat_id)
+        return chat.newest_session_key if chat is not None else None
 
     def claim_scheduled_message(
         self,
@@ -4464,11 +3377,16 @@ class Db(
         if seen is not None:
             where = "state = ? AND sent_leg IS ? AND sent_by IS ?"
             values = [seen.state, seen.sent_leg, seen.sent_by]
-        if newest is not None:
-            where += f" AND ? IS {_NEWEST_LEG.format(chat='scheduled_messages.chat_id')}"
-            values.append(newest[0])
         try:
             with self._lock, self._conn:
+                if newest is not None:
+                    self._conn.execute("BEGIN IMMEDIATE")  # the chat cannot move from here on
+                    row = self._conn.execute(
+                        "SELECT chat_id FROM scheduled_messages WHERE id = ?", (message_id,)
+                    ).fetchone()
+                    legs = ChatReads(self._conn).sessions_in(str(row[0])) if row else ()
+                    if newest[0] != (legs[-1] if legs else None):
+                        return False
                 return bool(
                     self._conn.execute(
                         "UPDATE scheduled_messages SET state = 'dispatching', updated_at = ?,"
@@ -4621,44 +3539,6 @@ class Db(
         except sqlite3.Error as exc:
             self._log_failure("scheduled message take back", exc)
             return False
-
-    def load_delegated_sessions(self) -> set[str]:
-        rows = self._query("SELECT session_key FROM delegated_sessions")
-        return {str(row[0]) for row in rows}
-
-    def delegations_recorded_since(self, since: str) -> set[str]:
-        """Delegated sessions first recorded at or after ``since`` (#2207)."""
-        rows = self._query(
-            "SELECT session_key FROM delegated_sessions WHERE created_at >= ?", (since,)
-        )
-        return {str(row[0]) for row in rows}
-
-    def load_delegation_parents(self) -> dict[str, str]:
-        rows = self._query(
-            "SELECT session_key, parent_session_id FROM delegated_sessions"
-            " WHERE parent_session_id IS NOT NULL"
-        )
-        return {str(row[0]): str(row[1]) for row in rows}
-
-    def record_delegated_session(
-        self, session_key: str, parent_session_id: str | None = None
-    ) -> None:
-        if parent_session_id is None:
-            # Never clobber a previously recorded parent with a bare is_delegated
-            # re-record.
-            self._write(
-                "INSERT OR IGNORE INTO delegated_sessions(session_key, created_at) VALUES (?, ?)",
-                (session_key, datetime.now(UTC).isoformat()),
-            )
-        else:
-            self._write(
-                "INSERT INTO delegated_sessions"
-                "(session_key, created_at, parent_session_id)"
-                " VALUES (?, ?, ?)"
-                " ON CONFLICT(session_key) DO UPDATE SET"
-                " parent_session_id = excluded.parent_session_id",
-                (session_key, datetime.now(UTC).isoformat(), parent_session_id),
-            )
 
     def mac_runner_callback_state(self, run_id: str, *, strict: bool = False) -> str | None:
         """``'delivered'``, ``'failed'``, ``'reserved'``, or None for an unseen run.
@@ -4932,13 +3812,18 @@ class Db(
         that still waits, so a chat holds at most one per guide."""
         try:
             with self._lock, self._conn:
-                marks = ",".join("?" for _ in chat_ids)
-                rows = self._conn.execute(
-                    "SELECT g.topic, g.changed_at, c.chat_id FROM guide_texts AS g"
-                    f" JOIN chats AS c ON c.chat_id IN ({marks}) AND c.created_at < g.changed_at"
-                    " WHERE g.changed_at >= ? ORDER BY g.changed_at, g.topic",
-                    (*chat_ids, since.isoformat()),
+                changed = self._conn.execute(
+                    "SELECT topic, changed_at FROM guide_texts WHERE changed_at >= ?"
+                    " ORDER BY changed_at, topic",
+                    (since.isoformat(),),
                 ).fetchall()
+                chats = ChatReads(self._conn).chats(chat_ids).items() if changed else ()
+                rows = [
+                    (topic, changed_at, chat_id)
+                    for topic, changed_at in changed
+                    for chat_id, chat in chats
+                    if chat_id == chat.id and chat.created_at.isoformat() < changed_at
+                ]
                 for topic, changed_at, chat_id in rows:
                     event_id = f"{GUIDE_NOTE_PREFIX}{topic}:{changed_at}:{chat_id}"
                     text = text_for(str(topic))
@@ -4955,65 +3840,6 @@ class Db(
                         )
         except sqlite3.Error as exc:
             log.warning("guide notes not added: %s", exc)
-
-    def refresh_start_note(
-        self,
-        chat_ids: Sequence[str],
-        start: StartText | None,
-        note_for: Callable[[str, str], str | None],
-    ) -> None:
-        """Make the chat's one waiting start-text note say what it lacks now (#6669).
-
-        What it holds is ``start.held`` and the newest change a delivery took since, whose
-        id ends with the told text's fingerprint. A waiting note is always made anew, so
-        only the latest wording waits. With no ``start`` nothing is known: none waits."""
-        marks = ",".join("?" for _ in chat_ids)
-        try:
-            with self._lock, self._conn:
-                self._conn.execute("BEGIN IMMEDIATE")
-                self._conn.execute(
-                    f"DELETE FROM pending_events WHERE chat_id IN ({marks})"
-                    " AND action_id IS NULL AND substr(id, 1, ?) = ?",
-                    (*chat_ids, len(START_NOTE_PREFIX), START_NOTE_PREFIX),
-                )
-                if start is None:
-                    return
-                base = f"{START_NOTE_PREFIX}{start.base}:{start.held_id}:"
-                told = self._conn.execute(
-                    "SELECT e.seq, t.text, substr(e.id, -16) FROM pending_events AS e"
-                    " LEFT JOIN start_texts AS t ON t.fingerprint = substr(e.id, -16)"
-                    " WHERE substr(e.id, 1, ?) = ? AND e.action_id IS NOT NULL"
-                    " ORDER BY e.seq DESC LIMIT 1",
-                    (len(base), base),
-                ).fetchone()
-                seq, text, holds = told or (0, start.held, start.held_id)
-                note = note_for(text, start.today) if text and holds != start.today_id else None
-                if note is None:
-                    return
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO start_texts VALUES (?, ?)", (start.today_id, start.today)
-                )
-                self._conn.execute(
-                    "INSERT INTO pending_events (id, chat_id, text, created_at)"
-                    " VALUES (?, ?, ?, ?)",
-                    (
-                        f"{base}{seq}:{start.today_id}",
-                        chat_ids[0],
-                        note,
-                        datetime.now(UTC).isoformat(),
-                    ),
-                )
-        except sqlite3.Error as exc:
-            log.warning("start text note not refreshed: %s", exc)
-
-    def forget_start_note(self, chat_id: str, text: str) -> None:
-        """The message that carried this start-text note was rolled back: it is untold."""
-        with self._lock, self._conn:
-            self._conn.execute(
-                "DELETE FROM pending_events WHERE chat_id = ? AND text = ?"
-                " AND substr(id, 1, ?) = ?",
-                (chat_id, text, len(START_NOTE_PREFIX), START_NOTE_PREFIX),
-            )
 
     def claim_pending_events(
         self, chat_ids: Sequence[str], action_id: str, fits: Callable[[list[str]], bool]
@@ -5177,18 +4003,12 @@ class Db(
                     " AND NOT (id LIKE 'work-notice:%' AND EXISTS (SELECT 1 FROM"
                     " scheduled_messages AS m WHERE pending_events.id LIKE"
                     " 'work-notice:' || m.id || ':%'))"
-                    " AND NOT ((id LIKE ? OR id LIKE ?) AND claimed_at >= ?)",
+                    " AND NOT (id LIKE ? AND claimed_at >= ?)",
                     (
                         delivered_before.isoformat(),
                         f"{GUIDE_NOTE_PREFIX}%",
-                        f"{START_NOTE_PREFIX}%",
                         (guides_before or delivered_before).isoformat(),
                     ),
-                )
-                self._conn.execute(
-                    "DELETE FROM start_texts WHERE fingerprint NOT IN"
-                    " (SELECT substr(id, -16) FROM pending_events WHERE id LIKE ?)",
-                    (f"{START_NOTE_PREFIX}%",),
                 )
                 self._conn.execute(
                     "DELETE FROM pending_event_claims WHERE claimed_at < ?",
@@ -5316,36 +4136,6 @@ class Db(
         except sqlite3.Error as exc:
             log.warning("delegation prune failed: %s", exc)
 
-    def record_work_start_choice(self, work_id: str, choice: StartChoice) -> bool:
-        """Save what a New work press picked for ``work_id``; False if it was not saved."""
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO work_start_choices"
-                    " (work_id, account_key, model, effort, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (
-                        work_id,
-                        choice.account_key,
-                        choice.model,
-                        choice.effort,
-                        datetime.now(UTC).isoformat(),
-                    ),
-                )
-            return True
-        except sqlite3.Error as exc:
-            self._log_failure("work_start_choices write", exc)
-            return False
-
-    def work_start_choice(self, work_id: str) -> StartChoice | None:
-        """What a New work press picked for ``work_id``, or None for the deck's own choice."""
-        rows = self._query(
-            "SELECT account_key, model, effort FROM work_start_choices WHERE work_id = ?",
-            (work_id,),
-        )
-        if not rows:
-            return None
-        return StartChoice(*(str(value or "") for value in rows[0]))
-
     def reserve_work_action(
         self,
         action_id: str,
@@ -5434,8 +4224,8 @@ class Db(
     def load_work_actions(self, work_id: str, limit: int = 20) -> tuple[WorkActionPress, ...]:
         """The Work's newest presses, newest first.
 
-        The ledger also keeps the deck's own writes: a chat message posted to the issue (#2416),
-        a reviewer's comment (#2814), the Work Controller's attempts (``wc-`` ids, #5822), an
+        The ledger also keeps the deck's own writes: old chat messages posted to the issue, a
+        reviewer's comment (#2814), the Work Controller's attempts (``wc-`` ids, #5822), an
         issue's copy of a question (#5995). Only an action with a label is a press, so a new kind
         of write stays out by itself. The rest is left out before the limit, so it can neither
         stand for the Work's last action nor push a Merge out of the double-press window.
@@ -5484,20 +4274,6 @@ class Db(
             log.debug("spoken press read failed: %s", exc)
             return None
         return self._work_action_press(row) if row is not None else None
-
-    def load_issue_posts(self, work_id: str, limit: int = 1) -> tuple[WorkActionPress, ...]:
-        """The newest chat messages posted to this Work's issue (#2416), newest first."""
-        try:
-            with self._lock:
-                rows = self._conn.execute(
-                    f"SELECT {self._WORK_ACTION_COLUMNS} FROM work_actions WHERE work_id = ?"
-                    " AND action = ? ORDER BY reserved_at DESC, rowid DESC LIMIT ?",
-                    (work_id, ISSUE_POST_ACTION, limit),
-                ).fetchall()
-        except sqlite3.Error as exc:
-            log.debug("issue post read failed: %s", exc)
-            return ()
-        return tuple(self._work_action_press(row) for row in rows)
 
     def put_off_work(
         self,
@@ -6144,33 +4920,39 @@ class Db(
         newest leg, which a Continue gives a key of its own, so every leg is read; newest wins.
         """
         try:
-            with self._reading() as conn:
-                rows = conn.execute(
-                    _OWN_CHAT_CTE + " SELECT own.work_id, g.title, own.session_key FROM own"
-                    " LEFT JOIN chat_legs mine ON mine.session_key = own.session_key"
-                    " LEFT JOIN chat_legs leg ON leg.chat_id = mine.chat_id"
-                    " JOIN generated_titles g"
-                    " ON g.session_key = COALESCE(leg.session_key, own.session_key)"
-                    " WHERE g.source = 'agent' AND g.title != '' ORDER BY g.updated_at"
-                ).fetchall()
-        except sqlite3.Error as exc:
+            own = self._own_chats()
+            chats = self.chat_snapshot()
+            work_of: dict[str, list[tuple[str, str]]] = {}
+            for work_id, key in own:
+                chat = chats.chat_for_session(key)
+                for leg in chat.legs if chat is not None else (key,):
+                    work_of.setdefault(leg, []).append((work_id, key))
+            titles = self.chats.titles_of(work_of)
+        except (sqlite3.Error, NotRead) as exc:
             log.debug("work start chat title read failed: %s", exc)
             return {}
-        return {str(work_id): (str(title), str(key)) for work_id, title, key in rows}
+        return {
+            work_id: (title.text, key)
+            for title in sorted(titles, key=lambda title: title.at)
+            if title.by is By.AGENT and title.text
+            for work_id, key in work_of[title.session]
+        }
 
-    def work_agent_chat(self, work_id: str) -> str | None:
-        """The session key the Work's own agent chat started under, as ``work_start_chats``
-        reads it, or None (#4181): a helper or reviewer chat joined to the Work is not it."""
-        try:
-            with self._reading() as conn:
-                row = conn.execute(
-                    _OWN_CHAT_CTE + " SELECT session_key FROM own WHERE work_id = ?",
-                    (work_id,),
-                ).fetchone()
-        except sqlite3.Error as exc:
-            log.debug("work agent chat read failed: %s", exc)
-            return None
-        return str(row[0]) if row is not None and row[0] else None
+    def _own_chats(self) -> list[tuple[str, str]]:
+        """Each Work and the session its own agent chat started under."""
+        with self._reading() as conn:
+            starts = conn.execute(
+                "SELECT a.action_id, a.work_id, (SELECT b.session_key FROM session_work_bindings b"
+                " WHERE b.work_id = a.work_id AND b.evidence = 'side_chat' AND b.bound_at >="
+                " a.reserved_at ORDER BY b.bound_at LIMIT 1) FROM work_actions a"
+                " WHERE a.action_id LIKE 'work-start-%'"
+            ).fetchall()
+            named = ChatReads(conn).sessions_of(row[0] for row in starts)
+        return [
+            (str(work), str(key))
+            for action, work, side in starts
+            if (key := named.get(action) or side)
+        ]
 
     def set_work_agent_title(self, work_id: str, title: str, session_key: str) -> bool:
         """Set the name a worker gave its Work; an empty one clears it. Never touches the
@@ -6508,21 +5290,6 @@ class Db(
             (session_key, opened_at),
         )
 
-    def load_person_messages(self) -> dict[str, str]:
-        """When a person last wrote to each chat from the deck's pages (#4562)."""
-        rows = self._query("SELECT chat_id, at FROM chat_person_messages")
-        return {str(chat_id): str(at) for chat_id, at in rows}
-
-    def note_person_message(self, chat_id: str, at: str) -> None:
-        """Keep the later of the stored time and ``at``: a replayed send never moves it back."""
-        self._write(
-            "INSERT INTO chat_person_messages(chat_id, at) VALUES (?, ?)"
-            " ON CONFLICT(chat_id) DO UPDATE SET at=MAX(at, excluded.at)",
-            (chat_id, at),
-        )
-        # The person answered in the chat that left them steps (#5039): the list is done with.
-        self._write("DELETE FROM work_person_steps WHERE chat_id = ?", (chat_id,))
-
     def record_person_send(self, chat_id: str, send_id: str, at: str) -> bool | None:
         """Whether this is the first time the page's send reaches the deck (#4643).
 
@@ -6626,19 +5393,6 @@ class Db(
             return ""
         rows = self._query("SELECT model FROM chat_model_preferences WHERE chat_id = ?", (chat_id,))
         return str(rows[0][0]) if rows else ""
-
-    def record_chat_model_preference(self, chat_id: str, model: str | None) -> None:
-        """Store the operator's choice, or clear it when they choose no preference."""
-        if not model:
-            self._write("DELETE FROM chat_model_preferences WHERE chat_id = ?", (chat_id,))
-            return
-        self._write(
-            "INSERT INTO chat_model_preferences(chat_id, model, updated_at)"
-            " VALUES (?, ?, ?)"
-            " ON CONFLICT(chat_id) DO UPDATE SET"
-            " model=excluded.model, updated_at=excluded.updated_at",
-            (chat_id, model, datetime.now(UTC).isoformat()),
-        )
 
     def load_assistant_checkpoint(self) -> dict[str, Any] | None:
         rows = self._query("SELECT payload FROM assistant_checkpoint WHERE singleton = 1")
@@ -7028,19 +5782,13 @@ class Db(
             (float(at), pull.lower(), head.lower()),
         )
 
-    def note_shipped_fix(self, pull: str, work: str, fix: str) -> int:
+    def note_shipped_fix(self, pull: str, work: str, fix: str) -> list[Statement]:
         """Name ``fix`` as the pull request fixing the findings ``pull`` shipped with for the
-        Work of issue ``work``; how many shipped heads it names it for."""
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    "UPDATE shipped_heads SET fix = ? WHERE pull = ? AND work = ?",
-                    (fix.lower(), pull.lower(), work.lower()),
-                )
-            return cursor.rowcount
-        except sqlite3.Error as exc:
-            self._log_failure("shipped_heads write", exc)
-            return 0
+        Work of issue ``work``. The first one does not match when it shipped for no such Work."""
+        change = "UPDATE shipped_heads SET fix = ?1 WHERE pull = ?2 AND work = ?3"
+        first = " AND rowid = (SELECT min(rowid) FROM shipped_heads WHERE pull = ?2 AND work = ?3)"
+        values = (fix.lower(), pull.lower(), work.lower())
+        return [Statement(change + first, values, 1), Statement(change, values, None)]
 
     def shipped(self, pull: str, head: str) -> ShippedHead | None:
         """The record of ``pull`` shipped at ``head``, or ``None``; a final decision's intent
@@ -7324,6 +6072,9 @@ class Db(
             self._closed = True
             readers = list(self._reader_conns)
             self._reader_conns.clear()
+            saves, self._saves = self._saves, None
+        if saves is not None:
+            saves.close()  # after what is still in its line
         # A task cancelled at shutdown leaves its worker thread running, so a read can still be
         # under way here: wait for it. A read that starts later finds its connection closed.
         for conn in readers:

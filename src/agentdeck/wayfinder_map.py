@@ -41,6 +41,8 @@ def cache_key(prefix: str, repository: str, number: int) -> str:
 # page's own, so nothing else would
 # tell an open map page to build again.
 _generation = 0
+#: In a pair (#6911) the background program says with it that the page program's moves.
+TOPIC = "wayfinder_map"
 
 
 def bump_generation() -> None:

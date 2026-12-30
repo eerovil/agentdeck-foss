@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from agentdeck import guess, guess_cli
+from agentdeck.config import AppConfig
 from agentdeck.models import Account, UsageSnapshot
 
 #: The real call, before `conftest._no_live_guesses` stands in for it.
@@ -25,7 +26,7 @@ NOW = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)
 
 
 def _usage(account: Account, pct: float) -> UsageSnapshot:
-    return UsageSnapshot(account.key, pct, None, 10.0, None, NOW)
+    return UsageSnapshot(account.key, pct, None, 10.0, None, datetime.now(UTC))
 
 
 def test_a_reply_is_one_clean_line_and_none_means_no_guess():
@@ -89,7 +90,7 @@ def test_the_settings_switch_turns_guessing_off_and_on(tmp_path):
     assert guess.guessing_enabled(app)
 
 
-async def test_no_more_than_two_guesses_run_at_once(monkeypatch):
+async def test_no_more_than_two_guesses_run_at_once(tmp_path, monkeypatch):
     running, peak = 0, 0
 
     async def runner(account, prompt):
@@ -102,7 +103,12 @@ async def test_no_more_than_two_guesses_run_at_once(monkeypatch):
 
     monkeypatch.setattr(guess_cli, "run_claude", runner)
     app = SimpleNamespace(
-        state=SimpleNamespace(accounts=[MAIN], app_state=SimpleNamespace(usage={}))
+        state=SimpleNamespace(
+            accounts=[MAIN],
+            app_state=SimpleNamespace(usage={}),
+            # Its own folder: a web test may have kept a signed-out ``main`` in the shared one.
+            config=AppConfig(accounts=[], usage={"shared_cache_dir": str(tmp_path)}),
+        )
     )
 
     answers = await asyncio.gather(*(guess.ask(app, "which?") for _ in range(5)))

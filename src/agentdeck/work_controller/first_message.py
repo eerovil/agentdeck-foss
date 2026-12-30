@@ -18,7 +18,6 @@ def use(writer: Callable[..., str] | None) -> None:
 
 
 def first_message(issue, repo, into=None, *, branch: str = "", asked: str = "") -> str:
-    """The message by the writer put in, or in the older wording where there is none."""
-    from .controller import agent_brief
-
-    return (_writer or agent_brief)(issue, repo, into, branch=branch, asked=asked)
+    if _writer is None:
+        raise RuntimeError("no writer of first messages was put in")
+    return _writer(issue, repo, into, branch=branch, asked=asked)

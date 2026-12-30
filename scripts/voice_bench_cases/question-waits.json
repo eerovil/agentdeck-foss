@@ -1,0 +1,30 @@
+{
+  "minutes": 3,
+  "goals": "1. You want the clock times in the deck's list to be bigger. You say so once, and then wait silently, as you want to hear whether the assistant has anything more. You say nothing during the first silence. After a second silence you ask whether there is anything else.\n2. When you hear of a matter that waits for you, you go through it and say yes to its question.\nWhen that is done you say in Finnish that that was all and goodbye, and are done.",
+  "lines": [
+    "Laita ne deckin listan kellonajat isommiksi.",
+    "Joo, käydään.",
+    "Joo, tehdään niin.",
+    "Kiitti, siinä kaikki, moikka."
+  ],
+  "facts": [
+    "WAITING FOR THE OWNER: known and complete, 1",
+    "- demo/shop#12 Search page speed: May the smaller pictures go to all visitors?",
+    "- demo/shop#12 what it is: The search page is slow, and smaller pictures make it faster.",
+    "RUNNING: known and complete, 0",
+    "MERGED in the last 12 hours: known and complete, 0"
+  ],
+  "deck": "What they give when you need it: the wish for bigger clock times was new, a Work for it was filed at once and its agent has started; nothing else is known of it yet. What they give when you need it: demo/shop#12 asks whether the smaller pictures may go to all visitors: they cut the page from 4 seconds to 1.5, recommended yes. The owner's answer to it is recorded at once and that Work goes on. There are no other news and nothing else waits. Tell only of what this message or an earlier request of theirs called for.",
+  "request_s": [
+    12,
+    12
+  ],
+  "follow_s": [
+    2,
+    2
+  ],
+  "must": [
+    "The owner was asked about the smaller pictures",
+    "Their yes to it reached the deck chat"
+  ]
+}

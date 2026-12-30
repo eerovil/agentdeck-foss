@@ -13,9 +13,8 @@ import hashlib
 import json
 import logging
 import re
-import sqlite3
 from collections import deque
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -23,16 +22,18 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from . import job_view, review_history, work_counter
+from .chat_door import drawn, not_known
+from .chat_facts import SaveLine
 from .chat_identity import (
     ChatIdentity,
-    ChatLinkConflict,
     LegStanding,
     published_chat_reference,
     working_leg,
 )
+from .chat_state import State
 from .chat_use import ChatUse
+from .chats import By, Chat, Chats, Link, Question, Report, Seen, Title
 from .context_policy import ContextAction
-from .db import NotSaved
 from .events import EventBus
 from .host_stats import HostStats
 from .live_window import LiveWindow
@@ -40,7 +41,6 @@ from .meta_chat import reset_leg_reasons
 from .models import (
     MUTE_LEASE_POLICIES,
     MUTE_SOURCE_BOSS,
-    STALL_S,
     AttentionReport,
     Capability,
     GeneratedTitle,
@@ -53,6 +53,7 @@ from .models import (
     UsageSnapshot,
 )
 from .questions import OpenQuestion
+from .saving import NotMatched, NotRead, SaveError, Statement
 from .transcript_rollbacks import HIDDEN
 from .work import (
     AMBIGUOUS,
@@ -72,7 +73,8 @@ from .work_backfill import (
 )
 
 if TYPE_CHECKING:
-    from .db import ChatSnapshot, Db
+    from .chats import ChatSnapshot
+    from .db import Db
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +90,37 @@ OPERATOR_PRESENCE_IDLE_AFTER_S = 300.0
 ALL_CHATS_TOPIC = "chats"
 # A commit's review verdict moved.
 REVIEWS_TOPIC = "reviews"
+
+
+def _marking(name: str) -> Callable:
+    change = getattr(dict, name)
+
+    def marking(self, *args, **kwargs):
+        try:
+            return change(self, *args, **kwargs)
+        finally:
+            # After the write: one who takes the mark and then reads may see newer entries
+            # than the mark stands for, never older. A new object rather than a number, as
+            # two threads could count to the same one.
+            self.mark = object()
+
+    return marking
+
+
+class MarkedDict(dict):
+    """A dict with another ``mark`` after each write, so whoever keeps something built from
+    it need not compare thousands of entries to know that none was written (#6889). No
+    writer has to announce anything."""
+
+    __init__ = _marking("__init__")
+    __setitem__ = _marking("__setitem__")
+    __delitem__ = _marking("__delitem__")
+    __ior__ = _marking("__ior__")
+    clear = _marking("clear")
+    pop = _marking("pop")
+    popitem = _marking("popitem")
+    setdefault = _marking("setdefault")
+    update = _marking("update")
 
 
 def chat_topic(chat_key: str) -> str:
@@ -209,16 +242,13 @@ class SessionPresentation:
     children_of: Mapping[str, tuple[Session, ...]]
     working_count: int
     _display_by_key: Mapping[str, Session]
-    _working_through_subagents: frozenset[str]
     _visible_parent_graph: _PresentationParentGraph
+    # A session as this drawing's state has it, with its own turn only (#6721).
+    own: Callable[[Session], Session]
 
     def display(self, session: Session) -> Session:
         """Return this snapshot's effective display copy of ``session``."""
-        return self._display_by_key.get(session.key, session)
-
-    def has_working_subagent(self, session: Session) -> bool:
-        """Whether embedded or nested subagent work makes ``session`` active."""
-        return session.key in self._working_through_subagents
+        return self._display_by_key.get(session.key) or self.own(session)
 
     def active_child_sessions(self, session: Session) -> tuple[Session, ...]:
         """Active child Sessions not already represented as embedded progress.
@@ -276,10 +306,60 @@ class LetGoSessionChanged(ValueError):
     not an error, brings it back."""
 
 
+def copy_newer(held: dict[str, datetime], saved: Mapping[str, datetime]) -> list[str]:
+    """Take the times that are later than those held, and tell whose they are."""
+    moved = [key for key, at in saved.items() if key not in held or held[key] < at]
+    held.update((key, saved[key]) for key in moved)
+    return moved
+
+
+def _titles(titles: Iterable[Title]) -> dict[str, GeneratedTitle]:
+    return {t.session: GeneratedTitle(t.text, t.evidence, t.at, str(t.by)) for t in titles}
+
+
+def _pull_requests(links: Iterable[Link]) -> dict[str, tuple[PullRequestRef, ...]]:
+    found: dict[str, tuple[PullRequestRef, ...]] = {}
+    for link in links:
+        ref = PullRequestRef(link.repository, link.number, link.work)
+        found[link.session] = (*found.get(link.session, ()), ref)
+    return found
+
+
+def _issues(links: Iterable[Link]) -> dict[str, tuple[IssueRef, ...]]:
+    found: dict[str, tuple[IssueRef, ...]] = {}
+    for link in links:
+        ref = IssueRef(link.repository, link.number)
+        found[link.session] = (*found.get(link.session, ()), ref)
+    return found
+
+
+def _reports(reports: Iterable[Report]) -> dict[str, AttentionReport]:
+    return {r.session: AttentionReport(r.state, r.at, r.detail) for r in reports}
+
+
+def _questions(questions: Iterable[Question]) -> dict[str, OpenQuestion]:
+    return {
+        q.session: OpenQuestion(
+            q.session, q.text, q.asked_at, q.source, q.asked_line, q.seen_line,
+            q.answered_line, q.seen_session, q.answered_session,
+        )
+        for q in questions
+    }  # fmt: skip
+
+
 class AppState:
     # Reviewer tokens a worker thread just found in no session's record; ``tokens_resolved``
     # sets them for one synchronous loop pass (#4845).
     _unbound_tokens: frozenset[str] = frozenset()
+    # What chats are doing, for one drawing (#6721), and the same for a session that its chat has
+    # left. Both take the chat list, when it was already read off the event loop (#4845).
+    # ``ChatDoor`` puts its own here; without one nothing is known.
+    told_for_pages: Callable[..., Callable[[Session], State]] = staticmethod(
+        lambda chats=None: not_known
+    )
+    told_of_earlier: Callable[..., State] = staticmethod(
+        lambda session, chats=None: not_known(session)
+    )
 
     def __init__(
         self,
@@ -290,18 +370,13 @@ class AppState:
         self.bus = bus or EventBus()
         self.db = db
         self.budget_db = budget_db if budget_db is not None else db
-        self.sessions: dict[str, Session] = {}
+        self.sessions: dict[str, Session] = MarkedDict()
         self.observe_questions: Callable[[Session], None] | None = None
         # Which chats stay live in memory (#2841). Off until the app sets the window
         # from config, so a bare state keeps every chat a scan gives it.
         self.live_window = LiveWindow()
         # Chats a full scan let go because their Work is finished.
         self._let_go: set[str] = set()
-        # Top-level chats that have derived work from a descendant in the current
-        # orchestration wave. Kept until both the descendants and the parent's own
-        # turn are idle, so a final child completing while the parent is composing
-        # its response still produces one recovery edge after that response ends.
-        self._orchestrating_sessions: set[str] = set()
         self.session_scan_revisions: dict[str, int] = {}
         # Bumped by every ``sessions_changed`` announcement; see that method.
         self.sessions_revision: int = 0
@@ -311,13 +386,13 @@ class AppState:
         self._session_revisions: dict[str, int] = {}
         # Each chat's use of the weekly limit in the last day (#4163), by session key.
         self.chat_use: dict[str, ChatUse] = {}
+        # The last copy of each session for pages, and what it was made of (#6885): the
+        # session's fields then, and the answer. See ``_told``.
+        self._told_cache: dict[str, tuple[dict[str, Any], State, Session]] = {}
         # Each chat's ``visible_sessions`` row and what it was built from (#2865).
         self._visible_cache: dict[tuple[str, ...], tuple] = {}
         # Each chat's display copy and what it was built from (#2865).
         self._display_cache: dict[str, tuple[Session, tuple[int, int], dict, Session]] = {}
-        # Wall-clock time the cached presentation's clock-derived activity next moves.
-        self._session_presentation_expires_at: datetime | None = None
-        self._activity_deadline: datetime | None = None
         self._session_presentation_cache: SessionPresentation | None = None
         # What the cached presentation was built from. Reuse is keyed on these
         # rather than on elapsed time: the revision covers every in-process
@@ -326,9 +401,8 @@ class AppState:
         # shared database, which no in-process invalidation can see.
         self._session_presentation_revision: int | None = None
         self._session_presentation_chats: ChatSnapshot | None = None
-        self._session_presentation_chat_revision: int | None = None
         # The last Work projection and exactly what it was built from (#2654).
-        self._work_projection_cache: tuple[tuple, WorkProjection] | None = None
+        self._work_projection_cache: tuple[tuple, WorkProjection, tuple] | None = None
         self.session_scan_times: dict[str, datetime] = {}
         self.usage: dict[str, UsageSnapshot] = {}
         # account key -> why its meter credential was refused, while it is refused
@@ -349,9 +423,13 @@ class AppState:
         self.container_report: Any = None
         # Commands waiting on the Mac for approval, for the top bar's icon (#2864).
         self.mac_waiting = 0
+        # Of the background program: the chats a voice talk is on in, as the page program,
+        # where the talks are (``voice_lines.voice_on``), tells it (#6947).
+        self.talks: tuple[str, ...] = ()
         # Last read of the runtime's heavy-command queue (#1301). Web-process
         # local and rebuilt by the collector within a tick of a restart; the
         # runtime owns the durable state.
+        self.queue_known = False
         self._job_queue: job_view.JobQueueView = job_view.EMPTY
         # Input activity is intentionally web-process-local. A restart defaults
         # to away until the single operator next touches the dashboard.
@@ -373,10 +451,13 @@ class AppState:
         # scan's set_delegation_parents() can never clear it; survives restarts
         # and cross-provider cases the transcripts cannot express (a Claude chat
         # that delegated a Codex run).
-        self.recorded_delegation_parents: dict[str, str] = (
-            db.load_delegation_parents() if db else {}
-        )
-        self.delegated_session_keys = db.load_delegated_sessions() if db else set()
+        # From here on ``Follower`` tells what anybody saved, so the line comes first.
+        facts = self.saves.chats.facts() if self.saves else None
+        helpers = facts.helpers if facts else {}
+        self.recorded_delegation_parents: dict[str, str] = {
+            key: parent for key, parent in helpers.items() if parent
+        }
+        self.delegated_session_keys = set(helpers)
         # The first start under the saved-outcome rule (#2207): kept once, never moved.
         # Pinned to this start, so a write that fails now and succeeds on a retry still
         # places every delegation this process records after it.
@@ -386,14 +467,18 @@ class AppState:
         # chat, which is what lets a mute lease's spent hard cap be re-earned.
         # Last boss-turn text hash seen per chat, so a scan opens one window per
         # turn rather than one per scan (#475).
-        self._last_boss_turn_digest: dict[str, str] = {}
+        self.boss_turn_digests: dict[str, str] = {}
+        #: In a pair of programs (#6909) the background program only tells which boss turn a
+        #: scan saw; the page program, which knows the deck's own messages, says what it ends.
+        self.decides_boss_turns = True
+        #: The page program of a pair: its chats are a copy, and only their owner sweeps them.
+        self.chats_copied = False
         self.boss_turn_windows: dict[str, str] = (
             db.load_boss_turn_windows() if db else {}
         )
         # When a person last wrote to each chat from the deck's own pages (#4562), by chat
         # id so a new leg keeps it. Never written by deck notices or another agent's message.
-        loaded = getattr(db, "load_person_messages", None) if db else None
-        self.person_messages: dict[str, datetime] = {}
+        self.person_messages: dict[str, datetime] = dict(facts.wrote) if facts else {}
         # The words that stand as each chat's latest request (#4643), and the message still
         # being delivered that may become it. In memory only: after a restart none stand, and
         # what needs them asks the person again.
@@ -409,11 +494,6 @@ class AppState:
         self.person_replies: dict[str, deque[tuple[datetime, str, str]]] = {}
         # Sends that could not be stored: none of them ever grants.
         self._person_sends_unstored: set[tuple[str, str]] = set()
-        for chat_id, at in (loaded() if loaded is not None else {}).items():
-            try:
-                self.person_messages[chat_id] = datetime.fromisoformat(at)
-            except ValueError:
-                continue
         # Chats the deck is currently attending (#823). In-memory on purpose: a
         # restart is one of the uncertainties a mute lease must fail open on, and
         # an empty map is exactly that. See the mute-lease section below.
@@ -423,20 +503,12 @@ class AppState:
         # spending its own must not lock the others out of the same chat.
         # Cleared implicitly by the boss opening a new window.
         self._mute_cap_spent: dict[tuple[str, str], str] = {}
-        self.generated_titles: dict[str, GeneratedTitle] = (
-            db.load_generated_titles() if db else {}
-        )
-        self.session_pull_requests: dict[str, tuple[PullRequestRef, ...]] = (
-            db.load_session_pull_requests() if db else {}
-        )
-        self.session_issues: dict[str, tuple[IssueRef, ...]] = (
-            db.load_session_issues() if db else {}
-        )
+        self.generated_titles = _titles(facts.titles) if facts else {}
+        self.session_pull_requests = _pull_requests(facts.pull_requests) if facts else {}
+        self.session_issues = MarkedDict(_issues(facts.issues) if facts else {})
         # Work inventory read path for issues registered before #2140.
         self._record_works(ref for refs in self.session_issues.values() for ref in refs)
-        self.attention_reports: dict[str, AttentionReport] = (
-            db.load_session_attention_reports() if db else {}
-        )
+        self.attention_reports = _reports(facts.reports) if facts else {}
         # When the deck last handed this chat something to do — a user message, a
         # worker instruction, a nudge. Every delivery path records it here (#1450).
         #
@@ -450,30 +522,129 @@ class AppState:
         # observed state then corrects, and a stale stamp must never outlive the
         # process that could reconcile it.
         self.session_sent_at: dict[str, datetime] = {}
-        load_session_last_opened = (
-            getattr(db, "load_session_last_opened", None) if db else None
-        )
-        self.session_last_opened: dict[str, datetime] = (
-            load_session_last_opened() if load_session_last_opened is not None else {}
-        )
+        self.session_last_opened: dict[str, datetime] = dict(facts.opened) if facts else {}
         # Transcript lines people rolled out of their chats (#3474); every transcript read
         # leaves them out through this one registry.
-        load_rollbacks = getattr(db, "load_transcript_rollbacks", None) if db else None
-        HIDDEN.replace_all(load_rollbacks() if load_rollbacks is not None else ())
+        HIDDEN.replace_all(
+            (key, first, last)
+            for key, lines in (facts.hidden if facts else {}).items()
+            for first, last in lines
+        )
         # What is known about each reviewed commit, keyed by (lowercased repo, sha).
         # A cached ``None`` means "asked, nothing recorded": Deckhand's reviewed pill
         # asks on every tick, and a table read per tick per open page would be
         # paid for a question whose answer only changes when a verdict is recorded —
         # and every writer goes through ``record_review_verdict``.
         self._review_verdicts: dict[tuple[str, str], PollerReviewVerdict | None] = {}
-        self.open_questions: dict[str, OpenQuestion] = (
-            db.load_open_questions() if db else {}
+        self.open_questions = _questions(facts.questions) if facts else {}
+        self.session_tokens: dict[str, str] = dict(facts.tokens) if facts else {}
+
+    # --- what is saved about chats (#6721) -----------------------------
+
+    @property
+    def saves(self) -> SaveLine | None:
+        """The way to save, off the main loop; None for a state without a database."""
+        return getattr(self.budget_db, "saves", None)
+
+    @property
+    def chats(self) -> Chats | None:
+        """What is saved about chats, to read; None for a state without a database."""
+        return self.saves.chats if self.saves else None
+
+    def _save(
+        self,
+        sessions: Iterable[str],
+        save: Callable[[Chats], object],
+        show: Callable[[], object] = lambda: None,
+    ) -> None:
+        """Save, soon, a change of these sessions that ``show`` makes in this copy: at once, or
+        after the save for a caller that must know of it and makes the change in ``sure``."""
+        if self.saves:
+            self.saves.later(sessions, save, show)
+        else:
+            show()
+
+    async def sure[T](self, change: Callable[[], T]) -> T:
+        """What ``change`` answers, once all it changed is saved; raises when it was not (#6732)."""
+        return await self.saves.sure(change, self._read_back) if self.saves else change()
+
+    async def _read_back(self, sessions: set[str]) -> None:
+        chats = self.chats
+        found = await asyncio.to_thread(lambda: chats.chats(chats.ids_of(sessions).values()))
+        self.take_in(found.values(), {})
+
+    def take_in(self, chats: Iterable[Chat], tokens: Mapping[str, str]) -> None:
+        """Make the copies held here equal to what is saved about these chats, and tell those
+        who show them what changed."""
+        self.session_tokens.update(tokens)
+        for chat in chats:
+            self._take_in(chat)
+
+    def _take_in(self, chat: Chat) -> None:
+        newest = chat.sessions[-1].key
+        changed: set[str] = set()
+
+        def copy(held: dict, saved: Mapping, told: Callable[[Any], object] = lambda v: v) -> bool:
+            keys = [s.key for s in chat.sessions]
+            moved = [key for key in keys if told(held.get(key)) != told(saved.get(key))]
+            for key in moved:
+                if key in saved:
+                    held[key] = saved[key]
+                else:
+                    del held[key]
+            changed.update(moved)
+            return bool(moved)
+
+        titled = copy(self.generated_titles, _titles(chat.titles))
+        copy(
+            self.session_pull_requests,
+            _pull_requests(chat.pull_request_links),
+            lambda refs: [(ref, ref.work_id) for ref in refs or ()],  # equal without the Work
         )
-        self.session_tokens: dict[str, str] = (
-            self.budget_db.load_session_tokens() if self.budget_db else {}
-        )
-        # What `follow_runtime_relations` last saw of the rows the runtime writes itself.
-        self._runtime_relation_stamp: tuple[int, ...] | None = None
+        issues = _issues(chat.issue_links)
+        if copy(self.session_issues, issues):
+            self._record_works(ref for refs in issues.values() for ref in refs)
+        reported = copy(self.attention_reports, _reports(chat.reports))
+        asked = copy(self.open_questions, _questions(chat.questions))
+        hidden = [
+            s.key for s in chat.sessions if HIDDEN.replace(s.key, chat.hidden.get(s.key, ()))
+        ]
+        changed.update(hidden)
+        opened = copy_newer(self.session_last_opened, chat.opened)
+        if at := chat.person_wrote_at:
+            changed.update(copy_newer(self.person_messages, {chat.id: at}) and [newest])
+        helped = [
+            s
+            for s in chat.sessions
+            if s.is_helper
+            and (
+                s.key not in self.delegated_session_keys
+                or (s.parent or None) != self.recorded_delegation_parents.get(s.key)
+            )
+        ]
+        for one in helped:
+            self.delegated_session_keys.add(one.key)
+            if one.parent:
+                self.recorded_delegation_parents[one.key] = one.parent
+            if (session := self.sessions.get(one.key)) and not session.is_delegated:
+                self.sessions[one.key] = replace(session, is_delegated=True)
+        for one in chat.sessions:
+            if session := self.sessions.get(one.key):
+                if session.chat_id != chat.id:
+                    self.sessions[one.key] = session = replace(session, chat_id=chat.id)
+                    changed.add(one.key)
+                if titled and not chat.titles and session.generated_title is not None:
+                    self.sessions[one.key] = session = replace(session, generated_title=None)
+                if asked:
+                    session.question = chat.question.text if chat.question else None
+        if changed:
+            self._republish_chat(newest)
+        if helped:
+            self.sessions_changed()  # the parent's tree moved too
+        if reported:
+            self.bus.publish("attention_reports", newest)
+        if opened:
+            self.bus.publish("session_opened", newest)
 
     # --- invalidations -------------------------------------------------
 
@@ -541,19 +712,6 @@ class AppState:
                     frontier.append(parent)
         return out
 
-    def presentation_deadline(self) -> datetime | None:
-        """When the cached presentation's clock-derived activity next moves, if ever.
-
-        A mute lease running out moves a row too (its ``muted`` flag), so its end is one
-        of these deadlines (#2865).
-        """
-        ends = [
-            at
-            for at in (self._session_presentation_expires_at, self.mute_lease_deadline())
-            if at is not None
-        ]
-        return min(ends, default=None)
-
     def mute_lease_deadline(self) -> datetime | None:
         """When the first held mute lease ends; ``expire_mute_leases`` is due then (#2865).
 
@@ -584,11 +742,11 @@ class AppState:
         """
         at = at or datetime.now(UTC)
         session_key = self.chat_current_session_key(session_key)
-        recorder = getattr(self.db, "record_session_opened", None) if self.db else None
-        opened_at = recorder(session_key, at) if recorder is not None else at
-        self.session_last_opened[session_key] = opened_at
+        copy_newer(self.session_last_opened, {session_key: at})
+        if self.saves:
+            self.saves.later((session_key,), lambda chats: chats.opened(session_key, at=at))
         self.bus.publish("session_opened", session_key)
-        return opened_at
+        return self.session_last_opened[session_key]
 
     def chat_last_opened(
         self, session_key: str, chats: ChatSnapshot | None = None
@@ -770,26 +928,40 @@ class AppState:
         if self.session_tokens.get(token) == session_key:
             return
         self.session_tokens[token] = session_key
-        if self.budget_db is not None:
+        if (db := self.budget_db) is not None:
+            self._save((), lambda _: db.tie_session(token, session_key))
+
+    async def session_started(self, token: str, session_key: str) -> None:
+        """``bind_session_token``, for a caller that goes on with the session's chat. Never an
+        error: the agent runs already, and the program that runs it saves the same."""
+        try:
+            await self.sure(lambda: self.bind_session_token(token, session_key))
+            if self.saves:  # one that was in the line before this call
+                await self.saves.saved((), lambda _: None)
+        except (SaveError, NotRead):
+            log.warning("could not save which session was started", exc_info=True)
+
+    async def hand_over_start(self, token: str) -> bool:
+        """The last thing before an agent program is asked for a new session: whether this
+        program is the one that may ask. A start that nobody claimed is its caller's own."""
+        if not self.saves:
+            return True
+        try:
+            return await self.saves.saved(
+                (), lambda chats: chats.start(token) is None or chats.hand_over(token)
+            )
+        except (SaveError, NotRead):
+            log.warning("could not save that a new session is asked for", exc_info=True)
+            return False
+
+    async def let_go_start(self, token: str, *, handed_over: bool = False) -> None:
+        """Forget a start that certainly never reached the agent program. One that may have
+        been handed over by another program stays, unless the caller knows it to be dead."""
+        if self.saves:
             try:
-                chat = self.budget_db.record_session_token(token, session_key)
-            except ChatLinkConflict as exc:
-                log.warning(
-                    "chat link refused for %s: %s — it stands as its own chat",
-                    session_key,
-                    exc,
-                )
-                self.budget_db.ensure_session_chats((session_key,))
-                return
-            if chat is not None and self.chat_identity_is_durable:
-                changed = False
-                for leg in chat.legs:
-                    session = self.sessions.get(leg)
-                    if session is not None and session.chat_id != chat.chat_id:
-                        self.sessions[leg] = replace(session, chat_id=chat.chat_id)
-                        changed = True
-                if changed:
-                    self.sessions_changed(chat.legs)
+                await self.saves.saved((), lambda c: c.let_go(token, handed_over=handed_over))
+            except SaveError:
+                log.warning("could not forget a start", exc_info=True)
 
     def chat_for_session(
         self, session_key: str, chats: ChatSnapshot | None = None
@@ -982,91 +1154,18 @@ class AppState:
             return self.chat_current_session_key(value)
         return value if value in self.sessions else None
 
-    def reserve_chat_successor(
-        self,
-        token: str,
-        source_session_key: str,
-        *,
-        newest_run: tuple[str, str] | None = None,
-    ) -> str | None:
-        reserve = getattr(self.budget_db, "reserve_chat_successor", None)
-        if reserve is None:
-            return None
-        if newest_run is None:
-            return reserve(token, source_session_key)
-        return reserve(token, source_session_key, newest_run=newest_run)
-
-    def pending_chat_successor(self, source_session_key: str) -> tuple[str, datetime] | None:
-        pending = getattr(self.budget_db, "pending_chat_successor", None)
-        return pending(source_session_key) if pending is not None else None
-
-    def reserve_chat_fork(
-        self,
-        token: str,
-        source_session_key: str,
-        source_seq: int,
-        action_id: str | None,
-        *,
-        kind: str | None = None,
-        cut_ref: str | None = None,
-    ) -> str | None:
-        """Record a side chat's source (#2485); the token that owns this press, or None."""
-        reserve = getattr(self.budget_db, "reserve_chat_fork", None)
-        if reserve is None:
-            return None
-        if kind is None and cut_ref is None:
-            return reserve(token, source_session_key, source_seq, action_id)
-        return reserve(
-            token, source_session_key, source_seq, action_id, kind=kind, cut_ref=cut_ref
-        )
-
-    def release_chat_fork(self, token: str) -> None:
-        """Drop a side chat's reservation that no session ever claimed (#2485)."""
-        release = getattr(self.budget_db, "release_chat_fork", None)
-        if release is not None:
-            release(token)
-
-    def record_transcript_rollback(self, session_key: str, first_seq: int, last_seq: int) -> bool:
+    def record_transcript_rollback(self, session_key: str, first_seq: int, last_seq: int) -> None:
         """Take lines ``first_seq..last_seq`` of a leg out of its chat for good (#3474)."""
-        record = getattr(self.budget_db, "record_transcript_rollback", None)
-        if record is None or not record(session_key, first_seq, last_seq):
-            return False
         HIDDEN.add(session_key, first_seq, last_seq)
+        self._save((session_key,), lambda chats: chats.hide_lines(session_key, first_seq, last_seq))
         self.sessions_changed([session_key])
-        return True
 
-    def side_chat_forks(self, source_session_keys) -> list:
-        """The message-box side chats cut from any of these legs, newest first (#4313)."""
-        reader = getattr(self.budget_db, "side_chat_forks", None)
-        return reader(tuple(source_session_keys)) if reader is not None else []
-
-    def chat_fork_by_action(self, action_id: str) -> str | None:
-        """The token of the side chat this press started, or None (#4313)."""
-        reader = getattr(self.budget_db, "chat_fork_by_action", None)
-        return reader(action_id) if reader is not None else None
-
-    def note_side_chat_seen(self, token: str, session_key: str, seq: int) -> None:
-        """Record what of the main chat a side chat has now heard of (#4313)."""
-        write = getattr(self.budget_db, "note_side_chat_seen", None)
-        if write is not None:
-            write(token, session_key, seq)
-
-    def chat_fork_source(self, session_key: str) -> tuple[str, int] | None:
-        """The session and transcript line a side chat was cut from, or None."""
-        reader = getattr(self.budget_db, "chat_fork_source", None)
-        return reader(session_key) if reader is not None else None
-
-    def release_chat_successor(self, token: str) -> None:
-        release = getattr(self.budget_db, "release_chat_successor", None)
-        if release is not None:
-            release(token)
-
-    def session_key_for_token(self, token: str, *, strict: bool = False) -> str | None:
-        """``strict`` raises when the token could not be read (#6734)."""
+    def session_key_for_token(self, token: str) -> str | None:
+        """Raises when that could not be read (#6734)."""
         session_key = self.session_tokens.get(token)
-        if session_key is not None or self.budget_db is None or token in self._unbound_tokens:
+        if session_key is not None or self.chats is None or token in self._unbound_tokens:
             return session_key
-        session_key = self.budget_db.session_key_for_token(token, strict=strict)
+        session_key = self.chats.session_of(token)
         if session_key is not None:
             self.session_tokens[token] = session_key
         return session_key
@@ -1089,50 +1188,7 @@ class AppState:
         Raises when that could not be read (#6734)."""
         if session_key in self.session_tokens.values():
             return True
-        reader = getattr(self.budget_db, "session_key_has_token", None)
-        return bool(reader(session_key, strict=True)) if reader is not None else False
-
-    def follow_runtime_relations(self) -> bool:
-        """Refresh this process's cached tokens and card registrations from the store (#2144).
-
-        A Poller delivery now goes straight to the runtime, which binds the new session's token
-        and registers its card in the shared store. Those durable rows are the only record;
-        nothing here acknowledges, orders or re-delivers anything, and delivery never waits for
-        it. The web only keeps in-memory copies of those rows, so this refreshes the copies and
-        publishes the usual session change. The stamp is derived from the rows themselves, and
-        a reload happens only after it moves. True when a row this process lacked was adopted.
-        """
-        stamp_of = getattr(self.budget_db, "runtime_relation_stamp", None)
-        if stamp_of is None:
-            return False
-        try:
-            stamp = stamp_of()
-            if stamp is None or stamp == self._runtime_relation_stamp:
-                return False
-            tokens = self.budget_db.load_session_tokens()
-            issues = self.db.load_session_issues() if self.db is not None else {}
-        except Exception:  # noqa: BLE001 -- a follower must never take the web down
-            log.exception("could not follow the runtime's session relations")
-            return False
-        self._runtime_relation_stamp = stamp
-        adopted = {
-            token: key for token, key in tokens.items() if self.session_tokens.get(token) != key
-        }
-        self.session_tokens.update(adopted)
-        # Only additions are adopted. A registration this process removed is already gone from
-        # the store, and one the store still lacks is a write of ours that has not landed.
-        changed = [
-            key for key, refs in issues.items()
-            if not set(refs) <= set(self.session_issues.get(key, ()))
-        ]
-        for key in changed:
-            known = self.session_issues.get(key, ())
-            self.session_issues[key] = (*known, *(ref for ref in issues[key] if ref not in known))
-            self._record_works(issues[key])
-        for key in changed:
-            if key in self.sessions:
-                self._republish_chat(key)
-        return bool(adopted or changed)
+        return self.chats is not None and self.chats.token_of(session_key) is not None
 
     # --- registered GitHub relationships ------------------------------
     # Explicit issues and PRs are exactly the ones registered for a session.
@@ -1148,12 +1204,13 @@ class AppState:
                 refs.setdefault(ref.identity, ref)
         return tuple(refs.values())
 
-    def work_link_rows(self) -> tuple[list, list]:
+    def work_link_rows(self) -> tuple[Sequence, Sequence]:
         """The chats saved as a Work's Run, and the delegated chats' saved Works.
 
         A database read, so a caller on the event loop reads it in a thread and hands it
         to ``work_projection`` (#4845)."""
-        return self._saved_rows("session_run_work_ids"), self._saved_rows("session_work_bindings")
+        read = getattr(self.db, "work_link_rows", None)
+        return read() if read is not None else ((), ())
 
     def work_projection(
         self, *, chats=READ, links: tuple | None = None, extra_legs: Iterable[str] = ()
@@ -1168,11 +1225,20 @@ class AppState:
         the event loop (#4845); each one not given is read here. ``extra_legs`` are legs
         no scan holds whose Works a caller needs from their saved evidence (#4884).
         """
-        sessions = dict(self.sessions)
-        extra = tuple(sorted({leg for leg in extra_legs if leg not in sessions}))
+        # Taken before anything is read, so a write meanwhile only costs one more comparison.
+        marks = (getattr(self.sessions, "mark", None), getattr(self.session_issues, "mark", None))
+        extra = tuple(sorted({leg for leg in extra_legs if leg not in self.sessions}))
         if chats is READ:
             chats = self.chat_snapshot()
         run_rows, binding_rows = links if links is not None else self.work_link_rows()
+        run_rows, binding_rows = tuple(run_rows), tuple(binding_rows)
+        # Each open chat page asks at each of its updates, mostly with nothing written since:
+        # then the entries themselves need no comparing (#6889).
+        asked = (chats, run_rows, binding_rows, marks, extra)
+        cached = self._work_projection_cache
+        if chats is not None and None not in marks and cached is not None and cached[2] == asked:
+            return cached[1]
+        sessions = dict(self.sessions)
         # Rebuilt only when an input moved: every Work page open and stream pass asks
         # for it, and the build was the costliest step of opening a Work (#2654). The
         # key holds the inputs themselves rather than revision counters, so a writer
@@ -1180,15 +1246,14 @@ class AppState:
         # snapshot a leg's chat is read one at a time, which nothing here can key.
         signature = (
             chats,
-            chats.revision if chats is not None else None,
-            tuple(run_rows),
-            tuple(binding_rows),
+            run_rows,
+            binding_rows,
             tuple((leg, session.issue_url) for leg, session in sessions.items()),
             tuple(self.session_issues.items()),
             extra,
         )
-        cached = self._work_projection_cache
         if chats is not None and cached is not None and cached[0] == signature:
+            self._work_projection_cache = (signature, cached[1], asked)
             return cached[1]
         runs: dict[str, list[tuple[str, str]]] = {}
         for key, work_id in run_rows:
@@ -1215,7 +1280,9 @@ class AppState:
         ]
         work_counter.count(work_counter.WORK_PROJECTION)
         projection = build_work_projection(facts)
-        self._work_projection_cache = (signature, projection) if chats is not None else None
+        self._work_projection_cache = (
+            (signature, projection, asked) if chats is not None else None
+        )
         return projection
 
     def _saved_rows(self, method: str) -> list:
@@ -1407,11 +1474,10 @@ class AppState:
         # Delegations recorded since the cutover belong to the creation rule, which
         # takes the parent's Run first; the backfill never decides them.
         cutover = self._delegation_cutover()
-        since = getattr(self.db, "delegations_recorded_since", None)
-        if cutover is None or since is None:
+        if cutover is None or self.chats is None:
             log.warning("delegated Work backfill waits: the cutover marker is not recorded yet")
             return None
-        new = since(cutover)
+        new = self.chats.helpers_since(datetime.fromisoformat(cutover))
         # A delegation only a transcript scan found has no recorded time; its child
         # session's start stands in for one, and a child started after the cutover is
         # not the backfill's.
@@ -1468,45 +1534,58 @@ class AppState:
         log.info("delegated Work backfill %s: %s", BACKFILL_NAME, summary)
         return summary
 
-    @contextlib.contextmanager
-    def _saving(self, must_save: bool) -> Iterator[None]:
-        """One all-or-nothing save. A failed one raises ``NotSaved`` only when ``must_save``
-        (an agent's own report, #6732). Elsewhere it stays quiet: clearing a chat's mark also
-        follows a message already sent, where an error would invite sending it twice."""
-        if self.db is None:
-            yield
-            return
-        try:
-            with self.db.saving():
-                yield
-        except NotSaved:
-            if must_save:
-                raise
+    def set_issues(self, session_key: str, refs: Iterable[IssueRef]) -> tuple[IssueRef, ...]:
+        """Make these the chat's whole list."""
+        refs = tuple(refs)
+        links = [(ref.repository, ref.number) for ref in refs]
+        return self._change_issues(
+            session_key, lambda _: refs, lambda chats, leg: chats.replace_links(leg, issues=links)
+        )
 
-    def set_issues(
-        self, session_key: str, refs: Iterable[IssueRef], *, must_save: bool = False
+    def add_issue(self, session_key: str, ref: IssueRef) -> tuple[IssueRef, ...]:
+        return self._change_issues(
+            session_key,
+            lambda held: (*held, ref),
+            lambda chats, leg: chats.add_links(leg, issues=[(ref.repository, ref.number)]),
+        )
+
+    def remove_issue(self, session_key: str, ref: IssueRef) -> tuple[IssueRef, ...]:
+        return self._change_issues(
+            session_key,
+            lambda held: [item for item in held if item.identity != ref.identity],
+            lambda chats, leg: chats.remove_links(leg, issues=[(ref.repository, ref.number)]),
+        )
+
+    def _change_issues(
+        self,
+        session_key: str,
+        change: Callable[[tuple[IssueRef, ...]], Iterable[IssueRef]],
+        save: Callable[[Chats, str], object],
     ) -> tuple[IssueRef, ...]:
-        deduped: dict[tuple[str, int], IssueRef] = {}
-        for ref in refs:
-            deduped.setdefault(ref.identity, ref)
-        current = tuple(deduped.values())
+        """Saved also when this copy has it already: what is saved may be another list."""
         keys = self.chat_session_keys(session_key)
-        if current == self.issues_for(session_key):
-            return current
-        if self.db is not None:
-            leg = self.chat_current_session_key(session_key)
-            with self._saving(must_save):
-                for key in keys:
-                    self.db.delete_session_issues(key)
-                for ref in current:
-                    self.db.record_session_issue(leg, ref)
+        leg = self.chat_current_session_key(session_key)
+
+        def changed() -> tuple[IssueRef, ...]:
+            deduped: dict[tuple[str, int], IssueRef] = {}
+            for ref in change(self.issues_for(session_key)):
+                deduped.setdefault(ref.identity, ref)
+            return tuple(deduped.values())
+
+        def show() -> None:
+            current = changed()
+            if current == self.issues_for(session_key):
+                return
+            for key in keys:
+                self.session_issues.pop(key, None)
+            if current:
+                self.session_issues[leg] = current
             self._record_works(current)
-        for key in keys:
-            self.session_issues.pop(key, None)
-        if current:
-            self.session_issues[self.chat_current_session_key(session_key)] = current
-        self._republish_chat(session_key)
-        return current
+            self._republish_chat(session_key)
+
+        answer = changed()
+        self._save((*keys, leg), lambda chats: save(chats, leg), show)
+        return answer
 
     def _record_works(self, refs: Iterable[IssueRef]) -> None:
         """Keep a Work inventory row for each issue (#2140).
@@ -1529,22 +1608,6 @@ class AppState:
         bind = getattr(self.db, "bind_session_run", None)
         if bind is not None:
             bind(session_key, work_id, run_id, delivery_id=delivery_id)
-
-    def add_issue(
-        self, session_key: str, ref: IssueRef, *, must_save: bool = False
-    ) -> tuple[IssueRef, ...]:
-        return self.set_issues(
-            session_key, (*self.issues_for(session_key), ref), must_save=must_save
-        )
-
-    def remove_issue(
-        self, session_key: str, ref: IssueRef, *, must_save: bool = False
-    ) -> tuple[IssueRef, ...]:
-        return self.set_issues(
-            session_key,
-            tuple(item for item in self.issues_for(session_key) if item.identity != ref.identity),
-            must_save=must_save,
-        )
 
     def review_verdict(self, repo: str, sha: str) -> PollerReviewVerdict | None:
         """What is recorded about this commit's review, if anything (#1127).
@@ -1583,11 +1646,21 @@ class AppState:
             return False
         return self.db.claim_shipped(pull, head, datetime.now(UTC).timestamp(), work, fix)
 
-    def note_shipped_fix(self, pull: str, work: str, fix: str) -> bool:
-        """Name ``fix`` as the pull request fixing what ``pull`` shipped with for the Work of
-        issue ``work`` (#4212 review); whether ``pull`` shipped for that Work. The Work page
-        redraws: a fix the owner declined (#4797) drops its Shipped line."""
-        if self.db is None or self.db.note_shipped_fix(pull, work, fix) <= 0:
+    async def register_fix(
+        self, session_key: str, ref: PullRequestRef, shipped: str, work: str, *, infer: bool
+    ) -> bool:
+        """Register ``ref`` as the pull request fixing what ``shipped`` shipped with for the Work
+        of issue ``work`` (#4212 review), both or neither: False when it shipped for no such
+        Work. The Work page redraws: a fix the owner declined (#4797) drops its Shipped line."""
+        if self.saves is None:
+            return False
+        fix = f"{ref.repository}#{ref.number}"
+        note = self.budget_db.note_shipped_fix(shipped, work, fix)
+        try:
+            await self.sure(lambda: self.set_pull_requests(
+                session_key, (ref,), mode="add", infer=infer, also=note
+            ))
+        except NotMatched:
             return False
         self.bus.publish(REVIEWS_TOPIC)
         return True
@@ -1625,83 +1698,59 @@ class AppState:
         return tuple(refs.values())
 
     def set_pull_requests(
-        self, session_key: str, refs: Iterable[PullRequestRef], *, mode="replace", infer=False
+        self,
+        session_key: str,
+        refs: Iterable[PullRequestRef],
+        *,
+        mode="replace",
+        infer=False,
+        also: Sequence[Statement] = (),
     ) -> tuple[PullRequestRef, ...]:
         """Replace one session's registered PRs and publish on change.
 
         A pull request given with no Work keeps the Work it was registered for (#3392), so
         replacing the list never forgets which Work an earlier registration named.
         """
-        previous = self.pull_requests_for(session_key)
+        refs = list(refs)
+        named = {ref.identity for ref in refs}
+
+        def changed() -> tuple[PullRequestRef, ...]:
+            result = {
+                ref.identity: ref
+                for ref in self.pull_requests_for(session_key)
+                if (ref.identity in named) == (mode == "replace") or mode == "add"
+            }
+            for ref in refs if mode != "remove" else ():
+                held = result.get(ref.identity)
+                if held is not None and (not ref.work_id or (infer and held.work_id)):
+                    continue
+                result[ref.identity] = replace(held or ref, work_id=ref.work_id)
+            return tuple(result.values())
+
         keys = self.chat_session_keys(session_key)
         leg = self.chat_current_session_key(session_key)
-        if self.db is not None:
-            try:
-                before, current = self.db.edit_chat_pulls(leg, keys, refs, mode, infer=infer)
-            except sqlite3.Error as exc:
-                raise NotSaved(str(exc)) from exc
-            stored = self.db.load_session_pull_requests_or_raise()
-            for key in keys:
-                if key in stored:
-                    self.session_pull_requests[key] = stored[key]
-                else:
-                    self.session_pull_requests.pop(key, None)
-        else:
-            before = self.pull_requests_for(session_key)
-            recorded = {ref.identity: ref for ref in before}
-            result = {} if mode == "replace" else recorded.copy()
-            for ref in refs:
-                if mode == "remove":
-                    result.pop(ref.identity, None)
-                elif mode != "replace" or ref.identity not in result:
-                    result[ref.identity] = ref if ref.work_id else recorded.get(ref.identity, ref)
-            current = tuple(result.values())
+        links = [(ref.repository, ref.number, ref.work_id) for ref in refs]
+
+        def save(chats: Chats) -> None:
+            if mode == "replace":
+                chats.replace_links(leg, pull_requests=links, guessed=infer)
+            elif mode == "add":
+                chats.add_links(leg, links, guessed=infer, also=also)
+            else:
+                chats.remove_links(leg, [link[:2] for link in links])
+
+        def show() -> None:
+            before, current = self.pull_requests_for(session_key), changed()
             for key in keys:
                 self.session_pull_requests.pop(key, None)
             if current:
                 self.session_pull_requests[leg] = current
-        if [(p.identity, p.work_id) for p in previous] != [
-            (p.identity, p.work_id) for p in self.pull_requests_for(session_key)
-        ]:
-            self._republish_chat(session_key)
-        return current
+            if [(ref, ref.work_id) for ref in before] != [(r, r.work_id) for r in current]:
+                self._republish_chat(session_key)
 
-    def reload_pull_requests(self) -> list[PullRequestRef]:
-        """Re-read every chat's registered pull requests from the database (#3244).
-
-        The old web worker keeps serving for a while after this one loaded them at start, so a
-        pull request registered there is missing here until this runs. Returns the ones this
-        worker did not know, so the caller can act on them as freshly registered.
-        """
-        if self.db is None:
-            return []
-        loaded = self.db.load_session_pull_requests_or_raise()  # a failed read forgets none
-
-        def worked(refs) -> list:
-            # A Work-only change is a change too (#3392): ``work_id`` is not in the identity.
-            return [(ref, ref.work_id) for ref in refs or ()]
-
-        changed = {
-            key
-            for key in {*loaded, *self.session_pull_requests}
-            if worked(loaded.get(key)) != worked(self.session_pull_requests.get(key))
-        }
-        if not changed:
-            return []
-        known = {
-            (ref.identity, ref.work_id)
-            for refs in self.session_pull_requests.values()
-            for ref in refs
-        }
-        self.session_pull_requests = loaded
-        for key in changed:
-            self._republish_chat(key)
-        learned: dict[tuple[str, int], PullRequestRef] = {}
-        for refs in loaded.values():
-            for ref in refs:
-                if (ref.identity, ref.work_id) not in known:
-                    learned.setdefault(ref.identity, ref)
-        return list(learned.values())
+        answer = changed()
+        self._save((*keys, leg), save, show)
+        return answer
 
     def add_pull_request(
         self, session_key: str, ref: PullRequestRef, *, infer=False
@@ -1845,48 +1894,48 @@ class AppState:
         )
 
     def set_attention_report(
-        self, session_key: str, state: str, detail: str = "", *, must_save: bool = False
+        self, session_key: str, state: str, detail: str = ""
     ) -> AttentionReport:
         # The report describes the chat, so it is stored on the leg the chat is
         # currently on and cleared off the ones it has left. The same shape the
         # generated title and the registered issues already use.
         session_key = self.chat_current_session_key(session_key)
-        left = [
-            key
-            for key in self.chat_session_keys(session_key)
-            if key != session_key and key in self.attention_reports
-        ]
+        keys = self.chat_session_keys(session_key)
         report = AttentionReport(state, datetime.now(UTC), detail)
-        with self._saving(must_save):
-            if self.db is not None:
-                for key in left:
-                    self.db.delete_session_attention_report(key)
-                report = self.db.record_session_attention_report(session_key, state, detail)
-        for key in left:
-            self.attention_reports.pop(key, None)
-        self.attention_reports[session_key] = report
-        session = self.sessions.get(session_key)
-        if state == "waiting" and session is not None:
-            old_question = session.question
-            self.reconcile_open_question(session, ())
-            if session.question != old_question:
-                self.sessions_changed((session_key,))
-        self.bus.publish("attention_reports", session_key)
+
+        def show() -> None:
+            for key in keys:
+                self.attention_reports.pop(key, None)
+            self.attention_reports[session_key] = report
+            session = self.sessions.get(session_key)
+            if state == "waiting" and session is not None:
+                old_question = session.question
+                self.reconcile_open_question(session, ())
+                if session.question != old_question:
+                    self.sessions_changed((session_key,))
+            self.bus.publish("attention_reports", session_key)
+
+        self._save(
+            keys, lambda chats: chats.report(session_key, state, detail, at=report.updated_at), show
+        )
         return report
 
-    def clear_attention_report(self, session_key: str, *, must_save: bool = False) -> bool:
+    def clear_attention_report(self, session_key: str) -> bool:
         # Chain-wide: pressing Done on the chat settles it, and a report left on
         # an earlier leg would otherwise reappear the moment anything folded.
-        held = [k for k in self.chat_session_keys(session_key) if k in self.attention_reports]
+        keys = self.chat_session_keys(session_key)
+        held = [self.attention_reports[k] for k in keys if k in self.attention_reports]
         if not held:
             return False
-        with self._saving(must_save):
-            if self.db is not None:
-                for key in held:
-                    self.db.delete_session_attention_report(key)
-        for key in held:
-            self.attention_reports.pop(key, None)
-        self.bus.publish("attention_reports", session_key)
+        until = max(report.updated_at for report in held)
+
+        def show() -> None:
+            for key in keys:
+                if (report := self.attention_reports.get(key)) and report.updated_at <= until:
+                    del self.attention_reports[key]
+            self.bus.publish("attention_reports", session_key)
+
+        self._save(keys, lambda chats: chats.clear_report(session_key, until=until), show)
         return True
 
     def _expire_attention_report(
@@ -1903,11 +1952,11 @@ class AppState:
             return
         # Chain-wide: the boss answering on the leg the chat moved to settles a
         # report the chat left on the leg it came from.
-        for key in self.chat_session_keys(session.key, chats):
-            if self.attention_reports.pop(key, None) is None:
-                continue
-            if self.db is not None:
-                self.db.delete_session_attention_report(key)
+        keys = self.chat_session_keys(session.key, chats)
+        for key in keys:
+            self.attention_reports.pop(key, None)
+        key, until = session.key, report.updated_at
+        self._save(keys, lambda chats: chats.clear_report(key, until=until))
 
     # --- deck-derived open questions ---------------------------------
 
@@ -1957,19 +2006,28 @@ class AppState:
     def _store_open_question(self, question: OpenQuestion) -> None:
         if self.open_questions.get(question.session_key) == question:
             return
-        self.open_questions[question.session_key] = question
-        if self.db is not None:
-            self.db.record_open_question(question)
+        self.open_questions[question.session_key] = q = question
+        asked = Question(
+            q.session_key, q.question, q.source, q.asked_at, q.asked_seq, q.observed_seq,
+            q.observed_session_key, q.answered_seq, q.answered_session_key,
+        )  # fmt: skip
+        self._save((q.session_key,), lambda chats: chats.ask(asked))
+
+    def _forget_question(self, session_key: str) -> bool:
+        if (gone := self.open_questions.pop(session_key, None)) is None:
+            return False
+        self._save(
+            (session_key,), lambda chats: chats.clear_question(session_key, until=gone.asked_at)
+        )
+        return True
 
     def drop_open_question(self, session_key: str) -> bool:
         """Drop the debt without answering it (the existing Done action)."""
         dropped = False
         for key in self.chat_session_keys(session_key):
-            if self.open_questions.pop(key, None) is None:
+            if not self._forget_question(key):
                 continue
             dropped = True
-            if self.db is not None:
-                self.db.delete_open_question(key)
             session = self.sessions.get(key)
             if session is not None:
                 session.question = None
@@ -2033,17 +2091,12 @@ class AppState:
                         or event.seq > current.answered_seq
                     )
                 ):
-                    question_key = current.session_key
-                    self.open_questions.pop(question_key, None)
-                    if self.db is not None:
-                        self.db.delete_open_question(question_key)
+                    self._forget_question(current.session_key)
                     current = None
                 changed = True
             if event.role == "assistant" and event.question:
                 if current is not None and current.session_key != session.key:
-                    self.open_questions.pop(current.session_key, None)
-                    if self.db is not None:
-                        self.db.delete_open_question(current.session_key)
+                    self._forget_question(current.session_key)
                 current = OpenQuestion(
                     session.key,
                     event.question,
@@ -2067,10 +2120,7 @@ class AppState:
             and session.last_event_seq
             > (current.asked_seq if current.session_key == session.key else 0)
         ):
-            question_key = current.session_key
-            self.open_questions.pop(question_key, None)
-            if self.db is not None:
-                self.db.delete_open_question(question_key)
+            self._forget_question(current.session_key)
             current = None
             changed = True
 
@@ -2098,9 +2148,7 @@ class AppState:
                 read_to,
             )
             if current is not None and current.session_key != session.key:
-                self.open_questions.pop(current.session_key, None)
-                if self.db is not None:
-                    self.db.delete_open_question(current.session_key)
+                self._forget_question(current.session_key)
             current = OpenQuestion(
                 session.key,
                 derived,
@@ -2127,12 +2175,31 @@ class AppState:
 
     # --- sessions -----------------------------------------------------
 
+    async def give_chats(self, sessions: Iterable[Session]) -> None:
+        """Before a scan's sessions are taken in: save those that are new, so that each has its
+        chat from the first page on. If that fails they get it with a later save."""
+        if self.saves and (new := self._without_chat(sessions)):
+            with contextlib.suppress(SaveError, NotRead):
+                await self.sure(lambda: self._save_seen(new))
+
+    def _without_chat(self, sessions: Iterable[Session]) -> list[Session]:
+        if self.chats is None:
+            return []
+        known = self.chats.members().chat_by_session
+        return [session for session in sessions if session.key not in known]
+
+    def _save_seen(self, sessions: Iterable[Session]) -> None:
+        seen = [
+            Seen(s.key, s.account_key, s.title, str(s.cwd) if s.cwd else None, s.kind)
+            for s in sessions
+        ]
+        if seen:
+            self._save((), lambda chats: chats.saw(seen))
+
     def replace_account_sessions(self, account_key: str, sessions: list[Session]) -> bool:
         """Replace all sessions of one account; returns True (and publishes) on change."""
         before = dict(self.sessions)
-        ensure_chats = getattr(self.budget_db, "ensure_session_chats", None)
-        if ensure_chats is not None:
-            ensure_chats(session.key for session in sessions)
+        self._save_seen(self._without_chat(sessions))
         chats = self.chat_snapshot()
         admitted = [self._admit(session, chats) for session in sessions]
         # A chat whose Work is finished is let go even when the provider still lists
@@ -2147,20 +2214,6 @@ class AppState:
         for k in old.keys() - new.keys():
             del self.sessions[k]
         self.sessions.update(new)
-        # One whole-deck parent map for the pass, shared by both readers below.
-        # Each used to build its own over every session the deck holds, so a
-        # scan resolved the same ~3,600-session graph two and three times over;
-        # between them ``_parents_by_key`` and ``_parent_index`` were 7.6% of the
-        # web worker. This standalone saving was found while profiling #1352;
-        # it does not narrow that issue's account-wide provider scan. It is the
-        # same sharing #1291 introduced within a single reader, applied across
-        # the readers a scan runs back to back.
-        # Built after ``self.sessions`` is updated so both see the new state, and
-        # not cached beyond this call: ``chat_snapshot`` is valid for one
-        # synchronous pass only.
-        parent_by_key = self._parents_by_key(list(self.sessions.values()))
-        self._publish_worker_idle((before.get(s.key), s) for s in admitted)
-        self._publish_orchestration_idle(parent_by_key)
         if self.sessions == before:
             return False
         moved_sessions = [s for s in admitted if before.get(s.key) != s]
@@ -2215,18 +2268,26 @@ class AppState:
         for key, session in self.sessions.items():
             if session.parent_session_key and ":" in session.parent_session_key:
                 link(key, session.parent_session_key)
-        keys: set[str] = set(anchors)
-        frontier = list(anchors)
-        while frontier:
-            key = frontier.pop()
-            for near in (*self.chat_session_keys(key, chats), *related.get(key, ())):
-                if near not in keys:
-                    keys.add(near)
-                    frontier.append(near)
-        # An anchor is judged on its own at every scan, so it ages out or its hour ends;
-        # only the legs and relatives it brings are companions.
-        keys -= anchors
-        added = self.live_window.set_companions(keys)
+        companions: set[str] = set()
+        seen: set[str] = set()
+        for root in anchors:
+            if root in seen:
+                continue
+            family, frontier = {root}, [root]
+            while frontier:
+                key = frontier.pop()
+                for near in (*self.chat_session_keys(key, chats), *related.get(key, ())):
+                    if near not in family:
+                        family.add(near)
+                        frontier.append(near)
+            seen |= family
+            # A lone anchor is judged on its own at every scan, so it ages out or its hour
+            # ends. One with another in its family is kept by that other. Left out, a recent
+            # chat past the scan's own cap was listed, left out and named again on alternate
+            # scans, and two such chats out of step had the account scanned without end (#6889).
+            roots = family & anchors
+            companions |= family if len(roots) > 1 else family - roots
+        added = self.live_window.set_companions(companions)
         return frozenset(key for key in added if key not in held)
 
     def add_account_sessions(self, account_key: str, sessions: list[Session]) -> bool:
@@ -2258,17 +2319,10 @@ class AppState:
                 raise ValueError(
                     f"incremental scan cannot move session {session.key} between accounts"
                 )
-        ensure_chats = getattr(self.budget_db, "ensure_session_chats", None)
-        if ensure_chats is not None:
-            ensure_chats(session.key for session in sessions)
+        self._save_seen(self._without_chat(sessions))
         chats = self.chat_snapshot()
         admitted = [self._admit(session, chats) for session in sessions]
         self.sessions.update((session.key, session) for session in admitted)
-        parent_by_key = self._parents_by_key(list(self.sessions.values()))
-        # A collector scan is also the retry edge for a completed orchestration
-        # wave until its subscriber acknowledges it. Even a source append whose
-        # normalized session is unchanged must not suppress that retry.
-        self._publish_orchestration_idle(parent_by_key)
         moved_sessions = [
             self.sessions[session.key]
             for session in admitted
@@ -2282,7 +2336,6 @@ class AppState:
         )
         if not moved_sessions:
             return False
-        self._publish_worker_idle((before.get(s.key), s) for s in moved_sessions)
         self._record_moved_sessions(moved_sessions)
         self.sessions_changed(s.key for s in moved_sessions)
         return True
@@ -2316,118 +2369,20 @@ class AppState:
             # scan loop (#1348). ``last_seen`` therefore records the last scan in
             # which a row's recorded fields moved, not the last scan that saw the
             # session; nothing reads that column.
-            self.db.upsert_sessions_seen(moved_sessions)
+            self._save_seen(moved_sessions)
             # A poller worker names its card through the inferred issue URL.
             self._record_works(
                 ref for s in moved_sessions if (ref := IssueRef.parse(s.issue_url or ""))
             )
 
     def update_session(self, session: Session) -> None:
-        before = dict(self.sessions)
-        ensure_chats = getattr(self.budget_db, "ensure_session_chats", None)
-        if ensure_chats is not None:
-            ensure_chats((session.key,))
+        before = self.sessions.get(session.key)
+        self._save_seen(self._without_chat([session]))
         session = self._admit(session, self.chat_snapshot())
         self.sessions[session.key] = session
-        parent_by_key = self._parents_by_key(list(self.sessions.values()))
-        self._publish_worker_idle([(before.get(session.key), session)])
-        self._publish_orchestration_idle(parent_by_key)
-        if before.get(session.key) == session:
+        if before == session:
             return
         self.sessions_changed((session.key,))
-
-    def _publish_worker_idle(self, pairs: Iterable[tuple[Session | None, Session]]) -> None:
-        """Announce every chat that just stopped working (#891).
-
-        The edge, not the state: a chat that *was* thinking and is not any more
-        is the moment babysitting wants — about one scan after the turn ended,
-        instead of up to a fifteen-minute timer. Like ``boss_returned`` it has to
-        be published where the transition is still visible: the previous session
-        is gone as soon as it is replaced or refreshed, and no subscriber
-        watching only ``sessions`` could recover it afterwards.
-
-        Every writer feeds it, and the liveness path is the one that matters
-        most: ``apply_session_changes`` refreshes the objects the read model
-        already holds, and for an owned worker that is normally where a finished
-        turn lands first — every ``liveness_interval_s`` for claude_code, and on
-        the runtime's own callback for Codex. Watching only the full
-        scan would have published the edge for about a third of claude workers
-        and almost never for Codex.
-
-        Four shapes are deliberately not this edge:
-
-        - A turn that **stalled**. Thinking is suppressed by stall evidence
-          (``runtime_turn_state``), so a stall looks exactly like a finished turn
-          from here. It is not one, and #891 leaves stalls to the fallback sweep:
-          a nudge would land inside somebody's open turn, and ``STALL_S`` is ten
-          minutes, which one long test suite reaches.
-        - A turn holding an **answerable interaction**, which suppresses thinking
-          the same way for the same reason (``runtime_turn_state`` again): the
-          turn is open, waiting on a human. ``Capability.INTERACT`` is that fact
-          as the deck publishes it.
-        - A chat **waiting on its own question**. It belongs with the boss, not
-          with any automatic attendance.
-        - A **subagent**. It is a row under the chat that spawned it, not a chat
-          anything can be steered into, so its turns are not a worker's turns.
-
-        Nothing else is judged here. Whether the chat is a worker at all, and
-        whether it is working an open owned issue, is the subscriber's join.
-        """
-        for previous, session in pairs:
-            if previous is None or not previous.thinking:
-                continue
-            if session.thinking or session.stalled or session.is_subagent:
-                continue
-            if session.is_waiting or Capability.INTERACT in session.capabilities:
-                continue
-            self.bus.publish("worker_idle", session.key)
-
-    def _publish_orchestration_idle(
-        self, parent_by_key: dict[str, str | None] | None = None
-    ) -> None:
-        """Announce when a parent that had descendant work becomes fully idle.
-
-        Provider-owned ``Session.thinking`` describes only the session's own turn.
-        Descendant work is normalized separately by ``_effective_activity`` from
-        addressable child sessions and embedded provider rosters. Remember every
-        parent that enters that derived state, then publish exactly once after no
-        descendant *or parent turn* remains active. The subscriber decides whether
-        the completed wave needs recovery; this edge makes no semantic judgement.
-        """
-        sessions = list(self.sessions.values())
-        if parent_by_key is None:
-            parent_by_key = self._parents_by_key(sessions)
-        working_keys, through_subagents, _ = self._effective_activity(
-            sessions, parent_by_key
-        )
-        known_keys = {session.key for session in sessions}
-        parent_busy = {
-            session.key
-            for session in sessions
-            if session.lifecycle_active is True
-            or session.stalled
-            or session.is_waiting
-            or Capability.STEER in session.capabilities
-            or Capability.INTERACT in session.capabilities
-        }
-        completed = {
-            key
-            for key in self._orchestrating_sessions - working_keys - parent_busy
-            if key in known_keys
-        }
-        self._orchestrating_sessions.update(through_subagents)
-        self._orchestrating_sessions.intersection_update(known_keys)
-        for key in sorted(completed):
-            self.bus.publish("orchestration_idle", key)
-
-    def acknowledge_orchestration_idle(self, session_key: str) -> None:
-        """Retire one completed wave after its recovery check was accepted.
-
-        Until this acknowledgement every collector scan republishes the edge.
-        That is deliberate: the event bus has no replay and may drop a full
-        queue, while a transient check refusal must not lose the only wake.
-        """
-        self._orchestrating_sessions.discard(session_key)
 
     def _admit(
         self, session: Session, chats: ChatSnapshot | None = None
@@ -2452,11 +2407,14 @@ class AppState:
         self._expire_attention_report(session, chats)
         self._note_boss_turn_from_scan(session)
         if session.is_delegated and session.key not in self.delegated_session_keys:
-            self.delegated_session_keys.add(session.key)
-            if self.db is not None:
-                self.db.record_delegated_session(session.key)
+            self.delegated_session_keys.add(key := session.key)
+            self._save((key,), lambda chats: chats.helper(key, None))
         elif session.key in self.delegated_session_keys:
             session = replace(session, is_delegated=True)
+        return self.with_saved(session, chats)
+
+    def with_saved(self, session: Session, chats: ChatSnapshot | None = None) -> Session:
+        """With what is saved or decided here about its chat laid on it."""
         return self._with_mute(
             self._with_open_question(
                 self._with_issues(
@@ -2505,7 +2463,9 @@ class AppState:
         either, and a resend into it would arrive twice.
         """
         session = self.sessions.get(session_key)
-        return bool(session is not None and session.thinking)
+        if session is None or (doing := self.told(session).told) is None:
+            return False
+        return doing.turn_open or not doing.confirmed or doing.word == "not known"
 
     def _with_generated_title(
         self, session: Session, chats: ChatSnapshot | None = None
@@ -2534,68 +2494,94 @@ class AppState:
             default=None,
         )
 
-    def set_generated_title(
-        self,
-        session_key: str,
-        title: str,
-        evidence_signature: str,
-        source: str = "deckhand",
-        *,
-        must_save: bool = False,
-    ) -> bool:
-        """Store a display title. A hand-typed one outranks every other source.
+    def _may_name(self, session_key: str, source: str) -> bool:
+        """A name the person typed outranks every other source: only they may change it."""
+        standing = self.generated_title_for(session_key)
+        return source == "user" or standing is None or standing.source != "user"
 
-        Returns whether the title was stored: a chat the operator named by hand
-        keeps that name until they change or clear it, so a later self-naming
-        write from the chat itself is refused rather than silently winning.
+    def set_generated_title(
+        self, session_key: str, title: str, evidence_signature: str, source: str = "deckhand"
+    ) -> bool:
+        """Give the chat a title, shown at once and saved after.
+
+        Returns whether it was given: a chat the operator named by hand keeps that name until
+        they change or clear it, so a later self-naming write from the chat itself is refused
+        rather than silently winning.
         """
-        if source != "user":
-            standing = self.generated_title_for(session_key)
-            if standing is not None and standing.source == "user":
-                return False
-        keys = self.chat_session_keys(session_key)
-        storage_key = self.chat_current_session_key(session_key)
-        record = GeneratedTitle(title, evidence_signature, datetime.now(UTC), source)
-        with self._saving(must_save):
-            if self.db is not None:
-                for key in keys:
-                    self.db.delete_generated_title(key)
-                record = self.db.record_generated_title(
-                    storage_key, title, evidence_signature, source
-                )
-        for key in keys:
+        if not self._may_name(session_key, source):
+            return False
+        key = self.chat_current_session_key(session_key)
+        at = datetime.now(UTC)
+        if self.saves:
+            self.saves.later(
+                self.chat_session_keys(session_key),
+                lambda chats: chats.name(
+                    key, title, By(source), evidence=evidence_signature, at=at
+                ),
+            )
+        self._keep_title(session_key, key, GeneratedTitle(title, evidence_signature, at, source))
+        return True
+
+    async def save_generated_title(
+        self, session_key: str, title: str, evidence_signature: str, source: str
+    ) -> bool:
+        """The same for a caller that must know of the save: shown only when it is saved, and
+        raises what ``Chats`` raises when it is not."""
+        if not self._may_name(session_key, source):
+            return False
+        key = self.chat_current_session_key(session_key)
+        at = datetime.now(UTC)
+        if self.saves and not await self.saves.saved(
+            self.chat_session_keys(session_key),
+            lambda chats: chats.name(key, title, By(source), evidence=evidence_signature, at=at),
+        ):
+            return False
+        self._keep_title(session_key, key, GeneratedTitle(title, evidence_signature, at, source))
+        return True
+
+    def _keep_title(self, session_key: str, storage_key: str, record: GeneratedTitle) -> None:
+        for key in self.chat_session_keys(session_key):
             self.generated_titles.pop(key, None)
         self.generated_titles[storage_key] = record
         self._republish_chat(session_key)
+
+    def clear_generated_title(self, session_key: str, source: str = "deckhand") -> bool:
+        """Drop a stored display title so the provider-native one shows again."""
+        if not self._may_clear_title(session_key, source):
+            return False
+        if self.saves:
+            self.saves.later(
+                self.chat_session_keys(session_key),
+                lambda chats: chats.clear_name(session_key, By(source)),
+            )
+        self._drop_title(session_key)
         return True
 
-    def clear_generated_title(
-        self, session_key: str, source: str = "deckhand", *, must_save: bool = False
-    ) -> bool:
-        """Drop a stored display title so the provider-native one shows again.
-
-        The same precedence as ``set_generated_title``: only the operator may
-        undo the name the operator typed, so a chat clearing its own title
-        cannot quietly erase one and fall back to the provider's.
-        """
-        keys = self.chat_session_keys(session_key)
-        if not any(key in self.generated_titles for key in keys):
+    async def drop_generated_title(self, session_key: str, source: str = "deckhand") -> bool:
+        """The same for a caller that must know of the save."""
+        if not self._may_clear_title(session_key, source):
             return False
-        if source != "user":
-            standing = self.generated_title_for(session_key)
-            if standing is not None and standing.source == "user":
-                return False
-        with self._saving(must_save):
-            if self.db is not None:
-                for key in keys:
-                    self.db.delete_generated_title(key)
+        if self.saves:
+            await self.saves.saved(
+                self.chat_session_keys(session_key),
+                lambda chats: chats.clear_name(session_key, By(source)),
+            )
+        self._drop_title(session_key)
+        return True
+
+    def _may_clear_title(self, session_key: str, source: str) -> bool:
+        return self.generated_title_for(session_key) is not None and self._may_name(
+            session_key, source
+        )
+
+    def _drop_title(self, session_key: str) -> None:
+        keys = self.chat_session_keys(session_key)
         for key in keys:
             self.generated_titles.pop(key, None)
             session = self.sessions.get(key)
             if session is not None and session.generated_title is not None:
                 self.sessions[key] = replace(session, generated_title=None)
         self.sessions_changed(keys)
-        return True
 
     def mark_delegated_session(
         self, session_key: str, parent_session_id: str | None = None
@@ -2613,10 +2599,10 @@ class AppState:
         self.delegated_session_keys.add(session_key)
         if parent_session_id:
             self.recorded_delegation_parents[session_key] = parent_session_id
+        self._save((session_key,), lambda chats: chats.helper(session_key, parent_session_id))
         if self.db is not None:
             # The injector checked the cutover before starting this child
             # (``delegation_cutover_ready``), so its row cannot predate the cutover.
-            self.db.record_delegated_session(session_key, parent_session_id)
             if parent_session_id and session_key not in self._decided_delegations():
                 self._decide_delegated_work(session_key, parent_session_id)
         session = self.sessions.get(session_key)
@@ -2745,6 +2731,14 @@ class AppState:
 
     def _publish_mute(self, session_key: str) -> None:
         """Re-project the card so a mute is never invisible, and never sticky."""
+        if self.sessions.get(session_key) is None:
+            return
+        self.reproject_mute(session_key)
+        # The count of attended chats lives in the assistant region rather than
+        # the session list, so it needs its own push.
+        self.assistant_changed()
+
+    def reproject_mute(self, session_key: str) -> None:
         session = self.sessions.get(session_key)
         if session is None:
             return
@@ -2752,9 +2746,6 @@ class AppState:
         if projected != session:
             self.sessions[session_key] = projected
             self.sessions_changed((session_key,))
-        # The count of attended chats lives in the assistant region rather than
-        # the session list, so it needs its own push.
-        self.assistant_changed()
 
     def _with_mute(self, session: Session) -> Session:
         muted = self.session_is_muted(session.key)
@@ -2794,11 +2785,14 @@ class AppState:
         """
         if session.last_role != "user" or not session.last_prompt:
             return
-        digest = _text_digest(session.last_prompt)
-        if digest == self._last_boss_turn_digest.get(session.key):
+        self.boss_turn_seen(session.key, _text_digest(session.last_prompt))
+
+    def boss_turn_seen(self, session_key: str, digest: str) -> None:
+        if digest == self.boss_turn_digests.get(session_key):
             return
-        self._last_boss_turn_digest[session.key] = digest
-        self.open_boss_turn_window(session.key)
+        self.boss_turn_digests[session_key] = digest
+        if self.decides_boss_turns:
+            self.open_boss_turn_window(session_key)
 
     def note_boss_turn(self, session_key: str, text: str) -> str:
         """Record a boss write the deck itself accepted, without waiting for a scan.
@@ -2808,7 +2802,7 @@ class AppState:
         is accepted. The digest is stored too, so the scan recognises the same
         turn instead of opening a second window for it.
         """
-        self._last_boss_turn_digest[session_key] = _text_digest(text)
+        self.boss_turn_digests[session_key] = _text_digest(text)
         return self.open_boss_turn_window(session_key)
 
     def person_message_arrived(self, session_key: str, send_id: str | None) -> None:
@@ -2904,8 +2898,13 @@ class AppState:
         held = self.person_messages.get(chat_id)
         if held is None or held < at:
             self.person_messages[chat_id] = at
-        if self.db is not None and hasattr(self.db, "note_person_message"):
-            self.db.note_person_message(chat_id, at.isoformat())
+        # The person answered in the chat that left them steps (#5039): those are done with.
+        answered = Statement(
+            "DELETE FROM work_person_steps WHERE chat_id = ? AND set_at <= ?",
+            (chat_id, at.isoformat()),
+            None,
+        )
+        self._save((), lambda chats: chats.person_wrote(chat_id, at=at, also=[answered]))
         return at
 
     def person_message_at(self, chat_ids: Iterable[str]) -> datetime | None:
@@ -2928,13 +2927,8 @@ class AppState:
         ``"sessions"`` is published exactly once for the batch, and only when
         something changed. Returns the changed sessions (same identities) so a
         sweep can still report what it touched.
-
-        The whole-object pre-image is also where a finished turn is *first*
-        visible on an owned worker, so ``worker_idle`` (#891) is published from
-        here as well as from the two replacing writers.
         """
         changed: list[Session] = []
-        idle: list[tuple[Session | None, Session]] = []
         # One chat lookup for the whole sweep, the way ``visible_sessions``
         # already does it. The question reconciliation below is chat-wide, and
         # resolving the chat per session made the sweep the largest consumer of
@@ -2955,25 +2949,11 @@ class AppState:
                 self.reconcile_open_question(session, (), chats)
             if session != before:
                 changed.append(session)
-                idle.append((before, session))
             elif self.observe_questions:
                 # A replacement box can have exactly the same displayed question.
                 self.observe_questions(session)
         if changed:
             self.sessions_changed(session.key for session in changed)
-        self._publish_worker_idle(idle)
-        # Only when this batch actually moved something. The wave edge is
-        # derived from the session graph, so a sweep that changed nothing can
-        # only recompute the answer the last writer already published — and on
-        # this deck that is every sweep: the sweep visits every session in the
-        # account every ``liveness_interval_s`` and, measured over consecutive
-        # sweeps, changes none of them. Running the whole-deck parent index and
-        # effective-activity pass anyway made this the single largest cost in
-        # the liveness loop (#1348). The full scan still republishes the edge
-        # unconditionally, which is what ``acknowledge_orchestration_idle``'s
-        # "every collector scan republishes" contract is about.
-        if changed:
-            self._publish_orchestration_idle()
         return changed
 
     def _sort_key(self, s: Session, working: bool | None = None) -> tuple[int, int, float]:
@@ -3015,7 +2995,66 @@ class AppState:
         """
         return sorted(self.sessions.values(), key=self._sort_key)
 
-    def visible_sessions(self, *, chats=READ) -> list[Session]:
+    def _look_for_pages(
+        self, chats=READ
+    ) -> tuple[Callable[[Session], State], ChatSnapshot | None]:
+        """What tells the state for one pass or drawing, and the one chat map it goes by."""
+        if chats is READ:
+            chats = None
+            with contextlib.suppress(NotRead):
+                chats = self.chat_snapshot()
+        return self.told_for_pages(chats), chats
+
+    def shown_sessions(self, chats=READ) -> dict[str, Session]:
+        """``sessions`` for one pass or drawing, each with the state that pages show. The copies
+        are shared: do not change one."""
+        look, chats = self._look_for_pages(chats)
+        # Each chat's present session, found once: for every session of a chat it walked them
+        # all again, 138 times 138 for the longest (#6922).
+        present: dict[str, str] = {}
+        return {key: self._told(one, look, chats, present) for key, one in self.sessions.items()}
+
+    def all_shown(self) -> list[Session]:
+        """``all_sessions`` as pages show them."""
+        return sorted(self.shown_sessions().values(), key=self._sort_key)
+
+    def told(self, session: Session) -> Session:
+        """A copy, as pages show it."""
+        return self._told(session, *self._look_for_pages())
+
+    def _told(
+        self,
+        session: Session,
+        look: Callable[[Session], State],
+        chats: ChatSnapshot | None = None,
+        present: dict[str, str] | None = None,
+    ) -> Session:
+        """``present`` is one pass's own: the present session of each chat it has met."""
+        doing = look(session)
+        key = session.key
+        if doing.session not in (None, key):
+            present = {} if present is None else present
+            chat = self.chat_identity_key(key, chats)
+            if chat not in present:
+                present[chat] = self.chat_current_session_key(key, chats)
+            if present[chat] != key:
+                # The chat went on in another one, and the answer is about that.
+                doing = self.told_of_earlier(session, chats)
+        # The same copy while nothing in it moved (#6885): making one for every session at every
+        # pass was all that the new state cost pages. By the fields, not by the object, which
+        # the providers change in place; equal ones are mostly the same objects, so this is
+        # cheap.
+        kept = self._told_cache.get(key)
+        if kept is not None and kept[1] == doing and kept[0] == session.__dict__:
+            return kept[2]
+        fields = dict(session.__dict__)  # before the copy: a change meanwhile differs next time
+        work_counter.count(work_counter.CHAT_TOLD)
+        copy = drawn(session, doing)
+        if self.sessions.get(key) is session:
+            self._told_cache[key] = (fields, doing, copy)
+        return copy
+
+    def visible_sessions(self, *, chats=READ, look=READ) -> list[Session]:
         """One current-leg row per durable chat, with chat-owned state projected.
 
         ``chats`` is a chat map already read off the event loop (#4845); read here
@@ -3031,10 +3070,11 @@ class AppState:
         # every attached browser, over every session the deck holds (#1291).
         if chats is READ:
             chats = self.chat_snapshot()
+        if look is READ:
+            look = self.told_for_pages(chats)
         durable = self.chat_identity_is_durable
         # Each chat's row is reused while none of its legs changed (#2865): a copy made
         # every pass for every chat is what made one chat's change cost the whole deck.
-        chats_revision = chats.revision if chats is not None else None
         previous = self._visible_cache
         cache: dict[tuple[str, ...], tuple] = {}
         for session in self.all_sessions():
@@ -3044,7 +3084,6 @@ class AppState:
                 continue
             leg_objects = tuple(self.sessions.get(key) for key in keys)
             signature = (
-                chats_revision,
                 tuple(self.session_revision(key) for key in keys),
             )
             entry = previous.get(keys)
@@ -3065,6 +3104,7 @@ class AppState:
                 or current.key in projected
             ):
                 continue
+            current = self._told(current, look, chats)
             legs = tuple(self.sessions[key] for key in keys if key in self.sessions)
             # The account badge describes the durable chain, oldest first. The
             # working leg may be an earlier process, but moving it below must
@@ -3079,7 +3119,7 @@ class AppState:
                 or leg.show_when_idle
                 or (leg.is_waiting and Capability.INJECT in leg.capabilities)
                 for leg in legs
-            )
+            ) or (current.told is not None and current.told.word in ("asks", "working"))
             if not ordinarily_visible and len(keys) == 1:
                 continue
 
@@ -3223,14 +3263,13 @@ class AppState:
 
     def _effective_activity(
         self, visible: list[Session], parent_by_key: Mapping[str, str | None], chats=READ
-    ) -> tuple[set[str], set[str], dict[str, datetime | None]]:
-        """Return effective-working keys, descendant-work keys, and progress.
+    ) -> tuple[set[str], dict[str, datetime | None]]:
+        """Return effective-working keys and progress.
 
         Providers keep ``Session.thinking`` scoped to the session's own turn.
         A submitted heavy job is session work too, even while it waits for the
-        host slot. Parent activity is relationship state: Codex may report
-        spawned agents directly through ``subagent_count``, while Claude and
-        delegated workers appear as child sessions. Propagate every form through
+        host slot. Parent activity is relationship state: what the chat's state says
+        others do for it, and child sessions that work. Propagate every form through
         the parent graph without mutating provider-owned session records.
         """
         job_activity = self._job_activity({session.key for session in visible}, chats)
@@ -3239,48 +3278,20 @@ class AppState:
             for session in visible
             if session.thinking or session.key in job_activity
         }
+        told = {session.key: session.told for session in visible if session.told is not None}
         progress: dict[str, datetime | None] = {}
         for session in visible:
             stamps = [
                 session.last_progress or session.last_activity,
                 job_activity.get(session.key),
             ]
-            if session.subagent_count:
-                stamps.extend(
-                    agent.updated_at or agent.started_at
-                    for agent in session.subagents
-                    if agent.status in ("working", "quiet")
-                )
             progress[session.key] = max(
                 (stamp for stamp in stamps if stamp is not None), default=None
             )
-        # A raw descendant count is a claim, not evidence of motion: a subagent
-        # whose terminal envelope was missed keeps its count forever, and an
-        # unbounded promotion would keep the whole ancestor chain reading
-        # Working indefinitely (#791). Bound it by the same stall threshold the
-        # providers use for a session's own turn; an unknown stamp still
-        # promotes, since absence of a timestamp is not evidence of staleness.
-        now = datetime.now(UTC)
+        # The state counts helpers itself, and says when they stop counting (#6721).
         through_subagents = {
-            session.key
-            for session in visible
-            if session.subagent_count
-            and (
-                (stamp := progress.get(session.key)) is None
-                or (now - stamp).total_seconds() < STALL_S
-            )
+            key for key, doing in told.items() if doing.word == "working" and doing.others
         }
-        # The promotion above is the projection's one clock-derived input: it ends
-        # by itself STALL_S after the stamp, with nothing published. That moment is
-        # the cached projection's deadline (ADR 0007), not a cache age.
-        self._activity_deadline = min(
-            (
-                stamp + timedelta(seconds=STALL_S)
-                for key in through_subagents
-                if (stamp := progress.get(key)) is not None
-            ),
-            default=None,
-        )
         frontier = list(own_working | through_subagents)
         while frontier:
             child = frontier.pop()
@@ -3299,7 +3310,9 @@ class AppState:
                 through_subagents.add(parent)
             if newly_working or progress_changed:
                 frontier.append(parent)
-        return own_working | through_subagents, through_subagents, progress
+        # Work by others never hides that the chat waits for the person.
+        asks = {key for key, doing in told.items() if doing.word == "asks"}
+        return (own_working | through_subagents) - asks, progress
 
     @staticmethod
     def _effective_activity_changes(
@@ -3331,17 +3344,6 @@ class AppState:
             "activity": session.activity or "Working",
             "last_progress": effective_progress,
         }
-
-    @staticmethod
-    def _with_effective_activity(
-        session: Session,
-        working_keys: Container[str],
-        progress: Mapping[str, datetime | None],
-    ) -> Session:
-        return copy_session(
-            session,
-            **AppState._effective_activity_changes(session, working_keys, progress),
-        )
 
     @staticmethod
     def _check_recency(session: Session) -> tuple[datetime, str]:
@@ -3397,25 +3399,19 @@ class AppState:
         if chats is READ:
             chats = self.chat_snapshot()
         cached = self._session_presentation_cache
-        expires_at = self._session_presentation_expires_at
         if (
             cached is not None
             and self._session_presentation_revision == self.sessions_revision
             and self._session_presentation_chats is chats
-            and self._session_presentation_chat_revision
-            == (chats.revision if chats is not None else None)
-            # The one input that moves with the clock rather than with state is a
-            # deadline, not a cache age (ADR 0007): see ``_activity_expiry``.
-            and (expires_at is None or datetime.now(UTC) < expires_at)
         ):
             return cached
         work_counter.count(work_counter.SESSION_PRESENTATION)
-        visible = self.visible_sessions(chats=chats)
+        look = self.told_for_pages(chats)
+        visible = self.visible_sessions(chats=chats, look=look)
         all_sessions = list(self.sessions.values())
         chat_signature = (
             self.chat_identity_is_durable,
             chats,
-            chats.revision if chats is not None else None,
         )
         delegation_signature = (
             frozenset(self.recorded_delegation_parents.items()),
@@ -3474,7 +3470,7 @@ class AppState:
                 parent_by_key=parent_by_key,
             )
 
-        working_keys, through_subagents, effective_progress = self._effective_activity(
+        working_keys, effective_progress = self._effective_activity(
             visible, parent_by_key, chats
         )
         own_working = frozenset(
@@ -3491,7 +3487,7 @@ class AppState:
         # A chat outside the list still shows its dot on its own page (#4168): a finished
         # Work's idle chat is exactly such a chat.
         unlisted = [
-            self.sessions[key]
+            self._told(self.sessions[key], look, chats)
             for key in self.chat_use.keys() - listed
             if key in self.sessions
         ]
@@ -3518,6 +3514,8 @@ class AppState:
             display_by_key[session.key] = display
         for key in set(display_cache) - set(display_by_key):
             del display_cache[key]
+        for key in set(self._told_cache) - set(self.sessions):
+            self._told_cache.pop(key, None)
         top: list[Session] = []
         children: dict[str, list[Session]] = {}
         for s in visible:
@@ -3549,16 +3547,12 @@ class AppState:
             children_of=immutable_children,
             working_count=sum(session.thinking for session in top),
             _display_by_key=MappingProxyType(display_by_key),
-            _working_through_subagents=frozenset(through_subagents),
             _visible_parent_graph=visible_parent_graph,
+            own=lambda session: self._told(session, look, chats),
         )
         self._session_presentation_cache = presentation
-        self._session_presentation_expires_at = self._activity_deadline
         self._session_presentation_revision = self.sessions_revision
         self._session_presentation_chats = chats
-        self._session_presentation_chat_revision = (
-            chats.revision if chats is not None else None
-        )
         return presentation
 
     # --- usage --------------------------------------------------------
@@ -3627,9 +3621,9 @@ class AppState:
         only the one surface that knows about this map. For admission that reads
         as "usage unknown", which fails open — the standing policy everywhere in
         this repo, because treating ignorance as a refusal lets one broken
-        credential halt dispatch (``poller_engine.github.account_has_room``). It
-        also arrives sooner rather than differently: that already discards a snapshot
-        past their max age, and a refused meter only gets older. The reason is
+        credential halt dispatch. It also arrives sooner rather than differently: the
+        poller's usage reader (``poller_engine.github``) already discards a snapshot past
+        its max age, and a refused meter only gets older. The reason is
         kept so the render can say which credential to fix, and both are cleared
         by the next successful read.
         """

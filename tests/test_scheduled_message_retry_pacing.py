@@ -57,6 +57,8 @@ class _Store:
 
 
 class _Injector:
+    saves_at_once = False
+
     def __init__(self):
         self.ids = []
         self.items = []
@@ -241,7 +243,7 @@ async def test_a_new_web_worker_sends_nothing_until_every_worker_it_replaced_exi
 
     service = ScheduledMessageService(store, injector, lambda _chat_id: _target())
     old = old_version.OldVersion(predecessors, lambda pid: running.get(pid, False))
-    waiting = old.start_jobs([service.start])
+    waiting = old.start_jobs([service.start], lambda: asyncio.sleep(0))
     try:
         await asyncio.sleep(0.05)
         running[102] = False  # B drained and exited
