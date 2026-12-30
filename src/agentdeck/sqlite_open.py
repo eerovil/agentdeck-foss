@@ -28,15 +28,22 @@ OPEN_LOCK_WAIT_S = 30.0
 
 
 def use_wal(conn: sqlite3.Connection) -> None:
+    """Switch the file to WAL and stop syncing the disk on every commit.
+
+    Set here so that a new store cannot miss it: ``WorkStore`` did, and its small saves held
+    the services process for 5 to 8 s each while the disk was busy (#6614). A write that must
+    survive a power cut asks for a sync of its own, as ``WorkStore._tx(durable=True)`` does.
+    """
     deadline = time.monotonic() + OPEN_LOCK_WAIT_S
     while True:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
-            return
+            break
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc) or time.monotonic() >= deadline:
                 raise
-            time.sleep(0.01)
+            time.sleep(0.01)  # SQLite's own busy wait does not cover this switch
+    sync_by_journal_mode(conn)
 
 
 def sync_by_journal_mode(conn: sqlite3.Connection) -> bool:

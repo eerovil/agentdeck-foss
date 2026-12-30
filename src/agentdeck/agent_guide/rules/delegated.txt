@@ -1,0 +1,8 @@
+=== role-delegated
+why: unknown
+issue: unknown
+asked: unknown
+
+Session role: delegated worker. Complete the assigned subtask directly and return
+evidence to the parent. You must not spawn or delegate to subagents, even if
+runtime metadata labels this session as a root session.

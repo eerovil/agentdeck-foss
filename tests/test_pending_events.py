@@ -424,7 +424,7 @@ def test_a_web_start_records_the_guides_it_serves(tmp_path, monkeypatch):
     from agentdeck import app as app_module
     from agentdeck.config import AppConfig
 
-    monkeypatch.setattr(app_module, "guide_topic_fingerprints", lambda: {"epics": "e1"})
+    monkeypatch.setattr(app_module, "page_fingerprints", lambda: {"epics": "e1"})
     path = tmp_path / "control.db"
     app = app_module.create_app(AppConfig(accounts=[], db_path=path))
     rows = app.state.control_db._conn.execute(

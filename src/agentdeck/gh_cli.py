@@ -148,7 +148,7 @@ async def run_once(
     owner: str | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run one command exactly once, keeping stderr. Every write goes through here, and so
-    does a read that needs to see why it failed (`review_refs.target_digest`, #2478).
+    does a read that needs to see why it failed.
 
     A non-zero exit does not prove nothing landed, so a write is never retried.
     Raises ``GitHubRefusal`` when no authority may make the call.

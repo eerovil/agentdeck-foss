@@ -1,0 +1,11 @@
+.works-bucket { margin: 0 0 .9rem; }
+.works-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .5rem; }
+.works-projects { margin-left: auto; min-width: 0; max-width: 100%; }
+.works-projects > summary { list-style: none; display: inline-block; }
+.works-projects > summary::-webkit-details-marker { display: none; }
+.works-projects > summary::after { content: " \25BE"; }
+.works-projects[open] { flex-basis: 100%; }
+.works-projects[open] > summary { float: right; }
+.works-projects .filter-row { clear: both; flex-wrap: wrap; gap: 6px; overflow: visible;
+  margin: .35rem 0 .5rem; padding-top: .35rem; }
+.works-projects a.filter-chip { text-decoration: none; }

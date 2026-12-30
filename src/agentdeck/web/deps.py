@@ -7,14 +7,20 @@ this one dependency + a login page — no route signatures change.
 
 from __future__ import annotations
 
+import logging
+import sqlite3
+
 from fastapi import HTTPException, Request
 from fastapi.templating import Jinja2Templates
 from starlette.requests import HTTPConnection
 
+from ..chat_jobs import NoJob, NotCertain, choose_job
 from ..config import AppConfig
 from ..models import Account, Session
 from ..providers import PROVIDERS, SessionProvider
 from ..state import AppState
+
+log = logging.getLogger(__name__)
 
 
 async def require_access(request: HTTPConnection) -> None:
@@ -171,9 +177,59 @@ def resolve_chat_key(request: Request, session_key: str) -> tuple[str, Session |
     except HTTPException as exc:
         if exc.detail != "unknown session":
             raise
-        if not any(
-            session_key.startswith(f"{account.key}:") for account in get_accounts(request)
-        ) or not get_state(request).session_key_has_token(session_key):
+        if not any(session_key.startswith(f"{account.key}:") for account in get_accounts(request)):
+            raise
+        try:
+            minted = get_state(request).session_key_has_token(session_key)
+        except sqlite3.Error as error:
+            raise _unread("this chat", error) from error
+        if not minted:
             raise
         return session_key, None
     return session.key, session
+
+
+def _unread(what: str, error: Exception) -> HTTPException:
+    """A failed read is its own answer, never "no such chat" or "in no Work" (#6734)."""
+    log.warning("could not look up %s: %s", what, error)
+    return HTTPException(
+        status_code=503,
+        detail=f"the deck could not look up {what} right now; nothing was saved, send it again",
+    )
+
+
+def chat_jobs(request: Request, session_key: str) -> tuple[str, ...]:
+    """The Works a report from this chat may be for (``chat_jobs``), or 503 when unread.
+
+    A helper's own chat does not get its parent's Work (#2552), and an issue only read from
+    the transcript counts for nothing.
+    """
+    from .routes_controller import controller_store
+
+    try:
+        chat, joined = get_control_db(request).chat_work_links(session_key)
+        started = controller_store(request).works_of_session(
+            session_key, chat.chat_id if chat is not None else ""
+        )
+    except sqlite3.Error as error:
+        raise _unread("this chat's Works", error) from error
+    return tuple(dict.fromkeys((*started, *joined)))
+
+
+def report_job(
+    request: Request, session_key: str, named: str = "", *, required: bool = True
+) -> str:
+    """The Work this chat's report is for, or 409 saying why none is certain. Not
+    ``required``, a chat in no Work answers "".
+
+    ``named`` is the body's ``work_id``; a route with no body takes ``?work_id=``.
+    """
+    named = named or request.query_params.get("work_id") or ""
+    try:
+        return choose_job(chat_jobs(request, session_key), named)
+    except NoJob as error:
+        if not required:
+            return ""
+        raise HTTPException(status_code=409, detail=str(error)) from None
+    except NotCertain as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None

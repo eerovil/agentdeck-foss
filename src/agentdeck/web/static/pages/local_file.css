@@ -1,0 +1,29 @@
+/* Local files opened from absolute transcript links. Active text formats are
+   escaped into this viewer; only non-text files are handed directly to the browser. */
+:scope main { width: min(1100px, 100%); }
+.local-file-view { min-width: 0; }
+.local-file-head { position: sticky; top: 0; z-index: 2; margin-bottom: 14px;
+  padding: 8px 0 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.local-file-title { display: flex; align-items: flex-start; gap: 10px; }
+.local-file-head h1 { min-width: 0; overflow-wrap: anywhere; margin: 0 0 5px; font-size: 1.25rem; }
+/* Sits beside the name, so it adds no row to the header on a phone (#4814). */
+.local-file-download { flex: none; margin-left: auto; padding: 3px 9px; border: 1px solid var(--line);
+  border-radius: 6px; color: var(--remote); font-size: 12px; line-height: 1.4;
+  text-decoration: none; }
+.local-file-path { overflow-wrap: anywhere; color: var(--muted); font: 12px/1.4 monospace; }
+.local-file-mode { display: inline-block; margin-top: 7px; color: var(--remote); font-size: 12px; }
+.local-markdown { padding: 2px 2px 40px; line-height: 1.55; overflow-wrap: anywhere; }
+.local-markdown .md-h { margin: 1.15em 0 .4em; font-size: 1.12em; font-weight: 700; }
+.local-markdown pre { overflow-x: auto; padding: 12px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--panel); }
+.local-markdown .md-code { margin: 1em 0; }
+.local-markdown .md-code pre { padding-right: 44px; }
+.local-markdown .code-copy { top: 8px; right: 8px; }
+.local-source { margin: 0; padding: 0 0 40px; overflow: visible; white-space: normal;
+  font: 12px/1.55 monospace; }
+.local-source > span { display: grid; grid-template-columns: minmax(3ch, auto) minmax(0, 1fr);
+  scroll-margin-block: 35vh; }
+.local-source > span.selected { background: color-mix(in srgb, var(--remote) 16%, transparent); }
+.local-source > span > a { padding: 0 9px 0 0; color: var(--muted); text-align: right;
+  text-decoration: none; user-select: none; }
+.local-source > span > code { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

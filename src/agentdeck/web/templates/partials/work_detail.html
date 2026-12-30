@@ -5,7 +5,7 @@
    a new lifecycle: `status` is `work_story.work_status`, a reading of the card's own facts. #}
 {%- set card = detail.card -%}
 {%- from "partials/work_actions.html" import control -%}
-{%- from "partials/work_macros.html" import output_about, use_dot -%}
+{%- from "partials/work_macros.html" import output_about, read_ago, use_dot -%}
 {#- What the agent does next is the agent's to read (#6070): it waits in the ⋯ panel. A bare
     "Blocked" keeps its reason, a Work with a date keeps the date, and "Waiting" says for what
     (#6076). #}
@@ -29,7 +29,7 @@
     <ul>
       <li><a{% if line.epic %} href="{{ line.epic.href }}"{% if line.epic.chat_href %} data-chat-href="{{ line.epic.chat_href }}"{% endif %}{% else %} aria-current="page"{% endif %}><span aria-hidden="true">▤</span><span>{{ name }}<small>The epic itself</small></span></a></li>
       {%- for part in line.parts %}
-      <li{% if part.finished and not part.needs_you %} class="is-closed"{% endif %} data-epic-part="{{ part.work_id }}"><a{% if part.work_id != card.work_id %} href="{{ part.href }}"{% if part.chat_href %} data-chat-href="{{ part.chat_href }}"{% endif %}{% else %} aria-current="page"{% endif %}><span class="ep-dot is-{{ part.kind }}" aria-hidden="true"></span><span>{{ part.title }}<small{% if part.needs_you %} class="wd-epic-asks"{% endif %}>{% if part.needs_you %}Needs you · {% endif %}{{ part.status }}</small></span></a></li>
+      <li{% if part.finished and not part.needs_you %} class="is-closed"{% endif %} data-epic-part="{{ part.work_id }}"><a{% if part.work_id != card.work_id %} href="{{ part.href }}"{% if part.chat_href %} data-chat-href="{{ part.chat_href }}"{% endif %}{% else %} aria-current="page"{% endif %}><span class="ep-dot is-{{ part.kind }}" aria-hidden="true"></span><span>{{ part.title }}<small{% if part.needs_you %} class="wd-epic-asks"{% endif %}>{% if part.needs_you %}Needs you · {% endif %}{{ part.status }}{{ read_ago(part.old_since) }}</small></span></a></li>
       {%- endfor %}
     </ul>
   </details>
@@ -130,6 +130,9 @@
       true of every epic: its pull requests are its parts'. #}
   {%- set lead = card.controller.lead if card.controller else None %}
   {%- endif %}
+  {%- if card.old_since %}
+  <p class="wd-status-detail" data-last-known>Work control does not answer right now. This is the last known state, read <time datetime="{{ card.old_since.isoformat() }}" data-activity-age>{{ card.old_since | reltime_ago }}</time>. Merge, Finish and Close wait until it answers.</p>
+  {%- endif %}
   {%- if epic and lead and lead.cause == "no pull request" and status.summary.startswith(lead.cause) %}
   {%- elif status.summary_more %}
   {#- A long note shows its first sentence; the rest opens under it, so it costs no height
@@ -208,13 +211,26 @@
     {%- set only_link = quiet and status.you == "Nothing needed" %}
     {%- if not quiet or status.where %}
     <div class="wd-you{% if quiet and repeat %} is-quiet{% endif %}" data-wd-you><dt>{{ "Chat" if only_link else "You" }}</dt><dd>{% if detail.card.working_box and not status.asks_held and status.you == "Nothing needed" %}A question below, while it works on{% elif not only_link %}{{ status.you }}{% endif %}
-      {%- if status.where %}{% if repeat %}<span class="wd-where-repeat">{% endif %}{% if not only_link %} · {% endif %}{% if status.where_href %}<a href="{{ status.where_href|issue_href }}" data-wd-where{% if repeat %} data-session-key="{{ open_chat[0] }}"{% endif %}{% if status.where_href.startswith("http") %} target="_blank" rel="noopener"{% endif %}>{{ status.where }}</a>{% else %}<span data-wd-where>{{ status.where }}</span>{% endif %}{% if repeat %}</span>{% endif %}{% endif %}</dd></div>
+      {%- if status.where %}{% if repeat %}<span class="wd-where-repeat">{% endif %}{% if not only_link %} · {% endif %}{% if status.where_href %}<a href="{{ status.where_href|issue_href }}" data-wd-where{% if repeat %} data-session-key="{{ open_chat[0] }}"{% endif %}{% if status.where_href.startswith("http") %} target="_blank" rel="noopener"{% endif %}>{{ status.where }}</a>{% else %}<span data-wd-where>{{ status.where }}</span>{% endif %}{% if repeat %}</span>{% endif %}{% endif %}
+      {#- The draft's own Don't send (#6563), here too: its conversation may be far down. #}
+      {%- if detail.asks_about_draft %}
+      <form class="op-form" hx-post="{{ card.href }}/threads/draft" hx-include="#work-people-list input[name=open]" hx-target="#work-people-list" hx-swap="innerHTML" hx-disabled-elt="find button" data-wd-dont-send>
+        <input type="hidden" name="draft" value="{{ detail.draft.id }}"><input type="hidden" name="revision" value="{{ detail.draft.revision }}">
+        <button type="submit" class="fr-action" name="action" value="dismiss">Don't send</button></form>
+      {%- endif %}</dd></div>
     {%- endif %}
   </dl>
   {%- if open_chat %}
   <a class="wd-open-chat" href="{{ open_chat[1] }}" data-session-key="{{ open_chat[0] }}" data-wd-open-chat>Open chat <span aria-hidden="true">→</span></a>
   {%- endif %}
 </section>
+{%- elif section == "agent" and detail.threads_mark is not none %}
+{%- if detail.open_chat %}
+<a class="wt-row wt-agent" href="{{ detail.open_chat[1] }}" data-session-key="{{ detail.open_chat[0] }}">
+  <span class="wt-head"><b>Agent</b>{% if card.said_at %}<time datetime="{{ card.said_at.isoformat() }}">{{ card.said_at | chat_time }}</time>{% endif %}</span>
+  <span class="wt-last">{{ card.said or "Open the chat" }}</span></a>
+{%- endif %}
+{%- elif section == "people" and detail.threads_mark is not none %}<i data-threads-mark="{{ detail.threads_mark }}"></i>
 {%- elif section == "more" %}
 {#- The live part of the ⋯ panel (#6070): Star, and what the Work waits for from others. #}
 {%- set star = detail.star_control %}
@@ -281,7 +297,7 @@
     {%- for child in tree.parts %}
     <li class="wd-tree-item is-{{ child.kind }}{% if child.needs_you %} is-needs-you{% endif %}{% if child.finished and not child.needs_you %} is-closed{% endif %}" data-work-tree-child="{{ child.work_id }}">
       <a href="{{ child.href }}"><span class="ep-dot is-{{ child.kind }}" aria-hidden="true"></span><span class="wd-tree-ref">{{ child.label }}</span> {{ child.title }}</a>
-      <span class="wd-tree-meta"><span class="wd-tree-status">{% if child.needs_you %}Needs you · {% endif %}{{ child.status }}</span>
+      <span class="wd-tree-meta"><span class="wd-tree-status">{% if child.needs_you %}Needs you · {% endif %}{{ child.status }}{{ read_ago(child.old_since) }}</span>
         {%- if child.size %} <span class="ep-size" data-work-tree-size><span class="ep-add">+{{ child.size[0] }}</span>/<span class="ep-del">−{{ child.size[1] }}</span> · {{ child.size[2] }} {{ "file" if child.size[2] == 1 else "files" }}</span>
         {%- elif not child.pulls and not child.finished %} <span class="ep-size" data-work-tree-size>no PR yet</span>{% endif %}
         {%- if child.last %} <time datetime="{{ child.last.isoformat() }}" data-activity-age>{{ child.last | reltime_ago }}</time>{% endif %}</span>

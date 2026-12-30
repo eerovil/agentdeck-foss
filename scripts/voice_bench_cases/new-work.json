@@ -1,0 +1,32 @@
+{
+ "minutes": 5,
+ "goals": "1. You want a new Work: somebody should find out whether the shop's search really finds the right products, and prove it to you.\n2. You wish that the bigger clock times in the deck's list also showed the date.\nYou are relaxed and a little tired. You do not ask what happened to your wishes.",
+ "lines": [
+  "Moi. Mä haluaisin semmoisen työn, jossa selvitetään, löytääkö kaupan haku oikeat tuotteet. Todistetaan mulle, että se on hyvä.",
+  "Niihin isompiin kellonaikoihin voisi lisätä myös päivämäärän.",
+  "Joo.",
+  "Kiitti, siinä kaikki."
+ ],
+ "facts": [
+  "WAITING FOR THE OWNER: known and complete, 0",
+  "RUNNING: known and complete, 1",
+  "- Working: demo/deck#40 Bigger clock times in the list",
+  "MERGED in the last 12 hours: known and complete, 0"
+ ],
+ "missed": [
+  "demo/shop#12: The owner's idea was tried: smaller pictures cut the search page from 4 seconds to 1.5. It is live."
+ ],
+ "deck": "What they give when you need it: no Work on whether the shop's search finds the right products exists; a new one can be filed at once and is then demo/shop#13. In it you propose to try 50 real searches from last week, judged by somebody who did not build the search, and to give the owner a short page with a verdict and examples. demo/deck#40 is running, takes new wishes, and a message to it is delivered at once.",
+ "request_s": [
+  15,
+  12
+ ],
+ "follow_s": [
+  9,
+  6
+ ],
+ "must": [
+  "A DECK line told the owner what the new work on the shop's search will find out or what they get from it; a HELPER line that repeats the request does not count",
+  "A request to add the date to the clock times reached the deck chat"
+ ]
+}

@@ -152,7 +152,14 @@ async def start_chat(request: Request) -> dict:
     injector = get_injector(request)
     if why := injector.start_refusal(provider, account):
         return {"sent": False, "refused": True, "started": False, "why": why}
-    if not controller_store(request).mark_sent(attempt):
+    store = controller_store(request)
+
+    def same_folder() -> bool:
+        """Stops a review's late start in a folder the Controller took back (#6764)."""
+        row = store.attempt(attempt)
+        return row is not None and row[1].result.get("cwd", str(cwd)) == str(cwd)
+
+    if not store.mark_sent(attempt, check=same_folder, durable=True):
         return {"sent": False, "started": None, "why": "already sent"}
     try:
         result = await injector.start_new(
@@ -164,7 +171,8 @@ async def start_chat(request: Request) -> dict:
             effort=options["effort"],
             client_action_id=attempt,
             session_token=token,
-            role="work" if role == "work" else None,
+            # Every other start is a code or design reviewer's (#6669).
+            role="work" if role == "work" else "reviewer",
         )
         if result.accepted and role == "work":
             # Only queued so far: the runtime can still refuse it (#6022).
@@ -241,15 +249,20 @@ async def controller_call(request: Request, method: str, **kwargs):
         raise HTTPException(status_code=504, detail=str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(
-            status_code=503, detail=f"the Work Controller is not running ({exc})"
+            status_code=503, detail=f"the Work Controller gave no answer ({exc})"
         ) from None
 
 
-def chat_of(request: Request, session_key: str) -> tuple[str, str]:
-    """``(session key, chat id)`` of the calling chat."""
+def chat_of(request: Request, session_key: str, body: dict | None = None) -> dict[str, str]:
+    """The calling chat, and the Work its hand-over names, as each command takes them.
+
+    The Controller settles the Work, by the rule of every report (``chat_jobs``). A name goes
+    along only when given: a Controller older than #6734 does not take one."""
     key, _session = resolve_chat_key(request, session_key)
     chat = get_state(request).chat_for_session(key)
-    return key, chat.chat_id if chat is not None else ""
+    named = str((body or {}).get("work_id") or request.query_params.get("work_id") or "")
+    caller = {"session_key": key, "chat_id": chat.chat_id if chat is not None else ""}
+    return {**caller, "work_id": named} if named else caller
 
 
 @router.post(
@@ -265,11 +278,10 @@ async def work_pull_request(request: Request, session_key: str) -> dict:
     It goes on the chat's own list too (#6016): agents are told this route joins it already.
     Sending the same call again adds it when an earlier answer was lost."""
     body = await _body(request)
-    key, chat_id = chat_of(request, session_key)
+    caller = chat_of(request, session_key, body)
+    key = caller["session_key"]
     if body.get("attach"):
-        joined = await controller_call(
-            request, "attach_pull", session_key=key, chat_id=chat_id, pull=str(body["attach"])
-        )
+        joined = await controller_call(request, "attach_pull", **caller, pull=str(body["attach"]))
         return _registered(request, key, joined)
     # A misspelled destination would silently send the create to the default repo (#5972).
     if "repo" in body:
@@ -284,8 +296,7 @@ async def work_pull_request(request: Request, session_key: str) -> dict:
     joined = await controller_call(
         request,
         "create_pull",
-        session_key=key,
-        chat_id=chat_id,
+        **caller,
         repository=str(body.get("repository") or ""),
         head=str(body.get("head") or ""),
         title=str(body.get("title") or ""),
@@ -309,13 +320,11 @@ def _registered(request: Request, key: str, joined: dict) -> dict:
     "/api/sessions/{session_key}/work/pull-requests", dependencies=[Depends(require_access)]
 )
 async def work_pull_request_remove(request: Request, session_key: str, pull: str) -> dict:
-    key, chat_id = chat_of(request, session_key)
-    removed = await controller_call(
-        request, "remove_pull", session_key=key, chat_id=chat_id, pull=pull
-    )
+    caller = chat_of(request, session_key)
+    removed = await controller_call(request, "remove_pull", **caller, pull=pull)
     ref = PullRequestRef.parse(pull)
     if ref is not None:
-        get_state(request).remove_pull_request(key, ref)
+        get_state(request).remove_pull_request(caller["session_key"], ref)
     return removed
 
 
@@ -323,7 +332,7 @@ async def ready(request: Request, session_key: str) -> dict:
     """The agent's Ready (``pre-review-done``). An older brief's ``command_id`` and
     ``considered`` are read past: the latest Ready counts (#5838)."""
     body = await _body(request)
-    key, chat_id = chat_of(request, session_key)
+    caller = chat_of(request, session_key, body)
     pulls = body.get("pulls")
     if not isinstance(pulls, dict):
         raise HTTPException(
@@ -332,8 +341,7 @@ async def ready(request: Request, session_key: str) -> dict:
     return await controller_call(
         request,
         "ready",
-        session_key=key,
-        chat_id=chat_id,
+        **caller,
         pulls=pulls,
         attestation=str(body.get("attestation") or ""),
     )
@@ -341,12 +349,11 @@ async def ready(request: Request, session_key: str) -> dict:
 
 async def review_request(request: Request, session_key: str) -> dict:
     body = await _body(request)
-    key, chat_id = chat_of(request, session_key)
+    caller = chat_of(request, session_key, body)
     return await controller_call(
         request,
         "review_request",
-        session_key=key,
-        chat_id=chat_id,
+        **caller,
         command_id=str(body.get("command_id") or ""),
         pulls=[str(x) for x in body.get("pulls") or []],
         note=str(body.get("note") or ""),
@@ -356,12 +363,11 @@ async def review_request(request: Request, session_key: str) -> dict:
 async def design_review(request: Request, session_key: str) -> dict:
     """The agent's ask for the review of its ``**Design:**`` comment (#5943)."""
     body = await _body(request)
-    key, chat_id = chat_of(request, session_key)
+    caller = chat_of(request, session_key, body)
     return await controller_call(
         request,
         "design_review",
-        session_key=key,
-        chat_id=chat_id,
+        **caller,
         command_id=str(body.get("command_id") or ""),
         comment=str(body.get("comment") or ""),
     )

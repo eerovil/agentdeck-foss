@@ -21,6 +21,10 @@ container no signal names, or whose named owner this deck cannot find, is *unown
 listed for a person, never stopped by the deck. One tagged by another deck instance is
 *foreign* and left alone entirely. The keep list wins over every signal.
 
+The owner says who made a container, not who runs it now. One a systemd service runs
+(``running_service``) is meant to outlive its chat and is never swept, and a pod is stopped
+only when every running container in it may be (``whole_pods``, #6463).
+
 The web decides (``web.container_sweep``); the runtime makes every stop
 (``runtime_stop``), under the shared delivery lock, after checking again.
 """
@@ -35,7 +39,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -57,6 +61,11 @@ STOP_TIMEOUT_S = 25.0
 STOP_GRACE_S = 10
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_ROOT = Path("/proc")
+
+# Services that run containers for whoever asks, so say nothing of one being wanted: the user
+# manager itself, podman's socket, the deck's own, and unnamed ``systemd-run`` ones.
+ASKED_SERVICES = ("user@*.service", "podman.service", "agentdeck*.service", "run-*.service")
 
 
 def deck_id(state_path: Path | str) -> str:
@@ -132,6 +141,9 @@ class Container:
     mounts: tuple[str, ...] = ()
     cgroup: str = ""
     memory_bytes: int | None = None  # RAM plus swap, from the container's cgroup
+    pod: str = ""
+    monitor_pid: int = 0  # its ``conmon``, which stays in the cgroup of whoever started it
+    service: str | None = ""  # the systemd service that runs it; None when unread
 
     @property
     def short_id(self) -> str:
@@ -190,6 +202,8 @@ def parse_inspect(rows: object) -> list[Container]:
                     str(m["Source"]) for m in mounts if isinstance(m, dict) and m.get("Source")
                 ),
                 cgroup=str(state.get("CgroupPath") or ""),
+                pod=str(row.get("Pod") or ""),
+                monitor_pid=pid if isinstance(pid := state.get("ConmonPid"), int) else 0,
             )
         )
     return found
@@ -208,6 +222,29 @@ def cgroup_memory(cgroup: str, root: Path = CGROUP_ROOT) -> int | None:
             if name == "memory.current":
                 return None
     return total
+
+
+def service_of(cgroup: str) -> str:
+    """The systemd service of its own a cgroup path lies in, or "" (a chat's scope, a login)."""
+    for part in reversed(cgroup.strip().split("/")):
+        if part.endswith(".service"):
+            asked = any(fnmatch.fnmatchcase(part, pattern) for pattern in ASKED_SERVICES)
+            return "" if asked else part
+    return ""
+
+
+def running_service(monitor_pid: int, root: Path = PROC_ROOT) -> str | None:
+    """The service that runs a container, by its monitor's cgroup; None when unread.
+
+    The container's own cgroup is always podman's, whoever started it."""
+    if monitor_pid <= 0:
+        return None
+    try:
+        lines = (root / str(monitor_pid) / "cgroup").read_text().splitlines()
+    except OSError:
+        return None
+    path = next((line[3:] for line in lines if line.startswith("0::")), None)
+    return None if path is None else service_of(path)
 
 
 async def _podman(*args: str, timeout: float) -> tuple[int, str]:
@@ -241,8 +278,10 @@ async def inspect(ids: Sequence[str]) -> list[Container]:
         raise RuntimeError(text.strip() or f"podman inspect exited {code}")
     containers = parse_inspect(json.loads(text or "[]"))
     return [
-        Container(
-            **{**c.__dict__, "memory_bytes": await asyncio.to_thread(cgroup_memory, c.cgroup)}
+        replace(
+            c,
+            memory_bytes=await asyncio.to_thread(cgroup_memory, c.cgroup),
+            service=await asyncio.to_thread(running_service, c.monitor_pid),
         )
         for c in containers
     ]
@@ -387,6 +426,24 @@ class Verdict:
     why: str = ""
 
 
+def service_reason(container: Container) -> str:
+    """Why the sweep leaves a container to the service that runs it, or ""; unread leaves it."""
+    if container.service is None:
+        return "what runs it could not be read"
+    return f"{container.service} runs it" if container.service else ""
+
+
+def whole_pods(verdicts: Sequence[Verdict]) -> list[Verdict]:
+    """The verdicts with no pod stopped in part: one container left keeps its whole pod."""
+    left = {v.container.pod: v for v in reversed(verdicts) if v.container.pod and not v.stop}
+    return [
+        replace(v, stop="", why=f"{held.container.name} in its pod is left running")
+        if v.stop and (held := left.get(v.container.pod))
+        else v
+        for v in verdicts
+    ]
+
+
 def decide(
     container: Container,
     owner: Owner,
@@ -407,6 +464,8 @@ def decide(
     ``closed_quiet_s`` and none is ``waiting`` on a wake-on (#6385)."""
     if owner.kind not in (TAGGED, COMPOSE, MOUNT):
         return Verdict(container, owner)
+    if held := service_reason(container):
+        return Verdict(container, owner, why=held)
     started = container.started_at
     if started is None or (now - started).total_seconds() < min_age_s:
         return Verdict(container, owner, why="started recently")
@@ -538,6 +597,9 @@ async def runtime_stop(
         return {"stopped": False, "reason": "it is not running"}
     if current[0].annotations.get(OWNER_ANNOTATION, "") != expect_owner:
         return {"stopped": False, "reason": "it is not the container the request named"}
+    # A person's press on the unowned list is their own word; only the sweep is held back.
+    if actor == "sweep" and (held := service_reason(current[0])):
+        return {"stopped": False, "reason": held}
     ok, detail = await stop(container_id)
     if ok:
         log_stop(

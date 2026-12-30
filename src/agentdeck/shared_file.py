@@ -10,9 +10,7 @@ overwrite each other.
 A store that sleeps on its own data (a deadline, a retry) is not asked anything while
 it sleeps, so it would not notice the other worker's write. `refresh_shared_files` runs
 each such store's ``on_foreign_write`` hook; the web worker calls it when the supervisor
-says the old worker has drained, which is when the last foreign write has landed. State kept
-in the database but loaded into memory once at start has the same gap, so it registers an
-`add_drained_hook` that `refresh_shared_files` runs too (#3244).
+says the old worker has drained, which is when the last foreign write has landed.
 """
 
 from __future__ import annotations
@@ -154,23 +152,10 @@ class SharedFile:
 
 
 _WATCHED: weakref.WeakSet[SharedFile] = weakref.WeakSet()
-_DRAINED_HOOKS: list[Callable[[], object]] = []
-
-
-def add_drained_hook(hook: Callable[[], object]) -> Callable[[], None]:
-    """Run ``hook`` each time the old worker has drained; returns its removal."""
-    _DRAINED_HOOKS.append(hook)
-
-    def remove() -> None:
-        with contextlib.suppress(ValueError):
-            _DRAINED_HOOKS.remove(hook)
-
-    return remove
 
 
 def refresh_shared_files() -> int:
-    """Run the hook of every watched file another process wrote, then every drained hook;
-    how many file hooks ran."""
+    """Run the hook of every watched file another process wrote; how many ran."""
     ran = 0
     for shared in list(_WATCHED):
         # A file this process never read yet is read on first use; nothing to tell.
@@ -181,9 +166,4 @@ def refresh_shared_files() -> int:
             ran += 1
         except Exception:  # noqa: BLE001 - one store must not keep the others stale
             log.exception("shared file %s: refresh failed", shared.path)
-    for hook in list(_DRAINED_HOOKS):
-        try:
-            hook()
-        except Exception:  # noqa: BLE001 - one hook must not keep the others stale
-            log.exception("drained hook %r failed", hook)
     return ran

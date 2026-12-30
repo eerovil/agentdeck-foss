@@ -338,10 +338,10 @@
   // and clicking faster than the Work loads never opened it. A repeat joins the load instead.
   var workLoad = null;
 
-  // The chat a pressed row names, whose page brings its Work along (#5785, #6187): one load
-  // for both columns. Only one is ever on its way: the next press stops it. The Work still
-  // says which chat opens; a row that named another one, or a read that failed, leaves the
-  // chat to load the usual way.
+  // The chat a pressed row names (#5785), read alongside its Work and shown as soon as it is
+  // there (#6688). Only one is ever on its way: the next press stops it. The Work still says
+  // which chat opens; a row that named another one, or a read that failed, leaves the chat to
+  // load the usual way.
   var earlyChat = null;
 
   function dropEarlyChat() {
@@ -349,10 +349,8 @@
     earlyChat = null;
   }
 
-  function chatHeaders(withWork) {
-    var headers = {'Accept': 'text/html', 'X-AgentDeck-Session-Navigation': 'detail'};
-    if (withWork) headers['X-AgentDeck-With-Work'] = '1';  // send its Work along (#6187)
-    return headers;
+  function chatHeaders() {
+    return {'Accept': 'text/html', 'X-AgentDeck-Session-Navigation': 'detail'};
   }
 
   function startEarlyChat(href) {
@@ -366,7 +364,7 @@
     earlyChat = {
       path: path,
       abort: abort,
-      read: fetch(path, {headers: chatHeaders(true), signal: abort.signal})
+      read: fetch(path, {headers: chatHeaders(), signal: abort.signal})
         .then(readChat)
         .catch(function () { return null; })
     };
@@ -412,25 +410,58 @@
     column.setAttribute('aria-label', 'Selected Work');
     column.setAttribute('aria-busy', 'true');
     column.dataset.workLoading = path;
-    var note = document.createElement('p');
-    note.className = 'work-column-loading';
-    note.setAttribute('role', 'status');
-    var spinner = document.createElement('span');
-    spinner.className = 'send-spinner';
-    spinner.setAttribute('aria-hidden', 'true');
     var title = row && row.querySelector('.fr-title');
-    var label = document.createElement('span');
-    label.textContent = 'Opening ' + (title ? title.textContent.trim() : 'the Work') + '…';
-    note.append(spinner, label);
-    column.appendChild(note);
+    column.appendChild(AgentDeckWorkDock.waiting(title && title.textContent.trim()));
     return column;
+  }
+
+  function rowOf(layout, path) {
+    return Array.from(layout.querySelectorAll('.session-sidebar .fr[data-work-id]'))
+      .find(function (candidate) { return rowPath(candidate) === path; });
+  }
+
+  // A Work just read, in the place of `old`: its column that was loading, or another Work's.
+  function placeWork(old, path, held) {
+    var fresh = filledWorkColumn(path, held.title, held.content);
+    fresh.agentdeckTail = held.tail;
+    old.parentNode.insertBefore(fresh, old);
+    removeNode(old);
+    AgentDeckWorkDock.arrived(fresh);
+    syncOpenWork();
+    return fresh;
+  }
+
+  // The chat already open keeps its place; its stream is opened again where it was, to bring
+  // the changes of the Work that has just come beside it.
+  function joinChat(column) {
+    var layout = column.parentNode;
+    var detail = layout.querySelector(':scope > .session-detail');
+    if (detail) switchStream(chatStream(layout, detail, document.body.getAttribute('sse-connect')));
+    else followAlone(column);
+  }
+
+  // The Work of a chat that is open already, into the column that says it is loading (#6688).
+  // The chat goes on whatever comes of it; a column replaced meanwhile drops the answer.
+  async function followWork(loading, path) {
+    var held = null;
+    try { held = await AgentDeckWorkDock.read(path); } catch (_) { /* said below */ }
+    if (!loading.isConnected) return;
+    if (held) joinChat(placeWork(loading, path, held));
+    else workFailed(loading, path);
+  }
+
+  function workFailed(loading, path) {
+    loading.removeAttribute('aria-busy');
+    loading.replaceChildren(AgentDeckWorkDock.failed(function () {
+      loading.replaceChildren(AgentDeckWorkDock.waiting());
+      followWork(loading, path);
+    }));
   }
 
   function showWorkLoading(path, updateHistory) {
     var layout = ensureLayout();
     if (!layout.classList.contains('front-columns')) return false;
-    var row = Array.from(layout.querySelectorAll('.session-sidebar .fr[data-work-id]'))
-      .find(function (candidate) { return rowPath(candidate) === path; });
+    var row = rowOf(layout, path);
     var column = layout.querySelector(':scope > .work-column');
     var fresh = loadingWorkColumn(path, row);
     layout.insertBefore(fresh, column);
@@ -452,6 +483,7 @@
     var pushed = false;
     var from = location.pathname;
     var parent = null;
+    var placed = null;
     try {
       var layout = document.querySelector('.session-layout.front-columns');
       var column = layout && layout.querySelector(':scope > .work-column');
@@ -463,24 +495,27 @@
           pushed = updateHistory;
           updateHistory = false;
         }
+        var reading = AgentDeckWorkDock.read(path);
         var early = earlyChat;
-        var read = early && await early.read;
-        if (generation !== requestGeneration) return settleLoading(loading);
-        var held = read && AgentDeckWorkDock.take(read.detail);
-        if (held && held.path !== path) held = null;
-        var stream = null;
-        if (!held) {
-          // No chat, or one that came without this Work: the Work's own page.
-          var response = await fetch(path, {headers: {'Accept': 'text/html'}});
-          if (!response.ok) throw new Error('work request failed: ' + response.status);
-          var parsed = new DOMParser().parseFromString(await response.text(), 'text/html');
-          held = {title: parsed.title, content: parsed};
-          // A Work page has no stream of its own since #2864; one that still names one keeps it.
-          stream = parsed.body.getAttribute('sse-connect');
-          if (generation !== requestGeneration) return settleLoading(loading);
+        if (early && loading) early.read.then(function (chat) {
+          if (!chat || generation !== requestGeneration || earlyChat !== early) return;
+          // One that names another Work, or none, is placed once the Work has said its chat.
+          if (chat.detail.dataset.chatWorkPath !== path) return;
+          // The chat is here before its Work: it opens, and the Work's load goes on beside it.
+          placed = openSession(null, early.path, false, {beside: true});
+          if (workLoad && workLoad.generation === generation) workLoad.generation = requestGeneration;
+          generation = requestGeneration;
+        });
+        var held;
+        try { held = await reading; } catch (error) {
+          // Its chat may still be on its way: it opens, and the Work's place says what failed.
+          if (early && loading) await early.read;
+          await placed;
+          throw error;
         }
-        var incoming = held.content.querySelector('main.work-main');
-        if (!incoming) throw new Error('work page missing from response');
+        await placed;
+        if (generation !== requestGeneration) return settleLoading(loading);
+        var incoming = held.content;
         // Opened from anywhere but its parent, a sub-issue's Work has the parent's beneath it.
         parent = parentPath(incoming);
         if (parent === from || parent === path) parent = null;
@@ -490,27 +525,22 @@
         }
         layout = ensureLayout();
         if (!layout.classList.contains('front-columns')) throw new Error('no front columns');
-        var fresh = filledWorkColumn(path, held.title, incoming);
-        if (stream) fresh.setAttribute('sse-connect', stream);
-        else fresh.agentdeckTail = held.tail;
-        column = layout.querySelector(':scope > .work-column');
-        layout.insertBefore(fresh, column);
-        if (column) removeNode(column);
-        column = fresh;
-        if (window.htmx) htmx.process(fresh);
+        column = placeWork(layout.querySelector(':scope > .work-column'), path, held);
       } else if (generation !== requestGeneration) {
         return;
       }
       var title = column.dataset.workTitle;
       // Back to a Work whose own chat is still open beside it leaves that chat as it is.
       var chat = workChat(column);
-      var keep = Boolean(chat && chat.key && shownChatKey() === chat.key);
+      // One that opened before its Work and is in use stays too, whichever chat the Work names.
+      var used = Boolean(placed && shownChatKey() && deckChose !== generation);
+      var keep = used || Boolean(chat && chat.key && shownChatKey() === chat.key);
       if (!keep) dropChat();
       document.body.classList.add('session-page');
       document.body.classList.remove('session-list-page', 'mobile-list-open');
       settlePlace();
       if (title) setTitle(title);
-      syncSelectedRows(path, keep ? chat.key : undefined);
+      syncSelectedRows(path, keep ? shownChatKey() : undefined);
       syncOpenWork();
       if (updateHistory && parent) history.pushState(state(WORK_STATE, parent), '', parent);
       // Both were on the page already: no step of Back between them (#6231).
@@ -519,12 +549,14 @@
       if (!keep) switchStream(listLayer().stream);
       // Its chat, about to stand beside it, brings its changes; any other wait is not for it.
       if (!keep && !(chat && earlyChat && earlyChat.path === chat.path)) followAlone(column);
-      dispatchNavigation();
+      if (placed && keep) joinChat(column);
+      else dispatchNavigation();
       if (chat && !keep) openSession(null, chat.path, false, {beside: true});
       else dropEarlyChat();  // not needed, and stale by the time another press asks for it
-      if (!chat || (keep && chosen)) deckChose = generation;
+      if (!used && (!chat || (keep && chosen))) deckChose = generation;
     } catch (_) {
       if (generation !== requestGeneration) return settleLoading(loading);
+      if (placed && loading.isConnected && shownChatKey()) return workFailed(loading, path);
       // The loading column already put the Work's address on the history.
       if (pushed) location.replace(path);
       else location.assign(path);
@@ -600,7 +632,7 @@
     }
   }
 
-  // The Work a chat's page carries, in place before htmx binds the page, so the page's one
+  // The matter a chat's page carries, in place before htmx binds the page, so the page's one
   // stream has its changes from the start. Shown once the front page is beside it.
   function placeChatsWork() {
     var detail = document.querySelector('.session-layout > .session-sidebar ~ .session-detail');
@@ -618,28 +650,25 @@
   // the way opening it from the front page lays it out (#2346): the front page on the
   // left, the Work that owns the chat in the middle, and the chat on the right, with Back
   // stepping to the front page: the Work is on the page already (#6231). The page's own chats sidebar gives way to the front
-  // page; if either read fails the chat page stays exactly as it loaded.
+  // page; if that read fails the chat page stays exactly as it loaded. A Work that cannot be
+  // read says so in its own column (#6688).
   async function mountFrontBesideChat() {
     var layout = document.querySelector('main > .session-layout');
     var sidebar = layout && layout.querySelector(':scope > .session-sidebar');
     var detail = layout && layout.querySelector(':scope > .session-detail');
     if (!sidebar || !detail || layout.classList.contains('front-columns')) return;
     var workPath = sidebar.dataset.workPath || '';
-    // The chat's page carries its Work (#6187); one that could not is asked for on its own.
+    // A matter without a ticket came with the chat; a Work is read once the columns stand (#6688).
     var column = layout.querySelector(':scope > .work-column');
     var chatPath = location.pathname + location.search + location.hash;
     var generation = ++requestGeneration;
-    async function page(path) {
-      var response = await fetch(path, {headers: {'Accept': 'text/html'}});
-      if (!response.ok) throw new Error('request failed: ' + response.status);
-      return new DOMParser().parseFromString(await response.text(), 'text/html');
-    }
     try {
-      var reads = await Promise.all([page('/'), workPath && !column ? page(workPath) : null]);
-      var front = reads[0].querySelector('main');
-      var frontStream = reads[0].body.getAttribute('sse-connect') || '/events?view=works';
-      var work = reads[1] && reads[1].querySelector('main.work-main');
-      if (!front || (workPath && !work && !column)) throw new Error('page missing');
+      var response = await fetch('/', {headers: {'Accept': 'text/html'}});
+      if (!response.ok) throw new Error('front page request failed: ' + response.status);
+      var parsed = new DOMParser().parseFromString(await response.text(), 'text/html');
+      var front = parsed.querySelector('main');
+      var frontStream = parsed.body.getAttribute('sse-connect') || '/events?view=works';
+      if (!front) throw new Error('page missing');
       if (generation !== requestGeneration || !detail.isConnected) return;
       // The chats list goes, with the live bindings it held on the chat's stream.
       if (window.htmx) htmx.trigger(sidebar, 'htmx:beforeCleanupElement');
@@ -651,20 +680,16 @@
       delete sidebar.dataset.listEmpty;
       delete sidebar.dataset.workPath;
       sidebar.setAttribute('sse-connect', frontStream);
-      if (column) {
-        column.hidden = false;
-      } else {
-        column = work ? filledWorkColumn(workPath, reads[1].title, work) : emptyWorkColumn();
-        var workStream = work && reads[1].body.getAttribute('sse-connect');
-        if (workStream) column.setAttribute('sse-connect', workStream);
+      if (column) column.hidden = false;
+      else {
+        column = workPath ? loadingWorkColumn(workPath, rowOf(layout, workPath)) : emptyWorkColumn();
         layout.insertBefore(column, sidebar.nextSibling);
-        if (window.htmx) htmx.process(column);
+        if (workPath) followWork(column, workPath);
       }
       layout.classList.add('front-columns');
       document.body.classList.add('front-page', 'front-columns-page');
       if (window.htmx) htmx.process(sidebar);
       loadScripts(sidebar);
-      loadScripts(column);
       syncOpenWork();
       if (!arrivedOnEntry) {
         history.replaceState(state(LIST_STATE, '/'), '', '/');
@@ -849,7 +874,7 @@
     if (beside) deckChose = generation;
     var early = takeEarlyChat(path);
     try {
-      var headers = chatHeaders(mobile.matches);
+      var headers = chatHeaders();
       if (window.AgentDeckActionTiming && link) {
         Object.assign(headers, AgentDeckActionTiming.navigationHeaders(link));
       }
@@ -897,7 +922,7 @@
   }
 
   // Another script opening a chat in place, as a click on its card would: a chat's jump
-  // to another chat and back (#3816, chat_jump.js), which voice mode carries on into.
+  // to another chat and back (#3816, chat_jump.js).
   window.AgentDeckSessionNavigation = {
     open: function (path) { return openSession(null, path, true); },
     // A front-page row swiped to the right on a phone (#4625): its Work in view, with the chat

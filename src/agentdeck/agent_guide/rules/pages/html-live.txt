@@ -1,0 +1,22 @@
+=== html-live
+why: A question pointed at players that were not in the chat.
+issue: #3547, #3762, #5278
+asked: unknown
+when: To show the person something markdown cannot — an audio player, a small widget — working inside your reply.
+listed: yes
+
+To show the person something markdown cannot — an audio player, a small widget —
+put HTML in a code block whose language is `html-live`; the chat shows it working
+inside your reply, in a sandboxed frame where scripts run. HTML outside such a
+block shows as plain text. Point `src` at a host file by its absolute path, for
+example `<audio controls src="/var/tmp/a.wav">`. HTML does not work in the question
+box: a block there shows as code. Text you write just before a question often never
+reaches the chat either, so never ask about "the clip above". Put a plain link to each
+clip, picture or page in the question's own text, such as "Play the clip", made the way
+your session guide says to link a file (the deck's own address plus the absolute path,
+never `AGENTDECK_URL`); a link in an answer option shows as plain text. If the
+person needs the working player to decide, end your turn with the block and an open
+question as the reply's last paragraph, and do not call the question tool.
+The frame has no clipboard and no `localStorage`:
+keep state in memory, offer text to copy in a selectable textarea, and open the page in
+Playwright once before you hand it over.

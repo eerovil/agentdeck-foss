@@ -11,7 +11,7 @@ from review_rows import add_review_event
 
 from agentdeck.chat_identity import ChatLinkConflict
 from agentdeck.context_delivery import ContextDelivery
-from agentdeck.db import Db, _declared_columns, open_db
+from agentdeck.db import Db, NotSaved, _declared_columns, open_db
 from agentdeck.db_migrations import applied_versions
 from agentdeck.models import (
     IssueRef,
@@ -1294,6 +1294,13 @@ def test_session_token_binding_survives_reopen(tmp_path):
     state.bind_session_token("tok-abc", "codex:test:thread-1")
     # Re-binding the same pair is a no-op; a re-used token follows the new session.
     state.bind_session_token("tok-abc", "codex:test:thread-1")
+    # A Continue armed on a bound token still needs its bind (#6753).
+    state.bind_session_token("tok-armed", "codex:test:thread-2")
+    db._write(
+        "INSERT INTO chat_successors(token, source_session_key, reserved_at)"
+        " VALUES ('tok-armed', 'codex:test:source', '2026-12-29')"
+    )
+    assert db.settled_session_tokens() == {"tok-abc": "codex:test:thread-1"}
     db.close()
 
     reopened = Db(path)
@@ -1389,13 +1396,20 @@ def test_a_column_added_to_the_schema_reaches_every_existing_table(tmp_path):
         db.close()
 
 
-def test_an_upgrade_drops_the_paused_works_and_keeps_the_rest(tmp_path):
-    """#5707: pausing a Work was removed, so the table goes with the rows still in it."""
+def test_an_upgrade_drops_the_removed_tables_and_keeps_the_rest(tmp_path):
+    """Pausing a Work (#5707) and guessing a thread's Work (#6491) were removed, so their tables
+    go with the rows still in them."""
     path = tmp_path / "legacy.db"
     Db(path).close()
     connection = sqlite3.connect(path)
     connection.execute("CREATE TABLE work_paused (work_id TEXT PRIMARY KEY, paused_at TEXT)")
     connection.execute("INSERT INTO work_paused VALUES ('acme/app#1', '2026-12-01')")
+    connection.execute("CREATE TABLE message_matches (place TEXT PRIMARY KEY, work_id TEXT)")
+    connection.execute("INSERT INTO message_matches VALUES ('spaces/a', 'acme/app#1')")
+    connection.execute(
+        "INSERT INTO work_threads (work_id, place, service, source, linked_at)"
+        " VALUES ('acme/app#1', 'spaces/a', 'Google Chat', 'owner', '2026-12-28')"
+    )
     connection.execute("DELETE FROM schema_migrations WHERE version >= 28")
     connection.commit()
     connection.close()
@@ -1404,9 +1418,11 @@ def test_an_upgrade_drops_the_paused_works_and_keeps_the_rest(tmp_path):
         db = Db(path)
         try:
             tables = {r[0] for r in db._conn.execute("SELECT name FROM sqlite_master")}
+            linked = db.linked_places()
         finally:
             db.close()
-        assert "work_paused" not in tables and "work_starred" in tables
+        assert not {"work_paused", "message_matches"} & tables and "work_starred" in tables
+        assert set(linked) == {"spaces/a"}  # what the owner linked stays
 
 
 def test_a_schema_error_is_logged_loudly_not_swallowed(tmp_path, caplog):
@@ -1419,6 +1435,39 @@ def test_a_schema_error_is_logged_loudly_not_swallowed(tmp_path, caplog):
         db.close()
     levels = {record.levelno for record in caplog.records}
     assert levels == {logging.ERROR}
+
+
+def test_a_save_dropped_for_a_locked_database_is_a_warning_naming_the_table(tmp_path, caplog):
+    """#6753: after the whole wait the save is lost, and only a debug line said so."""
+    db = Db(tmp_path / "h.db")
+    other = sqlite3.connect(tmp_path / "h.db")
+    try:
+        db._conn.execute("PRAGMA busy_timeout = 1")
+        other.execute("BEGIN IMMEDIATE")
+        with caplog.at_level(logging.DEBUG, logger="agentdeck.db"):
+            assert db._write("DELETE FROM session_budgets WHERE session_key = ?", ("s1",)) is False
+            db._write_many("DELETE FROM session_budgets WHERE session_key = ?", [("s1",)])
+            # Saves that open their own transaction say it too.
+            now = datetime.now(UTC)
+            assert db.finish_work("s1", now) is False
+            assert db.note_work_opened(["s1"], now) is False
+            assert db.set_work_title("s1", "Title") is False
+            db.start_work_stops(now)
+            with pytest.raises(NotSaved), db.saving():
+                db._write("DELETE FROM session_budgets WHERE session_key = ?", ("s1",))
+    finally:
+        other.close()
+        db.close()
+    assert {record.levelno for record in caplog.records} == {logging.WARNING}
+    said = [r.getMessage().removesuffix(" failed: database is locked") for r in caplog.records]
+    assert said == [
+        *["db write DELETE FROM session_budgets WHERE session_key"] * 2,
+        "db work_signoff write",
+        "db work_opened write",
+        "db work_metadata write",
+        "db work_stops_started write",
+        "db grouped write",
+    ], "each names its table and never a value"
 
 
 def test_saved_quick_phrases_survive_a_reopen_and_reset_restores_the_builtins(tmp_path):
@@ -1746,9 +1795,10 @@ def test_old_review_rows_survive_a_reopened_database(tmp_path):
     db.close()
 
     db = Db(path, 30)
-    assert [(row.kind, row.head, row.at) for row in db.review_events("Org/Store#9")] == [
-        ("asked", head, 1.0),
-        ("findings", head, 2.0),
+    rows = db._conn.execute("SELECT pull, head, kind, at FROM review_events ORDER BY at")
+    assert rows.fetchall() == [
+        ("org/store#9", head, "asked", 1.0),
+        ("org/store#9", head, "findings", 2.0),
     ]
     assert db._conn.execute("SELECT COUNT(*) FROM review_events_kept").fetchone()[0] == 2
     db.close()

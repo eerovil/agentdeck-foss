@@ -23,12 +23,15 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
+from . import start_text
 from .note_text import NOTES_END as NOTES_END
 from .note_text import NOTES_HEADING as NOTES_HEADING
 from .note_text import split_notes as split_notes
 from .note_text import with_notes as with_notes
 from .note_text import without_notes as without_notes
+from .providers.base import HeldStartText
 from .providers.delivery import delivery_participated
+from .start_text import StartText
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +89,15 @@ class Store(Protocol):
         self, chat_ids: Sequence[str], since: datetime, text_for: Callable[[str], str]
     ) -> None: ...
 
+    def refresh_start_note(
+        self,
+        chat_ids: Sequence[str],
+        start: StartText | None,
+        note_for: Callable[[str, str], str | None],
+    ) -> None: ...
+
+    def forget_start_note(self, chat_id: str, text: str) -> None: ...
+
     def claim_pending_events(
         self, chat_ids: Sequence[str], action_id: str, fits: Callable[[list[str]], bool]
     ) -> list[str]: ...
@@ -104,8 +116,15 @@ class Store(Protocol):
 class PendingEvents:
     """The deck's pending notes, by chat, over the control database."""
 
-    def __init__(self, store: Store, chats_of: Callable[[str], Sequence[str]]) -> None:
+    def __init__(
+        self,
+        store: Store,
+        chats_of: Callable[[str], Sequence[str]],
+        token_of: Callable[[str], str | None] = lambda _key: None,
+    ) -> None:
         self.store = store
+        #: The token a chat was started with, which its start text is made from (#6669).
+        self.token_of = token_of
         #: The chat ids a session's notes may be kept under: its chat's id, and the
         #: session key itself for a session no chat row names yet (the deck addresses
         #: such a session by its key, as scheduled messages do).
@@ -127,11 +146,16 @@ class PendingEvents:
         fits: Callable[[list[str]], bool],
         *,
         retry_only: bool = False,
+        held: Callable[[], tuple[str | None, HeldStartText | None]] | None = None,
     ) -> list[str]:
         """The notes the delivery ``action_id`` to ``session_key`` carries, oldest first.
 
         ``retry_only`` takes no new notes: only those this delivery already took, which its
-        retry must carry again, even when the retry can no longer bind to the chat."""
+        retry must carry again, even when the retry can no longer bind to the chat.
+
+        ``held`` reads the chat's role and the start text it holds, for a message into a
+        running chat: what changed since goes along (#6669). A start names none, since the
+        new leg gets today's text."""
         try:
             chats = (
                 []
@@ -144,12 +168,33 @@ class PendingEvents:
         if chats:
             # Made here, not at the deploy, so chats that never get another message cost nothing.
             self.store.add_guide_notes(chats, datetime.now(UTC) - GUIDE_NOTE_WINDOW, guide_note)
+            self.store.refresh_start_note(
+                chats, self._start_text(session_key, held), start_text.change_note
+            )
         notes = self.store.claim_pending_events(chats, action_id, fits)
         if notes:
             log.info(
                 "delivery %s to %s carries %d pending note(s)", action_id, session_key, len(notes)
             )
         return notes
+
+    def _start_text(self, session_key: str, held) -> StartText | None:
+        try:
+            role, text = held() if held is not None else (None, None)
+            if text is None:
+                return None
+            return start_text.compare(session_key, role, text, lambda: self.token_of(session_key))
+        except Exception:  # noqa: BLE001 - not known: the message goes without it
+            log.warning("start text of %s not compared", session_key, exc_info=True)
+            return None
+
+    def take_back(self, chat_id: str, event_id: str, note: str) -> None:
+        """The agent forgot ``note`` with a rolled-back message: tell it again (#4618). A
+        changed start text is compared anew instead, as it may have changed since."""
+        if note.startswith(start_text.NOTE_OPENING):
+            self.store.forget_start_note(chat_id, note)
+        else:
+            self.add(chat_id, event_id, note)
 
     def release(self, action_id: str) -> None:
         """The delivery ``action_id`` was cleanly refused: its notes wait for the next one."""

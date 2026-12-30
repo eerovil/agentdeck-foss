@@ -13,6 +13,7 @@ never refused under one provider and started under the other.
 from __future__ import annotations
 
 from .classify import is_heavy
+from .claude import claude_path, give_empty_input, real_claude
 from .install import (
     ensure_python_guard,
     ensure_shim,
@@ -21,12 +22,16 @@ from .install import (
     worker_path,
     worker_pythonpath,
 )
-from .timeout import timeout_path
+from .timeout import plugin_pythonpath, timeout_path
 
 __all__ = [
+    "claude_path",
     "ensure_python_guard",
     "ensure_shim",
+    "give_empty_input",
     "is_heavy",
+    "plugin_pythonpath",
+    "real_claude",
     "real_program",
     "shim_dir",
     "timeout_path",

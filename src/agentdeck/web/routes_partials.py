@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse
 from ..chat_transcript import load_chat_transcript_before
 from ..providers import PROVIDERS
 from .background_view import chat_background
+from .choices import SHOWN, chat_choices, standin_choices
 from .deps import (
     get_accounts,
     get_state,
@@ -21,6 +22,7 @@ from .render import (
     render_load_earlier,
     session_labels,
 )
+from .routes_helpers import STANDIN, helper_of_chat
 
 router = APIRouter(prefix="/partials", dependencies=[Depends(require_access)])
 
@@ -89,6 +91,21 @@ async def chat_background_list(request: Request, session_key: str) -> HTMLRespon
         request,
         "partials/background_list.html",
         {"listed": listed, "refresh_url": url, "owner": "this chat"},
+    )
+
+
+@router.get("/sessions/{session_key}/choices", response_class=HTMLResponse)
+async def chat_choice_list(request: Request, session_key: str) -> HTMLResponse:
+    """The questions asked in the chat and what was chosen, read when the panel opens (#6604).
+    In the stand-in's own chat, what it answered or left in every Work."""
+    resolve_session(request, session_key)
+    everywhere = helper_of_chat(request, session_key) == STANDIN
+    app = request.app
+    rows = await (standin_choices(app) if everywhere else chat_choices(app, session_key))
+    return get_templates(request).TemplateResponse(
+        request,
+        "partials/choice_list.html",
+        {"rows": rows, "everywhere": everywhere, "shown": SHOWN},
     )
 
 

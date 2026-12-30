@@ -18,6 +18,8 @@
 {% block limit_bars %}{% include "partials/limit_bars.html" %}{% endblock %}
 
 {% block content %}
+{#- A talk (#6440) is had in the deck chat alone; elsewhere 🎤 is dictation. #}
+{% set talks = host_speech and is_deck_chat is defined and is_deck_chat %}
 <div class="session-layout">
 {% if not detail_navigation %}
 {# A chat page carries no chat list of its own (#2603). The empty sidebar is only the slot
@@ -60,10 +62,12 @@
          data-session-title="{{ session.display_title }}"
          {%- if is_deck_chat is defined and is_deck_chat %} data-deck-chat="{{ deck_chat_path }}"{% endif %}
          {%- if work_id %} data-chat-work-id="{{ work_id }}"{% endif %}
+         {%- if chats_work_path %} data-chat-work-path="{{ chats_work_path }}"{% endif %}
          data-diff-url="{% if session.cwd %}/partials/sessions/{{ session.key }}/diff{% endif %}">
-{# The chat's Work (#6187), inert until a script draws it: work_dock.js docks the chat on it
-   on a phone, session_navigation.js makes a desktop's middle column of it. `data-stream` is
-   the Work page's own stream, whose query the chat's stream takes over. #}
+{# The chat's Work (#6187): work_dock.js docks the chat on it on a phone, session_navigation.js
+   makes a desktop's middle column of it. `data-chat-work-path` names it, and the browser reads
+   it once the chat is open (#6688). A matter without a ticket is cheap and comes along here,
+   inert; `data-stream` is its own stream, whose query the chat's stream takes over. #}
 {% if page_work %}
 <template data-chat-work data-path="{{ work_path }}"
           data-stream="{{ page_work.stream_url }}" data-title="{{ page_work.title }}">
@@ -83,6 +87,10 @@
         aria-label="Scroll up to your latest message" title="Scroll up to your latest message">
   <span aria-hidden="true">⤒</span>
 </button>
+<button type="button" class="choices-open" popovertarget="chat-choices"
+        aria-label="Choices made in this chat" title="Choices made in this chat">
+  <span aria-hidden="true">☑</span>
+</button>
 {# Everything you can do to the chat itself, behind one button (#6054). #}
 <button type="button" class="chat-more-open" popovertarget="chat-more"
         aria-label="Chat details and controls" title="Chat details and controls">
@@ -95,6 +103,11 @@
 {% if work_path and not session_pane %}
 <a class="session-work-link" href="{{ work_path }}" aria-label="Open this chat's Work"
    title="Open this chat's Work">Work</a>
+{% endif %}
+{# What this helper and the others use, and its limit (#6496). #}
+{% if helper %}
+<a class="session-helper-link" href="/helpers#helper-{{ helper }}" aria-label="Helpers' token use and limits"
+   title="Helpers' token use and limits">Usage</a>
 {% endif %}
 {% if not session_pane %}
 <button type="button" class="session-extra-add" data-session-extra-add
@@ -116,6 +129,14 @@
      hx-trigger="toggle[newState=='open']" hx-target="find .bg-body" hx-swap="innerHTML">
   <h2 class="bg-title">In the background</h2>
   <div class="bg-body" aria-live="polite"><p class="bg-note" role="status">Reading…</p></div>
+</div>
+
+{# Every question asked in this chat and what was chosen (#6604), read each time it opens. #}
+<div id="chat-choices" class="chat-more" popover aria-label="Choices"
+     hx-get="/partials/sessions/{{ session.key }}/choices"
+     hx-trigger="toggle[newState=='open']" hx-target="find .choice-list" hx-swap="innerHTML">
+  <h2 class="bg-title">Choices</h2>
+  <div class="choice-list" aria-live="polite"><p class="bg-note" role="status">Reading…</p></div>
 </div>
 
 {# The ⋯ panel (#6054): a chat opens on its transcript, and what used to fill the first
@@ -142,7 +163,7 @@
   {% include "partials/new_work.html" %}
   {% if voice_log_saved %}
   <a class="chip voice-log-link" href="/sessions/{{ session.key }}/voice-log"
-     title="What voice mode's fast helper heard and said">🎧 Voice log</a>
+     title="What was heard and said by voice">🎧 Voice log</a>
   {% endif %}
 </div>
 
@@ -218,16 +239,12 @@
    chat_jump.js opens that chat in place. Never shown. #}
 <span id="chat-jump-slot" sse-swap="chat_jump" hidden></span>
 
-{# The 🔊 reply the agent is writing now (#4543): voice_mode.js starts reading it before
-   the finished line lands. Never shown. #}
-<span id="voice-draft-slot" sse-swap="draft" hidden></span>
-
 <div id="chat-notes" class="chat-notes-source" hidden sse-swap="chat-notes" hx-swap="innerHTML">
   {{ rendered_chat_notes | default('') | safe }}
 </div>
 
 <div class="transcript-stage">
-  <div class="transcript" data-session-key="{{ session.key }}" sse-swap="transcript" hx-swap="beforeend">
+  <div class="transcript" data-session-key="{{ session.key }}" sse-swap="transcript" hx-swap="beforeend" hx-ext="shown-lines">
     {# One continuous window across the chat's legs, built by
        render.render_chat_transcript so the full page and every "load earlier"
        fragment agree on what a message's identity is (#1265). #}
@@ -246,7 +263,8 @@
       on Side chat. It comes after the chat's own transcript, so anything that looks a
       message up by its id finds the chat's own first. side_chat_panel.js drives it. #}
   <section class="side-view" data-side-view data-main-key="{{ session.key }}"
-           data-side-post="/sessions/{{ session.key }}/side-chat" aria-label="Side chat" hidden>
+           data-side-post="/sessions/{{ session.key }}/side-chat"
+           data-draft-path="/sessions/{{ draft_part }}/side-chat" aria-label="Side chat" hidden>
     <div class="side-view-head">
       <button type="button" class="side-view-back" data-side-back>← Main chat</button>
       <span class="side-view-title">Side chat · main keeps working</span>
@@ -338,8 +356,10 @@
   </div>
 </div>
 <form class="inject-form" hx-post="/sessions/{{ session.key }}/inject"
+      data-draft-path="/sessions/{{ draft_part }}/inject"
       hx-target="#inject-result" hx-swap="outerHTML" hx-disabled-elt="find button"
-      hx-encoding="multipart/form-data" data-clear-on-send data-agentdeck-action="send">
+      hx-encoding="multipart/form-data" data-clear-on-send data-agentdeck-action="send"
+      {%- if talks %} data-voice-live="/api/voice/live"{% endif %}>
   {% if issue_post_target %}
   {#- Floats just above the pinned composer, so the composer never covers it (#2416). #}
   {% with notice = issue_post_notice, notice_oob = false %}{% include "partials/issue_post_notice.html" %}{% endwith %}
@@ -368,27 +388,16 @@
     {% else %}
     <span class="composer-hint">Enter to send · Shift+Enter for newline</span>
     {% endif %}
-    {#- With the host's speech service, 🎤 is voice mode's microphone too (#3540). #}
-    {% with voice_mic = host_speech %}{% include "partials/speech_button.html" %}{% endwith %}
-    {#- Voice mode (#3401) needs the host's speech service (#3409, #3470); CSS keeps it
-        hidden until voice_mode.js finds the browser can record. #}
-    {%- if host_speech %}
-    <span class="speech-control voice-control" data-voice-line="{{ deck_voice_line if is_deck_chat is defined and is_deck_chat else voice_line }}"
-          data-voice-unheard="{{ voice_unheard_line }}" data-voice-short="{{ voice_short_answer_line }}"
-          {%- if host_speech and speech_language != "en" %} data-voice-line-fi="{{ deck_voice_line_fi if is_deck_chat is defined and is_deck_chat else voice_line_fi }}"{% endif %}
-          {%- if host_speech and speech_language == "fi" %} data-voice-language="fi"{% endif %}
-          {%- if host_speech %} data-host-speech{% endif %}
-          {%- if voice_idle_seconds %} data-voice-idle-seconds="{{ voice_idle_seconds }}"{% endif %}
-          {%- if voice_skip_clear %} data-voice-skip-clear{% endif %}
-          {%- if host_speech %} data-voice-wake="{{ voice_wake }}"{% endif %}>
-      <button type="button" class="speech-button voice-button" data-voice-button aria-pressed="false"
-              {%- if is_deck_chat is defined and is_deck_chat %} aria-label="Talk with the deck chat" title="Talk with the deck chat"
-              {%- else %} aria-label="Read replies aloud" title="Read replies aloud"{% endif %}>🎧</button>
-      {#- Pocket mode (#4792): a black screen that ignores touches while voice mode
-          goes on. Shown only while voice mode is on, so the box keeps its size. #}
+    {#- In the deck chat 🎤 is the talk's microphone too (#3540). #}
+    {% with voice_mic = talks %}{% include "partials/speech_button.html" %}{% endwith %}
+    {#- CSS keeps it hidden until composer_speech.js finds the browser can record. #}
+    {%- if talks %}
+    <span class="speech-control voice-control" data-host-speech>
+      <button type="button" class="speech-button voice-button" data-voice-start aria-pressed="false"
+              aria-label="Talk with the deck chat" title="Talk with the deck chat">🎧</button>
       <button type="button" class="speech-button pocket-button" data-pocket-button
               aria-label="Pocket mode" title="Pocket mode: black screen, touches ignored">🌙</button>
-      <span class="speech-status" role="status" hidden></span>
+      <span class="speech-status" role="status" data-voice-status hidden></span>
     </span>
     {%- endif %}
     {% if composer_phrases %}

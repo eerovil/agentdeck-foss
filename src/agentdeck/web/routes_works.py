@@ -4,7 +4,7 @@
 (#2140); its ``/`` and ``#`` travel escaped. A plain issue spelling (``owner/repo#n``, an issue
 URL, ``owner/repo/n``) is accepted only as a lookup and redirected to the canonical id, so
 there is exactly one Work URL. ``/works`` lists the Active and Recent Works. The rest are
-paged and searched under the front page's Recently finished (``/works/finished``, #4289),
+paged and searched under the chats list (``/works/finished``, #4289),
 which replaced the Archived Works view (#2201); its old address lands there. Archiving is
 presentation only: an Archived Work keeps its page and all its history.
 """
@@ -20,12 +20,11 @@ import math
 import re
 import shutil
 import sqlite3
-import uuid
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -42,7 +41,7 @@ from ..chat_start import release_closed_work_worktrees, release_work_worktrees, 
 from ..models import IssueRef
 from ..note_text import with_notes
 from ..state import REVIEWS_TOPIC
-from ..voice_mode import split_page_lines
+from ..voice_lines import split_page_lines
 from ..work import WorkRef
 from ..work_actions import STAR, UNSTAR, WorkActionPress, finish_question
 from ..work_attention import FINISH, ISSUE_CLOSED
@@ -69,13 +68,13 @@ from ..work_search import rank as rank_works
 from ..work_search import words as search_words
 from ..work_status_log import flaps
 from ..work_story import waiting_attention
+from ..work_threads import MATTER, PLACE
 from ..work_tree import waiting_parts
 from ..work_wording import plain_words
 from ..work_workspace import parse_work_id
 from . import routes_presentations
 from .background_view import work_background
 from .deps import (
-    get_accounts,
     get_config,
     get_control_db,
     get_db,
@@ -84,11 +83,11 @@ from .deps import (
     require_access,
     resolve_current_leg,
 )
-from .front_choice import CHATS
 from .work_unavailable import WORK_AUTOMATION_UNAVAILABLE
 from .work_view import (
     POPULATION_SECTIONS,
     SECTION_INPUTS,
+    SILENT_RETRY,
     WORK_INPUTS_TOPIC,
     WORK_SECTIONS,
     WORKS_TOPIC,
@@ -109,7 +108,6 @@ from .work_view import (
     needs_you_rows,
     note_work_opened,
     note_work_read,
-    note_work_visited,
     note_works_read,
     other_deck_work,
     population_rows,
@@ -120,6 +118,7 @@ from .work_view import (
     run_evidence_mark,
     runtime_queue,
     sessions_scanned,
+    standin_answers,
     start_chat_title,
     tree_revision,
     work_checkouts,
@@ -151,8 +150,6 @@ logger = logging.getLogger(__name__)
 # Older finished Works per Show older press (#4289): only these rows are built, so a press
 # stays cheap however long the history is.
 OLDER_PAGE_SIZE = 10
-# Recently created (#5064) loads this many rows a press: the owner asked for twenty.
-CREATED_PAGE_SIZE = 20
 
 
 def _resolve(work_id: str) -> tuple[WorkRef | None, bool]:
@@ -420,9 +417,9 @@ async def works_index(
         # Hiding a Work is gone (#5766): an old link lands on the front page, which lists it.
         return RedirectResponse("/", status_code=302)
     if view == "archived":
-        # The Archived Works view became Recently finished's Show older (#4289): an old link
-        # or bookmark lands on that section.
-        return RedirectResponse("/#front-finished", status_code=302)
+        # The Archived Works view became Show older (#4289): an old link or bookmark
+        # lands on the finished Works it stands under.
+        return RedirectResponse("/#front-older-more", status_code=302)
     # The default list, which its stream keeps current row by row (#3228).
     context = {
         "view": view,
@@ -481,7 +478,7 @@ FOUND_CURRENT_LIMIT = 20
 
 def _page_rows(app, snapshot, queue, items: Sequence) -> tuple:
     """One page's rows through the front page's own card and row path, so they look exactly
-    like the live ones: Show older's (#4289) and Recently created's (#5064). In a thread,
+    like the live ones (Show older, #4289). In a thread,
     after the caller read the items' Controller views: one never read says "No status"."""
     from ..jobs import WorkRows
     from ..work_story import front_row
@@ -508,7 +505,7 @@ def _page_rows(app, snapshot, queue, items: Sequence) -> tuple:
 async def older_finished(
     app, *, before: str = "", project: str = "", q: str = "", limit: int | None = None
 ) -> OlderPage:
-    """One page of the Works under Recently finished's Show older (#4289).
+    """One page of the Works under the chats list's Show older (#4289).
 
     Every Work the Archived Works view held (nothing current and no activity for a week, the
     durable inventory's included), plus every finished Work the front page does not draw: the
@@ -518,7 +515,7 @@ async def older_finished(
     presses neither skips nor repeats a row. A search puts closed and open ones together,
     newest first. ``project`` is the front page's project tab and
     ``q`` the section's search. Only the page's own rows are built, through the front page's
-    own card and row path, so they look exactly like the live ones.
+    own card and row path, so they say what the live ones say.
     """
     from ..work_facts import work_finished_at
 
@@ -632,9 +629,8 @@ async def works_finished(
     project: str = "",
     q: str = "",
     search: str = "",
-    look: str = "",
 ) -> HTMLResponse:
-    """Recently finished's Show older and search (#4289): a fragment of rows to append, and
+    """The chats list's Show older and search (#4289): a fragment of rows to append, and
     the button for the next page. A search (``search=1``) replaces the loaded rows; an
     emptied search box brings the section back to its live rows and a fresh button."""
     searching = bool(search)
@@ -646,142 +642,20 @@ async def works_finished(
         older = await older_finished(request.app, before=before, project=project, q=q)
         cleared = False
     overview = getattr(getattr(request.app.state, "work_overview", None), "overview", None)
-    # In the look of the front page that asks (#5763), which may not be the one last picked.
-    chats = look == CHATS
     response = get_templates(request).TemplateResponse(
         request,
         "partials/work_front.html",
         {
             "part": "older",
-            "older_chats": tuple(chat_row(row) for row in older.rows) if chats else None,
+            "older_chats": tuple(chat_row(row) for row in older.rows),
             "work_overview": overview or WorkOverview(),
-            "older": older.rows,
             "older_open": older.open_ids,
             "older_next": older.next_href,
             "older_cleared": cleared,
             "older_first": not before,
             "older_query": q.strip(),
-            "found": older.current,
-            "found_chats": tuple(chat_row(row) for row in older.current) if chats else None,
+            "found_chats": tuple(chat_row(row) for row in older.current),
             "found_more": older.current_more,
-        },
-    )
-    response.headers["Cache-Control"] = "no-cache"
-    return response
-
-
-def _created_key(created_at: str, ref: WorkRef) -> tuple[float, str, int]:
-    """A Work's place in Recently created, sorted descending: when the ``works`` table first
-    recorded it, then its repository and issue number as a number, so one batch's Works
-    (one chat's issues, or the backfill) go #10 before #9. A time that does not parse goes
-    last."""
-    when = stamp_at(created_at)
-    stamp = when.timestamp() if when is not None else float("-inf")
-    return (stamp, ref.repository.casefold(), ref.number)
-
-
-def _created_cursor(key: tuple[float, str, int], ref: WorkRef) -> str:
-    stamp = "" if key[0] == float("-inf") else repr(key[0])
-    return f"{stamp}|{ref.work_id}"
-
-
-def _parse_created_cursor(text: str) -> tuple[float, str, int] | None:
-    stamp, sep, work_id = text.partition("|")
-    ref = parse_work_id(work_id) if sep else None
-    if ref is None:
-        return None
-    try:
-        when = float(stamp) if stamp else float("-inf")
-    except ValueError:
-        return None
-    return (when, ref.repository.casefold(), ref.number)
-
-
-@dataclass(frozen=True)
-class CreatedPage:
-    rows: tuple  # FrontRow, newest first
-    next_href: str  # the next page's address, "" at the end
-
-
-async def recently_created(
-    app, *, before: str = "", project: str = "", shown: int = 0, limit: int | None = None
-) -> CreatedPage:
-    """One page of Recently created (#5064): every Work the ``works`` table records, newest
-    first by when the deck first recorded it, which is when its chat or start made it. Rows
-    written in one batch share its time and go by repository and issue number. ``before`` is the
-    last page's cursor, a time and an id, so a Work created between presses neither skips nor
-    repeats a row; ``project`` is the front page's project tab; ``shown`` is how many rows
-    the page already holds, carried on so the header can count them all.
-    """
-    limit = CREATED_PAGE_SIZE if limit is None else limit
-    snapshot = await gather_pass_off_loop(app)  # its reads in a thread (#4845)
-    queue = await runtime_queue(app)
-    candidates = await _work_candidates(app, snapshot, queue)
-    by_id = {item.ref.work_id: item for item in candidates}
-
-    def read() -> dict:
-        load = getattr(snapshot.state.db, "load_works", None)
-        try:
-            return load() if load is not None else {}
-        except Exception:  # noqa: BLE001 -- an unreadable inventory shows an empty group
-            logger.debug("Recently created could not read the works table", exc_info=True)
-            return {}
-
-    inventory = await asyncio.to_thread(read)
-    wanted = project.strip().casefold()
-    cursor = _parse_created_cursor(before) if before else None
-    timed = []
-    for work_id, (_kind, _key, created_at) in inventory.items():
-        ref = parse_work_id(work_id)
-        if ref is None:
-            continue
-        if wanted and wanted not in {
-            work_project(ref.repository, snapshot.board).casefold(),
-            ref.repository.casefold(),
-        }:
-            continue
-        key = _created_key(created_at, ref)
-        if cursor is not None and not key < cursor:
-            continue
-        timed.append((key, ref))
-    timed.sort(key=lambda entry: entry[0], reverse=True)
-    page = timed[:limit]
-    if not page:
-        return CreatedPage((), "")
-    items = [by_id.get(ref.work_id) or WorkCandidate(ref, None, None, False) for _, ref in page]
-    from ..work_controller import view as controller_view
-
-    await controller_view.read_views(app, [item.ref.work_id for item in items])
-    rows = await asyncio.to_thread(_page_rows, app, snapshot, queue, items)
-    next_href = ""
-    if len(timed) > limit:
-        params = {
-            "before": _created_cursor(*page[-1]),
-            "project": project.strip(),
-            "shown": str(max(shown, 0) + len(rows)),
-        }
-        next_href = "/works/created?" + urlencode({k: v for k, v in params.items() if v})
-    return CreatedPage(rows, next_href)
-
-
-@router.get("/works/created", response_class=HTMLResponse)
-async def works_created(
-    request: Request, before: str = "", project: str = "", shown: int = 0
-) -> HTMLResponse:
-    """Recently created's next twenty rows (#5064): a fragment to append, the header's count
-    and the button for the next page, both put back in their places out of band."""
-    page = await recently_created(request.app, before=before, project=project, shown=shown)
-    overview = getattr(getattr(request.app.state, "work_overview", None), "overview", None)
-    response = get_templates(request).TemplateResponse(
-        request,
-        "partials/work_front.html",
-        {
-            "part": "created",
-            "work_overview": overview or WorkOverview(),
-            "created": page.rows,
-            "created_next": page.next_href,
-            "created_count": max(shown, 0) + len(page.rows),
-            "created_first": not before,
         },
     )
     response.headers["Cache-Control"] = "no-cache"
@@ -1078,6 +952,7 @@ async def works_needs_you(
 
     ``?max_age_hours=24`` keeps only the Works that started waiting in that many hours
     (#4996) and adds ``older``, how many it left out; without it every Work is listed.
+    A Work whose question the stand-in is answering is left out (#6417).
     """
     # Not above ten years: a larger one cannot be subtracted from now.
     if max_age_hours is not None and not 0 < max_age_hours <= 87600:
@@ -1088,7 +963,14 @@ async def works_needs_you(
     since = None
     if max_age_hours is not None:
         since = datetime.now(UTC) - timedelta(hours=max_age_hours)
-    rows, older = needs_you_rows(overview or WorkOverview(), repo, finish=finish, since=since)
+    overview = overview or WorkOverview()
+    rows, older = needs_you_rows(
+        overview,
+        repo,
+        finish=finish,
+        since=since,
+        skip=await standin_answers(request.app, overview),
+    )
     body: dict[str, Any] = {"count": len(rows), "works": rows}
     if since is not None:
         body["older"] = older
@@ -1178,7 +1060,7 @@ async def works_envelope_seen(request: Request, body: EnvelopeSeen) -> JSONRespo
     marked: list[str] = []
     failed: list[str] = []
     for ref_text, row in wanted.items():
-        written = note_work_opened(request.app, row["work_id"], row["stopped"])
+        written = await note_work_opened(request.app, row["work_id"], row["stopped"])
         (marked if written else failed).append(ref_text)
     return JSONResponse(
         {
@@ -1479,9 +1361,8 @@ async def work_inbox_panel(request: Request, work_id: str) -> HTMLResponse:
     if detail is None:
         raise HTTPException(status_code=404, detail="nothing on this deck names this Work")
     # Opening the row is reading the Work: it is no longer new, as when this tap opened its
-    # chat (#2512). Not a visit for Recently opened: that would draw the Work again above the
-    # row being read, and the page would move under it.
-    note_work_opened(request.app, ref.work_id)
+    # chat (#2512).
+    await note_work_opened(request.app, ref.work_id)
     state = get_state(request)
     db = getattr(request.app.state, "db", None)
     boxes = []
@@ -1592,49 +1473,16 @@ async def work_page_view(
         # when the fold opens, and it says so when there is none.
         "diff_url": _diff_url(ref),
         "background_url": _background_url(ref),
+        "threads_url": "/partials" + work_href(ref.work_id) + "/threads",
+        "threads_press_url": work_href(ref.work_id) + "/threads",
     }
 
 
-# A Work the last front-page pass does not hold is built whole, which can take seconds on a
-# busy deck: past this the chat opens without it.
-CHAT_PAGE_WORK_S = 2.0
-
-
-async def chat_page_work(request: Request, work_id: str, page: StepTimes) -> dict[str, Any] | None:
-    """The Work its chat's page carries (#6187), or None: another deck's Work is read only and
-    has its own page. A Work that cannot be drawn never keeps its chat from opening."""
+def chat_page_work_path(app: Any, work_id: str) -> str:
+    """The Work a chat's page reads for itself once it is open (#6187, #6688), or "": another
+    deck's Work is read only and has its own page."""
     ref, _ = _resolve(work_id)
-    if ref is None or other_deck_work(request.app, ref) is not None:
-        page.embedded = "invalid" if ref is None else "other_deck"
-        return None
-    times = StepTimes()
-    times.begin("lookup")
-    deadline = asyncio.timeout(CHAT_PAGE_WORK_S)
-    try:
-        async with deadline:
-            view = await work_page_view(request, ref, times=times)
-        times.begin("absent" if view is None else "body")
-        if view is None:
-            return None
-        card = view["detail"].card
-        return {
-            "html": get_templates(request).get_template("partials/work_body.html").render(view),
-            "stream_url": view["stream_url"],
-            "title": f"{card.source_label} · {card.title} · agentdeck",
-        }
-    except Exception:
-        outcome = "deadline" if deadline.expired() else "error"
-        page.embedded = times.trace(interrupted=True) + f" outcome={outcome}"
-        logger.exception(
-            "chat page opened without its Work %s elapsed=%.0fms %s",
-            work_id,
-            times.total_ms,
-            page.summary(),
-        )
-        return None
-    finally:
-        if not page.embedded:
-            page.embedded = times.trace()
+    return "" if ref is None or other_deck_work(app, ref) is not None else work_href(ref.work_id)
 
 
 async def chat_work_events(
@@ -1642,6 +1490,12 @@ async def chat_work_events(
 ) -> AsyncIterator[str]:
     """The Work's sections on its chat's own stream (#6187). A build that fails is logged and
     tried again after ``retry_s``; the chat's events go on meanwhile."""
+    if work_id.startswith((PLACE, MATTER)):
+        from .routes_messages import ticketless_events
+
+        async for event in ticketless_events(request, work_id):
+            yield event
+        return
     ref, _ = _resolve(work_id)
     sent = _parse_section_signature(sig)
     while ref is not None:
@@ -1675,8 +1529,7 @@ async def work_page(request: Request, work_id: str) -> HTMLResponse:
     if view is None:
         raise HTTPException(status_code=404, detail="nothing on this deck names this Work")
     times.begin("render")
-    note_work_opened(request.app, ref.work_id)
-    note_work_visited(request.app, ref.work_id)
+    await note_work_opened(request.app, ref.work_id)
     response = get_templates(request).TemplateResponse(
         request,
         "work.html",
@@ -1745,6 +1598,7 @@ def _own_records(app, ref: WorkRef, card: Any = None) -> tuple:
         control.work_timeline_mark(ref.work_id, ref.repository, ref.number),
         # And its finished test runs, kept in a file beside the job queue (#5950).
         run_evidence_mark(app, ref.work_id),
+        control.work_threads_mark(ref.work_id),
     )
 
 
@@ -1811,6 +1665,14 @@ class WorkPageBuild:
     card: Any = field(default=None, compare=False)
     # The chat a desktop opens beside the page, ``(session key, path)``, or None.
     open_chat: tuple[str, str] | None = None
+    built_s: float = field(default_factory=time.monotonic, compare=False)
+
+    def stands(self, key: tuple) -> bool:
+        """Whether it is still the page at ``key``. One built while the Work Controller did not
+        answer is built again after a while, as its answer moves no key (#6699)."""
+        silent = getattr(self.card, "control_silent", False)
+        waited = time.monotonic() - self.built_s >= SILENT_RETRY.total_seconds()
+        return self.key == key and not (silent and waited)
 
 
 class WorkPageBuilds:
@@ -1856,7 +1718,7 @@ class WorkPageBuilds:
         lock = self._locks.setdefault(ref.work_id, asyncio.Lock())
         async with lock:
             build = self._builds.get(ref.work_id)
-            if build is not None and build.key == work_page_key(app, ref, build.chat_keys):
+            if build is not None and build.stands(work_page_key(app, ref, build.chat_keys)):
                 self._builds.move_to_end(ref.work_id)
                 return build
             before = work_page_key(app, ref, ())
@@ -1898,6 +1760,8 @@ async def _work_stream(
     it ask ``WorkPageBuilds`` for the Work, which builds it once for every tab. A connect asks
     at once: the page load stored its own build, so a page nothing moved under costs no build,
     and a change that landed in between is sent. No timer: a quiet Work sends only the ping.
+    One built while the Work Controller did not answer is built again after ``SILENT_RETRY``
+    (#6699).
 
     ``name_chat``: the page was drawn from the last front-page pass (#5785), so its choice of
     chat is as old as that; the first build sends its own choice once, as ``work-chat``.
@@ -1918,7 +1782,7 @@ async def _work_stream(
         while True:
             if await request.is_disconnected():
                 break
-            if build is None or work_page_key(request.app, ref, build.chat_keys) != build.key:
+            if build is None or not build.stands(work_page_key(request.app, ref, build.chat_keys)):
                 build = await builds.current(request.app, ref, templates)
                 asked_at = loop.time()
                 for name, (digest, html) in (build.sections if build is not None else {}).items():
@@ -2197,6 +2061,11 @@ async def work_message(request: Request, work_id: str) -> HTMLResponse:
     try:
         sent = await routes_actions.inject_message(request, target.session_key)
     except HTTPException as exc:
+        if exc.status_code == 504:
+            # It may have arrived (#6688): the page says so, and never "Not sent".
+            return _message_receipt(
+                request, text=exc.detail, target=target, state="uncertain", status_code=504
+            )
         return _message_receipt(
             request,
             text=f"Not sent: {exc.detail}",
@@ -3010,425 +2879,6 @@ def _new_work_replay(request: Request, press: WorkActionPress, store=None) -> HT
     )
 
 
-def new_chat_accounts(request: Request) -> list:
-    """The accounts a side chat may start on: exactly the ones the new-chat form offers."""
-    from ..providers import PROVIDERS
-
-    config = getattr(request.app.state.config, "inject", None)
-    if config is None or not config.enabled:
-        return []
-    return [
-        account
-        for account in get_accounts(request)
-        if PROVIDERS[account.provider_id].offers_new_session(account)
-    ]
-
-
-def _local_checkout_candidates(request: Request) -> list[str]:
-    """Directories on this host that might be a checkout of some repository: the new-chat
-    form's configured and remembered folders, then every folder a chat has run in."""
-    from .deps import get_db
-
-    state = get_state(request)
-    found = [
-        request.app.state.config.inject.new_chat_default_cwd or "",
-        get_db(request).load_manual_new_chat_cwd() or "",
-    ]
-    found.extend(sorted({str(item.cwd) for item in state.all_sessions() if item.cwd}))
-    return found
-
-
-async def _new_chat_replay(request: Request, press: WorkActionPress) -> HTMLResponse:
-    """A New chat press whose action id was already used: what that press did, never a
-    second chat."""
-    from .routes_actions import _render_start_accepted
-
-    if press.state == "failed":
-        return _message_receipt(
-            request,
-            text=f"That press did not start a chat: {press.result}. Press Start again to try."
-            if press.result
-            else "That press did not start a chat. Press Start again to try.",
-            state="refused",
-            status_code=409,
-        )
-    return _started(
-        await _render_start_accepted(request, press.action_id, result_id=NEW_CHAT_RESULT_ID)
-    )
-
-
-def _started(response: HTMLResponse) -> HTMLResponse:
-    """Mark an answer that names this press's chat, so the page closes the box."""
-    response.headers["X-AgentDeck-New-Chat"] = "started"
-    return response
-
-
-# The slot a side chat's start is watched in; ``routes_actions._START_RESULT_IDS`` knows it.
-NEW_CHAT_RESULT_ID = "work-new-chat-result"
-
-
-@router.post("/works/{work_id:path}/new-chat", response_class=HTMLResponse)
-async def work_new_chat(request: Request, work_id: str) -> HTMLResponse:
-    """Start a side chat for this Work (#2388): a member of the Work that is never a Run.
-
-    It runs in the Work's own checkout, else in a local checkout of its repository, and is
-    refused when there is neither. The press's action id is reserved first and is also the
-    new chat's session token, so a replay of the same id answers with the chat that press
-    started and never spawns another. The Work, and the pull requests it shows now, are
-    saved under that id before the spawn; the collector links the chat once it exists
-    (``AppState.finalize_work_side_chats``).
-    """
-    from ..providers import PROVIDERS
-    from ..work_side_chat import (
-        first_message,
-        local_repository_checkout,
-        work_checkout,
-        work_pull_requests,
-    )
-    from . import routes_actions
-    from .account_settings import saved_new_session_defaults
-    from .deps import get_injector
-
-    routes_actions._require_same_origin(request)
-    ref, _ = _resolve(work_id)
-    if ref is None:
-        raise HTTPException(status_code=404, detail="not a Work id")
-    form = await request.form()
-    text = str(form.get("message") or "").strip()
-    account_key = str(form.get("account_key") or "")
-    action_id = str(form.get("client_action_id") or "")
-    if not _ACTION_ID_RE.fullmatch(action_id):
-        return _message_receipt(
-            request,
-            text="No chat was started: the press carried no usable action ID.",
-            state="refused",
-            status_code=422,
-        )
-    db = get_control_db(request)
-    earlier = db.work_action(action_id)
-    if earlier is not None:
-        if earlier.work_id != ref.work_id or earlier.action != work_actions.NEW_CHAT:
-            return _message_receipt(
-                request,
-                text="That action ID was already used for something else; no chat was started.",
-                state="refused",
-                status_code=409,
-            )
-        return await _new_chat_replay(request, earlier)
-    if not text:
-        return _message_receipt(
-            request, text="Write what the new chat should do.", state="refused", status_code=422
-        )
-    reserved_secret = routes_actions._reserved_secret_refusal(text)
-    if reserved_secret is not None:
-        # The text opens the new chat's brief, so a secret's value would reach its agent (#4610).
-        return _message_receipt(
-            request, text=f"Not started: {reserved_secret}", state="refused", status_code=422
-        )
-    account = next((item for item in new_chat_accounts(request) if item.key == account_key), None)
-    if account is None:
-        return _message_receipt(
-            request,
-            text="That account cannot start a chat here; no chat was started.",
-            state="refused",
-            status_code=422,
-        )
-    provider = PROVIDERS[account.provider_id]
-    if not provider.can_start_session(account):
-        # Listed but not reachable this second, as while the runtime restarts (#2975):
-        # refused before the press is recorded, so the same press works once it is back.
-        return _message_receipt(
-            request,
-            text="That account's runtime is not reachable right now (it may be restarting); "
-            "try again in a minute. No chat was started.",
-            state="refused",
-            status_code=409,
-        )
-    detail = await load_work_detail(request.app, ref, workspace=True)
-    if detail is None:
-        raise HTTPException(status_code=404, detail="nothing on this deck names this Work")
-    folder = work_checkout(detail.workspace, ref) or await asyncio.to_thread(
-        local_repository_checkout, ref, _local_checkout_candidates(request)
-    )
-    if not folder:
-        return _message_receipt(
-            request,
-            text=f"No checkout of {ref.repository} on this host, so no chat was started.",
-            state="refused",
-            status_code=409,
-        )
-    pulls = work_pull_requests(detail.workspace)
-    issue = IssueRef.parse(detail.card.source_label) or IssueRef(ref.repository, ref.number)
-    message = first_message(issue, pulls, text)
-    refusal = provider.user_message_refusal(message)
-    if refusal is not None:
-        return _message_receipt(
-            request, text=f"Not started: {refusal}", state="refused", status_code=422
-        )
-    defaults = saved_new_session_defaults(request, account, provider)
-    # No "not again so soon" window, unlike the Work's actions: a new id is a deliberate new
-    # chat, and the same id is always the same one.
-    reserved = db.reserve_work_action(action_id, ref.work_id, work_actions.NEW_CHAT)
-    if reserved is None:
-        return _message_receipt(
-            request,
-            text="The deck could not record this press, so no chat was started.",
-            state="refused",
-            status_code=409,
-        )
-    if not reserved:
-        pressed = db.work_action(action_id)
-        if pressed is not None:
-            return await _new_chat_replay(request, pressed)
-        return _message_receipt(
-            request, text="That press was already made.", state="refused", status_code=409
-        )
-    if not db.record_work_side_chat(action_id, ref.work_id, [pull.url for pull in pulls]):
-        db.settle_work_action(action_id, "failed", "the deck could not save its Work link")
-        return _message_receipt(
-            request,
-            text="The deck could not save this chat's Work link, so no chat was started.",
-            state="refused",
-            status_code=409,
-        )
-    try:
-        result = await get_injector(request).start_new(
-            account,
-            provider,
-            Path(folder),
-            message,
-            model=defaults.model,
-            effort=defaults.effort,
-            client_action_id=action_id,
-            session_token=action_id,
-            allow_over_budget=True,
-            origin="work",
-        )
-    except Exception as exc:  # noqa: BLE001 - the spawn may have begun; never repeat it
-        logger.exception("side chat for %s did not report its start", ref.work_id)
-        return _message_receipt(
-            request,
-            text=f"The start did not answer ({exc}); it may have begun, so it was not repeated.",
-            state="uncertain",
-            status_code=202,
-        )
-    if not result.accepted:
-        reason = result.reason or "the start was refused"
-        db.settle_work_action(action_id, "failed", reason)
-        db.delete_work_side_chat(action_id)
-        return _message_receipt(
-            request, text=f"Not started: {reason}", state="refused", status_code=409
-        )
-    db.settle_work_action(action_id, "done", f"Started a side chat in {folder}")
-    logger.info("side chat for %s started in %s on %s", ref.work_id, folder, account.key)
-    return _started(
-        await routes_actions._render_start_accepted(
-            request, action_id, result_id=NEW_CHAT_RESULT_ID
-        )
-    )
-
-
-# The slot a Side chat press's start is watched in (#4199); ``routes_actions._START_RESULT_IDS``
-# knows it.
-SIDE_CHAT_RESULT_ID = "work-side-chat-result"
-# A Side chat press whose chat has not been scanned yet is answered with that press's start
-# for this long, unless its start already failed; after it a press makes a new one.
-_SIDE_CHAT_PENDING = timedelta(minutes=2)
-# Each Work's Side chat presses run one at a time in this web process (#4199).
-_SIDE_CHAT_LOCKS: dict[str, asyncio.Lock] = {}
-
-
-def _live_side_chat(request: Request, ref: WorkRef) -> tuple[str, str]:
-    """The Work's side chat to carry on (#4199): ``(session key, "")`` when its newest one is
-    still fresh, ``("", action id)`` while that one's start is not scanned yet, else
-    ``("", "")``.
-
-    Read from the Work's own presses: a side chat is never a member of the Work, so the
-    Work's messages, comments and status never go to it.
-    """
-    from ..work_side_chat import side_chat_fresh
-
-    press = get_control_db(request).newest_work_action(ref.work_id, work_actions.SIDE_CHAT, "done")
-    if press is None:
-        return "", ""
-    state = get_state(request)
-    key = state.session_key_for_token(press.action_id)
-    session = state.sessions.get(key) if key else None
-    if session is None:
-        from .deps import get_injector
-
-        start = get_injector(request).started_chat(press.action_id)
-        if start is not None and (
-            start.status.state == "failed"
-            or (start.status.state == "complete" and not start.status.session_key)
-        ):
-            return "", ""  # its worker died or named no chat: a press starts a new one
-        try:
-            reserved = datetime.fromisoformat(press.reserved_at)
-        except ValueError:
-            return "", ""
-        if reserved.tzinfo is None:
-            reserved = reserved.replace(tzinfo=UTC)
-        pending = datetime.now(UTC) - reserved < _SIDE_CHAT_PENDING
-        return "", press.action_id if pending else ""
-    return (session.key, "") if side_chat_fresh(session.last_activity) else ("", "")
-
-
-@router.post("/works/{work_id:path}/side-chat", response_class=HTMLResponse)
-async def work_side_chat(request: Request, work_id: str) -> HTMLResponse:
-    """Open the Work's side chat (#4199): a chat to ask questions in beside its working chat.
-
-    The Work keeps one while it is fresh (``work_side_chat.SIDE_CHAT_FRESH``): a press then
-    opens that one. Otherwise a new chat starts on the same account, folder, model and effort,
-    as a copy of the working chat cut at its newest reply (``provider.newest_fork``), as a chat
-    page's side chat does (#2485); when that chat has no reply to cut at yet, as at a Work's
-    start, it starts empty instead (#4314). Its first message says what it is for and, for an
-    empty one, to read the agent's chat before answering. The press's action
-    id is reserved first and is also the new chat's session token, so a replay of the same id
-    answers with that start and never spawns another.
-    """
-    from . import routes_actions
-
-    routes_actions._require_same_origin(request)
-    ref, _ = _resolve(work_id)
-    if ref is None:
-        raise HTTPException(status_code=404, detail="not a Work id")
-    form = await request.form()
-    action_id = str(form.get("client_action_id") or "")
-    if not _ACTION_ID_RE.fullmatch(action_id):
-        return _message_receipt(
-            request,
-            text="No side chat was opened: the press carried no usable action ID.",
-            state="refused",
-            status_code=422,
-        )
-
-    # One press per Work at a time: the check for a live or starting side chat and the start
-    # it leads to are several awaits apart, so two presses at once would each start one.
-    async with _SIDE_CHAT_LOCKS.setdefault(ref.work_id, asyncio.Lock()):
-        return await _open_side_chat(request, ref, action_id)
-
-
-async def _open_side_chat(request: Request, ref: WorkRef, action_id: str) -> Any:
-    """The body of a Side chat press, run under the Work's lock."""
-    from ..work_side_chat import side_chat_message, working_chat
-    from . import routes_actions
-    from .deps import get_injector, resolve_session
-
-    def accepted(token: str) -> Any:
-        return routes_actions._render_start_accepted(request, token, result_id=SIDE_CHAT_RESULT_ID)
-
-    def opened(session_key: str) -> HTMLResponse:
-        response = HTMLResponse("", status_code=200)
-        response.headers["HX-Redirect"] = get_state(request).chat_path_for_session(session_key)
-        return response
-
-    db = get_control_db(request)
-    earlier = db.work_action(action_id)
-    if earlier is not None:
-        if earlier.work_id != ref.work_id or earlier.action != work_actions.SIDE_CHAT:
-            return _message_receipt(
-                request,
-                text="That action ID was already used for something else; no side chat opened.",
-                state="refused",
-                status_code=409,
-            )
-        # The same page pressed again; its button keeps the id. Below, it opens the side chat
-        # that press started once it is up, or answers with its start while under way. A
-        # press that left no side chat (refused, or its worker died) is spent, so the tap is
-        # a new press under an id minted here, and never needs a reload.
-        action_id = uuid.uuid4().hex
-    live, pending = _live_side_chat(request, ref)
-    if live:
-        return opened(live)
-    if pending:
-        return await accepted(pending)
-    detail = await load_work_detail(request.app, ref)
-    if detail is None:
-        raise HTTPException(status_code=404, detail="nothing on this deck names this Work")
-    chat = working_chat(detail.chats)
-    if chat is None:
-        return _message_receipt(
-            request,
-            text="This Work has no chat to copy, so no side chat was opened.",
-            state="refused",
-            status_code=409,
-        )
-    account, session, provider = resolve_session(request, chat.session_key)
-    refusal = provider.fork_refusal(account, session)
-    if refusal is not None:
-        return _message_receipt(request, text=refusal, state="refused", status_code=409)
-    # At a Work's start its chat may have no reply yet to copy (a Codex first turn still
-    # running, a Claude one with no text so far): the side chat then starts empty in the same
-    # folder and reads the agent's chat itself (#4314).
-    fork = await asyncio.to_thread(provider.newest_fork, account, session)
-    issue = IssueRef.parse(detail.card.source_label) or IssueRef(ref.repository, ref.number)
-    message = side_chat_message(issue, session.key, copied=fork is not None)
-    model, effort = provider.fork_settings(account, session)
-    reserved = db.reserve_work_action(action_id, ref.work_id, work_actions.SIDE_CHAT)
-    if not reserved:
-        pressed = db.work_action(action_id) if reserved is False else None
-        if pressed is not None and pressed.action == work_actions.SIDE_CHAT:
-            return await accepted(action_id)
-        return _message_receipt(
-            request,
-            text="The deck could not record this press, so no side chat was opened.",
-            state="refused",
-            status_code=409,
-        )
-    state = get_state(request)
-    # Only a copy has a source line to record; an empty side chat shows no "cut from" link.
-    if (
-        fork is not None
-        and state.reserve_chat_fork(action_id, session.key, fork[0], action_id) is None
-    ):
-        db.settle_work_action(action_id, "failed", "the deck could not record its source")
-        return _message_receipt(
-            request,
-            text="The side chat could not be recorded, so it was not opened.",
-            state="refused",
-            status_code=409,
-        )
-    try:
-        result = await get_injector(request).start_new(
-            account,
-            provider,
-            session.cwd,
-            message,
-            model=model,
-            effort=effort,
-            client_action_id=action_id,
-            session_token=action_id,
-            allow_over_budget=True,
-            origin="fork" if fork is not None else "new",
-            source_session_key=session.key,
-            fork_from=routes_actions.ForkFrom(session.session_id, fork[1]) if fork else None,
-        )
-    except Exception as exc:  # noqa: BLE001 - the spawn may have begun; never repeat it
-        logger.exception("side chat of %s did not report its start", ref.work_id)
-        return _message_receipt(
-            request,
-            text=f"The start did not answer ({exc}); it may have begun, so it was not repeated.",
-            state="uncertain",
-            status_code=202,
-        )
-    if not result.accepted:
-        reason = result.reason or "the start was refused"
-        state.release_chat_fork(action_id)
-        db.settle_work_action(action_id, "failed", reason)
-        return _message_receipt(
-            request, text=f"Not opened: {reason}", state="refused", status_code=409
-        )
-    db.settle_work_action(action_id, "done", "Started a side chat")
-    logger.info(
-        "side chat of %s started from %s %s",
-        ref.work_id,
-        session.key,
-        f"line {fork[0]}" if fork else "empty",
-    )
-    return await accepted(action_id)
-
-
 @router.post("/works/seen", response_class=HTMLResponse)
 async def works_seen(request: Request) -> HTMLResponse:
     """Mark Works read from the top bar's list without opening them (#3246).
@@ -3464,18 +2914,18 @@ async def works_seen(request: Request) -> HTMLResponse:
         except (ValueError, OverflowError):
             shown = None
         if shown is not None and seen:
-            note_work_read(request.app, seen[0], str(form.get("session_key", "")), shown, at)
+            await note_work_read(request.app, seen[0], str(form.get("session_key", "")), shown, at)
         seen = []
     for work_id in seen:
-        note_work_opened(request.app, work_id)
+        await note_work_opened(request.app, work_id)
     return get_templates(request).TemplateResponse(
         request, "partials/needs_you_menu.html", {"seen_now": seen}
     )
 
 
 def _finish(db: Any, work_id: str) -> bool:
-    """Record a person's Finish, which also drops what its agent listed for them (#6393); the
-    caller gives the worktrees back."""
+    """Record a person's Finish, which also drops what its agent listed for them (#6393) and
+    the drafts that wait (``works_with_drafts``); the caller gives the worktrees back."""
     if not db.finish_work(work_id, datetime.now(UTC)):
         return False
     if not db.set_person_steps(work_id, "", (), ()):
@@ -3494,16 +2944,15 @@ MAX_SKIPS_NAMED = 3
 
 @router.post("/works/finish-all", response_class=HTMLResponse)
 async def works_finish_all(request: Request) -> HTMLResponse:
-    """Finish every Work the press names that still only waits for it (#4623).
+    """Finish every Work the chats list names that still only waits for it (#4623, #5763).
 
-    The press names the Works that were on the page. One fresh overview decides about them
-    all: a Work that reopened, left the group, was starred or has an open pull request is
-    skipped and said so. Like Finish, this deck's own record only. Each Work is recorded on
+    One fresh overview decides about them
+    all: a Work that reopened, no longer waits or has an open pull request is skipped and
+    said so. Like Finish, this deck's own record only. Each Work is recorded on
     its own, so a stop halfway keeps those done and a second press is safe.
 
-    The chats front page finishes the rows a person swiped the same way (#5763). It names each
-    one's ``row`` and ``up_to``, how far that row went, beside its ``work``: a finished one is
-    read that far too. A swipe is meant for its own row, so it may finish a starred Work.
+    A swipe and a row's Finish button name each one's ``row`` and ``up_to``, how far that row
+    went, beside its ``work``: a finished one is read that far too.
     """
     from . import routes_actions
 
@@ -3533,13 +2982,11 @@ async def works_finish_all(request: Request) -> HTMLResponse:
     except Exception:  # noqa: BLE001 -- without a fresh list nothing is finished
         logger.exception("work overview refresh before Finish all failed")
         return refused("The deck could not check the Works; nothing changed.")
-    swiped = "row" in form
-    ready = {row.finish_all_id for row in (front.needs_you if swiped else front.finishable)}
+    ready = {row.finish_all_id for row in front.needs_you}
     opened = {
         row.actor.work_id
         for row in front.needs_you
-        if (swiped or not row.starred)
-        and row.attention.category == ISSUE_CLOSED
+        if row.attention.category == ISSUE_CLOSED
         and row.finish.confirm
     }
     db = get_control_db(request)
@@ -3569,7 +3016,7 @@ async def works_finish_all(request: Request) -> HTMLResponse:
         at = stamp_at(str(up_to))
         if done.work_id in finished and ref is not None and at is not None:
             marks[ref.work_id] = min(at, datetime.now(UTC))
-    if marks and not db.note_works_opened(marks):
+    if marks and not await asyncio.to_thread(db.note_works_opened, marks):
         logger.warning("finished by a swipe, but still unread: %s", ", ".join(marks))
     try:
         await service.refresh()
@@ -3748,6 +3195,14 @@ async def work_visibility(request: Request, work_id: str) -> HTMLResponse:
                 state="refused",
                 status_code=409,
             )
+        if detail.card.control_silent:
+            return _message_receipt(
+                request,
+                text="Work control does not answer right now, so nothing changed."
+                " Try again in a moment.",
+                state="refused",
+                status_code=409,
+            )
         if detail.card.finish_held:
             return _message_receipt(
                 request,
@@ -3772,7 +3227,7 @@ async def work_visibility(request: Request, work_id: str) -> HTMLResponse:
         done = _finish(db, ref.work_id)
         if done:
             _release_worktrees(request, ref.work_id)
-        text = "Finished. It moves to Recently finished."
+        text = "Finished. It moves to Finished."
     else:
         return _message_receipt(
             request, text="That is not a visibility action.", state="refused", status_code=422
@@ -4494,6 +3949,8 @@ async def _controller_json(request: Request, ref: WorkRef, card) -> dict[str, An
     return {
         "known": view.known,
         "why_unknown": view.why,
+        # Set while the Controller does not answer (#6699): this is its last known state.
+        "last_known_at": view.old_since.isoformat() if view.old_since else None,
         "status": view.status,
         "ready_seq": view.ready_seq,
         "blockers": [

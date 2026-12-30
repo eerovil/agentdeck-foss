@@ -1,9 +1,11 @@
+import asyncio
 import json
 
 from httpx import ASGITransport, AsyncClient
 from pywebpush import WebPushException
 
 from agentdeck import push as push_mod
+from agentdeck import shutdown
 from agentdeck.app import create_app
 from agentdeck.config import AppConfig, HistoryConfig, PushConfig
 from agentdeck.db import Db
@@ -139,12 +141,11 @@ def _app(tmp_path, *, enabled, subject=""):
     )
     app = create_app(config)
     app.state.push.start()  # lifespan doesn't run under ASGITransport
+    app.state.push.seed()
     return app
 
 
 async def test_push_routes_subscribe_and_unsubscribe(tmp_path, monkeypatch):
-    import asyncio
-
     app = _app(tmp_path, enabled=True, subject="mailto:you@example.com")
     monkeypatch.setattr(push_mod, "webpush", lambda **kw: None)
     push = app.state.push
@@ -199,6 +200,19 @@ async def test_push_routes_subscribe_and_unsubscribe(tmp_path, monkeypatch):
         assert answer["open"] == ["t"]
         push.app.take(first["boot"], answer["cursor"])  # the app's next poll acknowledges
         assert await sent == 2  # the desktop browser and the app
+        # A stopping deck ends a held poll with an empty answer, not a cut-off one (#6625).
+        held = asyncio.create_task(
+            c.get("/push/app/poll", params={"boot": first["boot"], "after": answer["cursor"]})
+        )
+        await asyncio.sleep(0.05)
+        assert not held.done()
+        try:
+            shutdown.end_held()
+            async with asyncio.timeout(2):
+                ended = await held
+        finally:
+            shutdown.reset()
+        assert ended.status_code == 200 and ended.json()["entries"] == []
 
 
 async def test_push_subscribe_rejected_when_disabled(tmp_path):
@@ -241,9 +255,21 @@ def _record(monkeypatch):
     return pushed
 
 
+def test_the_app_closes_nothing_until_the_old_version_has_sent_its_last(tmp_path):
+    """#6659: during an update the old version may show a note after the new one started. The
+    app cancels every note a poll's list leaves out, so there is no list before it is known."""
+    svc, db = _svc(tmp_path)
+    svc.start()
+    db.save_needs_you_showing({"work:late": {"w"}})  # the old version's last one
+    assert svc.app.take(None, None).as_json()["open"] is None
+    svc.seed()
+    assert svc.app.take(None, None).as_json()["open"] == ["work:late"]
+
+
 def test_no_app_polling_pushes_every_browser_at_once(tmp_path, monkeypatch):
     svc, db = _svc(tmp_path)
     svc.start()
+    svc.seed()
     _subs(svc)
     pushed = _record(monkeypatch)
     assert db.load_push_platforms() == {
@@ -270,6 +296,7 @@ def test_app_takes_the_note_and_android_browsers_get_none(tmp_path, monkeypatch)
 
     svc, _db = _svc(tmp_path)
     svc.start()
+    svc.seed()
     _subs(svc)
     pushed = _record(monkeypatch)
     first = svc.app.take(None, None)

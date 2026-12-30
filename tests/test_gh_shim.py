@@ -1083,7 +1083,11 @@ def test_a_call_with_no_target_owner_is_refused(shim, monkeypatch, capsys):
     monkeypatch.setattr("agentdeck.gh_shim.classify.repo_identity", lambda **_: "")
 
     assert main.main(["api", "graphql", "-f", "query={viewer{login}}"]) == 77
-    assert "no target owner for gh api graphql" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "no target owner for gh api graphql" in err
+    assert "--repo" not in err  # `gh api` has no such flag (#6547)
+    assert main.main(["issue", "view", "1"]) == 77
+    assert "or pass --repo owner/name" in capsys.readouterr().err
     assert shim.calls == []
 
 
@@ -1273,180 +1277,21 @@ def test_an_issue_filed_where_another_deck_takes_unassigned_ones_is_filed_to_thi
     assert shim.reads[-1] == ["issue", "create", "--title", "t", "--label", "agent"]
 
 
-def test_a_filed_issue_is_told_to_the_deck_so_its_work_starts_now(
-    shim, tmp_path, monkeypatch, capsys
-):
-    """GitHub held the new issue's webhook back and the Work waited (#3371)."""
+def test_filing_an_issue_and_marking_ready_call_no_deck(shim, tmp_path, monkeypatch, capsys):
+    """Nothing received those two alerts since the Work rewrite (#6732); the issue's own
+    webhook starts its Work and the agent reports Ready itself."""
     _managed(tmp_path)
+
+    def urlopen(request, timeout):
+        raise AssertionError(f"called {request.full_url}")
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", urlopen)
+    monkeypatch.setenv("AGENTDECK_URL", "http://127.0.0.1:9/")
     shim.answer = "https://github.com/o/r/issues/9\n"
-    told: list[tuple[str, dict]] = []
-
-    class Answer:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self):
-            return b'{"starting": true}'
-
-    def urlopen(request, timeout):
-        told.append((request.full_url, json.loads(request.data)))
-        return Answer()
-
-    monkeypatch.setattr(main.urllib.request, "urlopen", urlopen)
-    monkeypatch.setenv("AGENTDECK_URL", "http://127.0.0.1:9/")
-
-    assert main.main(["issue", "create", "--title", "t", "-l", "Bug"]) == 0
-
-    assert told == [
-        (
-            "http://127.0.0.1:9/api/works/filed",
-            {"issue": "https://github.com/o/r/issues/9"},
-        )
-    ]
-    assert "the deck is starting the Work" in capsys.readouterr().err
-
-    # A failed filing tells the deck nothing, and a deck that does not answer fails nothing.
-    shim.code, shim.answer = 1, ""
-    assert main.main(["issue", "create", "--title", "t"]) == 1
-    assert len(told) == 1
-    shim.code, shim.answer = 0, "https://github.com/o/r/issues/10\n"
-
-    def down(request, timeout):
-        raise OSError("down")
-
-    monkeypatch.setattr(main.urllib.request, "urlopen", down)
     assert main.main(["issue", "create", "--title", "t"]) == 0
-    assert "could not tell the deck" in capsys.readouterr().err
+    assert main.main(["pr", "ready", "12", "--repo", "o/r"]) == 0
+    assert "the deck" not in capsys.readouterr().err
 
-
-def test_a_ready_press_is_told_to_the_deck_so_its_row_is_read_again(
-    shim, tmp_path, monkeypatch, capsys
-):
-    """#3903: a dropped ready event left the cached row a draft; the deck re-reads it now."""
-    told: list[tuple[str, dict]] = []
-    checklist: dict = {"text": "", "number": None, "heads": ["abc"]}
-
-    class Answer:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self):
-            answer = {"refreshed": 1, **checklist, "checklist": checklist.get("text")}
-            return json.dumps(answer).encode()
-
-    def urlopen(request, timeout):
-        told.append((request.full_url, json.loads(request.data)))
-        return Answer()
-
-    monkeypatch.setattr(main.urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(main, "_current_branch", lambda: "agent/issue-5")
-    monkeypatch.setenv("AGENTDECK_URL", "http://127.0.0.1:9/")
-    monkeypatch.delenv("AGENTDECK_SESSION_TOKEN", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))  # the checklist's copy lands here (#5360)
-
-    assert main.main(["pr", "ready", "https://github.com/o/r/pull/13"]) == 0
-    assert main.main(["pr", "ready", "12", "--repo", "o/r", "--undo"]) == 0
-    environment = {"AGENTDECK_URL": "http://127.0.0.1:9/", "AGENTDECK_SESSION_TOKEN": "tok"}
-    main._tell_deck_ready(["pr", "ready", "--repo", "o/r", "#12"], environment, None)
-    # The current branch's, in a checkout whose remote is a git URL.
-    main._tell_deck_ready(["pr", "ready"], environment, "git@github.com:o/r.git")
-    main._tell_deck_ready(["pr", "ready", "fix/x", "-R", "o/r"], environment, None)
-    url = "http://127.0.0.1:9/api/works/pr-ready"
-    # The chat's own session token rides along, so only its own pull request is pressed for.
-    token = {"session_token": "tok"}
-    assert told == [
-        (url, {"repository": "o/r", "number": 13, "branch": "", "session_token": ""}),
-        (url, {"repository": "o/r", "number": 12, "branch": "", "session_token": "tok"}),
-        (url, {"repository": "o/r", "number": None, "branch": "agent/issue-5", **token}),
-        (url, {"repository": "o/r", "number": None, "branch": "fix/x", **token}),
-    ], "turning it back to a draft tells nothing"
-    assert "AgentDeck: before" not in capsys.readouterr().out
-
-    # The checklist the press started is printed in the command's reply, with no routine
-    # line and no turn of its own (#4253), and the deck is told it was printed, so it takes
-    # back the message it kept pending for it (#4253 review).
-    told.clear()
-    checklist.update(text="AgentDeck: before o/r#12 at abc goes to review, check these.", number=12)
-    main._tell_deck_ready(["pr", "ready", "--repo", "o/r"], environment, "git@github.com:o/r.git")
-    # Its last line names where it went and a saved copy, so `| tail -1` still finds it
-    # (#5360).
-    copy = tmp_path / ".local/share/agentdeck/pre-review/o/r/12@abc.md"
-    assert capsys.readouterr().out == (
-        f"\n{checklist['text']}\nAgentDeck: that was the pre-review checklist for o/r#12 at"
-        " abc. A copy is at ~/.local/share/agentdeck/pre-review/o/r/12@abc.md.\n"
-    )
-    assert copy.read_text() == checklist["text"] + "\n"
-    assert told[-1] == (
-        f"{url}/received",
-        {"repository": "o/r", "number": 12, "heads": ["abc"], "session_token": "tok"},
-    )
-    # A copy that cannot be saved is noted, and the deck is not told it was printed, so it
-    # still sends the checklist to the chat; the last line says so.
-    # A non-empty folder where the copy goes blocks it for root too, which ignores a
-    # read-only folder: test pods run as root (#5463).
-    copy.unlink()
-    (copy / "blocker").mkdir(parents=True)
-    told.clear()
-    try:
-        main._tell_deck_ready(["pr", "ready", "--repo", "o/r", "12"], environment, None)
-    finally:
-        (copy / "blocker").rmdir()
-        copy.rmdir()
-    assert [p.name for p in copy.parent.iterdir()] == [], "no stray temporary copy is left"
-    out = capsys.readouterr()
-    assert out.out.endswith("for o/r#12; it also comes to this chat in a minute.\n")
-    assert "could not save a copy" in out.err and [u for u, _ in told] == [url]
-    # No home to expand `~` to: the same, never a crash.
-    real_path = main.pre_review_copy.path
-
-    def no_home(*_):
-        raise RuntimeError("no home")
-
-    monkeypatch.setattr(main.pre_review_copy, "path", no_home)
-    main._tell_deck_ready(["pr", "ready", "--repo", "o/r", "12"], environment, None)
-    assert "it also comes to this chat" in capsys.readouterr().out
-    monkeypatch.setattr(main.pre_review_copy, "path", real_path)
-    told.clear()
-    # An answer with a checklist but no pull request named is not printed, nor confirmed.
-    told.clear()
-    checklist["number"] = None
-    main._tell_deck_ready(["pr", "ready", "12", "--repo", "o/r"], environment, None)
-    assert capsys.readouterr().out == "" and [u for u, _ in told] == [url]
-
-    # Printed but the word back fails: noted, and the deck sends the checklist itself.
-    checklist["number"] = 12
-
-    def answer_then_down(request, timeout):
-        if request.full_url.endswith("/received"):
-            raise OSError("down")
-        return Answer()
-
-    monkeypatch.setattr(main.urllib.request, "urlopen", answer_then_down)
-    # Both streams into one, as `2>&1 | tail -1` reads them (#5363 review): the note comes
-    # first, and the last line names the copy and claims nothing about the chat, which a
-    # lost answer leaves unknown.
-    both = io.StringIO()
-    with monkeypatch.context() as streams:
-        streams.setattr(main.sys, "stdout", both)
-        streams.setattr(main.sys, "stderr", both)
-        main._tell_deck_ready(["pr", "ready", "12", "--repo", "o/r"], environment, None)
-    combined = both.getvalue()
-    assert checklist["text"] in combined and "could not confirm to the deck" in combined
-    assert "it will send it" not in combined
-    assert combined.endswith("A copy is at ~/.local/share/agentdeck/pre-review/o/r/12@abc.md.\n")
-
-    def down(request, timeout):
-        raise OSError("down")
-
-    monkeypatch.setattr(main.urllib.request, "urlopen", down)
-    main._tell_deck_ready(["pr", "ready", "12", "--repo", "o/r"], environment, None)
-    assert "could not tell the deck" in capsys.readouterr().err
 
 def test_the_opt_out_files_the_issue_as_written(shim, tmp_path, monkeypatch, capsys):
     _managed(tmp_path)

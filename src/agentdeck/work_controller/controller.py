@@ -33,10 +33,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ..chat_jobs import NoJob, NotCertain, choose_job
 from ..config import WorkControllerRepository
 from ..inject import temporary_refusal
 from ..review_refs import ReviewBusy
 from . import policy as p
+from .first_message import first_message
 from .github import GhGitHub, WriteOutcome
 from .store import Refused, WorkStore, new_token
 
@@ -51,6 +53,8 @@ GIT_TIMEOUT_S = 300.0
 CLAIM_TTL_S = 3 * GIT_TIMEOUT_S + 900.0
 #: Passes over one Work in a row while each one changed something.
 MAX_PASSES = 4
+#: How long the answer to a Ready may wait for the reads that say what comes next (#6438).
+AFTER_READY_S = 10.0
 #: How long a release slot lasts unless the holding Work's next pass renews it: an hour, as
 #: designed, so a deck that stopped frees the target by itself (#5825).
 SLOT_TTL_S = 3600.0
@@ -64,8 +68,9 @@ WEB_UNREACHABLE = "the web is not reachable"
 VIEWS_LIMIT = 1000
 #: A start a bind recorded longer ago than this was shown by a scan already (#5880).
 BOUND_START_WINDOW_S = 3600.0
-#: A Work woken while another pass held it is tried again this often (#5893), up to the
-#: limit; past it the next scan passes over it.
+#: A Work woken while another pass held it is tried again when that pass ends, and this often
+#: for a holder in another process, whose end is not heard (#5893). Past the limit the next
+#: scan passes over it.
 WAKE_BUSY_RETRY_S = 5.0
 WAKE_BUSY_LIMIT_S = 600.0
 #: A start refused only for now gets its Work another pass this soon (#6368).
@@ -108,6 +113,7 @@ class Controller:
         dispatch: bool = True,
         chooser: Any = None,
         epic_part: Callable[[str, int, str, str], Awaitable[str]] | None = None,
+        merged: Callable[[str, str], None] = lambda _repository, _target: None,
     ) -> None:
         self.questions_enabled = False
         self.store = store
@@ -138,6 +144,8 @@ class Controller:
         #: ``(issue repository, number, branch, code repository)`` -> "" when the branch gathers
         #: the parts of the issue's epic, else why not (``epic_branch.part_checker``, #6372).
         self._epic_part = epic_part
+        #: Told ``(repository, target branch)`` of each merge GitHub confirmed (#6409).
+        self._merged = merged
         #: What the last pass decided, for the Work's read only (a cache). It starts from what
         #: the process before this one showed (#6076): the first scan takes minutes.
         self._memo: dict[str, _Memo] = _restored(store.kept_shown())
@@ -149,6 +157,8 @@ class Controller:
         self._ended_tests: set[str] = set()
         #: Works a wake is passing over now: True when another wake came meanwhile.
         self._waking: dict[str, bool] = {}
+        #: Works whose wake met a running pass: set when that pass lets the Work go (#6625).
+        self._let_go: dict[str, asyncio.Event] = {}
         #: ``release slot -> the latest round`` that offers it to the waiting Works (#6376).
         self._handing: dict[str, object] = {}
         #: When each Work whose start was refused only for now gets its next pass (#6368). The
@@ -241,6 +251,16 @@ class Controller:
                 return
             self.store.ensure_work(issue)
         await self.reconcile(work_id)
+
+    async def issue_closed(self, issue: str) -> None:
+        """[Help] The Works held by this issue get their pass now, not at the next scan (#6578).
+        The pass reads GitHub itself, so one with another open blocker stays held."""
+        for work_id in self.store.held_by(issue):
+            try:
+                if await self._claimed_pass(work_id) is None:
+                    self._wake(work_id)  # another pass has it: once more when that ends
+            except Exception:  # noqa: BLE001 - the other held Works still get theirs
+                log.exception("work controller: reconcile of %s failed", work_id)
 
     def pulls_at_heads(self, heads: set[tuple[str, str]]) -> set[str]:
         """[Help] Route commit statuses without a GitHub lookup for unrelated commits."""
@@ -355,6 +375,8 @@ class Controller:
             return decision
         finally:
             self.store.drop(claim, holder)
+            if (let_go := self._let_go.pop(work_id, None)) is not None:
+                let_go.set()
 
     def _keep(self, work_id: str, memo: _Memo) -> None:
         d = memo.decision
@@ -442,6 +464,7 @@ class Controller:
             closed_since_ask=bool(
                 requests and closed_at and self.store.settled_before(requests[-1], closed_at)
             ),
+            conversations=self.store.conversations(work_id),
             now=now,
             slots=slots,
             compare=compare,
@@ -621,7 +644,7 @@ class Controller:
                 action.attempt_id,
                 account,
                 str(cwd),
-                agent_brief(s.issue, repo, self.repos.get(repo.workspace.lower())),
+                first_message(s.issue, repo, self.repos.get(repo.workspace.lower())),
                 "work",
             )
         except Unreachable:
@@ -662,7 +685,9 @@ class Controller:
             if not self.store.reserve(attempt, s.work_id, "wc_review", detail):
                 return False
         # The head is pinned on the row right before the send; a later push needs a new ask.
-        self.store.note_unsent(attempt, {"head": action.head})
+        # Stops a late start of an earlier head being counted for this one (#6764): the same
+        # write takes back the folder an interrupted start gave the web, which checks it.
+        self.store.note_unsent(attempt, {"head": action.head, "cwd": ""})
         found = self.store.attempt(attempt)
         token = str(found[1].result.get("token") or "") if found else ""
         try:
@@ -670,7 +695,6 @@ class Controller:
                 action.pull,
                 s.work_id,
                 note=action.note,
-                again=True,
                 expected_head=action.head,
                 token=token,
             )
@@ -699,6 +723,7 @@ class Controller:
             choice = self.astra(s.repo.repository) if self.astra is not None else None
             self.store.note_unsent(action.attempt_id, {"astra": choice or {}})
             row = self.store.attempt(action.attempt_id)[1]
+        self.store.note_unsent(action.attempt_id, {"cwd": ""})  # as in ``_review`` (#6764)
         try:
             await self.reviewer.start_design(
                 s.issue,
@@ -811,6 +836,8 @@ class Controller:
             # Stops a wrong release: the slot is freed on each merge, so the Work's next pull
             # request into the same target takes it again in a pass of its own.
             self._free_slot(action.slot, s.work_id, holder)
+        if outcome.state == "done":
+            self._merged(action.pull.partition("#")[0], action.target)
         return changed
 
     async def _update(self, s: p.Snapshot, action: p.UpdateBranch, holder: str) -> bool:
@@ -918,11 +945,22 @@ class Controller:
     # --- commands --------------------------------------------------------------------------
 
     def _work_of_chat(
-        self, session_key: str, chat_id: str = ""
+        self, session_key: str, chat_id: str = "", named: str = ""
     ) -> tuple[str, WorkControllerRepository]:
-        work_id = self.store.work_of_session(session_key, chat_id)
-        if work_id is None:
-            raise Refused("this chat is not the main chat of a Work the Controller runs")
+        """The Work a hand-over is for: the one rule, over the Works started in this chat."""
+        try:
+            started = self.store.works_of_session(session_key, chat_id)
+        except sqlite3.Error as exc:
+            # A LookupError reaches the agent as 503, never as a refusal (#6734).
+            raise LookupError(
+                "it could not look up this chat's Works; nothing was done, send it again"
+            ) from exc
+        try:
+            work_id = choose_job(started, named)
+        except NoJob:
+            raise Refused("this chat is not the main chat of a Work the Controller runs") from None
+        except NotCertain as exc:
+            raise Refused(str(exc)) from None
         repository = p.issue_of(work_id).partition("#")[0]
         repo = self.repos.get(repository)
         if repo is None:
@@ -955,18 +993,23 @@ class Controller:
         repository: str = "",
         draft: bool = False,
         base: str = "",
+        work_id: str = "",
     ) -> dict:
         """Create a pull request of the Work on GitHub and associate it, as one command, in
         the issue's repository or another managed one (``repository``), into its base or the
         epic branch the issue is a part of (``base``, #6372). Its branch comes from
         the Work's issue, so a create with no answer is found again as the open pull request
         from that branch (#5842)."""
-        work_id, own = self._work_of_chat(session_key, chat_id)
+        work_id, own = self._work_of_chat(session_key, chat_id, work_id)
         # An issue-only repository's pull request goes into its workspace by default (#5827).
         repo = self._repo_named(repository or own.workspace) if repository or own.workspace else own
         branch = self._start_detail(work_id, "branch") or p.work_branch(p.issue_of(work_id), own)
         if head and head != branch:
-            raise Refused(f"pull requests are created from the Work's branch {branch} only")
+            raise Refused(
+                f"pull requests are created from the Work's branch {branch} only: push to that"
+                f" name in {repo.repository}, or open this one with `gh pr create` and send"
+                ' {"attach": "<owner/repo#n>"}'
+            )
         if not title:
             raise Refused("a title is needed")
         in_flight = self.store.creates_in_flight(work_id)
@@ -1060,8 +1103,10 @@ class Controller:
         self._wake(work_id)
         return {"pull": pull, "target": base, "work_id": work_id}
 
-    async def attach_pull(self, session_key: str, pull: str, chat_id: str = "") -> dict:
-        work_id, _own = self._work_of_chat(session_key, chat_id)
+    async def attach_pull(
+        self, session_key: str, pull: str, chat_id: str = "", work_id: str = ""
+    ) -> dict:
+        work_id, _own = self._work_of_chat(session_key, chat_id, work_id)
         pull = pull.strip().lower()
         repo = self._repo_named(pull.partition("#")[0])
 
@@ -1083,8 +1128,10 @@ class Controller:
         self._wake(work_id)
         return {"pull": pull, "target": fact.base, "work_id": work_id}
 
-    async def remove_pull(self, session_key: str, pull: str, chat_id: str = "") -> dict:
-        work_id, _repo = self._work_of_chat(session_key, chat_id)
+    async def remove_pull(
+        self, session_key: str, pull: str, chat_id: str = "", work_id: str = ""
+    ) -> dict:
+        work_id, _repo = self._work_of_chat(session_key, chat_id, work_id)
         self.store.remove_pull(work_id, pull.strip().lower(), session_key)
         self._wake(work_id)
         return {"removed": pull}
@@ -1095,11 +1142,12 @@ class Controller:
         pulls: Mapping[str, Mapping[str, str]],
         attestation: str = "",
         chat_id: str = "",
+        work_id: str = "",
     ) -> dict:
         """The agent's Ready: every open pull request of the Work at the head it names. The
         latest Ready counts, so a repeated one is harmless (#5838). Findings delivered to the
         agent's chat before it count as handled; the attestation says how."""
-        work_id, repo = self._work_of_chat(session_key, chat_id)
+        work_id, repo = self._work_of_chat(session_key, chat_id, work_id)
         named = {
             str(k).strip().lower(): str((v.get("head") if isinstance(v, Mapping) else v) or "")
             for k, v in (pulls or {}).items()
@@ -1159,7 +1207,23 @@ class Controller:
             standin_hold=repo.standin_hold,
         )
         self._wake(work_id)
-        return {"stored": True, "work_id": work_id}
+        answer = {"stored": True, "work_id": work_id}
+        if text := await self._after_ready(work_id):
+            answer["next"] = text
+        return answer
+
+    async def _after_ready(self, work_id: str) -> str:
+        """[Help] What the stored Ready leaves the Work waiting for (``policy.after_ready``),
+        read only. ``""`` when that is not known: the Ready counts all the same (#6438)."""
+        try:
+            snap = await asyncio.wait_for(self.snapshot(work_id), AFTER_READY_S)
+        except Exception:  # noqa: BLE001 - the Ready is stored; its answer must not fail
+            log.info("work controller: what %s waits for is unread", work_id, exc_info=True)
+            return ""
+        decision = p.decide(snap)
+        if any(b.cause.endswith("unreadable") for b in decision.blockers):
+            return ""
+        return p.after_ready(decision)
 
     async def _same_diff(
         self, prior: p.Ready, heads: dict[str, tuple[str, str]], bases: dict[str, str]
@@ -1352,7 +1416,9 @@ class Controller:
                     # Pass again once it lets go, or leave it to the scan.
                     if waited >= WAKE_BUSY_LIMIT_S:
                         return
-                    await asyncio.sleep(WAKE_BUSY_RETRY_S)
+                    let_go = self._let_go.setdefault(work_id, asyncio.Event())
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(let_go.wait(), WAKE_BUSY_RETRY_S)
                     waited += WAKE_BUSY_RETRY_S
                     self._waking[work_id] = True
         finally:
@@ -1378,11 +1444,17 @@ class Controller:
         return {"woken": True}
 
     async def review_request(
-        self, session_key: str, command_id: str, pulls: list[str], note: str = "", chat_id: str = ""
+        self,
+        session_key: str,
+        command_id: str,
+        pulls: list[str],
+        note: str = "",
+        chat_id: str = "",
+        work_id: str = "",
     ) -> dict:
         """An ask reserves its own review row per pull request; the newest replaces the open
         review (#5842). A replayed ask finds its rows and stores nothing."""
-        work_id, _repo = self._work_of_chat(session_key, chat_id)
+        work_id, _repo = self._work_of_chat(session_key, chat_id, work_id)
         if not command_id or len(command_id) > 80 or ":" in command_id:
             raise Refused("a command_id of at most 80 characters, with no colon, is needed")
         if self.store.ready(work_id) is None:
@@ -1401,12 +1473,17 @@ class Controller:
         return {"stored": stored}
 
     async def design_review(
-        self, session_key: str, command_id: str, comment: str, chat_id: str = ""
+        self,
+        session_key: str,
+        command_id: str,
+        comment: str,
+        chat_id: str = "",
+        work_id: str = "",
     ) -> dict:
         """The agent's ask for the review of its ``**Design:**`` comment (#5943). The ask is
         the reviewer's record, written before anything starts; a replayed ask stores nothing.
         One revised design per Work: after it, an ask is refused."""
-        work_id, _repo = self._work_of_chat(session_key, chat_id)
+        work_id, _repo = self._work_of_chat(session_key, chat_id, work_id)
         if not command_id or len(command_id) > 80 or ":" in command_id:
             raise Refused("a command_id of at most 80 characters, with no colon, is needed")
         issue = p.issue_of(work_id)
@@ -1796,14 +1873,18 @@ Work Controller runs the rest; talk to it with these calls (your session key is 
 this Work. If the answer is lost, send it again: the deck finds it from your branch first. \
 A Work may have several pull requests. For one in another repository the deck manages, add \
 `"repository": "<owner/repo>"`; it targets that repository's base. \
+`head` is always `{branch}`, in another repository and for a later pull request too. Open one \
+from any other branch with `gh pr create` and join it with `attach` as below. \
 A part of an epic labelled `epic-branch` starts from \
 `origin/epic/<epic number>` and adds `"base": "epic/<epic number>"`. To join one that \
 exists, send `{{"attach": "<owner/repo#n>"}}`. Once the Work has completed, a new pull request \
 waits until its issue is reopened.
 2. When the pull request is finished, report Ready: `POST {api}/pre-review-done` with \
 `{{"pulls": {{"<owner/repo#n>": {{"head": "<full sha>"}}}}, "attestation": "<what you \
-checked>"}}`. A review starts by itself. Findings come to this chat: fix or justify each, \
-push, and report Ready again, saying in the attestation how you handled each. Reporting \
+checked>"}}`. The first review starts by itself. Findings come to this chat: fix or justify \
+each, push, and report Ready again, saying in the attestation how you handled each. That Ready \
+starts no new review by itself: `next` in its answer says what the Work waits for now, often \
+the owner's Merge press, so tell the owner that and not that a review is coming. Reporting \
 Ready twice is harmless; the latest one counts. Name every open pull request of the Work \
 in one Ready.
 3. For another review after your first Ready, `POST {api}/review-request` with \
@@ -1835,6 +1916,10 @@ def _tests_paragraph(into: WorkControllerRepository) -> str:
             "The deck runs no tests here: you pick and run the tests that show your change "
             "works and breaks nothing near it, and the deck trusts your Ready. Name the "
             "command you ran and its result in the attestation. "
+            # Agents split runs expecting them to overlap; 123 of 123 did not (#6406).
+            "Test commands sent in one message can run one after another, with no result "
+            "until the last ends: put the files in one command with its normal worker count, "
+            "or send the run most likely to fail alone first. "
             + (
                 "Run the test files your change can reach, not the whole suite; when unsure, "
                 "add files. Run the whole suite only when you change something every test runs "

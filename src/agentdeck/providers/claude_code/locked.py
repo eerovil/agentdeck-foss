@@ -151,8 +151,8 @@ def folder_guide(cwd: str) -> str:
     return text
 
 
-def system_prompt(guide: str) -> str:
-    return f"{LOCKED_SYSTEM_PROMPT}\n\n{guide}"
+def system_prompt(guide: str, base: str = LOCKED_SYSTEM_PROMPT) -> str:
+    return f"{base}\n\n{guide}"
 
 
 def allowed_tools(servers: list[str]) -> str:
@@ -166,6 +166,7 @@ def command(
     guide: str,
     *,
     model: str | None,
+    base: str = LOCKED_SYSTEM_PROMPT,
     resume_id: str | None = None,
     resume_at: str | None = None,
 ) -> list[str]:
@@ -178,9 +179,6 @@ def command(
         "--output-format",
         "stream-json",
         "--verbose",
-        # Text pieces as Claude writes them, for voice mode's early read (#4543):
-        # a locked chat is often spoken to.
-        "--include-partial-messages",
         "--setting-sources",
         "project",
         "--tools",
@@ -195,7 +193,7 @@ def command(
         "--allowedTools",
         allowed_tools(servers),
         "--system-prompt",
-        system_prompt(guide),
+        system_prompt(guide, base),
     ]
     if model:
         cmd += ["--model", model]

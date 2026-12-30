@@ -1,0 +1,16 @@
+.account-defaults-form { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 10px; }
+.account-defaults-form label { color: var(--muted); font-size: 12px; font-weight: 600; }
+.account-defaults-form select, .account-defaults-form input { width: 100%; min-width: 0;
+  box-sizing: border-box; padding: 9px; border: 1px solid var(--line);
+  border-radius: 8px; color: var(--fg); background: var(--bg); font: inherit; }
+.account-default-actions { grid-column: 1 / -1; display: flex; align-items: center;
+  justify-content: space-between; gap: 10px; margin-top: 5px; }
+.account-default-actions button { padding: 8px 14px; border: 0; border-radius: 8px;
+  color: white; background: var(--remote); font: inherit; font-weight: 650; }
+.account-move-note { grid-column: 1 / -1; margin: 0; font-size: 12px; }
+@media (max-width: 480px) {
+  .account-defaults-form { grid-template-columns: 1fr; }
+  .account-default-actions { grid-column: 1; align-items: stretch; flex-direction: column; }
+  .account-default-actions button { width: 100%; }
+}
+.account-capacity.stale { opacity: .65; }

@@ -1,0 +1,103 @@
+/* The Inbox page (#5349, `inbox.html`): a big count, the Needs you groups, each Work a card
+   with its main buttons; a tap on the head opens the card in place (the panel above). Sizes
+   are the #5322 prototype's Inbox variant, for a thumb on a phone, and apply on this page only.
+   Open, the card's own buttons follow its panel, as the prototype's do. */
+:scope { max-width: 46rem; margin: 0 auto; padding-left: 0; padding-right: 0; }
+.ib-h { margin: 4px 0; font-size: 22px; line-height: 1.45; }
+.ib-h b { color: var(--warn); }
+/* Done cards stay in place, greyed, so nothing moves under the reader (#5349): a shut one keeps
+   its height but not its buttons, says what was done here, and Tidy up takes them out. */
+.ib-tidy { float: right; margin-top: 4px; font-size: 14px; font-weight: 600; }
+.ib-list > article[data-fr-gone]:not(.fr-open), .ib-list > article[data-fr-stale]:not(.fr-open),
+.ib-list > article[data-fr-taken]:not(.fr-open),
+.ib-list > [data-work-finishing] { opacity: .45; }
+.ib-card[data-fr-gone]:not(.fr-open) .ib-actions > *,
+.ib-card[data-fr-stale]:not(.fr-open) .ib-actions > *,
+.ib-card[data-fr-taken]:not(.fr-open) .ib-actions > *,
+.ib-card[data-work-finishing] .ib-actions > * { visibility: hidden; }
+.ib-card[data-fr-gone] .ib-age,
+.ib-card[data-fr-taken]:not(.fr-open) .ib-age,
+.ib-card[data-work-finishing] .ib-age { font-size: 0; }
+.ib-card[data-fr-gone] .ib-age::before,
+.ib-card[data-fr-taken]:not(.fr-open) .ib-age::before,
+.ib-card[data-work-finishing] .ib-age::before { content: "✓ No longer needs you"; font-size: 12.5px; font-weight: 600;
+  color: var(--fg); }
+/* A kept heading of an emptied group stops counting rows it no longer has. */
+.ib-group[data-fr-gone] .ib-group-n { display: none; }
+.ib-card[data-fr-gone] .ib-age[data-fr-did]::before,
+.ib-card[data-fr-taken]:not(.fr-open) .ib-age[data-fr-did]::before,
+.ib-card[data-work-finishing] .ib-age[data-fr-did]::before { content: "✓ " attr(data-fr-did); }
+.ib-group { display: flex; align-items: center; gap: 8px; margin: 18px 0 6px; color: var(--muted);
+  font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+.ib-list > .front-empty { margin: 12px 0; color: var(--muted); font-size: 15px; }
+.fr.ib-card { display: flex; flex-direction: column; align-items: stretch; margin: 6px 0; padding: 0; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--panel); overflow: hidden; font-size: 15px; line-height: 1.45; }
+.fr.ib-card.fr-open { border-color: color-mix(in srgb, var(--remote) 55%, var(--line)); background: var(--panel); }
+.ib-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; padding: 11px 12px;
+  min-height: 56px; box-sizing: border-box; color: var(--fg); text-decoration: none; }
+.ib-title { font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ib-title .fr-dot { margin-left: 6px; }
+.ib-age { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.ib-line { grid-column: 1 / -1; color: var(--muted); font-size: 13.5px; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
+.fr-open .ib-title { white-space: normal; font-size: 17px; line-height: 1.3; }
+.fr-open .ib-age, .fr-open .ib-reason { display: none; }
+/* An open card the push dropped says so over its source line, in that line's own box: the
+   line keeps its height, one line or two, so nothing below it moves; a note in the panel
+   would push down the field being typed in (#5349, #5374 review). */
+.ib-card.fr-open[data-fr-gone] .ib-line { position: relative; color: transparent; }
+.ib-card.fr-open[data-fr-gone] .ib-line > * { visibility: hidden; }
+.ib-card.fr-open[data-fr-gone] .ib-line::after { content: "✓ No longer needs you"; position: absolute;
+  left: 0; right: 0; top: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: var(--fg); font-weight: 600; }
+.ib-card.fr-open[data-fr-gone][data-fr-did] .ib-line::after { content: "✓ " attr(data-fr-did); }
+.ib-tree { padding: 0 12px 6px; }
+.ib-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 10px; }
+.ib-actions:empty { display: none; }
+.ib-actions .fr-action, .ib-card .fr-later-open { display: inline-flex; align-items: center; justify-content: center;
+  min-height: 44px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--panel2); color: var(--fg);
+  font: inherit; font-weight: 600; text-decoration: none; }
+.ib-actions .op-form:first-child .fr-action { background: var(--live); color: var(--on-live); }
+/* The card's own Later (#6113) opens the times under its buttons, which stay as they are. */
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) > .ib-actions { order: 3; gap: 10px; padding: 0 12px 12px; }
+.ib-card.fr-open > .fr-panel { order: 2; }
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) .ib-actions .op-form { flex: 2; }
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) .ib-actions .op-form + .op-form { flex: 1; }
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) .ib-actions .fr-action { width: 100%; min-height: 52px; border-radius: 12px; font-size: 16px; font-weight: 700; }
+/* Opened by its head, the panel has a Later of its own. */
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) .ib-actions > [data-fr-later-card],
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) > .ib-actions:not(:has(> .op-form, > a)) { display: none; }
+/* A press the deck took (`inbox_rows.js`): its words stand where the button was, plainly not a
+   button, at the button's size so nothing moves. */
+.ib-actions .op-form .fr-action.fr-taken { background: transparent; color: var(--fg);
+  box-shadow: inset 0 0 0 1px var(--line); cursor: default; }
+/* An action that is not the suggested step (#6067): plain words under the opened card. */
+.ib-quiet { display: none; }
+.ib-card.fr-open > .ib-quiet { display: flex; justify-content: flex-end; order: 4; padding: 0 12px 6px; }
+.ib-quiet .fr-action { min-height: 44px; padding: 0 4px; border: 0; background: none; color: var(--muted);
+  font-size: 14px; font-weight: 400; }
+.ib-card > .fr-panel { margin: 0; padding: 0 12px 12px; font-size: 14px; line-height: 1.45; }
+.ib-card .fr-panel-said { margin: 8px 0; padding-left: 10px; border-left: 3px solid var(--line); font-size: 14px; }
+.ib-card .fr-panel-summary summary { min-height: 40px; display: flex; align-items: center; color: var(--remote); }
+.ib-card .fr-panel-question { margin: 6px 0; font-size: 16.5px; line-height: 1.35; }
+.ib-card .fr-reply textarea { display: block; min-height: 92px; margin-top: 8px; padding: 12px; border: 1px solid var(--line);
+  border-radius: var(--radius); background: var(--panel); color: var(--fg); font-size: 16px; resize: vertical; }
+.ib-card .fr-reply-bar { gap: 8px; margin-top: 8px; }
+.ib-card .fr-quick { min-height: 40px; padding: 0 14px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel2); color: var(--fg); font: inherit; }
+.ib-card .fr-reply-send { min-height: 44px; padding: 0 18px; border: 0; border-radius: 10px; background: var(--live);
+  color: var(--on-live); font: inherit; font-weight: 700; }
+.ib-card .fr-reply-send:disabled { opacity: .45; }
+.ib-card .fr-panel-links { gap: 4px 14px; margin: 8px 0 0; font-size: 14px; }
+.ib-card .fr-panel-links a { display: inline-flex; align-items: center; min-height: 44px; color: var(--remote); }
+.ib-card .fr-later-open { flex: 0 0 33%; min-height: 52px; border-radius: 12px; font-size: 16px; font-weight: 700; }
+.ib-card .fr-later { display: grid; gap: 8px; margin: 12px 0 0; padding: 10px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--panel2); }
+.ib-card .fr-later-pick { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 48px;
+  padding: 0 14px; border: 0; border-radius: 10px; background: var(--panel); color: var(--fg); font: inherit;
+  font-weight: 600; }
+.ib-card .fr-later-at { font-weight: 400; }
+.ib-rest { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 18px 0 0;
+  color: var(--muted); font-size: 13px; }
+.ib-rest .ib-chip { display: inline-flex; align-items: center; min-height: 36px; padding: 0 10px; text-decoration: none;
+  font-size: 13px; }

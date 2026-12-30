@@ -13,8 +13,9 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 from collections import deque
-from collections.abc import Callable, Container, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -31,6 +32,7 @@ from .chat_identity import (
 )
 from .chat_use import ChatUse
 from .context_policy import ContextAction
+from .db import NotSaved
 from .events import EventBus
 from .host_stats import HostStats
 from .live_window import LiveWindow
@@ -58,14 +60,12 @@ from .work import (
     WorkChatFacts,
     WorkEvidence,
     WorkProjection,
-    WorkRef,
     build_work_projection,
 )
 from .work_backfill import (
     BACKFILL_NAME,
     CUTOVER_NAME,
     DELEGATION_NONE,
-    DELEGATION_RUN,
     UNRESOLVED_PARENT,
     LegacyChat,
     plan_backfill,
@@ -96,9 +96,6 @@ def chat_topic(chat_key: str) -> str:
 
 
 SESSION_SCAN_MAX_AGE_S = 1800.0
-# How long a side chat started from a Work's page may take to be named before its pending
-# links are dropped (#2388): a start that failed after it was accepted is never named.
-SIDE_CHAT_PENDING_MAX_AGE = timedelta(hours=24)
 # How long the deck will call a chat working purely on having handed it something,
 # with the chat itself having produced nothing at all since (#2003).
 #
@@ -1064,11 +1061,12 @@ class AppState:
         if release is not None:
             release(token)
 
-    def session_key_for_token(self, token: str) -> str | None:
+    def session_key_for_token(self, token: str, *, strict: bool = False) -> str | None:
+        """``strict`` raises when the token could not be read (#6734)."""
         session_key = self.session_tokens.get(token)
         if session_key is not None or self.budget_db is None or token in self._unbound_tokens:
             return session_key
-        session_key = self.budget_db.session_key_for_token(token)
+        session_key = self.budget_db.session_key_for_token(token, strict=strict)
         if session_key is not None:
             self.session_tokens[token] = session_key
         return session_key
@@ -1087,11 +1085,12 @@ class AppState:
             self._unbound_tokens = frozenset()
 
     def session_key_has_token(self, session_key: str) -> bool:
-        """Whether the deck minted a token for this key, so the key is real before any scan."""
+        """Whether the deck minted a token for this key, so the key is real before any scan.
+        Raises when that could not be read (#6734)."""
         if session_key in self.session_tokens.values():
             return True
         reader = getattr(self.budget_db, "session_key_has_token", None)
-        return bool(reader(session_key)) if reader is not None else False
+        return bool(reader(session_key, strict=True)) if reader is not None else False
 
     def follow_runtime_relations(self) -> bool:
         """Refresh this process's cached tokens and card registrations from the store (#2144).
@@ -1275,7 +1274,7 @@ class AppState:
     ) -> bool:
         """Save a delegated child's one Work outcome (#2142, #2207); False while pending.
 
-        The parent's current Run wins; else the parent chat's single Work is saved as
+        The parent chat's single Work is saved as
         ``delegated``; a parent in several Works saves each candidate as ``ambiguous``
         and places the child in none; a parent in no Work saves ``none``. Every branch
         saves a row, so a re-recorded delegation never adds a second outcome. A parent
@@ -1284,12 +1283,6 @@ class AppState:
         """
         bind = getattr(self.db, "bind_session_work", None)
         if not parent_session_id or bind is None:
-            return True
-        latest = getattr(self.db, "latest_session_run", None)
-        run = latest(parent_session_id) if latest is not None else None
-        if run is not None:
-            self.bind_session_run(session_key, run.work_id, run.run_id)
-            bind(session_key, run.work_id, DELEGATION_RUN, run.run_id)
             return True
         chats = self.chat_snapshot()
         if resolve is None:
@@ -1317,40 +1310,6 @@ class AppState:
         else:
             bind(session_key, "", DELEGATION_NONE, parent)
         return True
-
-    def finalize_work_side_chats(self, now: datetime | None = None) -> int:
-        """Link each side chat started from a Work's page once it exists (#2388); how many.
-
-        The press saved its Work and pull requests before the spawn, under its action id,
-        which is also the chat's session token. Once that token names a scanned session, the
-        chat gets the Work's issue and those pull requests registered, the same as the
-        session API's own registrations, and a ``side_chat`` Work binding: a member of the
-        Work with no Run. Every write is idempotent, so the row is deleted only after them
-        and a crash in between repeats them. A row nothing named within a day is a start
-        that failed after it was accepted, and is dropped.
-        """
-        pending = self._saved_rows("pending_work_side_chats")
-        if not pending:
-            return 0
-        delete = self.db.delete_work_side_chat
-        now = now or datetime.now(UTC)
-        linked = 0
-        for row in pending:
-            work = WorkRef.from_work_id(row.work_id)
-            key = self.session_key_for_token(row.action_id)
-            if work is None or key is None or key not in self.sessions:
-                if work is None or now - row.created_at > SIDE_CHAT_PENDING_MAX_AGE:
-                    delete(row.action_id)
-                continue
-            self.add_issue(key, IssueRef(work.repository, work.number))
-            for raw in row.pull_requests:
-                ref = PullRequestRef.parse(raw)
-                if ref is not None:
-                    self.add_pull_request(key, ref)
-            self.db.bind_session_work(key, row.work_id, WorkEvidence.SIDE_CHAT)
-            delete(row.action_id)
-            linked += 1
-        return linked
 
     def finalize_pending_delegations(self) -> int:
         """Decide every recorded delegation still pending on its parent; how many were.
@@ -1509,8 +1468,23 @@ class AppState:
         log.info("delegated Work backfill %s: %s", BACKFILL_NAME, summary)
         return summary
 
+    @contextlib.contextmanager
+    def _saving(self, must_save: bool) -> Iterator[None]:
+        """One all-or-nothing save. A failed one raises ``NotSaved`` only when ``must_save``
+        (an agent's own report, #6732). Elsewhere it stays quiet: clearing a chat's mark also
+        follows a message already sent, where an error would invite sending it twice."""
+        if self.db is None:
+            yield
+            return
+        try:
+            with self.db.saving():
+                yield
+        except NotSaved:
+            if must_save:
+                raise
+
     def set_issues(
-        self, session_key: str, refs: Iterable[IssueRef]
+        self, session_key: str, refs: Iterable[IssueRef], *, must_save: bool = False
     ) -> tuple[IssueRef, ...]:
         deduped: dict[tuple[str, int], IssueRef] = {}
         for ref in refs:
@@ -1520,10 +1494,12 @@ class AppState:
         if current == self.issues_for(session_key):
             return current
         if self.db is not None:
-            for key in keys:
-                self.db.delete_session_issues(key)
-            for ref in current:
-                self.db.record_session_issue(self.chat_current_session_key(session_key), ref)
+            leg = self.chat_current_session_key(session_key)
+            with self._saving(must_save):
+                for key in keys:
+                    self.db.delete_session_issues(key)
+                for ref in current:
+                    self.db.record_session_issue(leg, ref)
             self._record_works(current)
         for key in keys:
             self.session_issues.pop(key, None)
@@ -1554,13 +1530,20 @@ class AppState:
         if bind is not None:
             bind(session_key, work_id, run_id, delivery_id=delivery_id)
 
-    def add_issue(self, session_key: str, ref: IssueRef) -> tuple[IssueRef, ...]:
-        return self.set_issues(session_key, (*self.issues_for(session_key), ref))
+    def add_issue(
+        self, session_key: str, ref: IssueRef, *, must_save: bool = False
+    ) -> tuple[IssueRef, ...]:
+        return self.set_issues(
+            session_key, (*self.issues_for(session_key), ref), must_save=must_save
+        )
 
-    def remove_issue(self, session_key: str, ref: IssueRef) -> tuple[IssueRef, ...]:
+    def remove_issue(
+        self, session_key: str, ref: IssueRef, *, must_save: bool = False
+    ) -> tuple[IssueRef, ...]:
         return self.set_issues(
             session_key,
             tuple(item for item in self.issues_for(session_key) if item.identity != ref.identity),
+            must_save=must_save,
         )
 
     def review_verdict(self, repo: str, sha: str) -> PollerReviewVerdict | None:
@@ -1653,7 +1636,10 @@ class AppState:
         keys = self.chat_session_keys(session_key)
         leg = self.chat_current_session_key(session_key)
         if self.db is not None:
-            before, current = self.db.edit_chat_pulls(leg, keys, refs, mode, infer=infer)
+            try:
+                before, current = self.db.edit_chat_pulls(leg, keys, refs, mode, infer=infer)
+            except sqlite3.Error as exc:
+                raise NotSaved(str(exc)) from exc
             stored = self.db.load_session_pull_requests_or_raise()
             for key in keys:
                 if key in stored:
@@ -1689,7 +1675,7 @@ class AppState:
         """
         if self.db is None:
             return []
-        loaded = self.db.load_session_pull_requests()
+        loaded = self.db.load_session_pull_requests_or_raise()  # a failed read forgets none
 
         def worked(refs) -> list:
             # A Work-only change is a change too (#3392): ``work_id`` is not in the identity.
@@ -1859,22 +1845,25 @@ class AppState:
         )
 
     def set_attention_report(
-        self, session_key: str, state: str, detail: str = ""
+        self, session_key: str, state: str, detail: str = "", *, must_save: bool = False
     ) -> AttentionReport:
         # The report describes the chat, so it is stored on the leg the chat is
         # currently on and cleared off the ones it has left. The same shape the
         # generated title and the registered issues already use.
         session_key = self.chat_current_session_key(session_key)
-        for stale in self.chat_session_keys(session_key):
-            if stale == session_key:
-                continue
-            if self.attention_reports.pop(stale, None) is not None and self.db is not None:
-                self.db.delete_session_attention_report(stale)
-        report = (
-            self.db.record_session_attention_report(session_key, state, detail)
-            if self.db is not None
-            else AttentionReport(state, datetime.now(UTC), detail)
-        )
+        left = [
+            key
+            for key in self.chat_session_keys(session_key)
+            if key != session_key and key in self.attention_reports
+        ]
+        report = AttentionReport(state, datetime.now(UTC), detail)
+        with self._saving(must_save):
+            if self.db is not None:
+                for key in left:
+                    self.db.delete_session_attention_report(key)
+                report = self.db.record_session_attention_report(session_key, state, detail)
+        for key in left:
+            self.attention_reports.pop(key, None)
         self.attention_reports[session_key] = report
         session = self.sessions.get(session_key)
         if state == "waiting" and session is not None:
@@ -1885,18 +1874,18 @@ class AppState:
         self.bus.publish("attention_reports", session_key)
         return report
 
-    def clear_attention_report(self, session_key: str) -> bool:
+    def clear_attention_report(self, session_key: str, *, must_save: bool = False) -> bool:
         # Chain-wide: pressing Done on the chat settles it, and a report left on
         # an earlier leg would otherwise reappear the moment anything folded.
-        cleared = False
-        for key in self.chat_session_keys(session_key):
-            if self.attention_reports.pop(key, None) is None:
-                continue
-            cleared = True
-            if self.db is not None:
-                self.db.delete_session_attention_report(key)
-        if not cleared:
+        held = [k for k in self.chat_session_keys(session_key) if k in self.attention_reports]
+        if not held:
             return False
+        with self._saving(must_save):
+            if self.db is not None:
+                for key in held:
+                    self.db.delete_session_attention_report(key)
+        for key in held:
+            self.attention_reports.pop(key, None)
         self.bus.publish("attention_reports", session_key)
         return True
 
@@ -2551,6 +2540,8 @@ class AppState:
         title: str,
         evidence_signature: str,
         source: str = "deckhand",
+        *,
+        must_save: bool = False,
     ) -> bool:
         """Store a display title. A hand-typed one outranks every other source.
 
@@ -2564,21 +2555,23 @@ class AppState:
                 return False
         keys = self.chat_session_keys(session_key)
         storage_key = self.chat_current_session_key(session_key)
-        if self.db is not None:
-            for key in keys:
-                self.db.delete_generated_title(key)
-        record = (
-            self.db.record_generated_title(storage_key, title, evidence_signature, source)
-            if self.db is not None
-            else GeneratedTitle(title, evidence_signature, datetime.now(UTC), source)
-        )
+        record = GeneratedTitle(title, evidence_signature, datetime.now(UTC), source)
+        with self._saving(must_save):
+            if self.db is not None:
+                for key in keys:
+                    self.db.delete_generated_title(key)
+                record = self.db.record_generated_title(
+                    storage_key, title, evidence_signature, source
+                )
         for key in keys:
             self.generated_titles.pop(key, None)
         self.generated_titles[storage_key] = record
         self._republish_chat(session_key)
         return True
 
-    def clear_generated_title(self, session_key: str, source: str = "deckhand") -> bool:
+    def clear_generated_title(
+        self, session_key: str, source: str = "deckhand", *, must_save: bool = False
+    ) -> bool:
         """Drop a stored display title so the provider-native one shows again.
 
         The same precedence as ``set_generated_title``: only the operator may
@@ -2592,10 +2585,12 @@ class AppState:
             standing = self.generated_title_for(session_key)
             if standing is not None and standing.source == "user":
                 return False
+        with self._saving(must_save):
+            if self.db is not None:
+                for key in keys:
+                    self.db.delete_generated_title(key)
         for key in keys:
             self.generated_titles.pop(key, None)
-            if self.db is not None:
-                self.db.delete_generated_title(key)
             session = self.sessions.get(key)
             if session is not None and session.generated_title is not None:
                 self.sessions[key] = replace(session, generated_title=None)
@@ -2860,9 +2855,13 @@ class AppState:
         self._heard_replies[send_id] = (heard, unchanged, mine)
 
     def voice_send_stands(self, send_id: str | None) -> bool:
-        """False for a send whose conversation another page has taken over since."""
+        """False for a send whose conversation another page has taken over since, and for one
+        marked as the new voice's (#6440) that nobody has told of here: what it rests on and
+        whose it is are not known."""
         kept = self._heard_replies.get(send_id or "")
-        return kept is None or kept[2]()
+        if kept is None:
+            return not (send_id or "").startswith("voice-")
+        return kept[2]()
 
     def voice_send_ended(self, send_id: str) -> None:
         self._heard_replies.pop(send_id, None)

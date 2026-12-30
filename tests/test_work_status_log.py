@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from deck_chat_guide import guide_holds
 
 from agentdeck.work_status_log import (
     GONE,
@@ -663,6 +664,7 @@ def test_the_routes_read_the_log_and_its_flaps(tmp_path, monkeypatch):
         "/api/works/status-log", params={"work": f"{WORK.repository}#{WORK.number}"}
     ).json()
     assert body["work_id"] == work
+    guide_holds("GET /api/works/status-log", body)
     assert [row["section"] for row in body["rows"]] == ["active", "needs_you", "active"]
     every = client.get("/api/works/status-log").json()["rows"]
     assert len(every) >= 4
@@ -701,6 +703,7 @@ def test_the_routes_read_the_log_and_its_flaps(tmp_path, monkeypatch):
     worker.last_text = "Opened the pull request. Waiting for review."
     worker.last_role, worker.last_message_at = "agent", now
     status = client.get(f"/api/works/{WORK.repository}/{WORK.number}").json()
+    guide_holds("GET /api/works/<owner>/<repo>/<n>", status)
     assert status["work_id"] == work and status["listed"] and status["title"]
     assert status["section"] == "needs_you" and status["bucket"] and status["headline"]
     # #5280: what it waits on the person for, which a folded sub-issue's section does not say.

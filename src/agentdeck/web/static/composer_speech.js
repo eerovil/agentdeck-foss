@@ -67,7 +67,7 @@
 
   // The microphone, recorded until closed. A listener takes the samples through
   // `sink`; while there is none and `keep` is set they wait in `carry`, so words
-  // said while voice mode's last phrase is being transcribed are kept.
+  // said meanwhile are kept.
   // `opened` is what `openMic` gave: the stream, whether it was opened for a
   // Bluetooth headset (`micSettings`, #3842) and which device it got (#4249).
   function Capture(ctx, opened) {
@@ -350,9 +350,6 @@
   // two seconds of words never started a phrase, and only a louder syllable did,
   // so the phrase began mid-sentence (#4020).
   var QUIETEST_LINE = 0.005;
-  // The owner's soft sentence ends measured 0.38 to 0.5 of the phrase's level, and
-  // the quiet after them under 0.05 (#4026).
-  var SOFT_SHARE = 0.2;
   function Gate(chunkMs) {
     // Until a room is heard, the line is QUIETEST_LINE: quiet words from the first
     // chunk start a phrase (#4020 review).
@@ -392,12 +389,6 @@
   Gate.prototype.line = function () {
     return Math.max(QUIETEST_LINE, Math.min(this.floor * 2.5, this.floor + 0.05));
   };
-  // Whether a chunk the pause rules call quiet may still be words: a soft end of a
-  // sentence sits under half the speaker's level but well over the room (#4026).
-  // Voice mode keeps a phrase going through such chunks unless they are steady.
-  Gate.prototype.sound = function (level) {
-    return level > Math.max(this.line(), this.speech * SOFT_SHARE);
-  };
   function held(levels) {
     var low = Math.min.apply(null, levels);
     var high = Math.max.apply(null, levels);
@@ -430,7 +421,7 @@
   // Calls `onwait(seconds, starting)` each second a phrase is slow to come back,
   // `starting` true while the service says its model is not loaded yet, and
   // `onwait(0)` once it is back; `aborted()` true skips the calls. Returns the
-  // function that stops the watch. 🎤 and voice mode (#3766) both use it.
+  // function that stops the watch.
   function watchSlow(aborted, onwait) {
     var began = Date.now();
     var starting = false;
@@ -457,10 +448,8 @@
     };
   }
 
-  // Voice mode (#3401) records for the host with the same microphone code.
-  window.AgentDeckDictation = {
-    Capture: Capture, micSettings: micSettings, openMic: openMic, micQuery: micQuery, wav: wav, loudness: loudness, level: level, Rumble: Rumble, Gate: Gate, watchSlow: watchSlow
-  };
+  // A talk (voice.js) opens and judges its microphone with the same code.
+  window.AgentDeckDictation = { micSettings: micSettings, openMic: openMic, Rumble: Rumble, Gate: Gate };
 
   if (!Recognition && !canRecord) return;
   // The browser's recognizer shows 🎤 everywhere; recording alone shows it where

@@ -1,0 +1,36 @@
+=== show-before-merge
+why: The owner asked to see some changes before they are merged.
+issue: #6124
+asked: owner
+when: When the owner wants to see a Work's changes before the merge.
+
+The owner wants to see a Work's changes before it is merged. They read them in
+Show changes on the Work page. Fill it before you report Ready.
+
+1. When the work is finished, checked and pushed, and its pull requests are open,
+   ask for the presentation with every open pull request and its full head SHA:
+   curl -fsS -X POST "$AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/presentation" \
+     -H 'Content-Type: application/json' -d '{"<owner/repo#n>": "<full sha>"}'
+   Use lower case for the repository. Look only at your own pull requests in the
+   answer. One with "content" is saved already. One with a "gap" was not asked
+   for: the deck may not have seen your push yet, so ask again once a little later.
+   If "merge_press" is false and you have reported Ready already, turn the pull
+   requests into drafts now (`gh pr ready --undo`), before step 2: that Ready could
+   merge them meanwhile.
+2. Unless all are saved, end your turn without reporting Ready. The deck sends the
+   request to this chat as a message; follow it and save each section.
+3. The answer's "merge_press" says what comes next.
+   - true: report Ready. The owner reads the presentation and then presses Merge.
+   - false: nothing would wait for the owner, so do not report Ready yet. Link the
+     Work page and ask in the chat question box: "Have you seen the changes, and may
+     they go ahead?" Offer Go ahead and Change something. Say that after Go ahead
+     they are reviewed and merged. Silence is not a yes. On Go ahead, note it on the
+     issue and report Ready. If you turned pull requests into drafts in step 1, take
+     them out of draft (`gh pr ready`) before you report Ready.
+4. A new commit empties the section. Before each later Ready, repeat steps 1 and 2,
+   and reuse the texts and pictures that still hold. Skip this after a Go ahead in
+   step 3, unless the fix changes what the owner saw.
+
+On a draft-only Work, save the presentation before you ask whether the draft may go
+ahead, and ask only that one question. If the presentation cannot be made, say why
+in the chat and go on with step 3; never skip it silently.

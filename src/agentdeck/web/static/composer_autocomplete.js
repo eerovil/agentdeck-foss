@@ -93,7 +93,7 @@
 
       input.addEventListener('input', function () { selected = 0; paint(); });
       input.addEventListener('click', paint);
-      input.addEventListener('blur', function () { window.setTimeout(close, 100); });
+      input.addEventListener('blur', close);  // a press on a suggestion keeps the focus here
       input.addEventListener('keydown', function (event) {
         if (panel.hidden) return;
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {

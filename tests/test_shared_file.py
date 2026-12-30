@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from agentdeck.shared_file import SharedFile, add_drained_hook, refresh_shared_files
+from agentdeck.shared_file import SharedFile, refresh_shared_files
 from agentdeck.wake_on import WakeOnRegistry, WakeRequest
 
 
@@ -47,14 +47,6 @@ def test_a_foreign_write_replans_the_wake_on_deadlines_once_the_old_worker_drain
     assert changes == ["changed"]
     assert refresh_shared_files() == 0  # nothing new since
     assert changes == ["changed"]
-
-    # State the database holds runs its own hook each time, written or not (#3244).
-    drained: list[str] = []
-    remove = add_drained_hook(lambda: drained.append("drained"))
-    refresh_shared_files()
-    remove()
-    refresh_shared_files()
-    assert drained == ["drained"]
 
 
 def test_the_lock_is_reentrant_and_a_missing_file_reads_as_none(tmp_path):

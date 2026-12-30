@@ -19,7 +19,6 @@ from unittest.mock import AsyncMock, MagicMock
 import conftest as harness
 import pytest
 from httpx import ASGITransport, AsyncClient
-from review_rows import add_review_event
 
 from agentdeck import deck_notices, job_scratch
 from agentdeck import jobs as jobs_module
@@ -2758,13 +2757,12 @@ async def test_an_unavailable_completion_retries_after_restart_exactly_once(tmp_
     already_delivered.state.budget_db.close()
 
 
-@pytest.mark.parametrize("review", [None, "arrives", "accepted"])
-async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_path, review):
-    from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
-    from agentdeck.models import PullRequestRef
-
+@pytest.mark.parametrize("failed", [False, True])
+async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(
+    tmp_path, monkeypatch, failed
+):
     row = _row(state=DONE, finished_at=time.time(), exit_code=0)
-    if review:
+    if failed:
         row = _failed_verification_row(tmp_path)
     _write_jobs(tmp_path, [row])
     writes: list[str] = []
@@ -2793,57 +2791,29 @@ async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_
         fence_path, budget_exhausted=lambda _label, _session_id: False
     )
     first = _queue(tmp_path, notify=notifier(first_fence))
-    if review:
-        from agentdeck.db import Db
-        from agentdeck.runtime import job_review_pointer
-
-        db = Db(tmp_path / "reviews.db")
-        cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
-        head = row["tested_workspace"]["head"]
-        db.ensure_session_chats([row["session_key"]])
-        db.record_session_pull_request(row["session_key"], PullRequestRef("o/r", 2, row["work_id"]))
-        add_review_event(db, "o/r#2", head, "asked", "ask", 1)
-        cache.offer(
-            "pr-ref:v1:o/r:2",
-            GitHubMetadata(dict(state="OPEN", headRefName="topic", headRefOid=head)),
-        )
-
-        def finding():
-            add_review_event(db, "o/r#2", head, "findings", "found", 2, {"text": "detail"})
-
-        if review == "accepted":
-            finding()
-        first._prepare_failure = lambda job, msg: job_review_pointer(db, cache, job, msg)
-
     pending = first.load()
     save = first._save
-    if review:
+    if failed:
         first._save = MagicMock(return_value=False)
         await first._announce(pending[0])
         assert not writes  # never write before the text is durable
     first._save = lambda: False if writes else save()  # crash before notified=true reaches disk
     await first._announce(pending[0])
-    if review:
-        assert ("pending review findings" in writes[0]) == (review == "accepted")
-        if review == "accepted":
-            add_review_event(db, "o/r#2", head, "accepted", "accept", 3)
-        else:
-            finding()
-        assert first._prepare_failure(pending[0], job_message(pending[0])) != writes[0]
+    if failed:
+        # The notice would be worded anew after the crash: the saved text is sent again.
+        assert writes == [job_message(pending[0])]
+        monkeypatch.setattr(jobs_module, "job_message", lambda *_args, **_kwargs: "reworded")
 
     retry_fence = SessionDeliveryFence(
         fence_path, budget_exhausted=lambda _label, _session_id: False
     )
     retry = _queue(tmp_path, notify=notifier(retry_fence))
-    retry._prepare_failure = first._prepare_failure
     await retry.start()
     await retry.stop()
 
     assert retry.get("job-1").notified is True
     assert len(writes) == 1
     assert "pending_message" not in retry._read()[0]
-    if review:
-        db.close()
 
 
 @pytest.mark.parametrize(
@@ -3630,17 +3600,6 @@ async def test_conditional_verification_at_submission(tmp_path, monkeypatch):
         assert first["id"] == second["id"] != plain.json()["id"]
         assert {first.get("reused"), second.get("reused")} == {None, "queued"}
         assert (await submit(work_id="github_issue:o/r#2"))["id"] != first["id"]
-        # A final review's report no longer asks for a fresh job: final review was removed
-        # for the Work rewrite (#5829), so the queued one is named again.
-        add_review_event(
-            app.state.budget_db,
-            "o/r#8",
-            workspace["head"],
-            "final_review",
-            "report",
-            time.time(),
-            dict(work=work, after=time.time()),
-        )
         assert (await submit())["id"] == first["id"]
         assert (await submit(command=["true", "other"]))["id"] != first["id"]
         (tmp_path / "sub").mkdir()
@@ -4239,33 +4198,16 @@ def _failed_verification_row(tmp_path):
     )
 
 
-async def test_runtime_keeps_one_failed_delivery_with_a_review_pointer(tmp_path, monkeypatch):
-    from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
-    from agentdeck.models import PullRequestRef
-
-    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
-    monkeypatch.setattr("agentdeck.runtime.GitHubMetadataCache", lambda: cache)
+async def test_runtime_sends_one_notice_of_a_failed_run(tmp_path):
+    """#6764: the notice says what the run did, and no longer looks for review findings."""
     row = _failed_verification_row(tmp_path)
-    head = row["tested_workspace"]["head"]
-    work = row["work_id"]
     _write_jobs(tmp_path, [row])
     app = _runtime_app(tmp_path)
-    db = app.state.budget_db
-    db.ensure_session_chats([row["session_key"]])
-    db.record_session_pull_request(row["session_key"], PullRequestRef("o/r", 2, work))
-    add_review_event(db, "o/r#2", head, "asked", "ask", 1)
-    add_review_event(db, "o/r#2", head, "findings", "found", 2, {"text": "detail"})
-    cache.offer(
-        "pr-ref:v1:o/r:2",
-        GitHubMetadata(dict(state="OPEN", headRefName="topic", headRefOid=head)),
-    )
     capture = AsyncMock(return_value=DeliverResult(True, "queued", session_id="sid"))
     app.state.restart_nudges.deliver_to_session = capture
     await app.state.jobs.start()
     await app.state.jobs.stop()
     capture.assert_awaited_once()
     assert capture.await_args.kwargs["delivery_id"] == "job-finished:job-1"
-    sent = capture.await_args.kwargs["message"]
-    assert sent.startswith(job_message(Job.from_dict(row)))
-    assert sent.count("pending review findings for o/r#2") == 1
-    db.close()
+    assert capture.await_args.kwargs["message"] == job_message(Job.from_dict(row))
+    app.state.budget_db.close()

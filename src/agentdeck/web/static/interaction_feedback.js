@@ -215,17 +215,18 @@
       form.querySelectorAll('button[type="submit"]').forEach(function (button) {
         button.disabled = false;
       });
-      // An answer that may have reached the agent says so on the chat page's box (#5409
-      // review); a scoped box (row, Work page) gets its note from `inbox_rows.js`.
+      // Scoped boxes (row, Work page) get their note from inbox_rows.js.
       var code = xhr && typeof xhr.status === 'number' ? xhr.status : -1;
-      if (xhr && (code === 0 || code === 504) && form.closest('#pending-interaction')) {
+      var refused = code >= 400 && code < 500 && failureReason(xhr);
+      if ((refused || code === 0 || code === 504) && form.closest('#pending-interaction')) {
         var unknown = form.querySelector('[data-interaction-unknown]');
         if (!unknown) {
           unknown = document.createElement('div');
           unknown.className = 'interaction-submitting';
           unknown.setAttribute('role', 'status');
           unknown.setAttribute('data-interaction-unknown', '');
-          form.appendChild(unknown);
+          // Keep the instructions above the sticky composer on small screens.
+          form.insertBefore(unknown, form.querySelector(':scope > button[type="submit"]'));
         }
         unknown.textContent = failureReason(xhr) ||
           'Delivery unknown — check the chat before answering again';
@@ -242,10 +243,10 @@
   function transientSendFailure(record, xhr) {
     if (record.action !== 'send' && record.action !== 'steer') return false;
     if (!xhr || typeof xhr.status !== 'number') return false;
-    // Tailscale Serve answers 502 only when the web process is unavailable, so
-    // the request did not reach AgentDeck and is safe to replay. A connection
-    // reset or timeout is uncertain — the write may have landed — and must stay
-    // manual under the deck's at-most-once delivery rule.
+    // Tailscale Serve answers 502 when the web process is unavailable, as in a deploy,
+    // so this one is replayed by itself, always under its first id. Any other lost or
+    // failed answer is uncertain — the write may have landed — and must stay manual
+    // under the deck's at-most-once delivery rule.
     return xhr.status === 502;
   }
 
@@ -301,11 +302,12 @@
     return form.getAttribute('hx-post') || form.action || '';
   }
 
-  // A reset or timeout after the request left may hide an accepted write (#5362).
+  // No answer, or a server error, may hide an accepted write (#5362, #6688). Only a 4xx is
+  // a refusal. As for the side chat and the Work page's box.
   function uncertainSendFailure(record, xhr) {
     if (record.action !== 'send' && record.action !== 'steer') return false;
     var status = xhr && typeof xhr.status === 'number' ? xhr.status : 0;
-    return status === 0 || status === 504;
+    return status === 0 || status >= 500;
   }
 
   function observedInTranscript(actionId) {
@@ -348,6 +350,14 @@
     }
     retry.disabled = false;
     return true;
+  }
+
+  // A refused or lost replay cannot prove the first request never landed, so the
+  // server's "wasn't queued" for this replay is not shown as the first send's fate.
+  function replayReason(xhr) {
+    return xhr && xhr.status >= 400 && xhr.status < 500 ?
+      'The retry was not accepted. The first send may still have arrived: ' +
+      'watch the transcript, or retry later.' : failureReason(xhr);
   }
 
   function retryUncertain(form) {
@@ -553,18 +563,16 @@
       releaseUncertain(form);
     } else if (event.detail.successful) accept(form, record, xhr);
     else if (pending && pending.record === record) {
-      // A refused or lost replay cannot prove the first request never landed, so the
-      // server's "wasn't queued" for this replay is not shown as the first send's fate.
-      holdUncertain(form, record, null, event.detail.successful === false &&
-        xhr && xhr.status >= 400 && xhr.status < 500 ?
-        'The retry was not accepted. The first send may still have arrived: ' +
-        'watch the transcript, or retry later.' : '');
+      holdUncertain(form, record, null, replayReason(xhr));
     } else if (transientSendFailure(record, xhr) && scheduleSendRetry(form, record)) return;
     else {
       var payload = form._agentdeckSendRetryPayload;
+      // A refused replay says nothing of the try before it, which had no answer.
+      var replayed = form._agentdeckSendRetryAttempt > 0;
       clearSendRetry(form);
       // Judged from the send itself: the box may hold a newer draft by now.
-      if (uncertainSendFailure(record, xhr) && holdUncertain(form, record, payload, '')) return;
+      if ((replayed || uncertainSendFailure(record, xhr)) &&
+          holdUncertain(form, record, payload, replayReason(xhr))) return;
       restoreFailure(form, record, xhr);
     }
   });

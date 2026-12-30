@@ -23,8 +23,9 @@ from typing import NamedTuple
 
 from ...deck_notices import is_job_message, is_keep_warm, without_routine
 from ...images import SUPPORTED_IMAGE_MEDIA_TYPES
-from ...models import CacheCall, TokenTotals, TranscriptEvent
+from ...models import AskedQuestion, CacheCall, TokenTotals, TranscriptEvent
 from ...note_text import without_notes
+from ...rule_text import without_rules
 from ..base import BackgroundCommand
 from ..transcript_reader import (
     AGENT_TEXT,
@@ -145,7 +146,7 @@ def _text_from_content(content: object) -> _Content:
     the CLI writes as "Your questions have been answered: …") so the choice is
     visible in the chat instead of being hidden with the other tool output."""
     if isinstance(content, str):
-        return _Content(text=content[:_MAX_RENDERED_TEXT] or None)
+        return _Content(text=without_rules(content)[:_MAX_RENDERED_TEXT] or None)
     if not isinstance(content, list):
         return _Content()
     texts: list[str] = []
@@ -160,7 +161,7 @@ def _text_from_content(content: object) -> _Content:
             continue
         btype = block.get("type")
         if btype == "text" and isinstance(block.get("text"), str):
-            texts.append(block["text"])
+            texts.append(without_rules(block["text"]))
         elif btype == "tool_use":
             tool_name = block.get("name")
             tool_detail = _detail_tool_input(block.get("input"))
@@ -200,12 +201,12 @@ def _text_parts(content: object) -> tuple[str, ...]:
     if not isinstance(content, list) or _looks_like_tool_result(content):
         return ()
     parts = tuple(
-        block["text"].strip()
+        text
         for block in content
         if isinstance(block, dict)
         and block.get("type") == "text"
         and isinstance(block.get("text"), str)
-        and block["text"].strip()
+        and (text := without_rules(block["text"]).strip())
     )
     return parts if len(parts) > 1 else ()
 
@@ -324,6 +325,58 @@ def _recorded_answer(result: object) -> str | None:
     return "\n".join(f"{headers.get(q) or q}: {a}" for q, a in given)[:_MAX_TEXT] or None
 
 
+def asked_questions(path: Path) -> list[AskedQuestion]:
+    """Every question the main agent asked with options, oldest first (#6604)."""
+    found: list[AskedQuestion] = []
+    calls: dict[str, range] = {}
+    with path.open("rb") as handle:
+        for raw in handle:
+            # A long chat is hundreds of megabytes, and few of its lines ask or answer.
+            asks = b'"AskUserQuestion"' in raw
+            if not asks and not (calls and b'"answers"' in raw):
+                continue
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            message = line.get("message") if isinstance(line, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            for block in content if isinstance(content, list) else ():
+                if not isinstance(block, dict):
+                    continue
+                asked = block.get("input")
+                questions = asked.get("questions") if isinstance(asked, dict) else None
+                # The same call can be written on more than one line.
+                if (
+                    block.get("name") == "AskUserQuestion"
+                    and isinstance(questions, list)
+                    and str(block.get("id")) not in calls
+                ):
+                    first = len(found)
+                    found += [
+                        AskedQuestion(
+                            _parse_ts(line.get("timestamp")),
+                            question["question"],
+                            tuple(
+                                (option["label"], str(option.get("description") or ""))
+                                for option in question.get("options") or ()
+                                if isinstance(option, dict) and isinstance(option.get("label"), str)
+                            ),
+                        )
+                        for question in questions
+                        if isinstance(question, dict) and isinstance(question.get("question"), str)
+                    ]
+                    calls[str(block.get("id"))] = range(first, len(found))
+                result = line.get("toolUseResult")
+                answers = result.get("answers") if isinstance(result, dict) else None
+                if isinstance(answers, dict):
+                    for number in calls.get(str(block.get("tool_use_id")), ()):
+                        answer = answers.get(found[number].prompt)
+                        if isinstance(answer, str):
+                            found[number] = replace(found[number], answer=answer)
+    return found
+
+
 def _ask_question(value: object) -> str | None:
     """The prompt(s) from an AskUserQuestion tool input — its question text lives
     in ``input.questions[].question`` (the multiple-choice tool), not in any text
@@ -425,10 +478,10 @@ def _user_content_text(obj: dict) -> str | None:
     message = obj.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, str):
-        return content
+        return without_rules(content)
     if isinstance(content, list):
         texts = [
-            b["text"]
+            without_rules(b["text"])
             for b in content
             if isinstance(b, dict)
             and b.get("type") == "text"
@@ -572,7 +625,7 @@ def _event_from_line(seq: int, data: dict) -> TranscriptEvent | None:
             return TranscriptEvent(
                 seq=seq,
                 role="user",
-                text=content.strip()[:_MAX_RENDERED_TEXT],
+                text=without_rules(content.strip())[:_MAX_RENDERED_TEXT],
                 queued=True,
                 ts=_parse_ts(data.get("timestamp")),
             )
@@ -634,13 +687,6 @@ def _event_from_line(seq: int, data: dict) -> TranscriptEvent | None:
         failed=data.get("isApiErrorMessage") is True,
         image_media_types=image_media_types,
         text_parts=_text_parts(content) if role == "user" else (),
-        message_id=(
-            message_id
-            if role == "assistant"
-            and isinstance(message, dict)
-            and isinstance(message_id := message.get("id"), str)
-            else None
-        ),
     )
 
 
@@ -826,10 +872,10 @@ def _user_text(obj: dict) -> str | None:
     message = obj.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, str):
-        return without_routine(without_notes(content).strip())[:200] or None
+        return without_routine(without_notes(without_rules(content)).strip())[:200] or None
     if isinstance(content, list):
         parts = [
-            b["text"]
+            without_rules(b["text"])
             for b in content
             if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
         ]
@@ -924,7 +970,7 @@ def _newest_messages(path: Path) -> NewestMessages:
             # A ping queued behind a running turn opens nothing of its own.
             and not is_keep_warm(obj["content"])
         ):
-            return (PROMPT, obj["content"].strip())
+            return (PROMPT, without_rules(obj["content"].strip()))
         return None
 
     return newest_messages_backwards(
@@ -1323,7 +1369,7 @@ def transcript_meta(path: Path, *, head: int = 65536, tail: int = 32768) -> Tran
                 # turn, so the real user line below is what keeps us in sync.
                 # Skipped after a compaction: its record is the stale pre-compact
                 # prompt, which would undo the reset above.
-                last_prompt = obj["lastPrompt"].strip() or last_prompt
+                last_prompt = without_rules(obj["lastPrompt"].strip()) or last_prompt
             elif t == "assistant":
                 message = obj.get("message")
                 if isinstance(message, dict) and isinstance(message.get("model"), str):
@@ -1359,7 +1405,7 @@ def transcript_meta(path: Path, *, head: int = 65536, tail: int = 32768) -> Tran
                 and not _is_bookkeeping_text(obj["content"])
                 and not is_keep_warm(obj["content"])
             ):
-                last_prompt = obj["content"].strip()  # typed-while-busy message
+                last_prompt = without_rules(obj["content"].strip())  # typed-while-busy message
                 last_role = "user"
                 last_message_at = _parse_ts(obj.get("timestamp"))
                 compacted = False
@@ -1443,7 +1489,7 @@ def _prompt_line(obj: dict) -> bool:
 
 
 def newest_fork(path: Path, *, turn_finished: bool = True) -> tuple[int, str] | None:
-    """The line and uuid of the newest reply a Work's side chat cuts at, or None (#4199).
+    """The line and uuid of the newest reply a side chat cuts at, or None (#4199).
 
     A side chat of a chat that is still working starts from its newest finished turn:
     the last assistant line with text that no other assistant line follows before the

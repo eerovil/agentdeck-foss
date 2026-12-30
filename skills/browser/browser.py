@@ -9,7 +9,7 @@ their taps and typing to it (`agentdeck/web/routes_browser.py`).
 
     browser.py --owner <session key> login [url]     # the owner signs in on <deck>/browser
     browser.py --owner <key> goto https://dashboard.example.com/   # then prints a snapshot
-    browser.py --owner <key> snapshot                # page text, screenshot, controls [s1a2.7]
+    browser.py --owner <key> snapshot                # page text, controls [s1a2.7]
     browser.py --owner <key> click s1a2.7
     browser.py --owner <key> type s1a2.3 "text" [--enter]
     browser.py --owner <key> press [s1a2.3] Enter
@@ -22,12 +22,16 @@ their taps and typing to it (`agentdeck/web/routes_browser.py`).
 
 Rules it keeps (the design comment on #5942):
 - One command at a time (a file lock for the whole command) and one chat at a time (a
-  lease, 10 minutes, renewed by each command; another chat gets `busy` at once).
+  lease, 10 minutes, renewed by each command; another chat gets `busy` at once). `stop`
+  does not wait for the running command.
+- Every command ends within 90 seconds. One cut off there, or one that failed, says
+  whether its click may have gone through.
 - Chromium is started as a plain process with a local DevTools port and no automation
   flags, so sign-in pages treat it as a normal browser; each command connects, acts and
   disconnects.
 - The deck page drives the browser only during that sign-in time (`login.json`,
-  until it runs out or the owner presses Done); that chat's lease lasts as long.
+  until it runs out or the owner presses Done); that chat's lease lasts as long, and
+  Done leaves it 10 minutes and wakes the chat.
 - Clicks, typing and key presses are never retried.
 - Every request the page sends that can change data (anything but GET, HEAD, OPTIONS)
   during a command is printed and logged, method and address only, never bodies,
@@ -63,8 +67,10 @@ LOGIN_URL = "https://accounts.google.com/"
 
 LEASE_S = 600
 LOCK_WAIT_S = 30
+COMMAND_S = 90
 IDLE_S = 3600
 START_S = 30
+ANSWER_S = 20
 LOGIN_S = 1800
 NAV_TIMEOUT_MS = 30000
 ACTION_TIMEOUT_MS = 10000
@@ -128,6 +134,45 @@ def command_lock(wait_s: float = LOCK_WAIT_S, blocking: bool = True):
                 if not blocking or time.monotonic() >= deadline:
                     raise Stop("busy: another browser command is running", EXIT_BUSY) from None
                 time.sleep(0.2)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, str(os.getpid()).encode(), 0)  # for `stop`
+        yield
+    finally:
+        os.close(fd)
+
+
+def lock_holder() -> int | None:
+    """The process that runs a command now, or None."""
+    try:
+        with open(_path("lock")) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return int(f.read() or 0) or None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def end_command(pid: int | None, wait_s: float = 3) -> None:
+    """End the command that ran when `stop` came. Most end by themselves with the browser,
+    but Playwright sometimes waits on for the click in it (1 of 5 tries, #6745)."""
+    deadline = time.monotonic() + wait_s
+    while pid and lock_holder() == pid:
+        if time.monotonic() >= deadline:
+            os.kill(pid, signal.SIGALRM)  # its own time limit: it says what it had done
+            return
+        time.sleep(0.2)
+
+
+@contextmanager
+def state_lock():
+    """Hold the lock around one change to the lease and sign-in files. Only ever held for
+    that change, so Done on the deck's page and `stop` never wait for a stuck command."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(_path("state.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
@@ -153,30 +198,34 @@ def idle_expired(now: float | None = None) -> bool:
 
 
 def take_lease(owner: str, now: float | None = None, ttl: float = LEASE_S) -> str:
-    """Take or renew the lease (under the command lock) and return its token. A new
-    lease gets a new token, which makes every older ref stale."""
+    """Take or renew the lease and return its token. A new lease gets a new token, which
+    makes every older ref stale."""
     now = time.time() if now is None else now
-    lease = read_json("lease")
-    if lease and lease["expires"] > now:
-        if lease["owner"] != owner:
-            until = time.strftime("%H:%M:%S", time.localtime(lease["expires"]))
-            raise Stop(f"busy: the browser is used by {lease['owner']} until {until}", EXIT_BUSY)
-        token = lease["token"]
-    else:
-        token = secrets.token_hex(8)
-        remove("refs.json")
-    expires = max(now + ttl, lease["expires"] if lease and lease["owner"] == owner else 0)
-    write_json("lease", {"owner": owner, "token": token, "expires": expires})
+    with state_lock():
+        lease = read_json("lease")
+        if lease and lease["expires"] > now:
+            if lease["owner"] != owner:
+                until = time.strftime("%H:%M:%S", time.localtime(lease["expires"]))
+                raise Stop(
+                    f"busy: the browser is used by {lease['owner']} until {until}", EXIT_BUSY
+                )
+            token = lease["token"]
+        else:
+            token = secrets.token_hex(8)
+            remove("refs.json")
+        expires = max(now + ttl, lease["expires"] if lease and lease["owner"] == owner else 0)
+        write_json("lease", {"owner": owner, "token": token, "expires": expires})
     return token
 
 
 def release_lease(owner: str) -> bool:
-    lease = read_json("lease")
-    if lease and lease["owner"] == owner:
-        remove("lease")
-        remove("refs.json")
-        remove("login.json")
-        return True
+    with state_lock():
+        lease = read_json("lease")
+        if lease and lease["owner"] == owner:
+            remove("lease")
+            remove("refs.json")
+            remove("login.json")
+            return True
     return False
 
 
@@ -209,6 +258,50 @@ def headless_user_agent(major: str) -> str:
     )
 
 
+# Headless Chromium has no passkey dialog, so a site's passkey request (Google's "Use your
+# passkey") would wait unseen and freeze the page (#6485). Refused at once, the site offers
+# another way. An extension reaches every tab and frame before the page's own scripts, with
+# nobody connected; a DevTools setting ends with its connection. Every other extension stays
+# off: the owner's Google account syncs 1Password into the profile, and its own passkey
+# handler goes past this one to the browser's request, which hangs.
+NO_PASSKEYS_JS = """(() => {
+  const proto = window.CredentialsContainer && CredentialsContainer.prototype;
+  if (!proto) return;
+  for (const name of ['get', 'create']) {
+    const original = proto[name];
+    proto[name] = function (options) {
+      if (options && options.publicKey) {
+        return Promise.reject(new DOMException('Passkeys are off here', 'NotAllowedError'));
+      }
+      return original.apply(this, arguments);
+    };
+  }
+  delete window.PublicKeyCredential;
+})();
+"""
+
+
+def write_no_passkeys_extension() -> None:
+    folder = _path("no-passkeys")
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (folder / "refuse.js").write_text(NO_PASSKEYS_JS)
+    script = {
+        "matches": ["<all_urls>"],
+        "js": ["refuse.js"],
+        "run_at": "document_start",
+        "world": "MAIN",
+        "all_frames": True,
+        "match_origin_as_fallback": True,
+    }
+    manifest = {
+        "manifest_version": 3,
+        "name": "No passkeys",
+        "version": "1",
+        "content_scripts": [script],
+    }
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+
+
 def chrome_argv(chrome: str, port: int, url: str, major: str = "") -> list[str]:
     """Chromium as a plain browser: no --enable-automation and no Playwright launcher,
     so Google's sign-in does not take it for a robot. Cookies stay in a plain store in
@@ -223,6 +316,8 @@ def chrome_argv(chrome: str, port: int, url: str, major: str = "") -> list[str]:
         "--no-default-browser-check",
         "--disable-features=Translate",
         "--window-size=1400,1000",
+        f"--load-extension={STATE_DIR / 'no-passkeys'}",
+        f"--disable-extensions-except={STATE_DIR / 'no-passkeys'}",
     ]
     argv += ["--headless=new", f"--user-agent={headless_user_agent(major)}"]
     return argv + [url]
@@ -258,13 +353,27 @@ def port_answers(port: int) -> bool:
 
 
 def live_browser() -> dict | None:
+    """The running browser. A busy host can make it slow to answer, so it gets ANSWER_S
+    before it is taken for dead and killed."""
     st = read_json("browser.json")
-    if st and pid_alive(st["pid"]) and port_answers(st["port"]):
-        return st
-    if st and pid_alive(st["pid"]):
-        kill_group(st["pid"])
-    remove("browser.json")
+    if not st:
+        return None
+    deadline = time.monotonic() + ANSWER_S
+    while pid_alive(st["pid"]):
+        if port_answers(st["port"]):
+            return st
+        if time.monotonic() >= deadline:
+            kill_group(st["pid"])
+            break
+        time.sleep(0.3)
+    forget_browser(st["pid"])
     return None
+
+
+def forget_browser(pid: int) -> None:
+    """Drop the record of a dead browser, never of a newer one."""
+    if (read_json("browser.json") or {}).get("pid") == pid:
+        remove("browser.json")
 
 
 def kill_group(pid: int, wait_s: float = 10) -> None:
@@ -282,12 +391,15 @@ def kill_group(pid: int, wait_s: float = 10) -> None:
 
 def start_browser(url: str = "about:blank") -> dict:
     (STATE_DIR / "profile").mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_no_passkeys_extension()
     port = free_port()
     chrome = chrome_path()
+    major = chrome_version(chrome)
+    remove("tab.json")
     log = os.open(_path("chrome.log"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         proc = subprocess.Popen(
-            chrome_argv(chrome, port, url, chrome_version(chrome)),
+            chrome_argv(chrome, port, url, major),
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,
@@ -296,21 +408,24 @@ def start_browser(url: str = "about:blank") -> dict:
         )
     finally:
         os.close(log)
+    # On record and watched from its first moment: a start that is cut off leaves a browser
+    # the next command, `stop` and the idle watcher can find.
+    st = {"pid": proc.pid, "port": port, "started": time.time()}
+    write_json("browser.json", st)
+    spawn_watcher(proc.pid)
     deadline = time.monotonic() + START_S
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            forget_browser(proc.pid)
             raise Stop(
                 f"Chromium exited at start (code {proc.returncode}); see {_path('chrome.log')}"
             )
         if port_answers(port):
-            st = {"pid": proc.pid, "port": port, "started": time.time()}
-            write_json("browser.json", st)
-            remove("tab.json")
             drop_restored_tabs(port)
-            spawn_watcher(proc.pid)
             return st
         time.sleep(0.3)
     kill_group(proc.pid)
+    forget_browser(proc.pid)
     raise Stop(f"Chromium did not answer in {START_S} s; see {_path('chrome.log')}")
 
 
@@ -332,28 +447,37 @@ def drop_restored_tabs(port: int) -> None:
 
 def close_gracefully(port: int) -> None:
     """Ask Chromium to quit like a person closing it, so it saves cookies and the next
-    start restores no old tabs; a kill is only the fallback."""
+    start restores no old tabs; a kill is only the fallback. Asked of the browser itself:
+    Playwright first connects to every page, and a frozen page never answers it."""
     try:
-        from playwright.sync_api import sync_playwright
+        from websockets.sync.client import connect
 
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=5000)
-            browser.new_browser_cdp_session().send("Browser.close")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=5) as r:
+            address = json.load(r)["webSocketDebuggerUrl"]
+        with connect(address, open_timeout=5, close_timeout=1) as ws:
+            ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
     except Exception:
         pass
 
 
 def stop_browser() -> bool:
+    """The record goes only when the process is dead, so nobody starts a second browser on
+    the profile meanwhile."""
     st = read_json("browser.json")
-    remove("browser.json")
-    if st and pid_alive(st["pid"]):
+    if not st:
+        return False
+    alive = pid_alive(st["pid"])
+    if alive:
         close_gracefully(st["port"])
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and pid_alive(st["pid"]):
             time.sleep(0.2)
-        kill_group(st["pid"])
-        return True
-    return False
+        if pid_alive(st["pid"]):
+            kill_group(st["pid"])
+        if pid_alive(st["pid"]):
+            raise Stop(f"Chromium (pid {st['pid']}) is still running: run `stop` again")
+    forget_browser(st["pid"])
+    return alive
 
 
 def spawn_watcher(pid: int) -> None:
@@ -509,7 +633,6 @@ def take_snapshot(page, token: str, max_chars: int) -> str:
     lines = [
         f"url: {page.url}",
         f"title: {page.title()}",
-        f"screenshot: {screenshot(page, snap)}",
         "",
         "page:",
         tree,
@@ -558,6 +681,49 @@ class WriteLog:
         return [f"the page sent (may change data): {line}" for line in self.sent]
 
 
+class Doing:
+    """What the running command has done so far, for the words that go with a failure or a
+    cut-off: a click that may have gone through must not be repeated blindly."""
+
+    def __init__(self, owner: str = "", command: str = ""):
+        self.owner, self.command = owner, command
+        self.began = self.acted = False
+        self.writes = WriteLog()
+
+    def told(self) -> list[str]:
+        lines = self.writes.record(self.owner, self.command)
+        self.writes.sent = []
+        if self.acted:
+            lines.append(
+                f"the {self.command} was done, but the page could not be read after it: "
+                "take a snapshot, do not repeat it"
+            )
+        elif self.began:
+            lines.append(
+                f"the {self.command} may have gone through: look at the page before you "
+                "decide, do not just repeat it"
+            )
+        elif self.command in ACTIONS:
+            lines.append(f"the {self.command} was not started")
+        return lines
+
+
+doing = Doing()
+
+FROZEN = (
+    "If the page does not answer, run `stop` and open it again: the logins are kept, "
+    "what was on the page is not."
+)
+
+
+def cut_off(*_signal) -> None:
+    """The time limit, or `stop`. The process ends here whatever it was waiting for, and its lock
+    with it: a frozen page never answers, so nothing in it can be asked to stop."""
+    lines = [f"error: cut off by `stop` or the {COMMAND_S} s limit", *doing.told(), FROZEN]
+    os.write(2, ("\n".join(lines) + "\n").encode())
+    os._exit(EXIT_ERROR)
+
+
 def target_id(ctx, page) -> str:
     cdp = ctx.new_cdp_session(page)
     try:
@@ -588,20 +754,25 @@ ACTIONS = {"click", "type", "press", "select", "scroll", "back", "reload", "goto
 
 
 def run_command(args, token: str, st: dict) -> list[str]:
+    global doing
     from playwright.sync_api import sync_playwright
 
     out: list[str] = []
-    writes = WriteLog()
+    doing = Doing(args.owner, args.command)
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(
             f"http://127.0.0.1:{st['port']}", timeout=NAV_TIMEOUT_MS
         )
         ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-        ctx.on("request", writes.on_request)
+        ctx.on("request", doing.writes.on_request)
         page = current_page(ctx)
         page.set_default_timeout(ACTION_TIMEOUT_MS)
         before = set(ctx.pages)
         cmd = args.command
+        # A stale ref is refused here, before anything counts as begun.
+        ref = getattr(args, "ref", None)
+        loc = resolve_ref(page, ref, token) if ref else None
+        doing.began = cmd in ACTIONS or cmd in {"login", "eval"}
         if cmd in {"goto", "login"}:
             url = (
                 args.url
@@ -610,19 +781,18 @@ def run_command(args, token: str, st: dict) -> list[str]:
             )
             page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
         elif cmd == "click":
-            resolve_ref(page, args.ref, token).click()
+            loc.click()
         elif cmd == "type":
-            loc = resolve_ref(page, args.ref, token)
             loc.fill(args.text)
             if args.enter:
                 loc.press("Enter")
         elif cmd == "press":
-            if args.ref:
-                resolve_ref(page, args.ref, token).press(args.key)
+            if loc:
+                loc.press(args.key)
             else:
                 page.keyboard.press(args.key)
         elif cmd == "select":
-            resolve_ref(page, args.ref, token).select_option(label=args.value)
+            loc.select_option(label=args.value)
         elif cmd == "scroll":
             page.mouse.wheel(0, -800 if args.direction == "up" else 800)
         elif cmd == "back":
@@ -646,6 +816,7 @@ def run_command(args, token: str, st: dict) -> list[str]:
             if len(text) > args.max:
                 text = text[: args.max] + f"… ({len(text) - args.max} more characters)"
             out.append(text)
+        doing.acted = doing.began
         if cmd in ACTIONS or cmd == "login":
             settle(page)
         new = [pg for pg in ctx.pages if pg not in before]
@@ -655,32 +826,45 @@ def run_command(args, token: str, st: dict) -> list[str]:
         remember_page(ctx, page)
         if cmd in ACTIONS or cmd in {"snapshot", "tab"}:
             out.append(take_snapshot(page, token, args.max))
-        out = writes.record(args.owner, cmd) + out
+        out = doing.writes.record(args.owner, cmd) + out
         browser.close()  # over CDP this disconnects; Chromium keeps running
     return out
 
 
 def cmd_login(args, token: str) -> list[str]:
     """Open sign-in time: the deck's /browser page may show and drive the tab until
-    LOGIN_S passes or the owner presses Done."""
-    until = time.time() + LOGIN_S
-    take_lease(args.owner, ttl=LOGIN_S)
-    write_json("login.json", {"owner": args.owner, "until": until})
+    LOGIN_S passes or the owner presses Done. It opens only once the page is there, so the
+    owner never sees or types into the tab that was open before."""
     args.url = args.url or LOGIN_URL
+    with state_lock():
+        remove("login.json")
     out = run_command(args, token, ensure_browser())
+    until = time.time() + LOGIN_S
+    with state_lock():
+        lease = read_json("lease")
+        if not lease or lease["token"] != token:
+            raise Stop("the browser was stopped meanwhile: run `login` again", EXIT_REFUSED)
+        write_json("lease", {**lease, "expires": until})
+        login = {"id": secrets.token_hex(8), "owner": args.owner, "until": until}
+        write_json("login.json", {**login, "url": bare_url(args.url)})
     return [
         f"Sign-in is open until {time.strftime('%H:%M', time.localtime(until))}. Ask the owner "
         "to open the deck's /browser page (the deck's own address plus /browser), sign in "
-        "there and press Done, then tell you. End your turn while you wait.",
+        "there and press Done. End your turn: Done wakes this chat.",
         *out,
     ]
 
 
 def status() -> str:
-    st = live_browser()
+    """Only looks: it holds no lock, so it must not kill a browser that is starting."""
+    st = read_json("browser.json")
     lease = read_json("lease")
     now = time.time()
-    lines = [f"browser: running (pid {st['pid']})" if st else "browser: not running"]
+    if not st or not pid_alive(st["pid"]):
+        lines = ["browser: not running"]
+    else:
+        answers = "" if port_answers(st["port"]) else ", not answering"
+        lines = [f"browser: running (pid {st['pid']}{answers})"]
     login = read_json("login.json")
     if login and login["until"] > now:
         lines.append(f"sign-in open for {login['owner']} for {int(login['until'] - now)} s")
@@ -740,6 +924,7 @@ def parse_args(argv: list[str]):
 
 
 def main(argv: list[str] | None = None) -> int:
+    global doing
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         if args.command == "_watch":
@@ -749,16 +934,22 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not args.owner:
             raise Stop("--owner <your session key> is required", EXIT_REFUSED)
+        if args.command == "stop":  # waits for no command: a stuck one ends with the browser
+            take_lease(args.owner)
+            running = lock_holder()
+            stopped = stop_browser()
+            end_command(running)
+            print("stopped" if stopped else "the browser was not running")
+            release_lease(args.owner)
+            return 0
+        # Named before any wait, so a cut-off there can say that nothing was started.
+        doing = Doing(args.owner, args.command)
         with command_lock():
             if args.command == "release":
                 print("released" if release_lease(args.owner) else "you held no lease")
                 return 0
             token = take_lease(args.owner)
             touch_activity()
-            if args.command == "stop":
-                print("stopped" if stop_browser() else "the browser was not running")
-                release_lease(args.owner)
-                return 0
             if args.command == "login":
                 print("\n".join(cmd_login(args, token)))
                 return 0
@@ -774,8 +965,15 @@ def main(argv: list[str] | None = None) -> int:
             f"error: {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}",
             file=sys.stderr,
         )
+        for line in doing.told():
+            print(line, file=sys.stderr)
+        if type(e).__name__ == "TimeoutError":
+            print(FROZEN, file=sys.stderr)
         return EXIT_ERROR
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] != ["_watch"]:  # the idle watcher runs as long as the browser
+        signal.signal(signal.SIGALRM, cut_off)
+        signal.alarm(COMMAND_S)
     sys.exit(main())

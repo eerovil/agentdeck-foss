@@ -23,7 +23,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import time
 import tomllib
 from collections.abc import Callable, Iterable
@@ -448,16 +447,9 @@ class _ManifestFacts:
     # repositories deploy into them. ``None`` when the manifest declares none.
     staging: Any = None
     staging_repos: tuple[str, ...] = ()
-    # ``[testing] marker`` (#5109): the HTML comment name (``<!-- <marker>=<email> -->``) the
-    # project's agent posts on an issue to hand its Work to a person for testing; empty when
-    # the project hands nothing over.
-    testing_marker: str = ""
     # ``[decks] main`` (#3755): the login of the deck that takes the unassigned issues of a
     # project several decks share, lowercased; empty when one deck alone watches it.
     main_deck: str = ""
-    # ``[policy] review_strictness`` (#5344): how strict the project's reviews are; ``strict``
-    # when unnamed or not one of ``review_text.REVIEW_STRICTNESS``.
-    review_strictness: str = "strict"
     readable: bool = True
 
 
@@ -517,10 +509,8 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
         issue_repos=issue_repos,
         releases_itself=bool(capabilities.get(AUTO_RELEASE)),
         merge_method=(merge_method if merge_method in {"merge", "squash", "rebase"} else "merge"),
-        review_strictness=_review_strictness(policy),
         authorization=_authorization(authorization),
         **_staging(raw.get("staging")),
-        testing_marker=_testing_marker(raw.get("testing")),
         ci_repos=tuple(
             str(entry.get("id")).strip()
             for entry in (repos if isinstance(repos, list) else [])
@@ -1014,24 +1004,6 @@ def work_models(root: str | Path, today: date | None = None) -> dict[str, str]:
     return found
 
 
-def _review_strictness(policy: object) -> str:
-    """``[policy] review_strictness`` (#5344), ``strict`` unless it names a known level."""
-    from .review_text import DEFAULT_REVIEW_STRICTNESS, REVIEW_STRICTNESS
-
-    value = policy.get("review_strictness") if isinstance(policy, dict) else None
-    value = value.strip().lower() if isinstance(value, str) else ""
-    return value if value in REVIEW_STRICTNESS else DEFAULT_REVIEW_STRICTNESS
-
-
-def _testing_marker(raw: object) -> str:
-    """The manifest's ``[testing] marker`` (#5109), or ``""`` when absent or unusable: a
-    name that could not stand inside ``<!-- …= -->`` hands nothing over."""
-    marker = raw.get("marker") if isinstance(raw, dict) else None
-    if not isinstance(marker, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", marker.strip()):
-        return ""
-    return marker.strip()
-
-
 def _staging(raw: object) -> dict[str, Any]:
     """The manifest's ``[staging]`` table (#3180), or nothing when it is absent or unusable.
 
@@ -1104,10 +1076,6 @@ class Policy:
     #: repositories, lowercased ``owner/repo``, that deploy into them.
     staging: object | None = None
     staging_repos: frozenset[str] = frozenset()
-    #: The manifest's ``[testing] marker`` (#5109): the newest ``<!-- <marker>=<email> -->`` the
-    #: deck's own account posted on a Work's issue hands it to that person for testing, and an
-    #: empty value takes it back. ``""`` when the project hands nothing over.
-    testing_marker: str = ""
     #: The repositories that merge on their own (``[[repos]] auto_release = true``, #4172),
     #: lowercased ``owner/repo``, in a project whose own ``auto_release`` is off: a pass there
     #: merges with nobody pressing Merge, while the project's other repositories still wait.
@@ -1126,8 +1094,6 @@ class Policy:
     #: test_command``, #5068): ``(lowercased owner/repo, command)``. After a base update the
     #: deck runs it itself, and a light pull request merges on it in place of ``bin/test.sh``.
     test_commands: tuple[tuple[str, tuple[str, ...]], ...] = ()
-    #: The manifest's ``[policy] review_strictness`` (#5344): one of ``REVIEW_STRICTNESS``.
-    review_strictness: str = "strict"
 
     def test_command(self, repository: str) -> tuple[str, ...]:
         """The command ``repository`` names for its pull requests, ``()`` when none (#5068)."""
@@ -1191,7 +1157,6 @@ def release_policies(root: str | Path) -> dict[str, object]:
     found: dict[str, object] = {}
     rules: dict[str, set[tuple]] = {}
     declared: dict[int, set[str]] = {}  # each manifest policy's own repositories
-    levels: dict[str, set[str]] = {}  # each repository's review levels (#5344)
     for instance in _instance_names(root):
         facts = _manifest(base_root / instance / "poller.toml")
         if not (facts.readable and facts.org):
@@ -1216,7 +1181,6 @@ def release_policies(root: str | Path) -> dict[str, object]:
             staging_repos=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.staging_repos
             ),
-            testing_marker=facts.testing_marker,
             auto_release_repos=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.releasing_repos
             ),
@@ -1240,13 +1204,11 @@ def release_policies(root: str | Path) -> dict[str, object]:
                 (_qualified(facts.org, repo).lower(), command)
                 for repo, command in facts.test_command_repos
             ),
-            review_strictness=facts.review_strictness,
         )
         for repo in facts.repos:
             name = _qualified(facts.org, repo).lower()
             found.setdefault(name, policy)
             declared.setdefault(id(policy), set()).add(name)
-            levels.setdefault(name, set()).add(policy.review_strictness)
             rules.setdefault(name, set()).add(
                 (
                     name in policy.review_only,
@@ -1256,21 +1218,7 @@ def release_policies(root: str | Path) -> dict[str, object]:
                     policy.test_command(name),
                 )
             )
-    return _strictest_shared(_uncontested(found, rules, declared), levels)
-
-
-def _strictest_shared(policies: dict, levels: dict[str, set[str]]) -> dict:
-    """A repository two projects review at different levels takes the stricter (#5344), as
-    two ``review:`` labels do; its declaring projects' other repositories keep their own."""
-    from dataclasses import replace
-
-    from .review_text import REVIEW_STRICTNESS
-
-    for name, seen in levels.items():
-        if len(seen) > 1 and name in policies:
-            level = next(level for level in REVIEW_STRICTNESS if level in seen)
-            policies[name] = replace(policies[name], review_strictness=level)
-    return policies
+    return _uncontested(found, rules, declared)
 
 
 def _uncontested(found: dict, rules: dict, declared: dict) -> dict:

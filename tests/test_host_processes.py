@@ -147,7 +147,6 @@ def test_two_chats_with_one_title_stay_two_owners(tmp_path):
 
 def test_unit_names_read_in_plain_words():
     assert unit_owner("agentdeck.service") == "Deck web"
-    assert unit_owner("agentdeck-nudge-chat-worker.service") == "ChatGPT nudge"
     assert unit_owner("claude-rc-hass.service") == "Claude remote control (hass)"
     assert unit_owner("app-org.chromium.Chromium-3714099.scope") == "App (org.chromium.Chromium)"
     assert unit_owner("agentdeck-worker-main-chat-7f55759ccf39-r1a2b3c4d-9.scope") == (

@@ -14,8 +14,9 @@ import os
 import shutil
 import signal
 import socket
+import sqlite3
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import claude_env
@@ -49,6 +50,8 @@ def room(snapshot, now):
         (5, snapshot.five_hour_pct, snapshot.five_hour_resets_at),
         (168, snapshot.seven_day_pct, snapshot.seven_day_resets_at),
     ):
+        if hours == 5 and used is None and snapshot.five_hour_absent:
+            continue  # this plan has no such limit; the week decides alone
         if type(used) not in (int, float) or not 0 <= used <= 100:
             return False
         if reset is None:
@@ -61,11 +64,31 @@ def room(snapshot, now):
     return True
 
 
+def never_five_hour(history, account_key, now):
+    """Whether a full week of the deck's readings has no five-hour figure for this account.
+
+    One null reading cannot tell a plan without the limit from a window that just vanished.
+    A shorter history, or one that cannot be read, is no proof.
+    """
+    week_ago = (now - timedelta(days=7)).isoformat()
+    try:
+        uri = Path(history).expanduser().absolute().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            oldest, last_figure = db.execute(
+                "SELECT MIN(ts), MAX(CASE WHEN five_hour_pct IS NOT NULL THEN ts END)"
+                " FROM usage_history WHERE account_key = ?",
+                (account_key,),
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(oldest) and oldest <= week_ago and (last_figure or "") < week_ago
+
+
 class Slot:
     """One conversation per account across processes. A file timestamp survives a kill."""
 
-    def __init__(self, account, cache, directory):
-        self.account, self.cache = account, cache
+    def __init__(self, account, cache, directory, history):
+        self.account, self.cache, self.history = account, cache, history
         self.path = directory / account.key
         self.lock = None
         self.windows = None
@@ -80,6 +103,12 @@ class Slot:
             snapshot
             and failed.exists()
             and failed.stat().st_mtime >= snapshot.fetched_at.timestamp()
+        ):
+            return None
+        if (
+            snapshot
+            and snapshot.five_hour_absent
+            and not never_five_hour(self.history, self.account.key, datetime.now(UTC))
         ):
             return None
         return snapshot
@@ -361,7 +390,9 @@ def main():
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     cache = shared_cache_dir(config.usage.shared_cache_dir)
     slots = [
-        Slot(a, cache, directory) for a in config.build_accounts() if a.provider_id == "claude_code"
+        Slot(a, cache, directory, config.history.db_path)
+        for a in config.build_accounts()
+        if a.provider_id == "claude_code"
     ]
     asyncio.run(serve(socket.socket(fileno=0), slots))
 

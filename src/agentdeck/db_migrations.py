@@ -138,6 +138,12 @@ def _drop_work_paused(connection: sqlite3.Connection) -> None:
     connection.execute("DROP TABLE IF EXISTS work_paused")
 
 
+def _drop_message_matches(connection: sqlite3.Connection) -> None:
+    """Drop ``message_matches``: the deck no longer guesses which Work a thread is about
+    (#6491). A link the owner made from a guess is an ordinary ``work_threads`` row."""
+    connection.execute("DROP TABLE IF EXISTS message_matches")
+
+
 def _widen_chat_review_heads(connection: sqlite3.Connection) -> None:
     """Key ``chat_review_heads`` by chat *and* pull request (#2637).
 
@@ -205,6 +211,15 @@ def _register_joined_pulls(connection: sqlite3.Connection) -> None:
         " WHERE lower(r.repository) || '#' || r.number = lower(l.pull))"
     ).rowcount
     log.info("db migration: listed %d joined pull requests on their chats", added)
+
+
+def _let_go_of_sent_messages(connection: sqlite3.Connection) -> None:
+    """A message the owner began kept its conversation from every helper for good (#6543)."""
+    from .matters import let_go
+
+    if _columns(connection, "matters"):
+        for (matter,) in connection.execute("SELECT id FROM matters").fetchall():
+            let_go(connection, matter)
 
 
 MIGRATIONS = (
@@ -388,6 +403,13 @@ MIGRATIONS = (
         "recognize answers accepted directly from the owner form",
         (("question_answer_claims", "source", "TEXT NOT NULL DEFAULT 'unknown'"),),
     ),
+    Migration(
+        33,
+        "drop message_matches, and why a helper linked a conversation",
+        (("work_threads", "why", "TEXT"),),
+        _drop_message_matches,
+    ),
+    Migration(34, "end matters no agent was asked about", (), _let_go_of_sent_messages),
 )
 
 

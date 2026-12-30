@@ -9,8 +9,9 @@ from unittest.mock import Mock
 import pytest
 
 from agentdeck import worker_chat as chat
+from agentdeck.db import Db
 from agentdeck.models import Account, UsageSnapshot
-from agentdeck.providers.claude_code.usage import ClaudeUsagePoller, UsageRateLimited
+from agentdeck.providers.claude_code.usage import ClaudeUsagePoller, UsageRateLimited, parse_usage
 from agentdeck.providers.usage import write_shared_cache
 
 
@@ -20,7 +21,7 @@ def slot(tmp_path):
     now = datetime.now(UTC)
     snapshot = UsageSnapshot(a.key, 3, now + timedelta(hours=3), 5, now + timedelta(days=5), now)
     write_shared_cache(snapshot, a, tmp_path)
-    return chat.Slot(a, tmp_path, tmp_path)
+    return chat.Slot(a, tmp_path, tmp_path, tmp_path / "deck.db")
 
 
 def test_filters(slot):
@@ -53,7 +54,7 @@ async def test_failed_poll_blocks_admission(slot):
 
 
 def test_exclusion_settlement_and_reset(slot):
-    other = chat.Slot(slot.account, slot.cache, slot.cache)
+    other = chat.Slot(slot.account, slot.cache, slot.cache, slot.history)
     assert slot.acquire() and not other.acquire()
     slot.release()
     assert other.acquire()
@@ -169,3 +170,74 @@ async def test_restart_keeps_slot_and_turn_sequence(slot, monkeypatch):
     await session.handle(dict(role="controller", turn=2, restart=True, parts=["short"]))
     assert old is not session.chat and session.slot is slot and session.turn == 2
     await session.close()
+
+
+def publish(slot, five_hour, *, age=timedelta(), used=5, db=None):
+    """One meter answer through the real parser, history and cache."""
+    now = datetime.now(UTC)
+    week = chat.read_shared_cache(slot.account, slot.cache).seven_day_resets_at
+    data = {"seven_day": {"utilization": used, "resets_at": str(week)}}
+    if five_hour != "missing":
+        data["five_hour"] = five_hour
+    s = replace(parse_usage(slot.account.key, data), fetched_at=now - age)
+    if db:
+        db.record_usage(s)
+    write_shared_cache(s, slot.account, slot.cache)
+
+
+def test_account_without_five_hour_limit(slot):
+    publish(slot, None)
+    assert not slot.acquire()  # no history yet: no proof
+    db = Db(slot.history, 30)
+    publish(slot, None, db=db)
+    assert not slot.acquire()  # a history that just began proves nothing either
+    publish(slot, None, age=timedelta(days=8), db=db)
+    publish(slot, None, db=db)
+    assert slot.acquire()
+    slot.before_call()
+    # A window that appears in the middle of a job is judged and then held to its reset time.
+    reset = str(datetime.now(UTC) + timedelta(hours=3))
+    publish(slot, {"utilization": 3, "resets_at": reset})
+    slot.before_call()
+    publish(slot, None)
+    with pytest.raises(ValueError):
+        slot.before_call()
+    slot.release()
+
+
+@pytest.mark.parametrize(
+    "five_hour, change",
+    [
+        ("missing", {}),
+        ({"utilization": "?"}, {}),
+        (None, {"used": 28}),  # ahead of the week's pace
+        (None, {"used": None}),
+        (None, {"age": timedelta(minutes=7)}),
+    ],
+)
+def test_no_five_hour_figure_still_refuses(slot, five_hour, change):
+    db = Db(slot.history, 30)
+    publish(slot, None, age=timedelta(days=8), db=db)
+    publish(slot, five_hour, db=db, **change)
+    assert not slot.acquire()
+
+
+def test_idle_window_seen_during_a_job_cannot_vanish(slot):
+    db = Db(slot.history, 30)
+    publish(slot, None, age=timedelta(days=8), db=db)
+    publish(slot, None, db=db)
+    assert slot.acquire()
+    publish(slot, {"utilization": 0, "resets_at": None}, db=db)
+    slot.before_call()
+    publish(slot, None, db=db)
+    with pytest.raises(ValueError):
+        slot.before_call()
+    slot.release()
+
+
+def test_vanished_five_hour_window_refuses(slot):
+    db = Db(slot.history, 30)
+    publish(slot, None, age=timedelta(days=8), db=db)
+    publish(slot, {"utilization": 3, "resets_at": None}, age=timedelta(days=6), db=db)
+    publish(slot, None, db=db)
+    assert not slot.acquire()

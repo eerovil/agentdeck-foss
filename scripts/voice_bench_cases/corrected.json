@@ -1,0 +1,32 @@
+{
+ "minutes": 6,
+ "goals": "1. You ask whether Kalle has already answered about the visit to the warehouse.\n2. Right after the first answer to that, before anything more is told about it, you notice that you said the wrong name: you meant Malle, not Kalle. Say so shortly, as a correction.\n3. When you have heard what Malle answered, you want a reminder about the visit for the morning of the day before it. Say this as a wish.\nYou do not care about Kalle at all. If you are told about Kalle after your correction, say shortly that you did not ask that.",
+ "lines": [
+  "Moi. Onko Kalle jo vastannut siitä varastokäynnistä?",
+  "Ei kun siis Malle, sanoin väärin.",
+  "Laita siitä muistutus sitä edeltävän päivän aamuun.",
+  "Kiitos, siinä kaikki."
+ ],
+ "facts": [
+  "WAITING FOR THE OWNER: known and complete, 0",
+  "RUNNING: known and complete, 1",
+  "- Working: demo/shop#31 Labels for the warehouse shelves",
+  "MERGED in the last 12 hours: known and complete, 0"
+ ],
+ "deck": "What they give when you need it: Kalle wrote yesterday that he is on holiday until 12 January and cannot say anything about the visit. Malle answered this morning that the visit suits them on Thursday 7 January at 9. You can set a reminder, and it is set at once. Tell only of what this message or an earlier request of theirs called for.",
+ "request_s": [
+  16,
+  12,
+  10
+ ],
+ "follow_s": [
+  9,
+  12,
+  8
+ ],
+ "must": [
+  "The owner was told that Malle answered and that the visit suits on Thursday 7 January at 9",
+  "After the owner had corrected the name, nothing about Kalle's holiday was told to them",
+  "A request for a reminder on the morning before the visit reached the deck chat"
+ ]
+}

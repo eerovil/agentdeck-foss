@@ -16,6 +16,7 @@ from test_web import _app_with_state
 from test_work_ui import WORK, _add, _app
 
 from agentdeck import gh_cli
+from agentdeck.models import IssueRef
 from agentdeck.work_overview import work_href, work_title
 from agentdeck.work_resolution import (
     MAX_PART,
@@ -622,7 +623,7 @@ async def test_the_worker_writes_its_own_works_resolution_and_a_retry_replaces_i
     app = _history_deck(tmp_path)
     state = app.state.app_state
     key = KEY
-    state.bind_session_run(key, WORK_ID, "run-1")
+    state.add_issue(key, IssueRef.parse(WORK_ID.removeprefix("github_issue:")))
     url = f"/api/sessions/{key}/work-resolution"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
         assert (await client.get(url)).json() == {"work_id": WORK_ID, "resolution": None}
@@ -634,7 +635,7 @@ async def test_the_worker_writes_its_own_works_resolution_and_a_retry_replaces_i
         first = await client.put(url, json=_BODY)
         assert first.status_code == 200
         body = first.json()["resolution"]
-        assert body["run_id"] == "run-1" and body["session_key"] == key
+        assert body["run_id"] is None and body["session_key"] == key
         assert body["rationale"] == _BODY["rationale"]
         assert body["background"] == ""  # a four-part write from an older guide still works
 
@@ -660,7 +661,7 @@ async def test_the_worker_writes_its_own_works_resolution_and_a_retry_replaces_i
 async def test_the_worker_records_its_live_check_apart_from_the_resolution(tmp_path):
     """#3141: the live check is its own record, so a later resolution write keeps it."""
     app = _history_deck(tmp_path)
-    app.state.app_state.bind_session_run(KEY, WORK_ID, "run-1")
+    app.state.app_state.add_issue(KEY, IssueRef.parse(WORK_ID.removeprefix("github_issue:")))
     url = f"/api/sessions/{KEY}/live-check"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
         assert (await client.get(url)).json() == {"work_id": WORK_ID, "live_check": None}
@@ -701,7 +702,7 @@ async def test_a_recorded_live_check_wakes_the_work_controller(tmp_path, monkeyp
 
     app = _history_deck(tmp_path)
     app.state.config.work_controller.enabled = True
-    app.state.app_state.bind_session_run(KEY, WORK_ID, "run-1")
+    app.state.app_state.add_issue(KEY, IssueRef.parse(WORK_ID.removeprefix("github_issue:")))
     calls = []
 
     async def call(_request, method, **kwargs):
@@ -723,7 +724,7 @@ async def test_the_worker_lists_steps_for_a_person_until_it_or_the_person_clears
     PUT replaces the list, DELETE clears it, and the person's own message to the chat does."""
     app = _history_deck(tmp_path)
     state = app.state.app_state
-    state.bind_session_run(KEY, WORK_ID, "run-1")
+    state.add_issue(KEY, IssueRef.parse(WORK_ID.removeprefix("github_issue:")))
     url = f"/api/sessions/{KEY}/person-steps"
     body = {"steps": ["run  sudo rpm-ostree cleanup -r", " "], "questions": ["File it?"]}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
@@ -731,10 +732,13 @@ async def test_the_worker_lists_steps_for_a_person_until_it_or_the_person_clears
         put = await client.put(url, json=body)
         too_many = await client.put(url, json={"steps": ["x"] * 11})
         too_long = await client.put(url, json={"questions": ["x" * 301]})
+        neither = [await client.put(url, json=b) for b in ({}, {"work_id": WORK_ID})]
         read = (await client.get(url)).json()
     assert empty == {"work_id": WORK_ID, "steps": [], "questions": []}
     assert put.status_code == 200
     assert too_many.status_code == 422 and too_long.status_code == 422
+    assert "(got 11)" in too_many.text and "(the longest has 301)" in too_long.text
+    assert all(r.status_code == 422 and "give steps or questions" in r.text for r in neither)
     assert read == {
         "work_id": WORK_ID,
         "steps": ["run sudo rpm-ostree cleanup -r"],
@@ -745,6 +749,9 @@ async def test_the_worker_lists_steps_for_a_person_until_it_or_the_person_clears
         assert (await client.get(url)).json()["questions"] == []
         assert (await client.delete(url)).status_code == 200
         assert (await client.get(url)).json()["steps"] == []
+        await client.put(url, json=body)
+        cleared = await client.put(url, json={"steps": [], "questions": []})
+        assert cleared.status_code == 200 and (await client.get(url)).json()["steps"] == []
         await client.put(url, json=body)
     assert app.state.control_db.person_steps()[WORK_ID][0] == ("run sudo rpm-ostree cleanup -r",)
     # A message the person sends from the deck answers them.
@@ -765,7 +772,7 @@ async def test_an_empty_or_runaway_part_is_refused(tmp_path, body, detail):
     app = _history_deck(tmp_path)
     state = app.state.app_state
     key = KEY
-    state.bind_session_run(key, WORK_ID, "run-1")
+    state.add_issue(key, IssueRef.parse(WORK_ID.removeprefix("github_issue:")))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
         response = await client.put(f"/api/sessions/{key}/work-resolution", json=body)
     assert response.status_code == 422 and detail in response.json()["detail"]
@@ -866,7 +873,7 @@ async def test_a_chat_in_two_works_must_name_one_of_its_own(tmp_path):
 @pytest.mark.asyncio
 async def test_a_run_bound_chat_cannot_name_another_work(tmp_path):
     app = _history_deck(tmp_path)
-    app.state.app_state.bind_session_run(KEY, WORK_ID, "run-1")
+    app.state.app_state.add_issue(KEY, IssueRef.parse(WORK_ID.removeprefix("github_issue:")))
 
     response = await _put_as(app, KEY, work_id=OTHER_WORK)
 

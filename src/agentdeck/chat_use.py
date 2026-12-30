@@ -17,13 +17,19 @@ Standard library only: ``scripts/token_report.py`` imports the weights from here
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 # % of the main week per token, fitted over 2026-10-05 to 2026-11-04 (R2 0.97-0.99).
 READ, WRITE, OUTPUT, INPUT = 0.0065e-6, 0.28e-6, 1.4e-6, 0.28e-6
+
+# A model's list price against Opus's, the same for every kind of token: Haiku $1/$5 and
+# Sonnet $3/$15 per million against Opus's $5/$25. Assumed to be how the weekly limit counts
+# them (#4467). Fable is no list price: one 50-minute sample on Nov 18 moved the meter about 4
+# times what Opus's weights say (#4683, an estimate). Any other model counts as Opus.
+MODEL_PRICE = {"haiku": 0.2, "sonnet": 0.6, "fable": 4.0}
 
 WINDOW_S = 24 * 3600
 INTERVAL_S = 60.0
@@ -110,11 +116,30 @@ def _count(usage: Mapping, name: str) -> int:
     return value if isinstance(value, int) else 0
 
 
+def model_price(model: str | None) -> float:
+    """A model's price against Opus's, by its family's name in the model id."""
+    return next((price for name, price in MODEL_PRICE.items() if name in (model or "")), 1.0)
+
+
 @dataclass
-class _Call:
+class Call:
     path: Path
     at: float
-    share: float  # before the account's week_scale
+    share: float  # at Opus's price, before the account's week_scale
+    tokens: int
+    model: str
+
+
+def _tokens(usage: Mapping) -> int:
+    return sum(
+        _count(usage, name)
+        for name in (
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "input_tokens",
+            "output_tokens",
+        )
+    )
 
 
 def _share(usage: Mapping) -> float:
@@ -129,11 +154,12 @@ def _share(usage: Mapping) -> float:
 class ChatUseMeter:
     """Model calls of the last day, per transcript, read a file's new bytes at a time."""
 
-    def __init__(self) -> None:
+    def __init__(self, window_s: float = WINDOW_S) -> None:
+        self._window_s = window_s
         self._offsets: dict[Path, int] = {}
         # One entry per model call: streamed rows repeat a call, and a resumed chat copies
         # its history into a new file, which must not count it twice.
-        self._calls: dict[tuple, _Call] = {}
+        self._calls: dict[tuple, Call] = {}
 
     def _read_new(self, path: Path, now: float) -> None:
         try:
@@ -141,7 +167,7 @@ class ChatUseMeter:
         except OSError:
             return
         offset = self._offsets.get(path)
-        if offset is None and now - stat.st_mtime > WINDOW_S:
+        if offset is None and now - stat.st_mtime > self._window_s:
             self._offsets[path] = stat.st_size  # nothing in it can count
             return
         offset = offset or 0
@@ -173,27 +199,35 @@ class ChatUseMeter:
             return
         usage = message.get("usage")
         at = _timestamp(row.get("timestamp"))
-        if not isinstance(usage, dict) or at is None or now - at > WINDOW_S:
+        if not isinstance(usage, dict) or at is None or now - at > self._window_s:
             return
         ids = (message.get("id"), row.get("requestId"))
         key = ids if any(ids) else (path, offset)
         call = self._calls.get(key)
         if call is None:
-            self._calls[key] = _Call(path, at, _share(usage))
+            model = str(message.get("model") or "")
+            self._calls[key] = Call(path, at, _share(usage), _tokens(usage), model)
         elif call.path == path:
             # A later row of the same call carries its final output count.
             call.share = max(call.share, _share(usage))
+            call.tokens = max(call.tokens, _tokens(usage))
+
+    def calls(self, paths: Iterable[Path], *, now: float) -> list[Call]:
+        """Every call inside the window, once the new bytes of ``paths`` are read."""
+        for path in paths:
+            self._read_new(path, now)
+        self._calls = {
+            key: call for key, call in self._calls.items() if now - call.at <= self._window_s
+        }
+        return list(self._calls.values())
 
     def measure(
         self, transcripts: Mapping[str, tuple[Path, float]], *, now: float
     ) -> dict[str, float]:
         """Each chat's share of the week in the last day, in percent, to what a reader sees:
         ``transcripts`` maps a session key to (file, its week scale)."""
-        for path, _scale in transcripts.values():
-            self._read_new(path, now)
-        self._calls = {key: call for key, call in self._calls.items() if now - call.at <= WINDOW_S}
         totals: dict[Path, float] = {}
-        for call in self._calls.values():
+        for call in self.calls([path for path, _scale in transcripts.values()], now=now):
             totals[call.path] = totals.get(call.path, 0.0) + call.share
         return {
             key: round(share, 1)

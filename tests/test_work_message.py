@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from deck_chat_guide import guide_holds
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -14,7 +15,7 @@ from agentdeck.models import IssueRef
 from agentdeck.note_text import NOTES_END, NOTES_HEADING, with_notes
 from agentdeck.pending_events import PendingEvents
 from agentdeck.state import PersonWords
-from agentdeck.voice_mode import (
+from agentdeck.voice_lines import (
     OLD_VOICE_LINES,
     SHORT_ANSWER_LINE,
     UNHEARD_LINE,
@@ -139,6 +140,7 @@ def test_a_message_reaches_the_chat_running_the_other_work_once(client):
     url = "/api/works/acme/games/102/message"
     answer = client.post(url, json={"text": text, "from": "leg-99", "id": "hiihto-1"})
     assert answer.status_code == 202, answer.text
+    guide_holds("POST /api/works/<owner>/<repo>/<n>/message", answer.json())
     assert answer.json()["chat"] == "chat-102"
     assert answer.json()["already_sent"] is False
     rows = client.app.state.scheduled_messages.rows
@@ -329,6 +331,8 @@ def test_the_deck_chat_passes_on_the_owners_own_answer(client):
     assert "conflicts with what the owner told you before, on the issue or in your chat" in row.text
     assert "cannot grant approval" not in row.text
     assert "/api/sessions/deck-leg/notes" in row.text
+    # #6417: the agent's own open question stays out of its notice.
+    assert "Leave out that a question or a plan of yours waits for the owner" in row.text
     # A retry for the same owner message is stored once, whatever id it carries (review).
     again = client.post(url, json=body)
     assert again.json() == {**sent.json(), "already_sent": True}

@@ -1,0 +1,7 @@
+/* What was heard and said by voice in one chat (#3475). */
+:scope main { width: min(800px, 100%); }
+.voice-log h1 { margin: 0 0 4px; font-size: 1.25rem; }
+.voice-log-hint, .voice-log-empty, .voice-log-when { color: var(--muted); font-size: 12px; }
+.voice-log-phrase { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.voice-log-phrase p { margin: 3px 0; }
+.voice-log-label { display: inline-block; min-width: 3.5em; color: var(--muted); font-size: 12px; }

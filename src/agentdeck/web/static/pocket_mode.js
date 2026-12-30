@@ -11,7 +11,7 @@
 // drags it all the way to the right unlocks. A second finger, or letting go early,
 // drops the knob back. Back (the phone's Back gesture) is swallowed while pocket mode
 // is on, as it would leave the chat and so end voice mode. A deploy's reload waits
-// until pocket mode ends (voice_mode.js `AgentDeckVoiceHoldsReload`). Voice mode ending
+// until pocket mode ends (voice.js `AgentDeckVoiceHoldsReload`). Voice mode ending
 // by itself leaves the black screen up; its slider then says voice is off.
 (function () {
   'use strict';

@@ -102,6 +102,7 @@ def write_shared_cache(snapshot: UsageSnapshot, account: Account, cache_dir: Pat
             "month_resets_at": snapshot.month_resets_at.isoformat()
             if snapshot.month_resets_at
             else None,
+            "five_hour_absent": snapshot.five_hour_absent,
         }
         _write_cache_file(usage_cache_path(account, cache_dir), payload)
         # Keep the old path during migration. New readers accept it only when its embedded
@@ -194,6 +195,7 @@ def read_shared_cache(account: Account, cache_dir: Path) -> UsageSnapshot | None
         fetched_at=fetched,
         month_pct=raw.get("month_pct"),
         month_resets_at=_parse_iso(raw.get("month_resets_at")),
+        five_hour_absent=raw.get("five_hour_absent") is True,
     )
 
 

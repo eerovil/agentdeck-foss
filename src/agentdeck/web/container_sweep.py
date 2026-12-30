@@ -357,7 +357,7 @@ class ContainerSweep:
             )
             if podman_error:
                 return self._keep(Report(now, error=podman_error))
-            verdicts = [
+            decided = [
                 containers.decide(
                     c,
                     owner,
@@ -373,6 +373,7 @@ class ContainerSweep:
                 )
                 for c, owner in owners
             ]
+            verdicts = containers.whole_pods(decided)
             stopped = [v.container for v in verdicts if v.stop and await self._ask_stop(v)]
             gone = {c.id for c in stopped}
             left = [v for v in verdicts if v.container.id not in gone]

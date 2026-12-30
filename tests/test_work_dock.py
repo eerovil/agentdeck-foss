@@ -1,10 +1,11 @@
-"""On a phone a chat and its Work are one page (#6187): the chat is docked over its Work, the
-Work comes inside the chat's page, and both are kept current by the chat's one connection."""
+"""On a phone a chat and its Work are one page (#6187): the chat opens first, docked over the
+place its Work is then read into (#6688), and the chat's one connection keeps both current."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import threading
 from dataclasses import replace
@@ -22,37 +23,33 @@ from agentdeck.work import WorkRef
 WORKER = "claude_code:test:worker"
 MANUAL = "claude_code:test:manual"
 IN_PLACE = {"x-agentdeck-session-navigation": "detail"}
-PHONE = IN_PLACE | {"x-agentdeck-with-work": "1"}
-HELD = "<template data-chat-work"
+NAMES_WORK = f'data-chat-work-path="{work_href(ui.WORK.work_id)}"'
 
 
-def test_a_chats_page_carries_its_work_once(tmp_path, monkeypatch, caplog):
-    """A whole page and a phone's in-place open carry the Work; a desktop's in-place open, whose
-    Work is beside it already, and a chat in no Work do not."""
-    app = ui._browser_app(tmp_path)
-    monkeypatch.setattr("agentdeck.web.routes_pages.composer_suggestions", pytest.fail)
-    client = ui._client(app)
-    page = client.get(f"/sessions/{WORKER}")
-    assert page.text.count(HELD) == 1
-    held = page.text.split(HELD, 1)[1].split("</template>", 1)[0]
-    assert f'data-path="{work_href(ui.WORK.work_id)}"' in held
-    assert f'data-work-id="{ui.WORK.work_id}"' in held and 'sse-swap="work-status"' in held
-    assert re.search(r'data-stream="[^"]*sig=epic-[0-9a-f]+', held)
-    assert "X-AgentDeck-With-Work" in page.headers["Vary"]
+def test_a_chats_page_names_its_work_and_never_waits_for_it(tmp_path, monkeypatch, caplog):
+    """O1/O2 (#6688): opening a chat builds no Work. The page says which one to read, for a whole
+    page and an in-place open alike; a pane, a chat of no Work and another deck's name none."""
     from agentdeck.web import routes_pages
 
-    assert "slow chat page" not in caplog.text
+    app = ui._browser_app(tmp_path)
+    monkeypatch.setattr(routes_works, "work_page_view", pytest.fail)
     monkeypatch.setattr(routes_pages, "SLOW_PAGE_MS", -1)
+    client = ui._client(app)
     chat = app.state.app_state.chat_for_session(WORKER)
-    opened = client.get(f"/chats/{chat.chat_id}", headers=PHONE)
-    assert HELD in opened.text
-    assert "slow chat page" in caplog.text and " work=" in caplog.text
-    assert "phases=[lookup=" in caplog.text and "body=" in caplog.text
-    assert "Server-Timing" not in opened.headers
-    assert "navigation=in_place" in caplog.text
-    plain = client.get(f"/sessions/{WORKER}", headers=IN_PLACE)
-    assert HELD not in plain.text and "total;dur=" in plain.headers["Server-Timing"]
-    assert HELD not in client.get(f"/sessions/{MANUAL}").text
+    for path in (f"/sessions/{WORKER}", f"/chats/{chat.chat_id}"):
+        for headers in ({}, IN_PLACE):
+            page = client.get(path, headers=headers)
+            assert page.status_code == 200 and NAMES_WORK in page.text
+            assert "data-chat-work " not in page.text
+            assert "With-Work" not in page.headers["Vary"]
+            assert "X-AgentDeck-Session-Navigation" in page.headers["Vary"]
+    assert "navigation=in_place" in caplog.text and " work=" not in caplog.text
+    assert "data-chat-work-path" not in client.get(f"/sessions/{WORKER}?pane=extra").text
+    assert "data-chat-work-path" not in client.get(f"/sessions/{MANUAL}").text
+    monkeypatch.setattr(routes_works, "other_deck_work", lambda app, ref: object())
+    other = client.get(f"/sessions/{WORKER}").text
+    assert "data-chat-work-path" not in other
+    assert f'<a class="session-work-link" href="{work_href(ui.WORK.work_id)}"' in other
 
 
 @pytest.mark.asyncio
@@ -87,69 +84,12 @@ async def test_chat_keeps_serving_during_suggestion_reads(tmp_path, monkeypatch,
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     ) as client:
-        page = await client.get(path, headers=PHONE if phone else {})
+        page = await client.get(path, headers=IN_PLACE if phone else {})
     assert resumed.is_set()
     assert "Example command" in page.text
-    if mode == "pane":
-        assert HELD not in page.text
-    else:
-        assert HELD in page.text and "phases=[lookup=" in caplog.text
+    if mode != "pane":
         assert " suggestions=" in caplog.text and "composer_suggestions.queue=" in caplog.text
         assert "composer_suggestions.resume=" in caplog.text
-
-
-@pytest.mark.parametrize("how", ["fails", "inner timeout", "is slow", "is gone", "another deck's"])
-@pytest.mark.parametrize("headers", [{}, PHONE])
-@pytest.mark.parametrize("by_chat", [False, True])
-def test_a_chat_opens_without_a_work_that_cannot_be_drawn(
-    tmp_path, monkeypatch, how, caplog, headers, by_chat
-):
-    app = _long_chat(tmp_path)
-    monkeypatch.setattr("agentdeck.web.routes_pages.SLOW_PAGE_MS", -1)
-
-    async def runtime(request):
-        if request.url.path == "/jobs":
-            return httpx.Response(503)
-        assert request.url.path == "/job-evidence"
-        await asyncio.Future()
-
-    async def view(request, ref, *, times):
-        if how == "is slow":
-            times.begin("held.tree")
-            times.begin("full")
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(runtime), base_url="http://test"
-            ) as client:
-                app.state.runtime_http = client
-                queue = await work_view.runtime_queue(app, work_id=ref.work_id, times=times)
-                await work_view.runtime_jobs(app, [ref.work_id], queue=queue, times=times)
-        if how == "inner timeout":
-            raise TimeoutError
-        if how == "fails":
-            raise RuntimeError("no build")
-        return None
-
-    monkeypatch.setattr(routes_works, "CHAT_PAGE_WORK_S", 0.05)
-    if how == "another deck's":
-        monkeypatch.setattr(routes_works, "other_deck_work", lambda app, ref: object())
-    else:
-        monkeypatch.setattr(routes_works, "work_page_view", view)
-    chat = app.state.app_state.chat_for_session(WORKER)
-    path = f"/chats/{chat.chat_id}" if by_chat else f"/sessions/{WORKER}"
-    page = ui._client(app).get(path, headers=headers)
-    assert "composer_suggestions.resume=" in caplog.text and "/compact" in page.text
-    if how == "is slow":
-        assert "outcome=deadline" in caplog.text
-        assert "elapsed=" in caplog.text and "load1=" in caplog.text
-        assert "held.tree=" in caplog.text and "full=" in caplog.text
-        assert "http.jobs=" in caplog.text and "failed.jobs=" in caplog.text
-        assert re.search(r"http\.evidence=[0-9.]+ms\(unfinished\)", caplog.text)
-    if how == "inner timeout":
-        assert "outcome=error" in caplog.text
-    if how == "fails":
-        assert "RuntimeError: no build" in caplog.text
-    assert page.status_code == 200 and HELD not in page.text
-    assert f'<a class="session-work-link" href="{work_href(ui.WORK.work_id)}"' in page.text
 
 
 @pytest.mark.asyncio
@@ -391,13 +331,14 @@ async def test_a_phone_docks_the_chat_over_its_work(tmp_path):
         await page.wait_for_function("window.htmx")
         asked.clear()
         await page.locator(f'[data-work-id="{ui.WORK.work_id}"] a.fr-body').first.click()
-        # The chat over the whole screen (#6337), one connection for both, and the Work not asked
-        # for by itself.
+        # The chat over the whole screen (#6337), one connection for both, the Work read once.
         full = await _settled(page, "full")
         assert full["top"] == 0 and full["atEnd"]
-        assert not [url for url in asked if url.startswith(("/works/", "/events/works/"))]
-        (stream,) = [url for url in asked if url.startswith("/events/sessions/")]
-        assert "&sig=epic-" in stream
+        await page.locator(".phone-work .wd-title").wait_for(state="attached")
+        await page.wait_for_function("document.body.getAttribute('sse-connect').includes('&sig=')")
+        assert [url for url in asked if url.startswith(("/works/", "/events/works/"))] == [
+            work_href(ui.WORK.work_id)]
+        assert "&sig=epic-" in [url for url in asked if url.startswith("/events/sessions/")][-1]
         # A tap on the handle brings the Work in view, half the screen each.
         await page.locator(".dock-handle").click()
         half = await _settled(page, "half")
@@ -496,64 +437,169 @@ async def test_a_phone_docks_the_chat_over_its_work(tmp_path):
         await browser.close()
 
 
+LINES = "() => [...document.querySelectorAll('.session-detail .ev')].map(e => e.innerText)"
+
+
 @pytest.mark.browser
 @pytest.mark.asyncio
-async def test_a_phone_reaches_a_work_its_chat_came_without(tmp_path, monkeypatch):
-    """The Work could not be drawn with the chat: the chat is as it was, and its Work link opens
-    both as one page, chat handle and all (#6242). When that fails too, the link opens the
-    Work's own page, and that page does not lead back. A desktop has no dock."""
+@pytest.mark.parametrize("width", [390, 1440])
+async def test_a_chat_opens_and_is_used_before_its_work(tmp_path, width):
+    """O1-O5 (#6688). With the Work held back the chat is read, scrolled and typed in; the Work
+    then fills its place and leaves all of that, and the chat's lines, as they were. One that
+    fails says so and comes on Try again. One that lands after another chat opened is dropped."""
     from conftest import async_playwright
     from test_web import _live_server
 
-    app = ui._browser_app(tmp_path)
+    app = _long_chat(tmp_path)
     await app.state.work_overview.refresh()
+    phone = width < 1000
+    place = ".phone-work" if phone else ".front-columns > .work-column"
+    answers: list[str] = []
+    gate = [asyncio.Event()]
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
 
-    async def nothing(request, work_id, page):
-        return None
+    async def answer(route):
+        held = gate[0]
+        answers.append("asked")
+        await held.wait()
+        if gate[0] is not held or getattr(held, "fails", False):
+            await route.fulfill(status=500, body="no")
+        else:
+            await route.continue_()
 
-    from agentdeck.web import routes_pages
-
-    real = routes_pages.chat_page_work
-    monkeypatch.setattr(routes_pages, "chat_page_work", nothing)
-    work = work_href(ui.WORK.work_id)
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
+            viewport={"width": width, "height": 844}, service_workers="block"
         )
-        await page.goto(base + "/sessions/" + WORKER)
-        assert await page.locator(".session-layout[data-dock]").count() == 0
-        monkeypatch.setattr(routes_pages, "chat_page_work", real)
-        await page.locator(".session-work-link").click()
-        await page.locator(".session-layout[data-dock=half] .dock-handle").wait_for()
-        await page.close()
 
-        monkeypatch.setattr(routes_pages, "chat_page_work", nothing)
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        await page.goto(base + "/sessions/" + WORKER)
-        await page.locator(".session-work-link").click()
-        await page.wait_for_url("**/*#work")
-        assert await page.locator(".session-layout[data-dock]").count() == 0
-        await page.locator(".session-work-link").click()
-        await page.wait_for_url("**" + work + "#page")
-        await page.locator("body.work-page main.work-main .wd-title").wait_for()
+        async def shot(name):
+            if shots:
+                await page.screenshot(path=f"{shots}/issue-6688-{name}-{width}.png")
+
+        await page.add_init_script(ui._SOURCE_LOG)
+        await page.route(f"**{work_href(ui.WORK.work_id)}", answer)
+        await page.goto(base + "/sessions/" + WORKER + ("#work" if phone else ""))
+        waiting = page.locator(f"{place} [role=status]", has_text="Opening")
+        await waiting.wait_for()
+        box = page.locator("#inject-message")
+        await box.fill("typed before the Work")
+        detail = page.locator(".session-detail")
+        await detail.evaluate("el => { el.scrollTop = 200; }")
         await page.wait_for_timeout(300)
-        assert page.url.endswith("#page")
-        await page.close()
+        state = """() => { const el = document.querySelector('.session-detail');
+          return {top: Math.round(el.scrollTop), left: el.getBoundingClientRect().left,
+                  y: el.getBoundingClientRect().top, width: el.clientWidth,
+                  text: document.getElementById('inject-message').value,
+                  focus: document.activeElement.id}; }"""
+        before, lines = await page.evaluate(state), await page.evaluate(LINES)
+        assert before["text"] and before["focus"] == "inject-message" and len(lines) > 5
+        await shot("1-waiting")
+        # It fails: the place says so, the chat is untouched.
+        gate[0].fails = True
+        gate[0].set()
+        alert = page.locator(f"{place} [role=alert]")
+        await alert.wait_for()
+        assert "The Work could not be shown" in await alert.inner_text()
+        await shot("2-failed")
+        assert await page.evaluate(state) == before
+        gate[0] = asyncio.Event()
+        await alert.locator("button").evaluate("el => el.click()")
+        await waiting.wait_for()
+        gate[0].set()
+        await page.locator(f"{place} .wd-title").wait_for()
+        await page.wait_for_function(f"() => ({ui._SHARED_STREAM})(({ui._OPEN_STREAMS})())")
+        await page.wait_for_timeout(300)
+        assert await page.evaluate(state) == before
+        assert await page.evaluate(LINES) == lines
+        assert await page.evaluate("window.__doubled") == []
+        await shot("3-filled")
 
-        monkeypatch.setattr(routes_pages, "chat_page_work", real)
-        page = await browser.new_page(
-            viewport={"width": 1440, "height": 900}, service_workers="block"
-        )
-        asked: list[str] = []
-        page.on("request", lambda request: asked.append(request.url.removeprefix(base)))
-        await page.goto(base + "/sessions/" + WORKER)
-        # The page's own copy fills the desktop's Work column, on the chat's connection.
-        await page.locator(".work-column .work-main .wd-title").wait_for()
-        assert not [url for url in asked if url == work or url.startswith("/events/works/")]
-        assert await page.locator(".dock-handle, .phone-work").count() == 0
+        # Another chat opened first: the late Work goes nowhere.
+        gate[0] = asyncio.Event()
+        answers.clear()
+        await (page.reload() if phone else page.goto(base + "/sessions/" + WORKER))
+        await waiting.wait_for(state="attached")
+        if phone:
+            await page.evaluate(
+                "path => AgentDeckSessionNavigation.open(path)", "/sessions/" + MANUAL)
+            await page.locator(f'.session-detail[data-session-key="{MANUAL}"]').wait_for()
+        else:
+            await page.locator(
+                f'.front-rows [data-work-id="{ui.OTHER.work_id}"] a.fr-body').first.click()
+            await page.locator(
+                f'{place} .work-main[data-work-id="{ui.OTHER.work_id}"]').wait_for()
+        gate[0].set()
+        await page.wait_for_timeout(300)
+        assert await page.locator(f'.work-main[data-work-id="{ui.WORK.work_id}"]').count() == 0
+        assert answers == ["asked"]
+        await browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_a_pressed_row_shows_its_chat_before_its_work(tmp_path):
+    """O3 (#6688): on a computer the chat stands beside the loading Work, is read once, and is
+    left alone when the Work comes; a Work that fails leaves the chat and says so, also when
+    it fails before the chat is there (O4)."""
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    app = _long_chat(tmp_path)
+    await app.state.work_overview.refresh()
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        for fails, first in ((False, False), (True, False), (True, True)):
+            page = await browser.new_page(
+                viewport={"width": 1440, "height": 900}, service_workers="block"
+            )
+            await page.add_init_script(ui._SOURCE_LOG)
+            asked: list[str] = []
+            page.on("request", lambda request, asked=asked: asked.append(
+                request.url.removeprefix(base)))
+            gate, chat = asyncio.Event(), asyncio.Event()
+
+            async def hold_chat(route, *, chat=chat):
+                await chat.wait()
+                await route.continue_()
+
+            async def answer(route, *, gate=gate, fails=fails):
+                await gate.wait()
+                await (route.fulfill(status=500, body="no") if fails else route.continue_())
+
+            await page.route(f"**{work_href(ui.WORK.work_id)}", answer)
+            await page.goto(base + "/")
+            await page.wait_for_function("window.htmx")
+            await page.route(re.compile("/(chats|sessions)/"), hold_chat)
+            asked.clear()
+            row = page.locator(f'[data-work-id="{ui.WORK.work_id}"] a.fr-body').first
+            if first:
+                async with page.expect_response(f"**{work_href(ui.WORK.work_id)}"):
+                    gate.set()
+                    await row.click()
+                await page.wait_for_timeout(300)
+                assert await page.locator(".session-detail").count() == 0
+            else:
+                await row.click()
+            chat.set()
+            await page.locator(f'.session-detail[data-session-key="{WORKER}"]').wait_for()
+            assert await page.locator(".work-column[data-work-loading]").count() == 1
+            await page.locator("#inject-message").fill("typed before the Work")
+            gate.set()
+            if fails:
+                await page.locator(".work-column [role=alert]").wait_for()
+            else:
+                await page.locator(".work-column .wd-title").wait_for()
+                await page.wait_for_function(
+                    f"() => ({ui._SHARED_STREAM})(({ui._OPEN_STREAMS})())")
+            await page.wait_for_timeout(300)
+            assert await page.locator("#inject-message").input_value() == "typed before the Work"
+            assert await page.evaluate("document.activeElement.id") == "inject-message"
+            assert len([u for u in asked if u.startswith(("/chats/", "/sessions/"))]) == 1
+            assert await page.evaluate("decodeURIComponent(location.pathname)") == (
+                "/works/" + ui.WORK.work_id)
+            assert await page.evaluate("window.__doubled") == []
+            await page.close()
         await browser.close()
 
 
@@ -597,11 +643,10 @@ def _epic_app(tmp_path):
 @pytest.mark.browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize("width", [390, 1440])
-async def test_an_epics_line_opens_its_other_parts_in_place(tmp_path, monkeypatch, width):
+async def test_an_epics_line_opens_its_other_parts_in_place(tmp_path, width):
     """One line over the Work; its list opens another part's Work and chat in place, keeping a
-    phone's chat at its size; Back leaves it; a live change leaves an open list open; a part whose
-    chat comes without its Work: its Work link asks for the Work in view (`#work`, #6242, #6337);
-    a part with no chat opens as a Work by itself."""
+    phone's chat at its size; Back leaves it; a live change leaves an open list open; a part with
+    no chat opens as a Work by itself."""
     from conftest import async_playwright
     from test_web import _live_server
 
@@ -648,22 +693,6 @@ async def test_an_epics_line_opens_its_other_parts_in_place(tmp_path, monkeypatc
         if phone:
             await work(ui.WORK).wait_for()
             await page.locator(f'.session-detail[data-session-key="{WORKER}"]').wait_for()
-
-            async def nothing(request, work_id, page):
-                return None
-
-            with monkeypatch.context() as patch:
-                patch.setattr("agentdeck.web.routes_pages.chat_page_work", nothing)
-                await fold.locator("summary").click()
-                await fold.locator(f'[data-epic-part="{ui.OTHER.work_id}"] a').click()
-                await chat.wait_for()
-                assert await page.locator(".phone-work").count() == 0
-                href = await chat.locator(".session-work-link").get_attribute("href")
-                assert href.endswith(work_href(ui.OTHER.work_id) + "#work")
-                assert await page.evaluate("window.__same") is True
-            await page.go_back()
-            await work(ui.WORK).wait_for()
-            await page.locator(f'.session-detail[data-session-key="{WORKER}"]').wait_for()
         else:
             await work(EPIC).wait_for()  # on a computer Back from a part is its epic (#3691)
 
@@ -678,15 +707,15 @@ async def test_an_epics_line_opens_its_other_parts_in_place(tmp_path, monkeypatc
 @pytest.mark.browser
 @pytest.mark.asyncio
 async def test_a_computer_opens_a_work_and_its_chat_with_one_load(tmp_path):
-    """The computer's columns are the phone's page laid out wide: a press asks for the chat
-    alone and one connection keeps both; another Work's chat, or none, leaves the Work a
-    connection of its own; and a chat that fails leaves the Work live."""
+    """The computer's columns are the phone's page laid out wide: a press asks for the chat and
+    its Work once each and one connection keeps both; another Work's chat, or none, leaves
+    the Work a connection of its own; and a chat that fails leaves the Work live."""
     from conftest import async_playwright
     from test_web import _live_server
 
     app = _long_chat(tmp_path)
     await app.state.work_overview.refresh()
-    open_streams = f"""() => ({ui._OPEN_STREAMS})().filter(u => u !== '/events?view=works')"""
+    open_streams = f"""() => ({ui._OPEN_STREAMS})().filter(u => u !== '/events?view=works-chats')"""
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page(
@@ -703,7 +732,8 @@ async def test_a_computer_opens_a_work_and_its_chat_with_one_load(tmp_path):
         await page.locator(f'.session-detail[data-session-key="{WORKER}"]').wait_for()
         shared = f"() => ({ui._SHARED_STREAM})(({open_streams})())"
         await page.wait_for_function(shared)
-        assert not [url for url in asked if url.startswith(("/works/github", "/events/works/"))]
+        assert [url for url in asked if url.startswith(("/works/github", "/events/works/"))] == [
+            work_href(ui.WORK.work_id)]
         title = page.locator(".work-column .wd-title")
 
         async def follows(name):

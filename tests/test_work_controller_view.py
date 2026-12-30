@@ -19,11 +19,12 @@ import pytest
 from test_work_actions import _client, _post, _route_app
 from test_work_attention import PR, WORK, _ask, _row
 
-from agentdeck import work_chats
+from agentdeck import work_chats, work_tree, work_waits
 from agentdeck.wake_on import KIND_PULL_REQUEST, KIND_TIME, WakeRequest
 from agentdeck.web import routes_works, work_view
 from agentdeck.web.routes_works import _controller_json
 from agentdeck.web.work_view import WorkDetail, _linked_output, _with_controller
+from agentdeck.work import WorkRef
 from agentdeck.work_actions import LABELS, MERGE, RETIRED_ACTIONS, TRIED_OK, buttons
 from agentdeck.work_attention import (
     NEEDS_ANSWER,
@@ -35,7 +36,7 @@ from agentdeck.work_attention import (
 from agentdeck.work_controller import view as cv
 from agentdeck.work_date import WorkDate, waiting_text
 from agentdeck.work_facts import Registration, work_facts
-from agentdeck.work_overview import WorkChat, build_work_card
+from agentdeck.work_overview import WorkChat, _card_waits, build_work_card
 from agentdeck.work_story import (
     ACTIVE,
     AGENT_IDLE,
@@ -53,9 +54,27 @@ from agentdeck.work_story import (
     front_sections,
     work_status,
 )
+from agentdeck.work_waits import Wait
 
 LINK = f"{WORK.repository}#7"
 _NOW = datetime(2026, 12, 19, tzinfo=UTC)
+PARKED = Wait(work_waits.NOBODY, work_waits.PARKED, "Parked until you write")
+
+
+def _of(wait):
+    """A card's waits with this wake-on alone, or none."""
+    return () if wait is None else (work_waits.of_wake_on(wait),)
+
+
+def _own(record=None, attention=(), job_pending=False, open_parts=False):
+    return tuple(
+        _card_waits(record, attention, job_pending=job_pending, open_parts=open_parts)
+    )
+
+
+def _soon():
+    until = datetime.now(UTC) + timedelta(minutes=2)
+    return Wait(work_waits.AGENT, work_waits.HANDOVER, "a message on its way to it", until=until)
 
 
 def _view(status, *blockers, ready=None, pulls=((LINK, "open"),), known=True, why=""):
@@ -225,25 +244,18 @@ def test_every_screen_shows_the_controllers_status(view, section, category, show
     templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
     render.register_filters(templates)
 
-    # The front-page row (both layouts draw it) offers the same Merge.
-    front = templates.get_template("partials/work_front.html").make_module(
-        {"work_overview": SimpleNamespace(front=SimpleNamespace(one_repository=True))}
-    )
-    drawn = str(front.row(row))
-    row_controls = [(a, c) for a, c in shown if a == MERGE]
-    assert [(b.action, b.confirmed) for b in row.controlled] == row_controls
-    for action, confirmed in row_controls:
-        assert f'data-front-action="{action}"' in drawn
-        if confirmed:
-            assert f'name="confirmed" value="{confirmed}"' in drawn
-    if not row_controls:
-        assert 'data-front-action="merge"' not in drawn
     detail = WorkDetail(card, None, ())
     html = templates.get_template("partials/work_detail.html").render(
         section="status", detail=detail, status=status
     )
+    for action, confirmed in shown:
+        if action == MERGE:
+            assert f'data-front-action="{action}"' in html
+            assert f'name="confirmed" value="{confirmed}"' in html
+    if not any(action == MERGE for action, _ in shown):
+        assert 'data-front-action="merge"' not in html
     if view.early_merge and not view.agent_working:
-        assert "Merge when ready" in drawn and "Merge when ready" in html
+        assert "Merge when ready" in html
         assert 'name="confirmed" value="3"' in html
     assert f'data-work-controller="{view.status if view.known else "unknown"}"' in html
     # The owner's blockers in the status box, but the one it says in words (#5899, #5948); what
@@ -299,7 +311,7 @@ def test_an_agents_move_is_working_only_while_a_chat_runs():
         return status, sections
 
     agent = _view("working", FAILED)
-    status, sections = shown(agent, 0, parked_label=True)
+    status, sections = shown(agent, 0, waits=(_soon(),))
     assert (status.tone, status.kind, status.headline) == (
         IDLE,
         AGENT_IDLE,
@@ -352,7 +364,7 @@ def test_an_idle_agents_wake_up_is_what_its_work_says():
     merge = replace(timed, kind=KIND_PULL_REQUEST, repository="o/r", number=5, note="")
 
     def shown(view, wait, working=0):
-        card = replace(_card(view), wait=wait, working_count=working)
+        card = replace(_card(view), waits=_of(wait), working_count=working)
         return work_status(card), front_row(card, current=True)
 
     approval = replace(timed, note="workspace approval")
@@ -360,7 +372,7 @@ def test_an_idle_agents_wake_up_is_what_its_work_says():
     action = ("action needed before live check", WORK.work_id, "owner", "Sign in and reply.")
     for blocker, tone in ((pending, IDLE), (action, ATTENTION)):
         view = _view("blocked", blocker, pulls=((LINK, "merged"),))
-        card = replace(_card(view, rows={PR.lower(): _row("merged")}), wait=approval)
+        card = replace(_card(view, rows={PR.lower(): _row("merged")}), waits=_of(approval))
         html = _page(card)
         assert work_status(card).tone == tone
         assert blocker[-1] in html and blocker[-1] in front_row(card, current=True).reason
@@ -368,11 +380,11 @@ def test_an_idle_agents_wake_up_is_what_its_work_says():
         assert "Release blocked" not in html
         assert "reply.." not in html
         if blocker == pending:
-            other = replace(card, wait=timed)
+            other = replace(card, waits=_of(timed))
             assert "workspace approval" in front_row(other, current=True).reason
             assert timed.note in _page(other)
             stopped = replace(
-                card, wait=None, said="Open the app.", said_more="Turn on notifications."
+                card, waits=(), said="Open the app.", said_more="Turn on notifications."
             )
             page = _page(stopped)
             assert "No check is scheduled" in page
@@ -381,13 +393,13 @@ def test_an_idle_agents_wake_up_is_what_its_work_says():
     agent = _view("working", FAILED)
     for wait, said in (
         (timed, f"{waiting_text(at, at)}: the first refresh after the deploy."),
-        (merge, "Waiting for pull request o/r#5."),
+        (merge, "For pull request o/r#5."),
     ):
         status, row = shown(agent, wait)
         assert (status.headline, status.kind, status.tone) == ("Waiting", AGENT_IDLE, IDLE)
         assert (status.summary, status.next) == (said, "")
         assert row.reason == said.rstrip(".") and front_sections([row]).waiting == (row,)
-        assert said in _page(replace(_card(agent), wait=wait))
+        assert said in _page(replace(_card(agent), waits=_of(wait)))
     for view, working in (
         (agent, 1),
         (_view("blocked", FAILED, CLOSED), 0),
@@ -396,6 +408,51 @@ def test_an_idle_agents_wake_up_is_what_its_work_says():
     ):
         (status, row), (was, row_was) = shown(view, timed, working), shown(view, None, working)
         assert (status, row.reason, row.section) == (was, row_was.reason, row_was.section)
+
+
+def test_an_idle_agents_background_run_is_what_its_work_says():
+    """#6429: a command the agent left running wakes it, so its Work waits for that by name;
+    whatever comes before an agent's wait still does."""
+    until = datetime.now(UTC) + timedelta(hours=1)
+    run = Wait("program", work_waits.COMMAND, "its background run: Compare both versions",
+               until=until)
+    said = "For its background run: Compare both versions."
+
+    def shown(view, **changed):
+        card = replace(_card(view), **{"waits": (run,), **changed})
+        return work_status(card), front_row(card, current=True), card
+
+    agent = _view("working", FAILED)
+    status, row, card = shown(agent)
+    assert (status.headline, status.kind, status.tone) == ("Waiting", AGENT_IDLE, IDLE)
+    assert (status.summary, status.next, status.you) == (said, "", "Nothing needed")
+    sections = front_sections([row])
+    assert sections.waiting == (row,) and sections.active == () and row.reason == said[:-1]
+    assert said in _page(card)
+    # A failed live check stays readable behind it.
+    live = ("live check failed", WORK.work_id, "agent", "fix the export")
+    status, _, card = shown(_view("blocked", live, pulls=((LINK, "merged"),)))
+    assert status.summary == said and "fix the export" in status.summary_more
+    # Steps for the person come first and name the run.
+    status, row, _ = shown(agent, person_items=("Log in.",))
+    assert (status.kind, status.detail, row.section) == (
+        PERSON_STEPS, f"Waiting f{said[1:]}", NEEDS_YOU
+    )
+    wait = WakeRequest(
+        id="w", session_key="claude_code:alt:one", chat_id="claude_code:alt:one",
+        kind=KIND_PULL_REQUEST, repository="o/r", number=5, deadline=0.0,
+    )
+    for view, changed in (
+        (agent, {"working_count": 1}),
+        (agent, {"waits": _of(wait)}),
+        (agent, {"waits": (PARKED,), "parked_label": True}),
+        (agent, {"attention": (_ask(),)}),
+        (_view("blocked", FAILED, CLOSED), {}),
+        (_view("in review", TESTS), {}),
+    ):
+        waits = changed.pop("waits", ())
+        both = shown(view, waits=work_waits.ordered((run, *waits)), **changed)[0]
+        assert both == shown(view, waits=waits, **changed)[0]
 
 
 def test_a_stopped_agent_that_nothing_will_wake_is_the_persons_turn():
@@ -432,25 +489,24 @@ def test_a_stopped_agent_that_nothing_will_wake_is_the_persons_turn():
     recovering = replace(_ask(), asks=False, question="", interaction="", recovering=True)
     for view, changed in (
         (draft, {"working_count": 1}),
-        (draft, {"wait": wait}),
-        (draft, {"attention": (recovering,)}),
-        (draft, {"open_parts": True}),
-        (draft, {"parked_label": True}),
-        (draft, {"scheduled": True}),
+        (draft, {"waits": _of(wait)}),
+        (draft, {"attention": (recovering,), "waits": _own(attention=(recovering,))}),
+        (draft, {"waits": _own(open_parts=True)}),
+        (draft, {"waits": (PARKED,), "parked_label": True}),
+        (draft, {"waits": _own({"labels": ["scheduled"]}), "scheduled": True}),
         (draft, {"date": date}),
         # The deck itself starts it again: a message on its way, or the next restart (#6257).
-        (draft, {"resumes_until": datetime.now(UTC) + timedelta(minutes=2)}),
+        (draft, {"waits": (_soon(),)}),
         (_view("in review", TESTS), {}),
     ):
         status, row, _ = shown(view, **changed)
         assert row.section != NEEDS_YOU, changed
     # The owner's own press comes first.
-    until = datetime.now(UTC) + timedelta(minutes=2)
-    for soon in (None, until):
-        status, row, _ = shown(_view("blocked", PRESS, ready=3), resumes_until=soon)
+    for soon in ((), (_soon(),)):
+        status, row, _ = shown(_view("blocked", PRESS, ready=3), waits=soon)
         assert status.kind != YOUR_TURN and row.attention.category == READY_FOR_MERGE
         # So does a question the agent left open.
-        _, row, _ = shown(draft, attention=(_ask(),), resumes_until=soon)
+        _, row, _ = shown(draft, attention=(_ask(),), waits=soon)
         assert (row.section, row.attention.category) == (NEEDS_YOU, NEEDS_ANSWER)
 
 
@@ -468,7 +524,7 @@ def test_steps_listed_for_the_person_need_them_whatever_else_the_work_waits_for(
         card = replace(_card(view), said="All done.", **{**steps, **changed})
         return work_status(card), front_row(card, current=True), card
 
-    for changed in ({}, {"wait": wait}):
+    for changed in ({}, {"waits": _of(wait)}):
         status, row, card = shown(draft, **changed)
         assert (status.kind, status.tone) == (PERSON_STEPS, ATTENTION)
         assert (row.section, row.attention.category) == (NEEDS_YOU, NEEDS_ANSWER)
@@ -479,9 +535,9 @@ def test_steps_listed_for_the_person_need_them_whatever_else_the_work_waits_for(
     # Any other wait is named under the step too, the wake-on first.
     for view, changed, named in (
         (_view("in review", TESTS), {}, "tests running"),
-        (draft, {"job_pending": True}, "Waiting for its queued job."),
-        (draft, {"open_parts": True}, "Waiting for its open sub-issues."),
-        (_view("in review", TESTS), {"wait": wait}, "Waiting for "),
+        (draft, {"waits": _own(job_pending=True)}, "Waiting for its queued job."),
+        (draft, {"waits": _own(open_parts=True)}, "Waiting for its open sub-issues."),
+        (_view("in review", TESTS), {"waits": _of(wait)}, "Waiting for "),
     ):
         status, _row_shown, card = shown(view, **changed)
         assert status.kind == PERSON_STEPS and named in status.detail
@@ -510,7 +566,7 @@ def test_steps_that_surface_after_a_hold_give_one_notice_and_one_wake(tmp_path, 
     )
     hold = {
         "date": {"date": WorkDate(WORK.work_id, "set", now + timedelta(days=1))},
-        "parked": {"parked_label": True},
+        "parked": {"parked_label": True, "waits": (PARKED,)},
     }[held_by]
     app = SimpleNamespace(state=SimpleNamespace(control_db=Db(tmp_path / "control.sqlite3")))
     app.state.control_db.start_work_stops(now - timedelta(days=9))
@@ -547,7 +603,7 @@ def test_steps_that_surface_after_a_hold_give_one_notice_and_one_wake(tmp_path, 
     assert tick(replace(card, controller=cv.unknown("restarting")), later) == (1, 1)
     assert tick(card, later) == (1, 1)
     # So does a list that could not be read right after a deploy.
-    assert tick(replace(card, person_items=(), job_pending=True), later) == (1, 1)
+    assert tick(replace(card, person_items=(), waits=_own(job_pending=True)), later) == (1, 1)
     assert tick(card, later) == (1, 1)
 
 
@@ -896,7 +952,6 @@ def test_a_chats_question_keeps_its_path_and_the_owners_press_stays():
         (MERGE, "3"),
         ("answer", ""),
     ]
-    assert [b.action for b in row.controlled] == [MERGE]
     # With the Controller's status unknown (a restart, a failed read), the question stays in
     # Needs you, and no control that needs the Controller's decision is offered.
     for view in (_view("", known=False, why=cv.UNREACHABLE), _view("", known=False, why=cv.COLD)):
@@ -904,7 +959,6 @@ def test_a_chats_question_keeps_its_path_and_the_owners_press_stays():
         row = front_row(cold, current=True)
         assert row.section == NEEDS_YOU and row.attention.category == NEEDS_ANSWER
         assert MERGE not in {b.action for b in buttons(cold, row.attention)}
-        assert row.controlled == ()
     # The blocker's words never show the Work's own id.
     assert "github_issue:" not in work_status(_card(_view("blocked", PRESS, ready=3))).summary
 
@@ -956,14 +1010,14 @@ def test_a_live_check_request_is_back_when_the_agent_stops_without_a_new_result(
     assert sections == [NEEDS_YOU, IN_PROGRESS, NEEDS_YOU]
 
 
-def _page(card, section="status"):
+def _page(card, section="status", tree=None):
     from fastapi.templating import Jinja2Templates
 
     from agentdeck.web import render
 
     templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
     render.register_filters(templates)
-    detail = WorkDetail(card, operator_attention(card, work_status(card)), ())
+    detail = WorkDetail(card, operator_attention(card, work_status(card)), (), tree=tree)
     return templates.get_template("partials/work_detail.html").render(
         section=section, detail=detail, status=work_status(card)
     )
@@ -1081,6 +1135,39 @@ def test_a_completed_work_still_shows_what_its_agent_listed_and_finish_drops_it(
     going = replace(_card(_view("blocked", ("draft", LINK, "agent", ""))), person_items=asked)
     row = front_row(going, current=True)
     assert "finish" not in [b.action for b in buttons(going, row.attention)]
+
+
+def test_each_question_listed_on_a_closing_or_completed_work_notifies_once(tmp_path):
+    """#6598: one listed seconds before the Work completed, and the next one after the person
+    answered it there, each notify once."""
+    from agentdeck.db import Db
+
+    app = SimpleNamespace(state=SimpleNamespace(control_db=Db(tmp_path / "control.sqlite3")))
+    now = datetime.now(UTC)
+    app.state.control_db.start_work_stops(now - timedelta(days=9))
+    sent, bodies = set(), []
+
+    def tick(second, *asked, status="completed"):
+        nonlocal sent
+        at = now + timedelta(seconds=second)
+        card = replace(_card(_view(status)), person_items=asked, last_activity=at)
+        if status == "completed":
+            card = replace(card, work_state="done")
+        rows = work_view._mark_stops(app, [front_row(card, current=False)], at)
+        needing = tuple(row for row in rows if row.section == NEEDS_YOU)
+        view = SimpleNamespace(front=FrontSections(needs_you=needing), degraded=())
+        sends, sent = work_view.needs_you_pushes(view, sent, now=at)
+        bodies.extend(item.body for item in sends)
+        return len(bodies)
+
+    assert tick(0, status="working") == 0
+    assert tick(3) == 0  # completed, its question not read yet
+    assert tick(6, "Shall I file an issue?") == 1
+    assert tick(60, "Shall I file an issue?") == 1
+    assert tick(700) == 1  # the person answered: their message cleared the list
+    assert tick(800, "Shall I fix the grading?") == 2
+    assert tick(900, "Shall I fix the grading?") == 2
+    assert "file an issue" in bodies[0] and "fix the grading" in bodies[1]
 
 
 def test_an_unstarted_controller_work_offers_start():
@@ -1289,7 +1376,7 @@ async def test_the_works_chat_is_the_one_the_controller_started_on_its_current_l
 
     def groups() -> list[str]:
         front = app.state.work_overview.overview.front
-        names = ("needs_you", "active", "waiting", "testing", "live", "finished")
+        names = ("needs_you", "active", "waiting", "finished")
         return [n for n in names if any(r.card.work_id == WORK.work_id for r in getattr(front, n))]
 
     # Its group is the one the Controller's status gives: working, then completed.
@@ -1306,3 +1393,213 @@ async def test_the_works_chat_is_the_one_the_controller_started_on_its_current_l
     listed = await works_index_context(app, fresh=True)
     assert [row.work_id for row in listed["recent"]].count(WORK.work_id) == 1
     assert WORK.work_id not in [row.work_id for row in listed["active"]]
+
+
+# --- the last known state, while the Controller does not answer (#6699) -------------------------
+
+
+def _controller_app():
+    settings = SimpleNamespace(
+        enabled=True, repositories=(SimpleNamespace(repository=WORK.repository),)
+    )
+    return SimpleNamespace(state=SimpleNamespace(config=SimpleNamespace(work_controller=settings)))
+
+
+async def _down(_app, _ids):
+    raise TimeoutError
+
+
+def _answers(raw):
+    async def call(_app, ids):
+        return dict.fromkeys(ids, raw)
+
+    return call
+
+
+WAITS = {
+    "status": "waiting for Merge",
+    "ready_seq": 3,
+    "links": [LINK],
+    "blockers": [dict(zip(("cause", "subject", "party", "next_step"), PRESS, strict=True))],
+}
+
+
+def test_a_failed_read_keeps_the_last_state_marked_until_it_is_too_old(monkeypatch, caplog):
+    app = _controller_app()
+
+    def read(call):
+        monkeypatch.setattr(cv, "_call", call)
+        asyncio.run(cv.read_views(app, [WORK.work_id]))
+        return cv.view_of(app, WORK.work_id)
+
+    fresh = read(_answers(WAITS))
+    assert fresh.known and fresh.old_since is None
+    at = app.state.controller_views_read[WORK.work_id]
+    for _ in range(2):  # the age is the good read's, however many fail after it
+        assert read(_down) == replace(fresh, old_since=at)
+    assert "could not be read: TimeoutError" in caplog.text
+    assert read(_answers(WAITS)) == fresh
+
+    began = datetime.now(UTC)
+    for age, kept in (
+        (cv.KEPT_FOR - timedelta(seconds=1), True),
+        (cv.KEPT_FOR, False),
+        (cv.KEPT_FOR + timedelta(seconds=1), False),
+    ):
+        shown = cv._kept(fresh, began - age, began, began)
+        assert (shown == cv.unknown(cv.UNREACHABLE)) is not kept, age
+
+    # Not decided, never read: nothing to keep. Never ran shows no state of the Controller's.
+    assert read(_answers(None)) == cv.unknown(cv.COLD)
+    assert read(_down) == cv.unknown(cv.UNREACHABLE)
+    assert read(_answers({"not_run": True})) == read(_down) == cv.unknown(cv.NOT_RUN)
+
+
+def test_a_failed_read_never_ages_an_answer_that_came_while_it_ran(monkeypatch):
+    app = _controller_app()
+
+    async def slow(_app, _ids):
+        monkeypatch.setattr(cv, "_call", _answers(WAITS))
+        await cv.read_views(app, [WORK.work_id])
+        raise TimeoutError
+
+    monkeypatch.setattr(cv, "_call", slow)
+    asyncio.run(cv.read_views(app, [WORK.work_id]))
+    shown = cv.view_of(app, WORK.work_id)
+    assert shown.known and shown.old_since is None
+
+
+def test_only_the_works_whose_part_of_the_read_failed_are_old(monkeypatch):
+    app = _controller_app()
+    ids = [f"github_issue:{WORK.repository}#{n}" for n in (1, 2)]
+    monkeypatch.setattr(cv, "CHUNK", 1)
+    monkeypatch.setattr(cv, "_call", _answers(WAITS))
+    asyncio.run(cv.read_views(app, ids))
+
+    async def first_only(_app, asked):
+        if asked == ids[:1]:
+            return dict.fromkeys(asked, WAITS)
+        raise TimeoutError
+
+    monkeypatch.setattr(cv, "_call", first_only)
+    asyncio.run(cv.read_views(app, ids))
+    assert [cv.view_of(app, w).old_since is None for w in ids] == [True, False]
+
+
+def _rows_markup(card, row):
+    from fastapi.templating import Jinja2Templates
+
+    from agentdeck.web import render
+
+    templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
+    render.register_filters(templates)
+    front = templates.get_template("partials/work_front.html").make_module(
+        {"work_overview": SimpleNamespace(front=front_sections([row]))}
+    )
+    chats = templates.get_template("partials/chat_rows.html").module
+    ref = WorkRef(WORK.repository, 1)
+    line = work_tree.tree_line(ref, ref, title="Part", state="open", row=row, href="#")
+    tree = work_tree.WorkTree(children=(line,))
+    return {
+        "inbox": str(front.card(row)),
+        "messenger": str(chats.row(work_chats.chat_row(row), "r")),
+        "page": _page(card),
+        "sub-issues": _page(card, "tree", tree),
+        "parts menu": _page(card, "epic", tree),
+    }
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        _view("waiting for Merge", PRESS, ready=3),
+        replace(_view("in review", ready=3), early_merge=True),
+        _view("blocked", ACTION),
+        _view("completed"),
+    ],
+    ids=["press", "early", "live-check", "completed"],
+)
+def test_an_old_state_keeps_its_place_says_its_age_and_offers_no_merge(view):
+    old = replace(view, old_since=_NOW)
+    was, card = _card(view), _card(old)
+    before, row = front_row(was, current=True), front_row(card, current=True)
+    assert (row.section, work_status(card)) == (before.section, work_status(was))
+    assert getattr(row.attention, "category", None) == getattr(before.attention, "category", None)
+    assert row.revision != before.revision
+
+    now_shown = _rows_markup(was, before)
+    for place, html in _rows_markup(card, row).items():
+        assert "last known" in html.lower() and _NOW.isoformat() in html, place
+        assert "last known" not in now_shown[place].lower(), place
+        assert 'data-front-action="merge"' not in html, place
+    assert MERGE not in {b.action for b in buttons(card, row.attention, page=True)}
+    assert not old.close_left
+
+    answer = asyncio.run(_controller_json(None, WORK, card))
+    assert (answer["known"], answer["status"]) == (True, view.status)
+    assert answer["last_known_at"] == _NOW.isoformat()
+
+
+def test_an_old_state_offers_no_finish_and_no_close(tmp_path, monkeypatch):
+    from agentdeck.work_actions import finish_control
+    from agentdeck.work_attention import CLOSE, FINISH, ISSUE_CLOSED
+
+    def closing(view, **changed):
+        # Its closed issue waits for Finish, as a completed Work's agent left a step.
+        changed = {"work_state": "done", "awaiting_finish": True, **changed}
+        card = replace(_card(view, rows={PR.lower(): _row("merged")}), **changed)
+        return card, front_row(card, current=True)
+
+    fresh = _view("completed", pulls=((LINK, "merged"),))
+    old = replace(fresh, old_since=_NOW)
+    steps = {"person_items": ("log in",)}
+    card, row = closing(fresh, **steps)
+    assert FINISH in row.attention.actions
+    card, row = closing(old, **steps)
+    assert FINISH not in row.attention.actions and finish_control(card, row.attention) is None
+
+    waiting = SimpleNamespace(category=ISSUE_CLOSED, actions=(FINISH,))
+    for view, offered in ((fresh, True), (old, False), (cv.unknown(cv.UNREACHABLE), False)):
+        card, row = closing(view)
+        assert bool(replace(row, attention=waiting).finish_all_id) is offered
+        merged = replace(card, work_state="open", awaiting_finish=False, attention=(_ask(),))
+        asked = operator_attention(merged, work_status(merged))
+        assert (CLOSE in asked.actions) is offered
+
+    # A press left on an open page, too, also once the state is too old to show.
+    app, _gh, holder = _route_app(tmp_path, monkeypatch, lambda: closing(old)[0])
+    url = f"/works/{WORK.work_id.replace('#', '%23')}/visibility"
+    for view in (old, cv.unknown(cv.UNREACHABLE)):
+        holder["card"] = closing(view)[0]
+        answer = _client(app).post(url, data={"action": "finish"})
+        assert answer.status_code == 409 and "does not answer" in answer.text
+    assert app.state.control_db.work_signoffs() == {}
+
+
+def test_a_work_page_built_during_a_silence_is_built_again_after_a_while():
+    """The Controller's answer moves no key of the page, so the page asks again itself."""
+    fresh = _view("working")
+    for view, silent in (
+        (fresh, False),
+        (replace(fresh, old_since=_NOW), True),
+        (cv.unknown(cv.UNREACHABLE), True),
+        (cv.unknown(cv.COLD), False),
+    ):
+        build = routes_works.WorkPageBuild(("k",), (), {}, card=_card(view))
+        assert build.stands(("k",)) and not build.stands(("other",))
+        waited = work_view.SILENT_RETRY.total_seconds() + 1
+        later = replace(build, built_s=build.built_s - waited)
+        assert later.stands(("k",)) is not silent
+
+
+def test_an_old_state_never_newly_says_the_agent_stopped():
+    """Nor is the agent asked: ``_settled`` holds the Work before its ask."""
+    idle = _view("working", ("needs Ready", WORK.work_id, "agent", "report Ready"))
+    old = _card(replace(idle, old_since=_NOW))
+    assert work_status(old).kind == YOUR_TURN
+    app = SimpleNamespace(state=SimpleNamespace(work_status_points={}))
+    held = work_view._settled(app, old)
+    assert work_status(held).kind == AGENT_IDLE and held.ask_stopped is None
+    logged = SimpleNamespace(kind=YOUR_TURN, section=NEEDS_YOU)
+    app.state.work_status_points = {WORK.work_id: logged}
+    assert work_status(work_view._settled(app, old)).kind == YOUR_TURN

@@ -22,7 +22,7 @@ from agentdeck.jobs import (
 from agentdeck.models import TranscriptEvent
 from agentdeck.pending_events import with_notes
 from agentdeck.scheduled_messages import ScheduledMessage
-from agentdeck.voice_mode import VOICE_LINE_FI
+from agentdeck.voice_lines import VOICE_LINE_FI
 from agentdeck.web.render import register_filters, render_transcript_events
 
 TS = datetime(2026, 10, 16, 14, 23, tzinfo=UTC)

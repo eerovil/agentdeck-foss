@@ -1,0 +1,44 @@
+=== replay
+why: Made-up test data does not show what real data does to a rule.
+issue: #4654
+asked: owner
+when: Before you report Ready on a change to a rule, match, calculation, sync or backfill on real data.
+
+A replay runs a changed rule over past production data, saving nothing, and
+compares each result with what turned out right. Tests with data you made up
+cannot show what real data does to a rule.
+
+- Worth suggesting sometimes, not on every change: a changed rule, match,
+  calculation, sync or backfill that decides what happens to real data, when its
+  past inputs are stored and you can name an independent answer. Not for look,
+  text, a refactor, a new feature with no past data, inputs nobody kept, or a
+  project whose production data you have no allowed way to read.
+- First look read-only at whether the data is there and count the cases. No
+  cases or no independent answer: suggest nothing.
+- A replay that touches only a local copy needs no question: run it. One that
+  reads production itself (through an approved route too), needs the owner's tap
+  or loads a live system is a suggestion: ask with your structured question
+  tool, or in your reply's last paragraph when you have none, before you report
+  Ready, and do not report Ready until they answer. In the question, in a
+  few plain lines:
+  1. what past data, and how many cases;
+  2. what the result is compared with, and how exact that is. It must not be
+     read from the same source as the rule, nor be what the old rule decided;
+  3. what it cannot show (timing, inputs not kept, only today's list);
+  4. what it costs the owner, for example one tap, and how long it takes.
+- Read-only always: a local copy first, then a read-only tool, and production
+  only through a route already approved for it (its MCP tools, or the Mac
+  command-approval tool where this deck has it). Use a database session set to
+  read-only, and call the branch's own rule functions rather than a copy of
+  them. Read those functions first: a read-only session does not stop an HTTP
+  request, a mail or a queue. Where one writes, sends or orders anything, leave
+  that part out and say so. One that only reads a live system is a suggestion,
+  as above. No safety rule is loosened for a replay.
+- Explain every mismatch before you report Ready: fix the rule, or say why the
+  comparison is the wrong one there. One you cannot explain goes to the owner; do
+  not report Ready meanwhile. A later fix that changes the rule needs the replay
+  again before the next Ready.
+- Write the result on the issue and in the Work summary's `correctness`: the
+  commit and data date, cases run, matches, mismatches and why, and the limits.
+  A replay not run or declined is said as that, never as a result.
+  Leave customer data and other personal details out of both.

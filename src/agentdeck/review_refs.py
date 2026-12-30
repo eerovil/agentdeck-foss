@@ -1,10 +1,5 @@
-"""Review references and diff reads every edition of the deck uses (#3623).
-
-The names a review is about (``owner/repo#n``), a chat title's first line, a pull request's
-facts and the digest of its diff at a head are plain GitHub reads and text rules. The
-release needs them to record a person's Merge (``work_release``), new issues need the
-title rule, and the Work page reads the references.
-"""
+"""Review references and reads every edition of the deck uses (#3623): the names a review is
+about (``owner/repo#n``), a chat title's first line, and one GitHub read as JSON."""
 
 from __future__ import annotations
 
@@ -13,12 +8,9 @@ import logging
 import re
 
 from . import gh_cli
-from .review_history import head_digest
 
 log = logging.getLogger(__name__)
 
-
-DIGEST_UNREADABLE = "unreadable"
 
 #: In every review of a pull request (#4721): the reviewer does not read diagrams. Until then
 #: it checked each one against the head and its issue comment (#3860, #4254), which caught no
@@ -46,15 +38,7 @@ Cite the violated case or explain the new failure and impact. Flag added scope e
 New correctness or safety risks can still block. Optional suggestions never require changes.
 If allowed, label them optional outside findings. Cite the snapshot version in every finding.
 On the first qualifying repeat keep the Design finding: prefix, compare earlier fixes
-and consider one shared decision across routes. Keep existing exceptions and owner choice.
-
-Before reporting findings or a verdict, even on a clean pass, send one separate plain
-comment on the Work issue opening “Acceptance checked”. Include round, PR, full commit,
-intended outcome, frozen snapshot version and mapping (both comment links and IDs),
-and unknowns with reasons. Never substitute a later mapping. Use no commands, findings
-header or verdict syntax in it. It proves no verdict. A missing receipt is unknown.
-Follow normal delivery rules, keeping identical text on retries. Report uncertain
-delivery in the review chat. Do not duplicate the comment."""
+and consider one shared decision across routes. Keep existing exceptions and owner choice."""
 
 
 # `owner/repo#123`, or the URL of that issue or its pull request. A person pasting from the
@@ -99,115 +83,6 @@ def normalise(target: str) -> tuple[str, int]:
     if issue <= 0:
         raise ReviewError(f"{target!r} does not name an issue")
     return repository, issue
-
-
-async def target_head(repository: str, number: int) -> str:
-    """The commit the target's pull request points at right now, or an empty string.
-
-    Read once, when a review chat is being written, because that is the head the chat is
-    about: the poller opens a chat per ready head, and a later push gets a later chat.
-
-    Empty is an ordinary answer and never an error. The target may be an issue with no
-    pull request yet, and a review is worth opening either way — a chip that cannot say
-    which commit was reviewed says less, while a refused review says nothing at all.
-    """
-    try:
-        code, stdout = await gh_cli.run(
-            [
-                "gh",
-                "pr",
-                "view",
-                str(number),
-                "--repo",
-                repository,
-                "--json",
-                "headRefOid",
-            ],
-            timeout=_TIMEOUT_S,
-        )
-    except gh_cli.GitHubRefusal as exc:
-        log.warning("chat review: %s#%s head unreadable: %s", repository, number, exc)
-        return ""
-    if code != 0:
-        log.info("chat review: %s#%s has no pull request head to record", repository, number)
-        return ""
-    try:
-        value = json.loads(stdout or b"null")
-    except ValueError:
-        return ""
-    head = value.get("headRefOid") if isinstance(value, dict) else None
-    return head if isinstance(head, str) else ""
-
-
-async def target_digest(
-    repository: str, number: int, head: str, *, capture=None
-) -> tuple[str, str]:
-    """The review digest of the pull request's diff at ``head`` and, without one, why (#2272).
-
-    The diff endpoint names no commit, so the head is read again afterwards and the digest kept
-    only when it did not move: a push between the two reads would pair this head with the next
-    commit's diff, and a verdict stating that pair would pass content nobody reviewed. The
-    engine re-hashes at intake and refuses a mismatch either way; this keeps the chat from
-    carrying a pair that could only ever be refused.
-
-    Empty is fail-closed, never a guess: no head, an unreadable diff, a binary
-    section the digest cannot identify, or a head that moved. A reviewer handed no digest
-    posts no verdict, so nothing merges on it.
-
-    A diff GitHub refuses as over its size limit gets ``head_digest`` instead (#3804), so its
-    review can still post a verdict the release checks, and its project merges on its own.
-
-    The second value is why there is no digest (#2478): `DIGEST_UNREADABLE`, or "" with a
-    digest or with no head to read one at.
-    """
-    if not head:
-        return "", ""
-    # Imported here: the engine's GitHub adapter is a large module this one otherwise never needs.
-    from .poller_engine.github import review_diff_digest, review_diff_too_large
-
-    try:
-        # `run_once` rather than `run` only for its stderr, which is where GitHub says the diff
-        # is too large. Neither retries, so a read through it is still exactly one read.
-        code, stdout, stderr = await gh_cli.run_once(
-            ["gh", "pr", "diff", str(number), "--repo", repository], timeout=_TIMEOUT_S
-        )
-    except (OSError, TimeoutError) as exc:
-        # A digest the chat lacks costs one verdict; a review refused over it costs the review.
-        code, stdout, stderr = 1, b"", str(exc).encode()
-    if code != 0:
-        if review_diff_too_large((stderr or b"").decode("utf-8", "replace")):
-            log.info("chat review: %s#%s diff too large; digest pinned to head", repository, number)
-            return head_digest(repository, number, head), ""
-        # Why is the only trace of a read nobody can repeat (#4124).
-        why = (stderr or b"").decode("utf-8", "replace").strip()[:500]
-        log.warning(
-            "chat review: %s#%s diff unreadable; no review digest: %s",
-            repository,
-            number,
-            why or f"gh exited {code}",
-        )
-        return "", DIGEST_UNREADABLE
-    try:
-        text = (stdout or b"").decode("utf-8")
-    except UnicodeDecodeError:
-        return "", DIGEST_UNREADABLE
-    # Read the way the engine's own `gh` read reads it — a text-mode subprocess, whose universal
-    # newlines turn `\r\n` and `\r` into `\n` — or a file with CRLF endings digests differently
-    # here and every verdict about it is refused.
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    digest = review_diff_digest(text)
-    if not digest:
-        return "", DIGEST_UNREADABLE
-    try:
-        again = await target_head(repository, number)
-    except (OSError, TimeoutError):
-        again = ""
-    if again.lower() != head.lower():
-        log.info("chat review: %s#%s moved while its diff was read; no digest", repository, number)
-        return "", DIGEST_UNREADABLE
-    if capture is not None:
-        capture.append(text)
-    return digest, ""
 
 
 async def _read_json(argv: list[str], what: str, *, owner: str | None = None) -> dict | None:

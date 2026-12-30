@@ -26,7 +26,8 @@ from typing import Any
 from .. import new_work
 from ..checkout_refresh import refresh_for_start
 from ..pending_events import refused_before_write
-from ..work_controller.controller import agent_brief, prepare_worktree
+from ..work_controller.controller import prepare_worktree
+from ..work_controller.first_message import first_message
 
 log = logging.getLogger(__name__)
 
@@ -75,9 +76,12 @@ def start_detail(repo: Any, press: str) -> dict:
     }
 
 
-async def start_agent(request: Any, repo: Any, into: Any, press: str, body: str) -> dict:
+async def start_agent(
+    request: Any, repo: Any, into: Any, press: str, body: str, *, brief: str = ""
+) -> dict:
     """Prepare the checkout and start the agent. ``early``: ``started``, ``uncertain`` (it may
-    have started) or ``none`` (nothing started, with ``reason``)."""
+    have started) or ``none`` (nothing started, with ``reason``). ``brief`` is said instead of a
+    Work's own (#6480)."""
     from ..providers import PROVIDERS
     from .deps import get_accounts, get_injector
     from .routes_controller import start_options
@@ -92,7 +96,7 @@ async def start_agent(request: Any, repo: Any, into: Any, press: str, body: str)
     except Exception as exc:  # noqa: BLE001 - nothing started: the Controller starts it
         return {"early": "none", "reason": f"checkout: {exc}"[:300]}
     options = start_options(request, account, repo.repository)
-    text = agent_brief("", repo, into, branch=str(detail["branch"]), asked=body)
+    text = brief or first_message("", repo, into, branch=str(detail["branch"]), asked=body)
     injector = get_injector(request)
     try:
         result = await injector.start_new(

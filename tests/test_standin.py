@@ -1,13 +1,16 @@
 """Owner approval, one continuing chat and recovery, with no paid calls."""
 
 import asyncio
+import json
 import re
 import sqlite3
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from starlette.requests import Request
@@ -25,8 +28,14 @@ from agentdeck.question_answer_store import Advice
 from agentdeck.standin import Changed, Journal, big_choice
 from agentdeck.step_questions import FOR_OWNER_NOTE, advice_for
 from agentdeck.web import standin as ui
-from agentdeck.web.work_view import WorkOverview
+from agentdeck.web.work_view import (
+    WorkOverview,
+    WorkOverviewService,
+    needs_you_rows,
+    standin_answers,
+)
 from agentdeck.work_controller.store import WorkStore
+from agentdeck.work_overview import WorkAttention
 
 real_ask = ui.ask
 WORK = "github_issue:acme/widgets#7"
@@ -576,12 +585,10 @@ async def test_automatic_box(tmp_path, monkeypatch, case, independent, completed
         assert (await client.get("/standin")).text.count("Automatic reply") == len(rows)
 
 
-@pytest.mark.parametrize("case", ["save", "concurrent", "long", "invalid", "no source", "bare"])
+@pytest.mark.parametrize(
+    "case", ["save", "concurrent", "long", "invalid", "no source", "old habit", "failed"]
+)
 async def test_owner_lessons(tmp_path, monkeypatch, case):
-    from pathlib import Path
-
-    from agentdeck.voice_mode import free_answer
-
     app, j, boxes, asks, send = example(tmp_path, monkeypatch)
     j.toggle(0, "claude_code:test")
     await ui.scan(app, j)
@@ -591,7 +598,7 @@ async def test_owner_lessons(tmp_path, monkeypatch, case):
         for i, (text, digest) in enumerate(
             [
                 (ui.DISMISSED, "x"),
-                (free_answer("Wait"), "x"),
+                ("(Voice mode: they picked no option. They said: Wait.)", "x"),
                 ("Page only" + FOR_OWNER_NOTE + "acme/widgets#1.)", "x"),
                 ("Page only", "wc-standin:auto:1"),
                 ("Page only", "wc-standin:2"),
@@ -619,29 +626,37 @@ async def test_owner_lessons(tmp_path, monkeypatch, case):
     path.write_text("Old line\nKeep this\n")
     suggest = ui.ask
 
+    studies = []
+
     async def ask(*args):
+        new = {"long": "a" * 4000, "invalid": "two\nlines"}.get(case, answer)
+        edit = dict(source=2 if case == "no source" else 1, old="Old line", new=new)
+        if args[5:]:
+            assert args[5:] == (ui.LEARN, ui.LEARN_FORM)
+            assert UUID(args[2].session) != UUID(j.switch().session)
+            studies.append(args[3])
+            if case == "failed":
+                raise TimeoutError
+            if case == "concurrent":
+                path.write_text("My edit")
+            return dict(edit=None if case == "old habit" else edit)
         await suggest(*args)
         if len(asks) == 2:
             raise TimeoutError
-        if case == "concurrent" and len(asks) == 3:
-            path.write_text("My edit")
-        new = {"long": "a" * 4000, "invalid": "two\nlines"}.get(case, answer)
         bare = dict(reply="Check the cost", owner_only=True, reason="Payment", evidence="Invoice")
-        edit = dict(source=2 if case == "no source" else 1, old="Old line", new=new)
-        if case == "bare":
-            return dict(bare, edit=edit)
+        # The never-ending chat can still add the field its older rules asked for.
         return dict(turn=args[3]["turn"], answers=[bare], edit=edit)
 
     monkeypatch.setattr(ui, "ask", ask)
     for i in range(3):
         boxes[0] = replace(boxes[0], questions=(replace(boxes[0].questions[0], id=f"new{i}"),))
         await ui.scan(app, Journal(j.db))
-    assert (
-        asks[1][1]["owner_answers"]
-        == asks[2][1]["owner_answers"]
-        == [dict(question="Where?", answer=answer)]
-    )
-    assert not asks[3][1]["owner_answers"]
+    new = [dict(question="Where?", answer=answer)]
+    assert asks[1][1]["owner_answers"] == asks[2][1]["owner_answers"] == new
+    # A failed look is repeated with the next question. Any other answer is read once.
+    assert asks[3][1]["owner_answers"] == (new if case == "failed" else [])
+    study = dict(notes="Old line\nKeep this\n", owner_answers=[dict(new[0], picked=[])])
+    assert studies == [study] * (2 if case == "failed" else 1)
     expected = {"save": answer + "\nKeep this\n", "concurrent": "My edit"}.get(
         case, "Old line\nKeep this\n"
     )
@@ -653,6 +668,42 @@ async def test_owner_lessons(tmp_path, monkeypatch, case):
     boxes[0] = replace(boxes[0], questions=(replace(boxes[0].questions[0], id="more"),))
     await ui.scan(app, j)
     assert asks[-1][1]["notes"] == "" and not path.exists()
+
+
+@pytest.mark.parametrize(
+    "answer,picked,words",
+    [
+        ("Close it (Recommended)", None, None),
+        ("Close it; Close it (Recommended)", None, None),
+        ("None of these; Show me first", ["None of these"], "Show me first"),
+        ("Show me first", [], "Show me first"),
+        ("Close it later", [], "Close it later"),
+        ("Wait; then ask; Why?", [], "Wait; then ask; Why?"),
+    ],
+)
+def test_only_the_owners_own_words_teach(answer, picked, words):
+    labels = ["Close it", "Close it (Recommended)", "None of these", ""]
+    questions = json.dumps([dict(options=[dict(label=x) for x in labels])])
+    found = list(ui.own_words([("chat", "key", "Close?", answer, questions)]))
+    assert found == ([dict(question="Close?", picked=picked, answer=words)] if words else [])
+
+
+async def test_a_click_teaches_nothing_and_is_read_once(tmp_path, monkeypatch):
+    app, j, boxes, asks, send = example(tmp_path, monkeypatch)
+    j.toggle(0, "claude_code:test")
+    await ui.scan(app, j)
+    t = next(j.turns())["target"]
+    with j.write() as c:
+        c.execute(
+            "INSERT INTO question_answer_claims VALUES(?,?,?,?,?,?,?,?)",
+            (t.chat, t.keys[0], "x", "Page only", "2026-12-29", "Where?", "id", "owner_form"),
+        )
+    boxes[0] = replace(boxes[0], questions=(replace(boxes[0].questions[0], id="new"),))
+    await ui.scan(app, j)
+    # The model is not asked what a click shows.
+    assert len(asks) == 2 and asks[1][1]["owner_answers"][0]["answer"] == "Page only"
+    assert not (Path(j.db.path).parent / "standin" / "notes.md").exists()
+    assert not ui.lessons(j)
 
 
 def test_notes_add_remove_and_bare_answer(tmp_path):
@@ -668,6 +719,12 @@ def test_notes_add_remove_and_bare_answer(tmp_path):
         ui.parse(bare, "turn", SimpleNamespace(questions=[{}, {}]))
     with pytest.raises(ValueError):
         ui.parse(dict(turn="other", answers=[bare]), "turn", SimpleNamespace(questions=[{}]))
+    # One flat answer, with this turn's id or none. Another turn's is refused.
+    one = SimpleNamespace(questions=[{"options": [], "prompt": "Pay?"}])
+    for flat in (bare, dict(bare, turn="turn")):
+        assert ui.parse(dict(flat), "turn", one) == [bare]
+    with pytest.raises(ValueError):
+        ui.parse(dict(bare, turn="other"), "turn", one)
 
 
 async def test_restart_after_reservation(tmp_path, monkeypatch):
@@ -714,6 +771,7 @@ async def test_private_cli_resumes_only_saved_identity(tmp_path, monkeypatch):
             args, kw = spawn.call_args
             assert args[args.index("--resume" if started else "--session-id") + 1] == s.session
             assert args[args.index("--tools") + 1] == "" and "--strict-mcp-config" in args
+            assert json.loads(args[args.index("--json-schema") + 1]) == ui.REPLY_FORM
             assert kw["cwd"] == folder and kw["pass_fds"] == (lock.fileno(),)
             assert kw["env"]["HOME"] == str(folder)
 
@@ -728,6 +786,47 @@ async def test_private_cli_resumes_only_saved_identity(tmp_path, monkeypatch):
             assert await decode('{"reply":"ok",' + extra + "}") == {"reply": "ok"}
         with pytest.raises(ValueError, match="Duplicate"):
             await decode('{"answers":[{"reply":"ok","reply":"no"}]}')
+
+        # The CLI gave up on the form: an error with no result is no reply (#6573).
+        proc.communicate.return_value = (
+            json.dumps(dict(session_id=s.session, is_error=True)).encode(),
+            None,
+        )
+        with pytest.raises(ValueError, match="no response"):
+            await real_ask(SimpleNamespace(root=root), folder, s, {}, lock)
+
+        proc.communicate.return_value = (
+            json.dumps(dict(session_id=s.session, result='{"edit":null}')).encode(),
+            None,
+        )
+        monkeypatch.setattr(ui, "ask", real_ask)
+        monkeypatch.setattr(ui, "uuid4", lambda: s.session)
+        row = ("chat", "key", "Which?", "Keep it short", None)
+        await ui.study(SimpleNamespace(root=root, key="a"), folder, j, [row], "", lock)
+        args = spawn.call_args.args
+        assert json.loads(args[args.index("--json-schema") + 1]) == ui.LEARN_FORM
+
+
+def test_the_fixed_form_is_the_one_the_deck_reads():
+    """Every answer the CLI lets through has fields ``parse`` takes (#6573)."""
+    assert ui.REPLY_FORM["required"] == ["turn", "answers"]
+    owner, answer = ui.REPLY_FORM["properties"]["answers"]["items"]["anyOf"]
+    values = dict.fromkeys(("reply", "reason", "evidence"), "Pick A") | dict(
+        owner_only=True, reversible=True, automatic="big", lines=None
+    )
+    one = SimpleNamespace(questions=[{"options": [], "allow_other": True, "prompt": "Which?"}])
+
+    def read(names, **extra):
+        reply = {name: values[name] for name in names} | extra
+        return ui.parse({"turn": "t", "answers": [reply]}, "t", one)[0]
+
+    assert read(owner["required"])["owner_only"] is True
+    assert read(answer["required"])["automatic"] is True
+    assert not read(answer["required"], automatic=None).get("automatic")
+    compare = dict(option="Pick B", how="switch")
+    assert answer["properties"].keys() - answer["required"] == {"compare"}
+    assert answer["properties"]["compare"]["required"] == list(compare)
+    assert read(answer["required"], compare=compare)["compare"] == compare
 
 
 @pytest.mark.parametrize(
@@ -919,7 +1018,7 @@ async def test_large_answer(tmp_path, monkeypatch, kind, lines, hours):
         assert not send.called and not big_choice(j.db, WORK, app.state.config.work_controller)
         async with _client(app) as client:
             page = (await client.get("/standin")).text
-        assert "Left for you" in page and "spare Claude quota" in page
+        assert "Left for you" in page and "until token pressure is below" in page
         gap = SimpleNamespace(hours=-1)
         await ui.scan(app, Journal(j.db))
     assert len(asks) == 2 and send.call_count == 1
@@ -970,6 +1069,11 @@ async def test_big_choice(tmp_path, monkeypatch, fields, hours, sent, says, sibl
     monkeypatch.setattr(ui, "ask", ask)
     j.toggle(0, "claude_code:test")
     j.toggle_auto(1, 0)
+    limits = []
+    for limit in (-1000.0, 1000.0, 0.0):  # the owner's (#6496); the last is the default
+        j.set_limit(limit)
+        limits.append(ui.separate_allowed(app))
+    assert limits == [False, hours is not None, hours is not None and hours < 0]
     await ui.scan(app, j)
     assert asks[0][1]["separate_allowed"] is (hours is not None and hours < 0)
     assert send.called == sent == big_choice(j.db, WORK, app.state.config.work_controller)
@@ -1438,3 +1542,162 @@ async def test_a_turn_cut_by_a_restart_ends_with_no_question_open(tmp_path, monk
     boxes[0] = None
     await ui.scan(app, j)
     assert next(j.turns())["status"] == "Interrupted"
+
+
+HELD = ("unseen", "reading", "answered", "suggested", "just closed")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [*HELD, "owner_only", "failed", "refused", "draft", "off", "manual", "secret", "next box"]
+    + ["late", "in text", "permission", "two chats", "unreadable"],
+)
+async def test_deck_chat_hears_only_what_the_stand_in_leaves(tmp_path, monkeypatch, case):
+    """#6417: no needs-you message and no list row while the stand-in may still answer."""
+    app, j, boxes, asks, send = example(tmp_path, monkeypatch)
+    state = app.state.app_state
+    asked_at = datetime.now(UTC).timestamp() - (ui.ANSWERING_S + 1 if case == "late" else 1)
+    boxes[0] = replace(boxes[0], asked_at=asked_at)
+    asked = boxes[0].questions[0].prompt
+    if case != "off":
+        j.toggle(0, "claude_code:test")
+        if case != "manual":
+            j.toggle_auto(1, 0)
+    item = WorkAttention(LEG, "Chat", "waiting", "", True, asked, "question")
+    if case == "in text":
+        item = replace(item, interaction="")
+    elif case == "permission":
+        item = replace(item, asks=False, interaction="approval")
+    items = (item,)
+    if case == "two chats":
+        items += (replace(item, session_key="claude_code:test:other"),)
+    row = SimpleNamespace(
+        card=SimpleNamespace(
+            work_id=WORK, title="Status page", chat_key=LEG, attention=items, href="/works/7",
+            source_label="acme/widgets#7", source_url="https://github.com/acme/widgets/issues/7",
+        ),
+        attention=SimpleNamespace(category="needs_answer", label="Needs answer", reason=asked),
+        reason="",
+        stopped_at=datetime.now(UTC),
+        status=SimpleNamespace(kind="", headline="Needs answer"),
+    )
+    row.actor = row.card
+    overview = SimpleNamespace(
+        front=SimpleNamespace(needs_you_works=[row], needs_you=[row]), cards=(), degraded=False
+    )
+    told = []
+
+    async def deck_chat_hears():
+        """What one Works pass tells the deck chat, and whether its list names the Work."""
+        told.clear()
+        await service._wake_needs_you(overview)
+        listed, _ = needs_you_rows(overview, skip=await standin_answers(app, overview))
+        assert bool(told) == bool(listed)
+        assert (service._standin_until is None) == bool(told)
+        return bool(told)
+
+    def needs_you(stops, *, quiet, **_):
+        told.extend(stop for stop in stops if stop.work_id not in quiet)
+
+    app.state.wake_on = SimpleNamespace(needs_you=needs_you, needs_you_waited=lambda: True)
+    service = WorkOverviewService(app)
+    service.overview = overview
+    suggest = ui.ask
+
+    async def ask(*args):
+        # The model is reading: the deck chat hears nothing yet.
+        assert not await deck_chat_hears()
+        reply = await suggest(*args)
+        if case == "failed":
+            raise ValueError("no response")
+        if case == "owner_only":
+            answer = reply["answers"][0]
+            reply["answers"] = [
+                {k: answer[k] for k in ("reply", "reason", "evidence")} | {"owner_only": True}
+            ]
+        if case == "draft":
+            reply["answers"][0].update(automatic="draft", reply="Go ahead")
+        return reply
+
+    monkeypatch.setattr(ui, "ask", ask)
+    if case == "secret":
+        boxes[0] = replace(boxes[0], questions=(replace(boxes[0].questions[0], secret=True),))
+    elif case == "unreadable":
+        monkeypatch.setattr(ui, "read_works", lambda app: 1 / 0)
+    elif case == "refused":
+        send.return_value = InjectResult(False, "gone")
+    elif case == "draft":
+        app.state.draft_start, app.state.draft_wake = asyncio.get_running_loop().time(), None
+        question = replace(
+            boxes[0].questions[0],
+            prompt="Let this draft go ahead?",
+            options=(InteractionOption("Go ahead"), InteractionOption("Change something")),
+        )
+        boxes[0] = replace(boxes[0], questions=(question,))
+    elif case == "suggested":
+        # Ready to send, but the owner has the Work open just now.
+        monkeypatch.setattr(state, "viewing", lambda *_: True)
+    if case in ("answered", "suggested", "just closed", "owner_only", "failed", "refused") or (
+        case in ("reading", "draft", "next box")
+    ):
+        await ui.scan(app, j)
+        assert len(asks) == 1
+        assert send.called == (case not in ("suggested", "owner_only", "failed", "draft"))
+    if case == "just closed":
+        boxes[0] = None  # the Works list was read before the answer arrived
+    elif case == "next box":
+        # A box the stand-in may not take opened right after the one it answered.
+        boxes[0] = None
+        row.card.attention = (replace(item, question="Which password?"),)
+    assert await deck_chat_hears() == (case not in HELD)
+
+
+async def test_a_question_held_for_the_stand_in_is_looked_at_again_by_itself(
+    tmp_path, monkeypatch
+):
+    """#6417: with nothing else changing, the end of the hold runs a pass."""
+    app = _app_with_state(tmp_path)
+    app.state.wake_on = SimpleNamespace(needs_you_waited=lambda: True)
+    service = WorkOverviewService(app)
+    service.DEBOUNCE_S = service.MIN_INTERVAL_S = 0
+    ran = asyncio.Event()
+
+    async def refresh():
+        assert service._standin_until is None  # spent: a failing pass does not spin
+        ran.set()
+
+    monkeypatch.setattr(service, "refresh", refresh)
+    service._stale = False
+    service.overview = WorkOverview()
+    service._standin_until = datetime.now(UTC)
+    service.start()
+    try:
+        await asyncio.wait_for(ran.wait(), 5)
+    finally:
+        await service.stop()
+
+
+@pytest.mark.parametrize(
+    "reply,kept",
+    [
+        ("Allow once", True),
+        ("Allow once (Recommended)", True),
+        ("allow once — merge it myself", True),
+        ("Don't", False),
+        ("Fix the rule first", False),
+    ],
+)
+@pytest.mark.parametrize("automatic,lines", [("small", None), ("big", None), ("plan", 12)])
+def test_setting_a_rule_aside_is_always_the_owners(reply, kept, automatic, lines):
+    """The model sent "Allow once (Recommended)" by itself on 28 December 2026 (#6558)."""
+    question = dict(
+        prompt="May I open the pull request by hand? 12 lines.",
+        options=[dict(label=reply, description="")],
+        allow_other=True,
+    )
+    answer = dict(reply=reply, reason="Safe", evidence="Pushed")
+    marks = dict(reversible=True, automatic=automatic, lines=lines)
+    [a] = ui.parse(
+        dict(turn="t", answers=[answer | marks]), "t", SimpleNamespace(questions=[question])
+    )
+    assert (a.get("owner_only"), a.get("automatic")) == ((True, None) if kept else (None, True))

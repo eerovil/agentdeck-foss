@@ -27,8 +27,8 @@
       else sessionStorage.removeItem(key);
     } catch (_) {}
   }
-  function mainDraftKey(form) { return DRAFT_PREFIX + form.getAttribute('hx-post'); }
-  function sideDraftKey(side) { return DRAFT_PREFIX + side.dataset.sidePost + SIDE_DRAFT; }
+  function mainDraftKey(form) { return DRAFT_PREFIX + (form.dataset.draftPath || form.getAttribute('hx-post')); }
+  function sideDraftKey(side) { return DRAFT_PREFIX + side.dataset.draftPath + SIDE_DRAFT; }
 
   // The box starts one line high and grows with its text, up to the CSS max-height. Where
   // the browser has `field-sizing: content` the CSS does it all; elsewhere grow does, and
@@ -91,7 +91,7 @@
     var detail = detailOf(side);
     var toSide = mode === 'side';
     if (toSide !== sideOn(side) && input) {
-      if (toSide) input.dataset.draftKey = side.dataset.sidePost + SIDE_DRAFT;
+      if (toSide) input.dataset.draftKey = side.dataset.draftPath + SIDE_DRAFT;
       else delete input.dataset.draftKey;
       setBox(input, read(toSide ? sideDraftKey(side) : mainDraftKey(form)));
       var held = heldFiles(side);
@@ -253,9 +253,6 @@
         if (card.dataset.secretName) {
           return shown.indexOf('temporary secret named ' + card.dataset.secretName + ' is') !== -1;
         }
-        // A message voice mode dressed (#4349) shows as its words and the 🎧 mark
-        // (hide_voice_line), not the lines it was sent with.
-        if (card.dataset.voiced) shown = shown.replace(/\s*\u{1F3A7}$/u, '');
         return shown === text;
       });
     });
@@ -333,19 +330,13 @@
     var id = sendId(side, text, files);
     var data = new FormData(form);
     data.set('client_action_id', id);
-    // Voice mode's lines ride on a side message too (#4349); the draft given back on a
-    // refusal is the text as written, without them.
-    var voice = window.agentdeckVoiceMode;
-    var dressed = voice && typeof voice.dress === 'function' && text.trim()
-      ? voice.dress(text, id) : text;
-    data.set('message', dressed);
+    data.set('message', text);
     showError(side, '');
     // As in the main box: a secret's text is never shown, kept or given back once sent,
     // so one that failed is typed again (#4610).
     var label = window.AgentDeckSendRetry.secretLabel(text);
     var card = pendingCard(side, label || text, id);
     if (label) card.dataset.secretName = window.AgentDeckSendRetry.secretName(text) || '';
-    if (dressed !== text) card.dataset.voiced = '1';
     if (input) setBox(input, '');
     write(sideDraftKey(side), '');
     if (picker) {

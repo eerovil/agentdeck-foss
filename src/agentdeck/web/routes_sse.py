@@ -35,6 +35,7 @@ from ..models import (
 )
 from ..providers import PROVIDERS
 from ..runtime_feed import RUNTIME_TOPIC
+from ..services_link import MESSAGES
 from ..state import ALL_CHATS_TOPIC, REVIEWS_TOPIC, chat_topic
 from ..view_commands import VIEW_TOPIC
 from .background_view import has_background
@@ -74,9 +75,8 @@ from .routes_works import (
 )
 from .standin import render_card
 from .work_view import (
-    FRONT_PARTS,
-    FRONT_ROW_PARTS,
     NEEDS_YOU_TOPIC,
+    WORK_INPUTS_TOPIC,
     WORKS_CHATS_VIEW,
     WORKS_INBOX_VIEW,
     WORKS_INDEX_VIEW,
@@ -85,7 +85,6 @@ from .work_view import (
     SentRows,
     chats_front,
     chats_starred,
-    opened_rows,
     render_chat_rows,
     render_chat_work_actions,
     render_chats_more,
@@ -372,6 +371,13 @@ async def _stream(request: Request) -> AsyncIterator[str]:
             return mac_runner_event(shared, templates)
         if topic == NEEDS_YOU_TOPIC:
             return needs_you_event(shared, templates)
+        if topic in (WORK_INPUTS_TOPIC, MESSAGES) and request.app.state.config.messages.socket:
+            # Only that messages moved (#6480): the tab reads them itself, as their owner.
+            mark = request.app.state.control_db.messages_mark()
+            if sent.get(("messages", "")) == mark:
+                return ""
+            sent[("messages", "")] = mark
+            return format_sse("front-messages", mark)
         if topic == "standin":
             return format_sse("standin-card", render_card(request))
         if topic == HELPERS_TOPIC:
@@ -412,43 +418,30 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                     for event, html in render_works_index(templates, index_context, rows, sent)
                 )
 
-            # One event per front-page part (#2219), each swapped on its own. A part of rows
-            # is this stream's own: each row is rendered once for every tab (``rows``), and
-            # one this stream already sent at its revision goes as a placeholder (#3228).
-            def part_html(part: str) -> str:
-                if part == "opened":
-                    return render_work_front(
-                        templates, overview, part, renders=rows, sent=sent,
-                        opened=opened_rows(request.app, overview),
-                    )
-                if part in FRONT_ROW_PARTS:
-                    return render_work_front(templates, overview, part, renders=rows, sent=sent)
-                return shared.get(
-                    f"works-{part}",
+            # The front page as chats (#5763): its two lists and its footer. Each row is rendered
+            # once for every tab (``rows``), and one this stream already sent at its revision
+            # goes as a placeholder (#3228).
+            chats = chats_front(request.app, overview)
+            parts = "".join(
+                format_sse(
+                    event, render_chat_rows(templates, listed, part, renders=rows, sent=sent)
+                )
+                for event, part, listed in (
+                    ("works-chats-starred", "starred", chats_starred(overview)),
+                    ("works-chats", "list", chats),
+                )
+            )
+            parts += format_sse("works-chats-more", render_chats_more(templates, overview))
+            parts += format_sse(
+                "works-board",
+                shared.get(
+                    "works-board",
                     ("works",),
                     (),
-                    lambda: render_work_front(templates, overview, part),
-                )
-
-            if view == WORKS_CHATS_VIEW:
-                # The front page as chats (#5763): its two lists, and the same footer.
-                chats = chats_front(request.app, overview)
-                parts = "".join(
-                    format_sse(
-                        event, render_chat_rows(templates, listed, part, renders=rows, sent=sent)
-                    )
-                    for event, part, listed in (
-                        ("works-chats-starred", "starred", chats_starred(overview)),
-                        ("works-chats", "list", chats),
-                    )
-                )
-                parts += format_sse("works-chats-more", render_chats_more(templates, overview))
-                parts += format_sse("works-board", part_html("board"))
-                parts += render("standin")
-            else:
-                parts = "".join(
-                    format_sse(f"works-{part}", part_html(part)) for part in FRONT_PARTS
-                )
+                    lambda: render_work_front(templates, overview, "board"),
+                ),
+            )
+            parts += render("standin")
             return (
                 parts
                 + format_sse(
@@ -480,7 +473,7 @@ async def _stream(request: Request) -> AsyncIterator[str]:
     if view in WORKS_VIEWS:
         topics.append("works")
     if view == WORKS_CHATS_VIEW:
-        topics += ["standin", HELPERS_TOPIC]
+        topics += ["standin", HELPERS_TOPIC, WORK_INPUTS_TOPIC, MESSAGES]
     if view == WORKS_INDEX_VIEW:
         # Its rows read chats and the board the overview may not list (#3228).
         topics.extend(t for t in WORKS_INDEX_TOPICS if t not in topics)
@@ -572,7 +565,7 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                 dirty.discard("standin")
             for t in (
                 "usage", "jobs", "works", "standin", HELPERS_TOPIC, "deployment", "mac_runner",
-                NEEDS_YOU_TOPIC,
+                NEEDS_YOU_TOPIC, WORK_INPUTS_TOPIC, MESSAGES,
             ):  # fmt: skip
                 if t in dirty and (fragment := render(t)):
                     yield fragment
@@ -720,14 +713,15 @@ async def _catch_up_to_leg(
     parts: list[str] = []
     result = _CatchUp(html="", events=[], offset=0, seq=0)
     # Forwards, every leg in between is replayed so no switch is skipped.
-    # Backwards, the reader has already seen the legs in between: only the leg
-    # the chat went back to is replayed, whole, under its seam (#1501).
+    # Backwards, the reader has already seen the legs in between: the rest of the
+    # leg they were on, then the leg the chat went back to, whole, under its seam
+    # (#1501). The page drops the lines of it that it already shows (#6688).
     legs_to_replay = (
-        range(from_leg, to_leg + 1) if to_leg > from_leg else (to_leg,)
+        range(from_leg, to_leg + 1) if to_leg >= from_leg else (from_leg, to_leg)
     )
     for index in legs_to_replay:
         if index >= len(chat_keys):
-            break
+            continue
         key = chat_keys[index]
         session = state.sessions.get(key)
         account = (
@@ -968,7 +962,7 @@ async def _tail_session(
         caught_up = await _catch_up_to_leg(
             request,
             chat_keys=_chat_keys(),
-            from_leg=min(cursor[0], leg_index),
+            from_leg=cursor[0],
             from_seq=cursor[1],
             to_leg=leg_index,
         )
@@ -1133,7 +1127,6 @@ async def _tail_session(
         chat_due = True
         next_deadline = float("inf")
         window_requested_at: float | None = None
-        sent_draft: dict | None = None
         current = session
         label: str | None = None
         live = False
@@ -1230,14 +1223,6 @@ async def _tail_session(
                         recent_evs = (recent_evs + progress_events)[-ACTIVITY_LOOKBACK:]
                         last_activity_t = loop.time() - _progress_age_s(last_ev)
                     read_mark_due = True
-                # The 🔊 reply being written (#4543), after the lines it may finish, and
-                # once on connect: a page that reconnects gets the current one.
-                draft = provider.draft(account, session.session_id)
-                if draft != sent_draft:
-                    sent_draft = draft
-                    # The slot swaps it in as HTML: the JSON rides in an escaped attribute.
-                    payload = escape(json.dumps(draft))
-                    yield format_sse("draft", f'<span data-draft="{payload}"></span>')
                 current = state.sessions.get(leg_key) or session
                 if (current.last_activity, current.last_progress) != read_seen_activity:
                     read_seen_activity = (current.last_activity, current.last_progress)

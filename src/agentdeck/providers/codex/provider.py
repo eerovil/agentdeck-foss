@@ -23,6 +23,7 @@ from ...attachments import display_message
 from ...models import (
     STALL_S,
     Account,
+    AskedQuestion,
     Capability,
     ForkFrom,
     InjectResult,
@@ -1755,11 +1756,10 @@ class CodexProvider(SessionProvider):
                 return InjectResult(
                     False, "a web-only chat takes no images, fork or other sandbox"
                 )
-        if role == "deck" and (
-            client is None or not client.supports(models_mod.SNAPSHOT_DECK_ROLE_V1)
-        ):
-            # A Continue of the deck chat onto Codex (#4831): a runtime not restarted onto
-            # the deck role would refuse it, so the leg starts as a plain primary chat.
+        needs = models_mod.ROLE_CAPABILITIES.get(role or "")
+        if needs and (client is None or not client.supports(needs)):
+            # A Continue of the deck chat onto Codex (#4831), or a reviewer (#6669): a runtime
+            # not restarted onto the role would refuse it, so it starts as a plain primary chat.
             role = None
         if role and (client is None or not client.supports(models_mod.SNAPSHOT_ROLE_V1)):
             # The exec fallback takes no role, and an older runtime would drop it.
@@ -2007,6 +2007,10 @@ class CodexProvider(SessionProvider):
         )
         events = self._decorate_events(read.events, self._cached_meta(path).model)
         return (events, read.byte_offset, read.seq)
+
+    def asked_questions(self, account: Account, session: Session) -> list[AskedQuestion]:
+        path = self._transcript_path(account, session)
+        return transcripts_mod.asked_questions(path) if path is not None else []
 
     async def last_event(self, account: Account, session: Session) -> TranscriptEvent | None:
         path = self._transcript_path(account, session)

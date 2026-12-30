@@ -30,6 +30,12 @@ def _module():
 hook = _module()
 
 
+@pytest.fixture(autouse=True)
+def _no_slow_switch(monkeypatch):
+    """The rule reads this switch from the environment too (#6603)."""
+    monkeypatch.delenv("AGENTDECK_RUN_TOO_SLOW", raising=False)
+
+
 @pytest.fixture
 def runtime_socket(tmp_path):
     path = tmp_path / "rt.sock"  # Short: 107 characters, and a job's TMPDIR is long (#4143).
@@ -45,7 +51,7 @@ def runtime_socket(tmp_path):
     [
         "pytest -q",
         "uv run pytest -q -m 'not browser'",
-        ".venv/bin/pytest tests/test_jobs.py",
+        ".venv/bin/pytest tests/",
         "npm test",
         "npm run test",
         "pnpm test -- --reporter dot",
@@ -120,6 +126,77 @@ def _run(payload: dict, env: dict | None = None) -> str:
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
+
+
+# A direct run that names one to three test files needs no slot (#6603).
+SHORT_RUNS = [
+    ".venv/bin/pytest tests/test_jobs.py",
+    "uv run pytest -q tests/test_a.py -k 'x or y' 2>&1 | tail -5; git status --short",
+    "cd /x && timeout 280 python3 -m pytest -q -n 4 tests/test_a.py::test_b > /tmp/o 2>&1",
+    "podman exec web bash -lc 'cd /code && pytest shop/tests/test_a.py' | tail",
+    "uv run pytest tests/test_a.py tests/test_b.py; uv run pytest tests/test_c.py",
+    "uv run pytest tests/test_a.py tests/test_b.py\nuv run pytest tests/test_c.py tests/test_a.py",
+    "uv run pytest -q -m 'not browser' tests/test_a.py",
+    "AGENTDECK_RUN_TOO_SLOW=0 pytest tests/test_a.py",
+]
+
+NOT_SHORT = [
+    "uv run pytest tests/test_a.py tests/test_b.py tests/test_c.py tests/test_d.py",
+    "pytest a/test_a.py a/test_b.py; pytest a/test_c.py a/test_d.py",
+    "pytest a/test_a.py a/test_b.py | tail\npytest a/test_c.py a/test_d.py",
+    "pytest tests/test_a.py tests/more",
+    "pytest tests/test_*.py",
+    "pytest tests/test_{a,b}.py",
+    "pytest $FILES tests/test_a.py",
+    "pytest -k test_a.py",
+    "pytest --gate-skipped tests/test_a.py",
+    "pytest --whole-suite tests/test_a.py",
+    "pytest -m browser tests/test_a.py",
+    "pytest -m 'browser or not browser' tests/test_a.py",
+    "pytest --browser chromium tests/test_a.py",
+    "AGENTDECK_RUN_TOO_SLOW=1 pytest tests/test_a.py",
+    "AGENTDECK_RUN_TOO_SLOW=1 timeout 300 uv run pytest tests/test_a.py",
+    "env AGENTDECK_RUN_TOO_SLOW=1 pytest tests/test_a.py",
+    "export AGENTDECK_RUN_TOO_SLOW=1; pytest tests/test_a.py",
+    "export AGENTDECK_RUN_TOO_SLOW=1\ncd /x; pytest tests/test_a.py",
+    "podman exec -e AGENTDECK_RUN_TOO_SLOW=1 web pytest tests/test_a.py",
+    # A short run beside a whole suite must not carry it through.
+    "pytest tests/test_a.py; npm test",
+    "pytest tests/test_a.py 2>&1 | tail -5\nuv run pytest -q",
+    "pytest tests/test_a.py; (uv run pytest -q)",
+    "pytest tests/test_a.py; (npm test)",
+    "pytest tests/test_a.py; (bash -c 'npm test')",
+    "pytest tests/test_a.py; for i in 1 2; do pytest -q; done",
+    "pytest tests/test_a.py; out=$(pytest -q)",
+    # A continued line reads like a finished one, so it is not judged.
+    "pytest tests/test_a.py \\\n tests/more",
+]
+
+
+@pytest.mark.parametrize("command", SHORT_RUNS)
+def test_a_run_of_a_few_named_files_is_left_alone(command):
+    assert not hook.classify.is_heavy(command)
+
+
+@pytest.mark.parametrize("command", NOT_SHORT)
+def test_more_than_a_few_named_files_is_still_a_suite(command):
+    assert hook.classify.is_heavy(command)
+
+
+@pytest.mark.parametrize(
+    ("command", "heavy"),
+    [
+        ("export AGENTDECK_HEAVY_SLOT_HELD=1; pytest -q", False),
+        ("cd /x\nexport A=b AGENTDECK_HEAVY_SLOT_HELD=1\npytest -q & npm test & wait", False),
+        ("pytest tests/test_a.py; export AGENTDECK_HEAVY_SLOT_HELD=1; pytest -q", False),
+        ("export AGENTDECK_HEAVY_SLOT_HELD=0; pytest -q", True),
+        ("pytest -q; export AGENTDECK_HEAVY_SLOT_HELD=1", True),
+        ("echo export AGENTDECK_HEAVY_SLOT_HELD=1; pytest -q", True),
+        ("AGENTDECK_HEAVY_SLOT_HELD=1; pytest -q", True),
+    ],
+)
+def test_an_exported_escape_hatch_covers_the_commands_after_it(command, heavy):
+    assert hook.classify.is_heavy(command) is heavy
 
 
 def test_a_heavy_bash_call_is_denied_with_the_command_to_run_instead(runtime_socket):

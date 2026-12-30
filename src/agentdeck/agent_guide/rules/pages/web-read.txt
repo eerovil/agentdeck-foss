@@ -1,0 +1,16 @@
+=== web-read
+why: The same for Codex, which has the search itself and needs only the reader.
+issue: #4290
+asked: unknown
+when: When your own fetch is refused a page (Reddit, many forums).
+only: codex
+listed: yes
+also: reviewer
+
+- To read a page your own fetch is refused, run
+  `~/agentdeck/.venv/bin/agentdeck read <url>`: Reddit through an open archive
+  of it, anything else with one plain request.
+  A first line saying `partial` means part of the discussion was not read, so
+  text missing from it may still be on the page. Exit 2 means the site refused
+  this host and 3 that it rate-limited it; do not retry a 3 at once, which only
+  lengthens the block.

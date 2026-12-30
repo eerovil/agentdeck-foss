@@ -24,19 +24,19 @@ _STATIC_DIR = Path(__file__).parent / "static"
 # worker is picked up promptly rather than sitting behind an HTTP cache.
 _NO_CACHE = {"Cache-Control": "no-cache"}
 
-def cache_stamp() -> str:
+
+def cache_stamp(held: dict[str, bytes]) -> str:
     """Hash every web asset used by versioned URLs or the service worker.
 
     Keeping one complete input set prevents a ``?v=`` URL from staying unchanged
     when a less frequently changed script is deployed.
     """
     h = hashlib.sha1()
-    for asset in sorted(_STATIC_DIR.iterdir()):
-        if not asset.is_file():
-            continue
-        h.update(asset.name.encode())
+    names = {asset.name for asset in _STATIC_DIR.iterdir() if asset.is_file()}
+    for name in sorted(names | held.keys()):
+        h.update(name.encode())
         try:
-            h.update(asset.read_bytes())
+            h.update(held[name] if name in held else (_STATIC_DIR / name).read_bytes())
         except OSError:
             h.update(b"?")
     return h.hexdigest()[:12]
@@ -48,9 +48,8 @@ async def service_worker(request: Request) -> Response:
     # deploy changes the disk first. The worker then changes when the process does, and a
     # page loaded in between reloads onto the new files (#6046).
     version = request.app.state.templates.env.globals["asset_ver"]
-    body = (_STATIC_DIR / "sw.js").read_text().replace("__CACHE_STAMP__", version)
     return Response(
-        body,
+        request.app.state.service_worker.replace(b"__CACHE_STAMP__", version.encode()),
         media_type="text/javascript",
         headers={**_NO_CACHE, "Service-Worker-Allowed": "/"},
     )

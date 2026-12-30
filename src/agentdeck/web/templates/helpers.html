@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{# What the helpers and the stand-in use, and the token pressure each may start at (#6496).
+   `rows` = routes_helpers.Row, the biggest user first; `total` = helper_use.Use. #}
+{% block title %}Helpers · agentdeck{% endblock %}
+{% block body_class %}settings-page{% endblock %}
+{% block topbar_nav %}<a class="back" href="/" aria-label="back">←</a>{% endblock %}
+{% macro share(value) %}{{ '%.1f' | format(value) if value >= 0.1 else '%.2f' | format(value) }}&nbsp;%{% endmacro %}
+{% macro tokens(count) %}{{ '%.1f' | format(count / 1000000) }}M{% endmacro %}
+{% block content %}
+<section class="si hu">
+  <h1>Helpers and stand-in</h1>
+  <p>All together <b>{{ share(total.week) }}</b> of one account’s week in 7 days, <b>{{ share(total.day) }}</b> in the last 24 hours.</p>
+  <p class="muted">Token pressure is {{ pressure or 'not known' }} now. Below zero there is usage to spare.</p>
+  {% for row in rows %}
+  <article class="hu-row" id="{{ row.id }}">
+    <h2><span aria-hidden="true">{{ row.emoji }}</span> <a href="{{ row.href }}">{{ row.name }}</a> <b>{{ share(row.use.week) }}</b></h2>
+    <div class="hu-bar" aria-hidden="true"><i style="width: {{ (100 * row.use.week / rows[0].use.week) | round(1) if rows[0].use.week else 0 }}%"></i></div>
+    <p>7 days: {{ tokens(row.use.week_tokens) }} tokens, {{ row.use.runs }} {{ row.runs }}{{ '' if row.use.runs == 1 else 's' }}.<br>24 hours: {{ tokens(row.use.day_tokens) }} tokens, {{ share(row.use.day) }}.</p>
+    {% if row.uncounted %}<p class="muted">{{ row.uncounted }} more conversation{{ '' if row.uncounted == 1 else 's' }} ran on Codex, whose use is not counted here.</p>{% endif %}
+    <p class="muted">{{ row.status }}</p>
+    {% if row.limit is not none %}
+    <form method="post" action="{{ row.action }}">
+      <label>{{ 'Sends big answers when token pressure is' if row.id == 'stand-in' else 'Starts by itself when token pressure is' }}
+      <select name="limit" onchange="this.form.requestSubmit()">
+        {% for value, label in row.limits %}<option value="{{ value }}"{% if value == row.limit %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select></label>
+      <noscript><button>Save</button></noscript>
+    </form>
+    {% if row.id == 'stand-in' %}<p class="muted">Only for answers over 1,000 lines and second versions to compare. Smaller answers never wait.</p>{% endif %}
+    {% endif %}
+  </article>
+  {% endfor %}
+  <p class="muted">The share counts each kind of token by what it costs: tokens read again from memory are cheap, new text is dear. So a big token count can be a small share.</p>
+</section>
+{% endblock %}

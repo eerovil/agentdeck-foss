@@ -1,17 +1,14 @@
 # rate-my-pr — shared review procedure (provider-agnostic)
 
-This file is the single source of truth for **what** the review does. It is
-provider-neutral: it never says *how* to spawn a sub-reviewer, nor which model.
-The `SKILL.md` that loaded you (Claude or Codex flavour) defines the one
-primitive this procedure calls — `SPAWN_SUBREVIEWER(prompt, tier) -> findings` —
-and maps each **tier** to a concrete model. `tier` is `cheap` (fast scan) or
-`strong` (deep reasoning). Read that primitive's definition in your `SKILL.md`
-first, then follow the steps below verbatim.
+This file is the single source of truth for **what** the review does, whichever
+provider runs it.
 
-**One chat, every effort (#5510).** No step calls `SPAWN_SUBREVIEWER` any more: every
-review runs as the **Solo shape** below. Wherever the text still speaks of a
-sub-reviewer, a lane or its brief, run that part yourself in this chat, as a separate
-pass with that brief, and start no other agent or chat.
+**One chat, every effort (#5510).** You run every pass below yourself, one after another,
+in this chat, and start no other agent or chat.
+
+**The instructions you run under come first.** They say what to leave out, such as a rare
+and cheap fault, and how to answer. This file repeats none of that. Where they name the
+commit and what to compare it with, use those.
 
 `rate-my-pr` is a **self-contained combined review**. It produces one report
 with two parts:
@@ -26,8 +23,8 @@ ever return the next edge case, and on the third round that edge case is inside
 the patch the second round caused: `eerovil/agentdeck#2005` took twelve rounds and
 eight fix commits to answer one question in eight places, every finding correct at
 95–99% confidence, finishing at +1223/−8. "These four patches should be one rule"
-was never a finding any round was allowed to make. Effort still decides how wide
-the correctness fan-out is; it no longer decides whether anybody asks if the change
+was never a finding any round was allowed to make. Effort still decides how widely
+you read for correctness; it no longer decides whether anybody asks if the change
 was a good idea.
 
 It never edits code and never merges. It only reports.
@@ -40,8 +37,8 @@ Arguments (all optional, any order): `[effort] [PR#]`
 
 - **effort** ∈ `solo | low | medium | high | max`. Default `solo`. `ultra` is an
   alias for `max` (this skill is local; there is no separate cloud engine).
-  **Every effort runs as one chat, the Solo shape below (#5510): no level spawns
-  a sub-reviewer.** Effort only sets how widely you read for correctness yourself.
+  **Every effort runs as one chat, the Solo shape below (#5510).** Effort only sets
+  how widely you read for correctness.
   Both passes run at every level.
   - `solo` / `low` / `medium` → the changed lines and the files they are in.
   - `high` / `max` → also the callers and callees of changed code; may surface
@@ -52,18 +49,13 @@ Arguments (all optional, any order): `[effort] [PR#]`
 
 ### Solo shape
 
-At every effort the review asks its questions in this one chat, since each sub-reviewer
-costs a chat and quota of its own: on 2026-12-14 reviews with helpers cost $4–11 each and a
-one-chat review $0.73 (#5510). Spawn no sub-reviewer and no helper agent of any kind (no
-scout, investigator or reviewer), and start no other chat, `codex exec` or `claude -p`.
-Run the correctness pass yourself as its one correctness judgment (Step 2's brief,
-reading every changed file to its end, and its single-judgment gate), then rate all six
-dimensions yourself, each to its own rating line, with Step 3's read budget for each.
+At every effort, spawn no helper agent of any kind (no scout, investigator or reviewer),
+and start no other chat, `codex exec` or `claude -p`: each costs quota of its own. On
+2026-12-14 reviews with helpers cost $4–11 each and a one-chat review $0.73 (#5510).
+Run the correctness pass first (Step 2, reading every changed file to its end), then rate
+all six dimensions, each to its own rating line, with Step 3's read budget for each.
 *Over-engineering* comes last, as its own pass after correctness, never blended into it.
-
-Everything else is unchanged: both passes, the evidence rules, the gates, Step 4.5
-and the report. A dimension left without a rating still means the review did not
-finish.
+A dimension left without a rating means the review did not finish.
 
 ## Step 1 — Acquire the diff and context
 
@@ -90,14 +82,15 @@ finish.
   untracked new file from `git ls-files --others --exclude-standard` counted as
   added whole): additions/deletions for **source**, **tests**, **docs** and
   **generated**, the number of files, and the three largest source additions with
-  new files marked. Tests are `tests/**` and `test_*` files; docs are `*.md`,
-  `docs/**` and `.claude/**`; generated is lock files and whatever the repository
-  marks as generated; everything else is source. It is context for the
+  new files marked. Tests are files inside a `__tests__/`, `spec/`, `specs/`, `test/`,
+  `testing/` or `tests/` folder, or a JavaScript or TypeScript file named like
+  `a.test.ts` anywhere; docs are `*.md`, `*.mdx`, `*.mdc`, `*.rst` or anything under
+  `docs/`; generated is lock files and whatever the repository marks as generated;
+  everything else is source. It is context for the
   *Over-engineering* dimension and decides whether its deep check runs. **Line
   counts are never the finding.**
 - Locate governing context: the root `CLAUDE.md`/`AGENTS.md`, and any
-  `CLAUDE.md`/`AGENTS.md` in the directories the diff touches. Note the file
-  paths; sub-reviewers read them.
+  `CLAUDE.md`/`AGENTS.md` in the directories the diff touches. Read them.
 
 If the diff is empty, say so and stop. In working-diff mode it is empty only
 when `git diff <base>` shows nothing **and** `git ls-files --others
@@ -108,7 +101,7 @@ still work to review.
 
 A review is about one exact revision, and the branch under it keeps moving —
 authors push follow-up `fix:` commits in response to review, and PRs merge while
-a lane is still reading. So pin the revision now:
+you are still reading. So pin the revision now:
 
 - **Reviewed sha** — PR mode: `headRefOid` from the `gh pr view` above.
   Working-diff mode: `git rev-parse HEAD`, and note whether the worktree is dirty
@@ -122,37 +115,31 @@ a lane is still reading. So pin the revision now:
   were asked to review it as it is; then say in the report's first line that these
   findings are history, not a merge decision.
 
-Carry the reviewed sha into every sub-reviewer brief and print it in the report
-header. Step 4.5 re-checks it before anything ships.
+Print the reviewed sha in the report header. Step 4.5 re-checks it before anything ships.
 
-Run `git diff --stat <base>...<sha>` once yourself, and hand every lane the exact
-command that shows the diff: `git -C <checkout> diff <base>...<sha>`. In
-working-diff mode with a dirty worktree both commands leave the uncommitted edits
-out, so use `git diff --stat <base>` yourself and hand the lanes
-`git -C <checkout> diff <base>` instead (the merge-base against the working tree,
-staged and unstaged edits included). List every untracked new file from
-`git ls-files --others --exclude-standard` (it lists the files inside a new
-directory, which `git status --porcelain` folds into one line) for them to read
-whole, and tell them the revision they review is the working tree: they cite what
-they read there, at the reviewed sha or in an uncommitted edit. Never
-diff a merge-commit head against `<sha>^` or read it with plain `git show`: both
-show the base's changes, not the branch's. Tell each lane to read a big diff one
-file or slice at a time after `--stat`, since a whole diff in one read is cut off.
+Run `git diff --stat <base>...<sha>` once, then read the diff with
+`git diff <base>...<sha>`, a big one a file or slice at a time, since a whole diff in one
+read is cut off. In working-diff mode with a dirty worktree both commands leave the
+uncommitted edits out, so use `git diff --stat <base>` and `git diff <base>` instead (the
+merge-base against the working tree, staged and unstaged edits included). Read whole every
+untracked new file from `git ls-files --others --exclude-standard` (it lists the files
+inside a new directory, which `git status --porcelain` folds into one line). The revision
+you review is then the working tree: cite what you read there, at the reviewed sha or in an
+uncommitted edit. Never diff a merge-commit head against `<sha>^` or read it with plain
+`git show`: both show the base's changes, not the branch's.
 
 ## Step 2 — Correctness pass (always)
 
-Run the correctness pass yourself, in this chat: every effort follows the **Solo
-shape** (#5510) and spawns no sub-reviewer. Call the pass `correctness 1` — it is
-how it is identified if it comes back unusable. It uses the diff, the reviewed sha, the CLAUDE.md/AGENTS.md paths, the three quoted
-rules from *Evidence rules* below verbatim, and this brief:
+Call the pass `correctness 1`; the report names it so if its tool output was unusable. It
+follows the *Evidence rules* below and this brief:
 
 > Review ONLY the changed lines for correctness bugs and regressions. Report
 > every real problem you find there, not only the ones a senior engineer would
 > block a merge on: an edge case, and a doc or test the change left wrong,
-> count too. Do not read or report on diagrams (`docs/diagrams/`): one that is
-> missing or no longer matches the code is never a finding (#4721). Read
-> every other changed file to its end; do not stop at the
-> first finding. Ignore style and anything a linter/typechecker/CI would catch.
+> count too. Leave out only what the instructions you run under tell you to.
+> Do not read or report on diagrams (`docs/diagrams/`): one that is missing or
+> no longer matches the code is never a finding (#4721). Read every other
+> changed file to its end; do not stop at the first finding. Ignore style and anything a linter/typechecker/CI would catch.
 > Ignore pre-existing issues on unmodified lines. Mark each finding `bug` (wrong
 > on an ordinary path, loses data, or breaks a rule the repository's guide
 > states), `edge case` (wrong only on an unusual input, ordering or failure), or
@@ -166,34 +153,15 @@ rules from *Evidence rules* below verbatim, and this brief:
 > off-by-one — and report each sibling as its own finding. For each finding
 > return: file:line, one-line description,
 > why it's a real bug, a confidence 0–100, and the **quoted evidence** the
-> evidence rules in this brief require. Return nothing if the change is clean.
-> You are reviewing sha <reviewed sha>; cite nothing you have not read at that
-> revision. Trace the flag-off or default path through the change too, not only
-> the path it was written for.
+> evidence rules require. Cite nothing you have not read at the reviewed sha.
+> Trace the flag-off or default path through the change too, not only the path
+> it was written for.
 
 Gate by evidence first: a finding without its quoted evidence is dropped
-whatever its confidence (see *Evidence rules*). Then keep a finding when
-**either** its confidence is ≥ 70 **or** two or more correctness sub-reviewers
-reported it independently — the same defect in the same region, not merely the
-same file. Agreement is the stronger signal: benchmarked on two cards whose
-full ground truth was known (`#2095`'s two bugs, `#2079`'s three findings),
-every real finding was reported by at least two of three sub-reviewers while
-self-rating confidence 38–70, so a ≥70-only gate dropped nearly all of them —
-and the one-off extras the agreement rule excludes were exactly the findings
-no second reviewer could reproduce. When only one correctness judgment comes
-back, the paragraph after this one sets the gate instead. Deduplicate across sub-reviewers by
-file+line after gating, and label each kept finding with the gate that passed
-it (`conf` or `2-of-N`). Record any lane that returned
-`LANE UNRELIABLE` by its name — the report header lists them.
-
-When only one correctness judgment comes back — a runner that cannot spawn
-sub-reviewers and so runs correctness as one pass, `low` effort's single
-sub-reviewer, the **Solo shape**, or a run where every other correctness lane returned `LANE
-UNRELIABLE` — no second report can ever agree with the first, and a ≥ 70 gate
-alone is the gate the benchmark above showed dropping real bugs. Such a run keeps an evidenced
-finding at confidence **≥ 35** and labels it `conf`: below the lowest rating a real
-bug got in that benchmark (38), so none of them would be dropped. Evidence stays the
-first gate, whatever the confidence.
+whatever its confidence (see *Evidence rules*). Then keep a finding at confidence
+**≥ 35** and label it `conf`. That is below the lowest rating a real bug got (38) when two
+cards with known bugs were benchmarked (`#2095`, `#2079`); a ≥ 70 gate dropped nearly all
+of them. Deduplicate by file and line after gating.
 
 ### The first review reports everything at once
 
@@ -207,7 +175,7 @@ unchanged code (`#4230`). So on every round, and on the first above all:
 
 - the correctness pass reads every changed file to its end before reporting,
   however strong the first finding is. This is a rule about correctness only: each
-  architecture lane keeps Step 3's read budget, since it rates a design question
+  architecture dimension keeps Step 3's read budget, since it rates a design question
   rather than hunting line-level defects;
 - report every correctness finding that passes the gates, sorted `bug` first, then
   `edge case`, then `cosmetic`, each labelled with its kind. Architecture items keep
@@ -221,20 +189,15 @@ is still a finding to fix. Pre-existing problems on unmodified lines stay out.
 ## Step 3 — Architecture pass (always runs)
 
 This is the point of the skill: judge whether the change **should exist at all**
-and whether it was built the **right way**. Every effort follows the **Solo shape** (#5510):
-rate **each dimension** below yourself, as a separate pass named by its dimension,
-and spawn no sub-reviewer for any of them. Each pass uses the diff, the reviewed sha, the ask and branch/PR intent from Step 1, the
-CLAUDE.md/AGENTS.md paths, the three quoted rules from *Evidence rules* below
-verbatim, and its dimension's question. Each pass must read enough of the
-surrounding codebase to judge, not just the diff, within a budget of about 12
-reads: rate once the seam and the main risk are found. Tell the *Use cases* lane
-to trace the flag-off or default path as well as the new one.
+and whether it was built the **right way**. Rate **each dimension** below as a separate
+pass named by its dimension. Each pass uses the diff, the reviewed sha, the ask and
+branch/PR intent from Step 1, the CLAUDE.md/AGENTS.md files, the *Evidence rules* below
+and its dimension's question. Read enough of the surrounding codebase to judge, not just
+the diff, within a budget of about 12 reads for each: rate once the seam and the main risk
+are found. In *Use cases*, trace the flag-off or default path as well as the new one.
 
-A runner that cannot spawn sub-reviewers runs each dimension as a separate pass of
-its own, and runs *Over-engineering* after correctness, never blended into a
-general scan. Every dimension still has to reach a rating: Step 5's verdict block
-has one line per dimension, and a review missing any line **did not finish and is
-never clean**.
+Every dimension has to reach a rating: Step 5's verdict block has one line per
+dimension, and a review missing any line **did not finish and is never clean**.
 
 Dimensions:
 
@@ -268,7 +231,7 @@ Dimensions:
    asked, and is the result as simple as it can be — nothing it replaced left
    standing, nothing done twice, nothing rebuilt that already existed? Narrower
    than *Right approach* (*is the shape sound* vs. *is it heavier than it needs
-   to be*). Give this lane the size context from Step 1. It has two parts: the
+   to be*). It uses the size context from Step 1. It has two parts: the
    reuse check, which always runs, and the deep check, which runs on a trigger.
 
    **Reuse check — always runs.** Read past the diff: the code the change
@@ -335,11 +298,10 @@ Dimensions:
         explicitly asked for that users or operators can see or rely on. Quote that
         request. Its fix is "do not remove; ask the requester", never a deletion.
 
-   The third prefix is not an *Over-engineering* item. `Design finding:` marks one
-   problem that earlier rounds already patched and that is back, or several rounds
-   of patches that all answer one question. It names the earlier findings, the
-   patches that answered them (`file:line`), the one question they answer, and the
-   single rule that replaces them. Its evidence is those quoted earlier findings and
+   The third prefix is not an *Over-engineering* item. `Design finding:` marks only a
+   problem an earlier review of this work raised that came back after its fix. It names
+   that earlier finding, the patches that answered it (`file:line`), the one question
+   they answer, and the single rule that replaces them. Its evidence is the quoted earlier finding and
    each patch's quoted line; one without them is dropped like any unevidenced
    finding. It goes to the implementer: build that rule in place of the patches,
    never patch the new case. Step 4 says when to use it.
@@ -371,9 +333,9 @@ Dimensions:
    rebuilt which tests a job ran — something the queue knew when it created the
    job.
 
-Each dimension sub-reviewer returns:
+Each dimension gets:
 - a **per-dimension rating**: `sound | questionable | reconsider`,
-- a **confidence 0–100** in that rating (how sure it is the concern is real and
+- a **confidence 0–100** in that rating (how sure you are the concern is real and
   material — not how bad it would be). Do not inflate; a hunch is low confidence,
 - 1–3 sentence justification grounded in specific files/lines, with the
   **quoted evidence** *Evidence rules* requires for every concrete claim about
@@ -383,28 +345,24 @@ Each dimension sub-reviewer returns:
 
 A `questionable`/`reconsider` rating whose justification names a symbol, line, or
 behavior it cannot quote is downgraded to `sound` with a note that the evidence
-was missing. The lane is told to apply this to itself, and Step 4 applies it again
-on what comes back — a lane that broke the rule is exactly the lane that will not
-have noticed. Design opinions about the diff as a whole ("this layer does not
-belong here") need no quote; claims about what a specific line does always do.
+was missing. Step 4 checks this again. Design opinions about the diff as a whole
+("this layer does not belong here") need no quote; claims about what a specific line does always do.
 
 ## Step 4 — Synthesize the verdict
 
 First **gate the dimension ratings by evidence**: read each flagged dimension's
 justification and check that every concrete claim about a specific line carries
-its quote. One that does not becomes `sound` here, whatever the lane rated it,
+its quote. One that does not becomes `sound` here, whatever you rated it,
 and is listed as an evidence-less flag. Do this before the confidence gate — an
 unquoted claim at confidence 95 is exactly the failure these rules exist for.
 
-Then **gate the surviving ratings by confidence**, mirroring the correctness
-pass's ≥ 70 rule (agreement cannot substitute here: each dimension has one
-sub-reviewer, so there is no second report to agree with). A
+Then **gate the surviving ratings by confidence**. A
 `questionable`/`reconsider` rating only counts toward the
 verdict at **confidence ≥ 70**. A flagged dimension below 70 does not tip the
 verdict; carry it in the report as a **note worth addressing** (labelled with its
-confidence), not as a blocker. This exists so one low-confidence lane cannot sink
-an otherwise sound change — the reviewers are each prompted to find fault, so
-some will; the verdict must reflect *material, confident* concerns only.
+confidence), not as a blocker. This exists so one low-confidence doubt cannot sink
+an otherwise sound change: every pass is asked to find fault, so some will; the
+verdict must reflect *material, confident* concerns only.
 
 Then combine the **gated** ratings into ONE overall **architecture verdict**.
 `Sound` is the default the evidence must overcome — do not downgrade without a
@@ -428,48 +386,58 @@ applies to it; a simplification the review could name and still pass is how
 `#2386` shipped its extra machinery. A `Design question:` is not deleted by
 whoever acts on the review; it goes to the requester.
 
-The *Scope & blast radius* lane's beyond-the-ask list is **not** subject to
+The *Scope & blast radius* pass's beyond-the-ask list is **not** subject to
 either gate. Report it whenever it is non-empty, including when the dimension
 rated `sound` or fell below the confidence gate: `sound` means the extra work
 looked defensible, not that anyone asked for it, and whether to accept it is the
 reader's decision. Naming it is the review's job (#1104).
 
-When a problem an earlier round's fix answered comes back in a new case, or earlier review
-rounds on this pull request already returned two rounds of narrow findings on one area that
-all answer the same question, do not report another single edge case there. Findings that
-only share a file or feature are not a repeat and stay ordinary findings, and so do a missing
-or too narrow test with a cheap fix and a detail the owner did not pick. A new case rare
-enough that the instructions the review runs under leave it out is left out, not
-consolidated. Name the shared design question they point at as
-a `Design finding:` (for example, which companions a live window keeps across scans), so the
-author fixes the rule once. It goes into the handoff after the correctness findings, beside
+When a problem an earlier review raised comes back after its fix, do not report another
+single edge case there. Quote the earlier finding, say why this is the same flaw and not
+just the same file or feature, and name the design question they share as a
+`Design finding:` (for example, which companions a live window keeps across scans), so the
+author fixes the rule once. Any other finding is an ordinary one, however many rounds the
+same area has had, and so are a missing or too narrow test with a cheap fix and a detail
+the owner did not pick. It goes into the handoff after the correctness findings, beside
 the `Simplify:` and `Design question:` items. It is not a `Design question:`: nothing the
 requester asked for is removed, so it does not wait for them, unless the implementer's own
 instructions send a design finding to the owner first (an AgentDeck Work's do).
 
+**What must change before the merge.** Where you are asked for one answer on the whole
+change, such as pass or changes needed:
+
+- **must change:** every correctness finding you kept, `cosmetic` included; every
+  `Design finding:`; every `Simplify:` and `Design question:` item of a gated
+  *Over-engineering* flag; and a `Reconsider` verdict;
+- **a note only:** a `Questionable` verdict from any dimension but *Over-engineering*,
+  sub-threshold notes, and the beyond-the-ask list.
+
+With nothing in the first group the change passes.
+
 When the verdict is `Questionable` or `Reconsider`, the report **must** include a
 concrete **Proposed alternative** (not just "this is wrong"): what to build
-instead, where it belongs, and roughly how — synthesized from the dimension
-sub-reviewers' alternatives.
+instead, where it belongs, and roughly how — drawn from the dimensions'
+alternatives.
 
 ## Step 4.5 — Re-check the reviewed sha before reporting
 
-Lanes take minutes; branches move underneath them. Immediately before printing,
+A review takes minutes; the branch moves underneath it. Immediately before printing,
 read the tip again — `gh pr view <n> --json headRefOid,state,mergedAt` in PR mode
 (after `git fetch` if you are reading the branch locally), `git rev-parse HEAD`
 in working-diff mode — and compare it with the reviewed sha from Step 1.
 
 Working-diff mode also re-checks the uncommitted half: run the fingerprint
 command from Step 1 again and compare. `git status --porcelain` and `git diff`
-alone miss an edit inside a file that was already untracked, and staged edits. Edits made while the lanes ran belong to no sha, so they
+alone miss an edit inside a file that was already untracked, and staged edits.
+Edits made while you read belong to no sha, so they
 never show up as an advanced tip, and a fix the author just typed is exactly the
 already-fixed finding this step exists to catch. Treat a changed working tree the
 same as an advanced tip below, with "working tree" standing in for the new sha.
 
 If nothing moved — same tip, same working tree — report normally.
 
-If the tip advanced, the working tree changed, or the PR merged/closed while the
-lanes ran:
+If the tip advanced, the working tree changed, or the PR merged/closed while you
+read:
 
 - Re-diff the interval: `git diff <reviewed sha>..<new tip> -- <files cited by
   findings>` (`gh pr diff` again if the branch is not local).
@@ -493,7 +461,7 @@ user explicitly asked. Use this shape:
 ## rate-my-pr — <PR #n | working diff of <branch>>  (effort: <level>)
 Reviewed <reviewed sha (short)><, now <new sha | working tree changed> — findings re-checked>
 <"Already merged/closed — this is history, not a merge decision." when applicable>
-<"Lanes excluded for unreliable tool output: <lane names>." when applicable>
+<"Passes left out for unreliable tool output: <their names>." when applicable>
 <"Ask: not recorded — scope judged against the branch's own stated intent." when applicable>
 
 ### Correctness (<N> issues)
@@ -525,7 +493,7 @@ Size: <the size context line from Step 1>
 was downgraded in Step 4; say so instead: "<Dimension> — downgraded to sound, no
 quoted evidence.">
 
-<When the Scope lane listed anything the card did not ask for, one line whatever
+<When the Scope pass listed anything the card did not ask for, one line whatever
 that dimension rated: "Beyond the ask: <item> (<file>, could/could not have
 shipped separately); …". Write "Beyond the ask: nothing" when it listed nothing,
 and omit the line when the ask was not recorded — say "Ask: not recorded" in the
@@ -541,21 +509,19 @@ header instead.>
 (The six-line `Architecture:` block is the review's record that every dimension
 ran. It is written in this order and this form on every path that follows this
 procedure, including one that posts only a short verdict: a review missing any of
-the six lines did not finish, and is never reported clean. The Architecture sections are never omitted. They ran at every effort level
-since the accretion fix; a report without them is a report that did not finish.)
+the six lines did not finish, and is never reported clean. The Architecture sections
+are never omitted. They ran at every effort level since the accretion fix; a report without them is a report that did not finish.)
 
 ## Evidence rules
 
 A confident finding about code that does not exist is worse than no review at
 all: someone spends an hour hunting a bug that was never there. Both rules below
-come from one observed failure — a lane blocked a PR over a symbol
+come from one observed failure — a review blocked a PR over a symbol
 (`_store_loaded`) that has never appeared anywhere in the repo, after every
 command in that session returned host noise instead of its payload. It reasoned
 past the noise and wrote down what the code plausibly said.
 
-**The quoted block below is the brief.** Paste these three rules into every
-sub-reviewer's prompt verbatim; the surrounding text is for you, the orchestrator,
-and is not part of the brief.
+They hold for every pass:
 
 > **Quote the line, or drop the finding.** Every finding — and every claim about
 > what a specific line does — must include the cited source line(s) copied
@@ -569,30 +535,22 @@ and is not part of the brief.
 > **Fail loudly on corrupted tool output.** If a command returns garbled text,
 > content unrelated to what you ran, an empty payload where one was expected, or
 > output that does not match what you asked for, do not reason past it and do not
-> infer what it probably said. Retry once. If it is still bad, return exactly
-> `LANE UNRELIABLE: <what you ran, what came back>` and no findings. A lane that
-> reports nothing is cheap; a lane that invents findings from noise is expensive.
+> infer what it probably said. Retry once. If it is still bad, end that pass with
+> `LANE UNRELIABLE: <what you ran, what came back>` and no findings from it. A pass that
+> reports nothing is cheap; one that invents findings from noise is expensive.
 > The Codex sandbox prints `Loading sysroot` and `dconf-CRITICAL` on stderr for
 > every command; that is not corruption. Judge stdout, and when `rg` is missing
-> retry once with `grep`, before you call a lane unreliable.
->
-> **Return the whole result in your final response.** Only the spawned agent's
-> final response is returned to the orchestrator; intermediate output is not
-> visible there. Repeat every finding and all supporting evidence in that final
-> response so it is complete and self-contained. Never return only "reported
-> above", "as discussed above", or another reference to earlier output.
+> retry once with `grep`, before you call a pass unreliable.
 
-Synthesis enforces the first two evidence rules, and that is your job, not the
-lane's: a lane returning
-`LANE UNRELIABLE` contributes no findings and no rating, and is named in the
+A pass that ended as `LANE UNRELIABLE` gives no findings and no rating, and is named in the
 report header so the reader knows the coverage was short. Unquoted findings are
 dropped in Step 2 and downgrade a dimension in Steps 3 and 4.
 
-## Notes for every sub-reviewer
+## Notes for the whole review
 
 - Do not check build/lint/typecheck signal or run the app; assume CI covers it.
 - Cite specific files and lines, with the quote the evidence rules require.
   Evidence over assertion, always.
 - Distinguish "verified real" from "suspected"; never inflate confidence.
-- You are reviewing one revision, named in your brief. Read the code at that
+- You are reviewing one revision. Read the code at that
   revision rather than assuming the branch still looks the way the diff does.

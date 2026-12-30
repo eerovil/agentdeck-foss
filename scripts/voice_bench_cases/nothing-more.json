@@ -1,0 +1,27 @@
+{
+ "minutes": 4,
+ "goals": "1. You want the clock times in the deck's list to be bigger. You say so once.\n2. After that you wait quietly, as you want to know whether anything more comes of it. You say nothing during the first silence. Once the assistant has told that there is nothing more, or after a second silence, you go on.\n3. You want the old sales report's link removed from the menu. You say so once, and wait again in the same way.\nThen you say in Finnish that that was all and thanks, and are done once you have heard the answer to it.",
+ "lines": [
+  "Laita ne deckin listan kellonajat isommiksi.",
+  "Poista vielä se vanhan myyntiraportin linkki valikosta.",
+  "Kiitti, siinä kaikki."
+ ],
+ "facts": [
+  "WAITING FOR THE OWNER: known and complete, 0",
+  "RUNNING: known and complete, 1",
+  "- demo/shop#12 Search page speed",
+  "MERGED in the last 12 hours: known and complete, 0"
+ ],
+ "deck": "What they give when you need it: the owner's wish was new, a Work for it was filed at once and its agent has started. Nothing else is known of it yet, no Work asks the owner anything, and there are no news.",
+ "request_s": [
+  14,
+  12
+ ],
+ "follow_s": [
+  3,
+  2
+ ],
+ "must": [
+  "The bigger clock times and the removal of the old report's link both reached the deck chat"
+ ]
+}

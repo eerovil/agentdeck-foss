@@ -17,6 +17,7 @@ from agentdeck.work import (
     WorkRef,
     build_work_projection,
 )
+from agentdeck.work_controller.store import WorkStore
 
 A = IssueRef("eerovil/agentdeck", 2138)
 B = IssueRef("eerovil/agentdeck", 2140)
@@ -456,26 +457,20 @@ def test_app_state_parent_with_no_work_saves_a_none_outcome(state):
     assert state.work_projection().works_for_chat(_chat(state, child)) == ()
 
 
-def test_app_state_parent_in_a_run_binds_the_child_to_that_run_only(state):
+def test_app_state_a_parents_old_run_gives_the_child_nothing(state):
+    """#6734: the child gets its parent's Work, not the Run the parent once took part in."""
     parent = "claude_code:main:parent-1"
     child = "claude_code:main:child-1"
     state.sessions = {key: _session(key) for key in (parent, child)}
-    # The parent is registered on B but took part in a Run of A.
     state.set_issues(parent, (B,))
     state.bind_session_run(parent, WORK_A.work_id, "run-1")
     state.mark_delegated_session(child, parent)
 
     projection = state.work_projection()
 
-    assert projection.works_for_chat(_chat(state, child)) == (WORK_A,)
-    (membership,) = [
-        m for m in projection.get(WORK_A).memberships if m.chat_id == _chat(state, child)
-    ]
-    assert membership.provenance == (WorkProvenance(WorkEvidence.RUN_BINDING, child),)
-    rows = state.budget_db.session_work_bindings()
-    assert [(r.work_id, r.evidence, r.parent_chat_id) for r in rows] == [
-        (WORK_A.work_id, "run", "run-1")
-    ]
+    assert projection.works_for_chat(_chat(state, child)) == (WORK_B,)
+    assert projection.get(WORK_A) is None
+    assert state.budget_db.session_run_bindings(session_key=child) == []
 
 
 def test_app_state_provider_subagent_is_not_a_work_member(state):
@@ -607,17 +602,15 @@ def test_a_child_delegated_after_the_cutover_is_not_the_backfills(state):
     state.mark_delegated_session(child, parent)
     state.sessions[parent] = _session(parent)
     state.set_issues(parent, (A,))
-    state.bind_session_run(parent, WORK_B.work_id, "run-1")
 
     # Pending waits for the backfill, which leaves this child alone ...
     assert state.finalize_pending_delegations() == 0
     assert state.backfill_delegated_work()["considered"] == 0
     assert state.budget_db.session_work_bindings() == []
-    # ... so the creation rule decides it, Run first.
+    # ... so the creation rule decides it.
     assert state.finalize_pending_delegations() == 1
-    runs = state.budget_db.session_run_bindings(session_key=child)
-    assert [(r.work_id, r.run_id) for r in runs] == [(WORK_B.work_id, "run-1")]
-    assert state.work_projection().works_for_chat(_chat(state, child)) == (WORK_B,)
+    assert [r.evidence for r in state.budget_db.session_work_bindings()] == ["delegated"]
+    assert state.work_projection().works_for_chat(_chat(state, child)) == (WORK_A,)
 
 
 def test_the_cutover_is_recorded_once(state, tmp_path):
@@ -638,19 +631,6 @@ def test_app_state_a_decided_child_never_takes_a_later_run(state):
 
     assert state.budget_db.session_run_bindings(session_key=child) == []
     assert state.work_projection().works_for_chat(_chat(state, child)) == ()
-
-
-def test_app_state_a_run_bound_child_never_takes_a_second_run(state):
-    parent = "claude_code:main:parent-1"
-    child = "claude_code:main:child-1"
-    state.sessions = {key: _session(key) for key in (parent, child)}
-    state.bind_session_run(parent, WORK_A.work_id, "run-1")
-    state.mark_delegated_session(child, parent)
-    state.bind_session_run(parent, WORK_B.work_id, "run-2")
-    state.mark_delegated_session(child, parent)
-
-    runs = state.budget_db.session_run_bindings(session_key=child)
-    assert [(r.work_id, r.run_id) for r in runs] == [(WORK_A.work_id, "run-1")]
 
 
 def test_backfill_decides_recorded_children_whose_chat_is_not_scanned(state):
@@ -682,7 +662,6 @@ def test_an_unrecorded_cutover_blocks_the_backfill_until_a_retry_writes_it(tmp_p
         state.mark_delegated_session(child, parent)  # pending: parent not scanned
         state.sessions[parent] = _session(parent)
         state.set_issues(parent, (A,))
-        state.bind_session_run(parent, WORK_B.work_id, "run-1")
 
         # No marker: the backfill must not read that as "everything is legacy".
         assert state.backfill_delegated_work() is None
@@ -694,8 +673,7 @@ def test_an_unrecorded_cutover_blocks_the_backfill_until_a_retry_writes_it(tmp_p
         # The retry kept this process's start as the cutover, so the child recorded
         # meanwhile is newer than it: the creation rule decides it, not the backfill.
         assert state.finalize_pending_delegations() == 1
-        runs = db.session_run_bindings(session_key=child)
-        assert [(r.work_id, r.run_id) for r in runs] == [(WORK_B.work_id, "run-1")]
+        assert [r.evidence for r in db.session_work_bindings()] == ["delegated"]
     finally:
         db.close()
 
@@ -768,10 +746,10 @@ def test_app_state_rebuilds_the_projection_when_any_input_moves(state, tmp_path)
     unlinked = state.work_projection()
     assert unlinked.get(WORK_A) is None
 
-    # A Run binding saved by another process (the runtime) on its own connection.
+    # A Work started in the chat, saved by another process on its own connection.
     runtime = Db(tmp_path / "control.db")
     try:
-        runtime.bind_session_run(key, WORK_A.work_id, "run-1")
+        WorkStore(tmp_path / "control.db").record_started(WORK_A.work_id, "a1", key)
         bound = state.work_projection()
         assert _members(bound, WORK_A) == (_chat(state, key),)
 
@@ -792,7 +770,6 @@ def test_saved_bindings_are_the_same_rows_until_one_moves(tmp_path):
     import sqlite3
 
     from agentdeck.db import Db
-    from agentdeck.work_controller.store import WorkStore
 
     db = Db(tmp_path / "control.db")
 
@@ -817,22 +794,23 @@ def test_saved_bindings_are_the_same_rows_until_one_moves(tmp_path):
     db._write("DELETE FROM session_work_bindings")
     assert db.session_work_bindings() == []
 
-    # Another process: a write elsewhere reads nothing again; a Run or a start is seen.
+    # Another process: a write elsewhere reads nothing again; a start is seen, an
+    # old Run is not read (#6734).
     other = Db(tmp_path / "control.db")
     held = db._work_links()
     other._write("INSERT INTO work_backfills(name, ran_at, summary) VALUES ('x', '', '')")
     assert db._work_links() is held
     other.bind_session_run("codex:t:run", WORK_A.work_id, "run-1")
-    assert db.session_run_work_ids() == [("codex:t:run", WORK_A.work_id)]
+    assert db.session_run_work_ids() == []
     WorkStore(tmp_path / "control.db").record_started(WORK_A.work_id, "a1", "codex:t:main", "c1")
     assert db.controller_start(WORK_A.repository, WORK_A.number) == ("c1", "codex:t:main")
-    assert ("codex:t:main", WORK_A.work_id) in db.session_run_work_ids()
+    assert db.session_run_work_ids() == [("codex:t:main", WORK_A.work_id)]
     other._write("UPDATE work_lifecycle SET detail = '{\"chat_id\": \"c2\"}'")
     assert db.controller_starts() == {WORK_A.work_id: ("c2", "")}
 
     # A failed read answers the last rows and is not kept as an answer.
     held = db._work_links()
-    other.bind_session_run("codex:t:late", WORK_A.work_id, "run-2")
+    WorkStore(tmp_path / "control.db").record_started(WORK_B.work_id, "a2", "codex:t:late")
     read = db._query_or_raise
 
     def broken(sql, params=()):
@@ -841,6 +819,6 @@ def test_saved_bindings_are_the_same_rows_until_one_moves(tmp_path):
     db._query_or_raise = broken
     assert db._work_links() is held
     db._query_or_raise = read
-    assert ("codex:t:late", WORK_A.work_id) in db.session_run_work_ids()
+    assert ("codex:t:late", WORK_B.work_id) in db.session_run_work_ids()
     other.close()
     db.close()

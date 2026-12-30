@@ -19,7 +19,9 @@ from typing import Any
 import httpx
 
 from .. import agent_review
-from ..epic_branch import part_checker
+from ..deployment import request_deploy
+from ..epic_branch import epic_reader, part_checker
+from ..live_check_scope import DECK_REPOSITORY
 from ..providers.codex.runtime_client import runtime_socket_path
 from .accounts import AccountChooser, review_provider
 from .controller import WEB_UNREACHABLE, Controller, Unreachable
@@ -251,6 +253,12 @@ def reload(controller: Controller, settings: Settings) -> bool:
     return True
 
 
+def release_own_merge(repository: str, target: str) -> None:
+    """A merge into this deck's own ``master`` starts its release now (#6409)."""
+    if (repository.lower(), target) == (DECK_REPOSITORY, "master"):
+        request_deploy()
+
+
 def build(
     config,
     *,
@@ -279,6 +287,7 @@ def build(
         dispatch=config.work_controller.dispatch,
         chooser=_chooser(settings, store),
         epic_part=part_checker(config.poller.root),
+        merged=release_own_merge,
     )
     # The reviewer reads the Controller's current repositories and the last applied config,
     # so a saved change reaches its account and checkouts too (#5918).
@@ -339,10 +348,15 @@ def _reviewer(
 ) -> agent_review.AgentReviewer:
     """The deck's reviewer, starting its chats through the web under the review's
     one-time token (#5838). Its count and ledger are read once, at start."""
-    from .. import review_refs
-
     config = settings.config
     chooser = _chooser(settings, store)
+
+    def refused(attempt: str, token: str, why: str) -> tuple[bool, str]:
+        """False frees the checkout, so not while a chat an earlier process asked for runs in
+        it (#6764): the folder is taken back first, then the record is read."""
+        store.note_unsent(attempt, {"cwd": ""})
+        runs = store.review_open(token) and not store.unsent(token)
+        return runs, why
 
     async def start(kind: str, cwd: Path, text: str, token: str, *, astra=None) -> tuple[bool, str]:
         attempt = attempt_of_token(token)
@@ -355,12 +369,14 @@ def _reviewer(
         elif not account:
             account = review_account(settings.config, current_repos(), chooser)
             store.note_unsent(attempt, {"account": account})
+        # The web starts a chat only in the folder named here (#6764).
+        store.note_unsent(attempt, {"cwd": str(cwd)})
         role = "design" if is_design(attempt) else "reviewer"
         model = {"model": astra["model"], "effort": astra.get("effort") or ""} if astra else {}
         try:
             answer = await web.start_chat(attempt, account, str(cwd), text, role, token, **model)
         except Unreachable as exc:
-            return False, f"{WEB_UNREACHABLE} ({exc})"
+            return refused(attempt, token, f"{WEB_UNREACHABLE} ({exc})")
         except Exception as exc:  # noqa: BLE001 - it may have started: keep its checkout
             log.warning("work controller: start of %s gave no answer: %s", attempt, exc)
             return True, f"no answer: {type(exc).__name__}"
@@ -369,7 +385,7 @@ def _reviewer(
             # The runtime refused it after the send: settled here, the row is ``sent``.
             store.settle(attempt, "failed", {"reason": why})
         if answer.get("refused") or answer.get("started") is False:
-            return False, why
+            return refused(attempt, token, why)
         # Started, or sent with no answer: counted as started, never sent again.
         return True, why
 
@@ -386,9 +402,10 @@ def _reviewer(
         start=start,
         # Only a result or a refusal in the Work's own record frees a checkout (#5838).
         record_open=store.review_open,
+        record_unsent=store.unsent,
         checkout_of=checkout_of,
-        digest=review_refs.target_digest,
         read_issue=agent_review.read_issue,
+        read_epic=epic_reader(config.poller.root),
     )
 
 
@@ -616,6 +633,7 @@ def is_person_command(comment: dict) -> bool:
 async def _deliveries(controller: Controller, tailer) -> None:
     """Reconcile what each new delivery names. A hint only: the scan stays the truth."""
     issues: set[str] = set()
+    closed: set[str] = set()
     pulls: set[str] = set()
     heads: set[tuple[str, str]] = set()
     designs: list[tuple[str, str, int]] = []
@@ -633,9 +651,18 @@ async def _deliveries(controller: Controller, tailer) -> None:
             ):
                 heads.add((stream, sha))
             continue
+        if delivery.event == "issue_dependencies":
+            # A "blocked by" link came or went: the blocked issue may start now (#6578).
+            blocked = payload.get("blocked_issue") or {}
+            where = "/".join(str(blocked.get("repository_url") or "").split("/")[-2:]).lower()
+            if "/" in where and isinstance(blocked.get("number"), int):
+                issues.add(f"{where}#{blocked['number']}")
+            continue
         if isinstance(payload.get("issue"), dict) and "pull_request" not in payload["issue"]:
             issue = f"{stream}#{payload['issue'].get('number')}"
             issues.add(issue)
+            if delivery.event == "issues" and payload.get("action") == "closed":
+                closed.add(issue)
             comment = payload.get("comment") if payload.get("action") == "created" else None
             # The deck asks for a design's review itself (owner, #5943).
             if isinstance(comment, dict) and is_design_comment(comment.get("body")):
@@ -654,6 +681,8 @@ async def _deliveries(controller: Controller, tailer) -> None:
     for issue, url, comment_id in designs:
         if url and isinstance(comment_id, int):
             await controller.design_posted(issue, url, comment_id)
+    for issue in sorted(closed):
+        await controller.issue_closed(issue)
     for issue in sorted(issues):
         await controller.note_issue(issue)
     for pull in sorted(pulls):

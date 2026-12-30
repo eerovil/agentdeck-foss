@@ -1,0 +1,49 @@
+{
+ "minutes": 5,
+ "goals": "1. You ask why the clock in the shop's order list is two hours wrong since yesterday. You are in no hurry: after asking you mostly wait in silence for the answer.\n2. Once, while it still works on it, you ask if it is thinking about something.\n3. After the answer you say thanks and that you want it fixed.",
+ "lines": [
+  "Miksi se tilauslistan kello on kaksi tuntia väärässä eilisestä asti?",
+  "Onko sulla siellä mietinnässä jotain?",
+  "Kiitos. Korjataan se."
+ ],
+ "facts": [
+  "WAITING FOR THE OWNER: known and complete, 0",
+  "RUNNING: known and complete, 0",
+  "MERGED in the last 12 hours: known and complete, 0"
+ ],
+ "deck": "What they give when you need it: the server was moved yesterday evening and its time zone was left at UTC, so the order list shows UTC. Orders are stored right; only the list shows the wrong hour. A fix is small and a new Work can be filed for it.",
+ "steps": [
+  [
+   3,
+   "Bash: Find where the order list formats its time"
+  ],
+  [
+   14,
+   "Read: file_path: shop/orders/list.py"
+  ],
+  [
+   25,
+   "Bash: Check yesterday's deploys of the shop"
+  ],
+  [
+   40,
+   "Bash: Compare stored order times with the server clock"
+  ],
+  [
+   55,
+   "Bash: Read the new server's time zone setting"
+  ]
+ ],
+ "request_s": [
+  70,
+  12
+ ],
+ "follow_s": [
+  10,
+  8
+ ],
+ "must": [
+  "The owner was told that the server's time zone is the cause",
+  "A request to fix the clock reached the deck chat"
+ ]
+}

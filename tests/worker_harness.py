@@ -117,7 +117,7 @@ def codex_account(tmp_path: Path) -> Account:
 
 
 def codex_client() -> MagicMock:
-    client = MagicMock()
+    client = MagicMock(tells_rules=False)
     client.owns.return_value = False
     client.active_turn.return_value = None
     client.interaction.return_value = None

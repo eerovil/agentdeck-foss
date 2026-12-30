@@ -1,17 +1,13 @@
 """Move a chat's page to another chat, and back, by asking (#3816, #3857).
 
-In voice mode the owner asks the chat they are in to jump to another chat ("open the
+The owner asks the deck chat, aloud or in writing, to jump to another chat ("open the
 chat on #3814"). That chat finds it (``GET /api/view/chats`` lists them) and calls
 ``POST /api/view/open-chat``, naming itself as ``from``; the deck chat may leave it out.
 The jump is published on that chat's own jump topic (``jump_topic``), which every
 stream showing a chat subscribes to for its chat alone, so only pages showing the chat
 that asked move; a page showing anything else is left alone. The page opens the chat
-in place (``static/chat_jump.js``), and voice mode carries on there as it does into any
-chat opened (#3548), once the asking chat's reply has been read.
-
-The way back is the fast agent's (``voice_helper``, by the owner's decision on #3816):
-in any other chat it spots a request to go back to the deck chat, in any words, and the
-page opens the deck chat without sending the words to the chat it is in.
+in place (``static/chat_jump.js``) once the asking chat's reply has been read. A talk stays
+with the deck chat: it ends there, unless the chat opens over it (``static/deck_voice_hold.js``).
 
 A jump is sent only when it is published, never as a stream's prime: a page that
 reconnects later must not be moved by an old request. A page not connected at that

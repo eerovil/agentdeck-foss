@@ -1,0 +1,21 @@
+/* /processes: who is using the host's CPU (#2663). */
+:scope { padding: 0 12px 24px; max-width: 960px; }
+:scope .page-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+:scope .page-head h1 { margin: 12px 0 4px; font-size: 1.4rem; }
+:scope h2 { margin: 16px 0 6px; font-size: 1rem; }
+.process-summary { margin: 8px 0; }
+.process-table-scroll { overflow-x: auto; }
+.process-table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+.process-table th { text-align: left; font-weight: 600; color: var(--muted); padding: 4px 6px; }
+.process-table td { padding: 5px 6px; border-top: 1px solid var(--line); vertical-align: top; }
+.process-table .num { text-align: right; width: 4.2rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.process-owners .num:last-child { width: 3.2rem; }
+.process-table a { color: var(--remote); }
+.process-what { overflow: hidden; }
+.process-owner { overflow-wrap: anywhere; }
+.process-command summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  color: var(--muted); font-family: ui-monospace, monospace; font-size: 12px; cursor: pointer; list-style: none; }
+.process-command summary::-webkit-details-marker { display: none; }
+.process-command[open] summary { display: none; }
+.process-command code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+@media (max-width: 560px) { .process-table .num { width: 3.4rem; } }

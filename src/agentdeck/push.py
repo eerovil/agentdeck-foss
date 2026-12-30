@@ -53,10 +53,6 @@ class PushService:
         Idempotent and a no-op when push is disabled."""
         if not self.config.enabled:
             return
-        try:
-            self.app.seed(set(self.store.load_needs_you_showing()))
-        except Exception as exc:  # noqa: BLE001 -- an unreadable set: nothing to clear yet
-            log.warning("reading the showing notifications failed: %s", exc)
         keys = self.store.load_vapid_keys()
         if keys is None:
             keys = self._generate_keys()
@@ -75,6 +71,10 @@ class PushService:
         except Exception as exc:  # noqa: BLE001 -- a bad stored key disables push, never crashes
             log.warning("loading VAPID key failed: %s", exc)
             self._vapid = None
+
+    def seed(self) -> None:
+        """Take over the notifications still showing, once the old version sends no more."""
+        self.app.seed(set(self.store.load_needs_you_showing()))
 
     @staticmethod
     def _generate_keys() -> tuple[str, str] | None:

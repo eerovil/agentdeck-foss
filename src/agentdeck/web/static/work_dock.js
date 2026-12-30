@@ -1,9 +1,9 @@
 // On a phone a chat and its Work are one page (#6187): the Work behind, the chat docked over
 // it from the bottom edge at one of three sizes. Its handle or header drags it, a tap on the
 // handle switches between full and half, a swipe up on it opens it full and one down the Work
-// (#6227). The Work comes inside the chat's own page and its changes on the chat's own stream,
-// so opening a chat still costs one page and one connection.
-// With no Work in the page the chat is what it was, with its Work link.
+// (#6227). The chat opens first and its Work is read right after (#6688), so a slow Work never
+// holds the chat up; its changes come on the chat's own stream, one connection for both.
+// A chat of no Work, or of another deck's, is what it was, with its Work link.
 (function () {
   'use strict';
 
@@ -15,6 +15,7 @@
   var END_PX = 80;
   var PULL_PX = 40;
   var SWIPE_PX_MS = .4;
+  var READ_MS = 20000;
   var dock = null;
 
   function stored(name, value) {
@@ -175,8 +176,80 @@
     return observer;
   }
 
-  // The Work a chat's page carries, taken out of it once, for either layout. `tail` tells the
-  // chat's stream to bring the Work's changes too, and what the page shows already.
+  // htmx binds the page it loaded on DOMContentLoaded. Before that nothing may join its stream.
+  var bound = new Promise(function (resolve) {
+    if (document.readyState === 'complete') return resolve();
+    document.addEventListener('DOMContentLoaded', resolve);
+    window.addEventListener('load', resolve);
+  });
+
+  // A Work's own page read for the place beside its chat, for either layout (#6688). `tail` as
+  // in `take`. One that never answers fails too, so the place can say so.
+  async function read(path) {
+    var response = await fetch(path, {headers: {'Accept': 'text/html'}, signal: AbortSignal.timeout(READ_MS)});
+    if (!response.ok) throw new Error('work request failed: ' + response.status);
+    var page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    var main = page.querySelector('main.work-main');
+    if (!main) throw new Error('work page missing from response');
+    await bound;
+    return {
+      path: path, title: page.title, content: main,
+      tail: (page.body.getAttribute('sse-connect') || '').split('?')[1] || '',
+    };
+  }
+
+  // What stands in the Work's place until it is there, and when it could not be read.
+  function waiting(label) {
+    var note = document.createElement('p');
+    note.className = 'work-column-loading';
+    note.setAttribute('role', 'status');
+    note.innerHTML = '<span class="send-spinner" aria-hidden="true"></span><span></span>';
+    note.lastChild.textContent = 'Opening ' + (label || 'the Work') + '…';
+    return note;
+  }
+
+  function failed(again) {
+    var note = document.createElement('p');
+    note.className = 'work-column-loading';
+    note.setAttribute('role', 'alert');
+    note.innerHTML = '<span>The Work could not be shown. The chat still works.</span>' +
+      '<button type="button" class="chip">Try again</button>';
+    note.lastChild.addEventListener('click', again);
+    return note;
+  }
+
+  // The Work just put on the page: the scripts that draw or note one look at it now.
+  function arrived(work) {
+    if (window.htmx) htmx.process(work);
+    work.dispatchEvent(new CustomEvent('agentdeck:work-shown', {bubbles: true}));
+  }
+
+  // The docked Work, read once its chat is open. The chat keeps its place, size and focus.
+  async function fill(into) {
+    var held;
+    into.layout.removeAttribute('data-work-failed');
+    into.place.replaceChildren(waiting());
+    try { held = await read(into.path); } catch (_) { held = null; }
+    if (dock !== into || !layoutOf()) return;  // another chat since
+    if (!held) {
+      into.layout.dataset.workFailed = '';
+      into.place.replaceChildren(failed(function () { fill(into); }));
+      return;
+    }
+    into.place.replaceChildren(held.content);
+    into.tail = held.tail;
+    arrived(held.content);
+    // Behind the list the page follows the list; the chat's stream is opened again with it.
+    var stream = document.body.getAttribute('sse-connect') || '';
+    if (stream.indexOf('/events/sessions/') !== 0) return;
+    htmx.trigger(document.body, 'htmx:beforeCleanupElement');
+    document.body.setAttribute('sse-connect', streamUrl(stream));
+    htmx.reconnectSSE(document.body);
+  }
+
+  // What a chat's page carries in its Work's place (a matter without a ticket), taken out of it
+  // once, for either layout. `tail` tells the chat's stream to bring its changes too, and what
+  // the page shows already.
   function take(detail) {
     var held = detail && detail.querySelector(':scope > template[data-chat-work]');
     if (!held) return null;
@@ -194,6 +267,7 @@
     if (window.htmx) htmx.trigger(dock.work, 'htmx:beforeCleanupElement');
     dock.work.remove();
     dock.layout.removeAttribute('data-dock');
+    dock.layout.removeAttribute('data-work-failed');
     dock = null;
   }
 
@@ -205,13 +279,8 @@
     var layout = detail && detail.parentElement;
     if (!detail || !phone.matches || layout.classList.contains('front-columns')) return;
     var held = take(detail);
-    // A chat that came without its Work, once: its link tries both again, by the Work's own
-    // address (#6242), and `#work` has the Work in view then (#6337). Without it that time too
-    // the link asks for the Work alone, which would else lead back here. An in-place open names
-    // a size, and the address is not yet its own.
-    var link = !held && detail.querySelector('.session-work-link');
-    if (link) link.hash = !size && location.hash === '#work' ? 'page' : 'work';
-    if (!held) return;
+    var path = held ? held.path : detail.dataset.chatWorkPath;
+    if (!path) return;
     var work = document.createElement('section');
     work.className = 'phone-work';
     work.setAttribute('aria-label', 'Work');
@@ -219,7 +288,9 @@
     var rule = document.createElement('style');
     rule.textContent = '.phone-work .wd-open-chat[data-session-key="' +
       CSS.escape(detail.dataset.sessionKey) + '"] { display: none; }';
-    work.append(rule, held.content);
+    var place = document.createElement('div');
+    if (held) place.append(held.content);
+    work.append(rule, place);
     var handle = document.createElement('button');
     handle.type = 'button';
     handle.className = 'dock-handle';
@@ -228,9 +299,10 @@
     layout.insertBefore(work, detail);
     detail.prepend(handle);
     dock = {
-      layout: layout, detail: detail, work: work, handle: handle, tail: held.tail,
+      layout: layout, detail: detail, work: work, handle: handle, place: place,
+      tail: held ? held.tail : '',
       head: detail.querySelector('.session-detail-head'),
-      path: held.path, shown: detail.dataset.sessionKey + ' ' + held.path,
+      path: path, shown: detail.dataset.sessionKey + ' ' + path,
     };
     say();
     var wished = wish();
@@ -238,10 +310,11 @@
     dock.observer = watch();
     drags(handle);
     drags(dock.head);
+    if (!held) fill(dock);
   }
 
   // The chat's stream, bringing the docked Work's changes too.
-  function streamUrl(url) { return layoutOf() && url ? url + '&' + dock.tail : url; }
+  function streamUrl(url) { return layoutOf() && url && dock.tail ? url + '&' + dock.tail : url; }
 
   // One opened again after a break names none of the Work's sections: what the page shows has
   // moved on since, so it is sent them all.
@@ -256,6 +329,10 @@
 
   window.AgentDeckWorkDock = {
     take: take,
+    read: read,
+    waiting: waiting,
+    failed: failed,
+    arrived: arrived,
     mount: mount,
     drop: drop,
     keep: keep,

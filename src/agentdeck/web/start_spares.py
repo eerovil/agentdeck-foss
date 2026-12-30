@@ -163,7 +163,7 @@ class StartSpares:
     async def _work_shape(self) -> Shape | None:
         """The Work spare a New work form asked for lately, or None (#3590)."""
         from .. import chat_start
-        from ..work_side_chat import local_repository_checkout
+        from ..work_workspace import local_repository_checkout
 
         wanted = self._work_wanted
         if wanted is None or time.monotonic() > wanted[1]:

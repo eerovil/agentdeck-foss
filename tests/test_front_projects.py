@@ -7,12 +7,10 @@ Hiding is the reader's own choice on this browser: nothing is written to the dec
 
 from __future__ import annotations
 
-import json
-import os
 import re
-from pathlib import Path
 
 import pytest
+from deck_chat_guide import guide_holds
 from test_work_ui import whole_front_page  # noqa: F401 -- autouse here too (#5773)
 
 from agentdeck.poller_ops import BoardScope, BoardView
@@ -52,31 +50,6 @@ def test_a_works_project_is_the_instance_that_declares_its_repository():
     assert work_project("", board) == ""
 
 
-def test_the_counts_line_is_counted_per_project_too(tmp_path):
-    from dataclasses import replace
-
-    from agentdeck.work_overview import WorkAttention, build_work_card
-    from agentdeck.work_story import front_row, front_sections
-
-    asking = WorkAttention(
-        "claude_code:main:worker", "Worker chat", "waiting", "/chats/w",
-        asks=True, question="Which branch?",
-    )
-    question = build_work_card(DECK, issue=None, title="Work", attention=(asking,))
-    rows = [
-        front_row(replace(question, project="agentdeck"), current=True),
-        front_row(replace(question, work_id="github_issue:acmecorp/bazaar#88", project="bazaar"),
-                  current=True),
-        front_row(replace(question, work_id="github_issue:acmecorp/bazaar#89", project="bazaar"),
-                  current=True),
-    ]
-    front = front_sections(rows)
-
-    assert ("answer", 3, "questions") in front.summary
-    assert front.summary_by_project["answer"] == {"agentdeck": 1, "bazaar": 2}
-    assert front.summary_plurals["answer"] == ("question", "questions")
-
-
 def _deck(tmp_path):
     from datetime import timedelta
 
@@ -111,6 +84,7 @@ def test_the_deck_chat_switches_every_page_to_one_known_project(tmp_path):
 
         answer = client.post("/api/view/project-filter", json={"project": "AgentDeck"})
         assert answer.json() == {"project": "agentdeck", "pages": 1}
+        guide_holds("POST /api/view/project-filter", answer.json())
         assert page.get_nowait() == (VIEW_TOPIC, None)
     command = app.state.view_commands.fresh()
     assert command.project == "agentdeck"
@@ -130,19 +104,6 @@ def test_each_row_names_its_project_and_the_tabs_start_unbuilt(tmp_path):
     assert 'data-work-project="agentdeck"' in _row(html, DECK)
     assert 'data-work-project="bazaar"' in _row(html, BAZAAR)
     assert 'data-work-project="trailhead"' in _row(html, STORE)
-    running = re.search(r'data-front-summary="running" data-by-project=\'([^\']*)\'', html)
-    assert running and json.loads(running.group(1)) == {"agentdeck": 1, "trailhead": 1, "bazaar": 1}
-    # Each count is a link to what it counts (#5324), its header by id without the script.
-    link = '<a class="fs-item fs-running" href="#front-group-working" data-front-jump="working"'
-    assert link in html
-    assert 'id="front-group-working" data-front-group="working"' in html
-    # A count of several groups jumps to the first of them the page draws: Release blocked
-    # comes before Needs retry, so "stuck" lands where its rows start.
-    from agentdeck.work_attention import FRONT_ORDER, SUMMARY_GROUPS
-
-    assert SUMMARY_GROUPS["stuck"] == ("release_blocked", "needs_retry", "work_error")
-    for key, groups in SUMMARY_GROUPS.items():
-        assert list(groups) == sorted(groups, key=FRONT_ORDER.index), key
     # The tab line is empty until the script builds it, and outside every part a push replaces.
     tabs = html.split('id="front-tabs"', 1)[1].split("</nav>", 1)[0]
     assert tabs.rstrip().endswith("hidden>") and "sse-swap" not in tabs
@@ -152,31 +113,18 @@ def test_each_row_names_its_project_and_the_tabs_start_unbuilt(tmp_path):
         article = html.split(f'data-work-id="{work.work_id.lower()}"', 1)[1]
         article = article.split("</article>", 1)[0]
         active = re.search(r'data-work-active="([^"]+)"', article)
-        assert active and f'class="fr-age" datetime="{active.group(1)}"' in article
+        assert active and f'class="ch-time" datetime="{active.group(1)}"' in article
 
 
 def test_all_works_opens_on_one_project_across_its_repositories(tmp_path):
-    """#3873: the front page's All Works links open ``/works`` on its project tab."""
-    from jinja2 import Environment, FileSystemLoader
+    """#3873: the front page's All Works link opens ``/works`` on its project tab."""
     from test_work_ui import _active, _archived_ids, _client
-
-    import agentdeck.web
 
     issues = WorkRef("Northwind/issues", 6)
     app = _deck(tmp_path)
     _active(app, "claude_code:test:issues", issues)
     client = _client(app)
-    front = client.get("/").text
-    assert front.count("data-all-works") >= 2
-    # The counted links count every project, so they stay whole.
-    assert "data-active-more data-all-works" not in front
-    assert "data-quiet-link data-all-works" not in front
-    templates = Path(agentdeck.web.__file__).parent / "templates"
-    page = Environment(loader=FileSystemLoader(templates)).get_template(
-        "partials/work_front.html"
-    ).make_module({"work_overview": {}, "part": ""})
-    assert "data-all-works" not in str(page.head("finished", "Done", 3, "4 more", "/works"))
-    assert "data-all-works" in str(page.head("working", "Working", 3, "All Works", "/works"))
+    assert '<a href="/works" data-all-works>All Works</a>' in client.get("/").text
 
     # One instance's several repositories are one project, however it is spelled.
     trailhead = client.get("/works?project=Trailhead").text
@@ -227,47 +175,19 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
         })()""")
         await page.goto(base + "/")
         await page.wait_for_function("() => window.__sseOpen === true")
-        bazaar_row = page.locator(f'#works [data-work-id="{BAZAAR.work_id}"]')
-        deck_row = page.locator(f'#works [data-work-id="{DECK.work_id}"]')
+        bazaar_row = page.locator(f'#works-chats [data-work-id="{BAZAAR.work_id}"]')
+        deck_row = page.locator(f'#works-chats [data-work-id="{DECK.work_id}"]')
         await bazaar_row.wait_for()
         tabs = page.locator("#front-tabs [data-project-tab]")
         hidden = "() => JSON.parse(localStorage.getItem('agentdeck-front-hidden-projects'))"
-        working = page.locator('[data-front-group="working"] .fr-group-count')
-        running = page.locator('[data-front-summary="running"] b')
+        rows = page.locator("#works-chats article[data-work-id]").filter(visible=True)
         # The project with the newest activity first; All last (#3399).
         order = "els => els.map(e => e.dataset.projectTab)"
-        names = ["trailhead", "bazaar", "agentdeck"]
+        names = ["agentdeck", "bazaar", "trailhead"]  # all seen in one pass: by name
         assert await tabs.evaluate_all(order) == [*names, ""]
         assert await tabs.last.get_attribute("aria-pressed") == "true"
         assert await page.locator("#front-bar").evaluate(
             "el => getComputedStyle(el).position") == "sticky"
-        # A count opens what it counts (#5324): a folded group unfolds for it.
-        await page.locator('[data-front-toggle="working"]').click()
-        await bazaar_row.wait_for(state="hidden")
-        await page.locator('a[data-front-summary="running"]').click()
-        await bazaar_row.wait_for()
-        head = await page.locator("#front-group-working").evaluate(
-            "el => el.getBoundingClientRect().top")
-        assert head >= await page.locator("#front-bar").evaluate(
-            "el => el.getBoundingClientRect().bottom")
-        # So does a link to it from another page (the Inbox's chips, #5349): opened in a tab of
-        # its own, folded or not, it lands with the heading under the pinned bars, not behind.
-        await page.locator('[data-front-toggle="working"]').click()
-        await bazaar_row.wait_for(state="hidden")
-        linked = await browser.new_page(viewport={"width": 390, "height": 300},
-                                        service_workers="block")
-        await linked.goto(base + "/#front-group-working")
-        await linked.locator(f'#works [data-work-id="{BAZAAR.work_id}"]').wait_for()
-        await linked.wait_for_function(
-            "() => document.getElementById('front-group-working').getBoundingClientRect().top"
-            " >= document.getElementById('front-bar').getBoundingClientRect().bottom")
-        if os.environ.get("AGENTDECK_SCREENSHOT_DIR"):
-            await linked.screenshot(path=os.path.join(
-                os.environ["AGENTDECK_SCREENSHOT_DIR"], "issue-5349-chip-landing.png"))
-        await linked.close()
-        await page.locator('[data-front-toggle="working"]').click()
-        await bazaar_row.wait_for()
-
         # A tap shows only that project.
         await page.locator('[data-project-tab="agentdeck"]').click()
         await bazaar_row.wait_for(state="hidden")
@@ -276,14 +196,10 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
         assert await page.locator('[data-project-tab="agentdeck"]').get_attribute(
             "aria-pressed") == "true"
         assert await tabs.last.get_attribute("aria-pressed") == "false"
-        assert await working.inner_text() == "1"
-        assert await running.inner_text() == "1"
+        assert await rows.count() == 1
         # All Works opens the list on that project (#3873).
-        all_works = page.locator("a[data-all-works]").first
+        all_works = page.locator("a[data-all-works]")
         assert await all_works.get_attribute("href") == "/works?project=agentdeck"
-        await page.evaluate(
-            "() => document.querySelectorAll('a[data-all-works]').forEach(a => { a.__old = 1; })"
-        )
 
         # A push that brings a new bazaar Work in hides it before anyone sees it, and leaves the
         # tabs where they were though bazaar is now the newest.
@@ -291,32 +207,19 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
         _add(app, "claude_code:test:worker9", more, thinking=True,
              last_activity=NOW - timedelta(minutes=1))
         await app.state.work_overview.refresh()
-        fresh_row = page.locator(f'#works [data-work-id="{more.work_id}"]')
+        fresh_row = page.locator(f'#works-chats [data-work-id="{more.work_id}"]')
         await fresh_row.wait_for(state="attached")
         assert not await fresh_row.is_visible()
-        await page.wait_for_function(
-            "() => document.querySelector('[data-front-summary=\"running\"] b')"
-            "?.textContent === '1'"
-        )
-        assert await working.inner_text() == "1"
+        assert await rows.count() == 1
         assert await tabs.evaluate_all(order) == [*names, ""]
-        # The push redrew the Working now header with a plain /works; it follows the tab still.
-        await page.wait_for_function(
-            "() => [...document.querySelectorAll('a[data-all-works]')].some(a => !a.__old)"
-        )
-        assert set(await page.evaluate(
-            "() => [...document.querySelectorAll('a[data-all-works]')]"
-            ".filter(a => !a.__old).map(a => a.getAttribute('href'))"
-        )) == {"/works?project=agentdeck"}
-
         # A reload sorts them again.
         await page.reload()
         await deck_row.wait_for()
         assert not await bazaar_row.is_visible()
         await page.wait_for_load_state("load")
         assert await page.evaluate("window.__paintedHidden") == 0
-        assert await working.inner_text() == "1"
-        names = ["bazaar", "trailhead", "agentdeck"]
+        assert await rows.count() == 1
+        names = ["bazaar", "agentdeck", "trailhead"]
         assert await tabs.evaluate_all(order) == [*names, ""]
 
         # A hold adds a project to what is shown, and the tap that ends it does nothing more.
@@ -328,14 +231,14 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
         await page.mouse.up()
         await bazaar_row.wait_for(state="visible")
         assert await page.evaluate(hidden) == {"trailhead": True}
-        assert await working.inner_text() == "3"
+        assert await rows.count() == 3
 
         # All shows every project again.
         await tabs.last.click()
         await page.wait_for_function("() => localStorage.getItem("
                                      "'agentdeck-front-hidden-projects') === '{}'")
-        assert await working.inner_text() == "4"
-        assert await running.inner_text() == "4"
+        assert await rows.count() == 4
+
         assert await all_works.get_attribute("href") == "/works"
 
         # The deck chat switches the tabs by name, in any case, on every open page (#3814),
@@ -356,19 +259,7 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
             await api.post("/api/view/project-filter", json={"project": "all"})
             await page.wait_for_function("() => localStorage.getItem("
                                          "'agentdeck-front-hidden-projects') === '{}'")
-        assert await working.inner_text() == "4"
-
-        # A sideways swipe on the list steps from All, the last tab, round to the first.
-        await deck_row.evaluate("""row => {
-          const at = x => new Touch({identifier: 1, target: row, clientX: x, clientY: 300});
-          row.dispatchEvent(new TouchEvent('touchstart', {bubbles: true, touches: [at(300)],
-                                                          changedTouches: [at(300)]}));
-          row.dispatchEvent(new TouchEvent('touchend', {bubbles: true, touches: [],
-                                                        changedTouches: [at(150)]}));
-        }""")
-        first = names[0]
-        assert await page.evaluate(hidden) == {n: True for n in names if n != first}
-        await tabs.last.click()
+        assert await rows.count() == 4
 
         # On a phone a swipe to the right on a row opens its Work, whose tap opens its chat
         # (#4625). A short one, a mostly vertical one and one the browser took over open
@@ -439,27 +330,17 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
             await deck_row.evaluate(swipe_row, ["touchend", points])
             await page.wait_for_url(re.compile(r"/(chats|sessions)/"))
             await page.go_back()
+            # The row is there under the chat all along: wait for the chat to be put away.
+            await page.wait_for_function("document.body.classList.contains('mobile-list-open')")
             await deck_row.wait_for()
         await tabs.first.wait_for()
-        # On a wide screen a row does not swipe: the tabs step, as anywhere on the list.
+        # On a wide screen a row does not swipe.
         await page.set_viewport_size({"width": 1440, "height": 900})
         assert await deck_row.evaluate(
             swipe_row, ["touchend", [[120, 300], [190, 300]]]) == [False, False, False]
         assert await page.evaluate("location.pathname") == "/"
-        assert await page.evaluate(hidden) not in (None, {})
+        assert await page.evaluate(hidden) in (None, {})
         await page.set_viewport_size({"width": 390, "height": 844})
-        await tabs.last.click()
-
-        # A push that makes agentdeck the newest leaves the tabs where they were, and so does
-        # opening a chat over the list.
-        active = await deck_row.get_attribute("data-work-active")
-        _add(app, "claude_code:test:worker0", DECK, thinking=True,
-             last_activity=NOW - timedelta(seconds=30))
-        await app.state.work_overview.refresh()
-        await page.wait_for_function(
-            "([id, old]) => document.querySelector(`#works [data-work-id=\"${id}\"]`)"
-            "?.dataset.workActive !== old", arg=[DECK.work_id, active])
-        assert await tabs.evaluate_all(order) == [*names, ""]
 
         # A desktop Work page mounts the front page beside itself after loading; its project
         # tabs and its folds work there too (#3114).
@@ -498,41 +379,11 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
         await page.set_viewport_size({"width": 1440, "height": 900})
         await page.goto(base + work_href(DECK.work_id))
         side = page.locator(".front-columns > .session-sidebar")
-        # Opening the Work lists it again under Recently opened (#4962), and the Recently created
-        # group at the bottom lists every Work again (#5064); read each row in its own group.
-        own = ':not([data-front-in="opened"]):not([data-front-in="created"])'
-        bazaar_row = side.locator(f'[data-work-id="{BAZAAR.work_id}"]{own}')
-        await side.locator(f'[data-work-id="{DECK.work_id}"]{own}').wait_for()
-        # Once Recently created has loaded its rows, a bazaar row leaking into any group shows.
-        await side.locator(f'[data-front-in="created"][data-work-id="{DECK.work_id}"]').wait_for(
-            state="attached")
-        assert await side.locator(
-            f'[data-work-id="{BAZAAR.work_id}"]').filter(visible=True).count() == 0
-        await page.wait_for_function(
-            "() => document.querySelector('.session-sidebar [data-front-group=\"working\"]"
-            " .fr-group-count')?.textContent === '1'"
-        )
+        bazaar_row = side.locator(f'#works-chats [data-work-id="{BAZAAR.work_id}"]')
+        await side.locator(f'#works-chats [data-work-id="{DECK.work_id}"]').wait_for()
+        assert not await bazaar_row.is_visible()
         await side.locator('[data-project-tab=""]').click()
         await bazaar_row.wait_for(state="visible")
-        # A push that redraws the header between the press and the release still folds the
-        # group the press started on: the browser clicks neither header (#3432).
-        head = side.locator('[data-front-group="working"]')
-        # Read in the page at once: a push between finding and measuring leaves no box.
-        box = await page.evaluate("""() => document.querySelector(
-            '.session-sidebar [data-front-group="working"]').getBoundingClientRect().toJSON()""")
-        await page.mouse.move(box["x"] + 40, box["y"] + box["height"] / 2)
-        await page.mouse.down()
-        pressed = await head.element_handle()
-        _add(app, "claude_code:test:worker11", WorkRef("eerovil/agentdeck", 2148), thinking=True,
-             last_activity=NOW - timedelta(minutes=40))
-        await app.state.work_overview.refresh()
-        await page.wait_for_function("head => !head.isConnected", arg=pressed)
-        await page.mouse.up()
-        await bazaar_row.wait_for(state="hidden")
-        await head.click()
-        await bazaar_row.wait_for(state="visible")
-        await head.click()
-        await bazaar_row.wait_for(state="hidden")
 
         # A project new to the page sorts the tabs again; once its last row leaves while it is
         # hidden, its tab stays but goes behind the projects with rows.

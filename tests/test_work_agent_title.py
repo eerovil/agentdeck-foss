@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from agentdeck.models import IssueRef
 from agentdeck.work_overview import work_title
 
 WORK_ID = "github_issue:eerovil/agentdeck#2147"
@@ -88,7 +89,7 @@ def _history_deck(tmp_path):
     from test_web import _app_with_state
 
     app = _app_with_state(tmp_path, with_transcript=True)
-    app.state.app_state.bind_session_run(KEY, WORK_ID, "run-1")
+    app.state.app_state.add_issue(KEY, IssueRef.parse(WORK_ID.removeprefix("github_issue:")))
     return app
 
 

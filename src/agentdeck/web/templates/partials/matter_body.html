@@ -1,0 +1,22 @@
+{#- A conversation of no Work, or a matter (#6480): people here, the agent beside. It names no
+    person or text, as the page's reader is not known: each part reads its own as the owner. #}
+<main class="work-main ms-page" data-work-id="{{ id }}"{% if chat_url %} data-open-chat-key="{{ chat_key }}" data-open-chat="{{ chat_url }}"{% endif %}>
+  <div id="work-chat-choice" sse-swap="work-chat" hx-swap="innerHTML" hidden></div>
+  <div class="ms-sides">
+  <section class="ms-people">
+    <div id="work-people-list" hx-get="/partials{{ url }}/threads" hx-trigger="load, sse:work-people" hx-include="#work-people-list input[name=open]" hx-swap="innerHTML">{% if place %}<input type="hidden" name="open" value="{{ place }}">{% endif %}</div>
+    <div id="work-people-note" class="wt-away"></div>
+    <details class="wd-fold wt-connect">
+      <summary>+ Add a conversation</summary>
+      <form hx-post="{{ url }}/threads/find" hx-include="unset" hx-trigger="submit, toggle from:closest details" hx-target="next .wt-results" hx-swap="innerHTML">
+        <input name="words" type="search" autocomplete="off" placeholder="Words, a name or a title" aria-label="Find a conversation">
+        <button type="submit">Find</button></form>
+      <div class="wt-results" aria-live="polite"></div>
+    </details>
+  </section>
+  <section class="ms-agent">
+    <div id="matter-agent" hx-get="/partials{{ url }}/threads/agent" hx-trigger="load, client-chosen from:body, sse:work-people" hx-swap="innerHTML">{% if chat_url %}<p class="wt-foot"><a class="chip wt-send" href="{{ chat_url }}" data-session-key="{{ chat_key }}">Open the agent's chat</a></p>{% endif %}</div>
+    <div id="work-agent-note" class="wt-away"></div>
+  </section>
+  </div>
+</main>

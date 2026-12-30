@@ -29,14 +29,10 @@ _MERGE_REVIEW_RE = re.compile(r"^\s*/merge\s+review(?:\s+(.*?))?\s*$", re.IGNORE
 _REF_RE = re.compile(r"^(?:(?P<owner>[A-Za-z0-9._-]+)/)?(?P<repo>[A-Za-z0-9._-]+)#(?P<number>\d+)$")
 # An outside reviewer's verdict on one pull request (#2108):
 # `/reviewed pass <head> <digest>`, optionally naming the pull request when the card has more
-# than one. The digest is what the reviewer read, hashed the way the engine hashes it:
-# `github.review_diff_digest` over `gh pr diff <n> -R <owner>/<repo>` — *not* a `sha256sum` of
-# those bytes, which #2122 replaced with the contributed lines (#2272). That is the whole
-# point of stating it — a head says which commit was reviewed but not what the diff under
-# it was, while the digest
-# *is* the content, so the engine can confirm it still matches instead of trusting whatever
-# GitHub happens to return later. It is not optional-with-a-default, because this is one of
-# the three bits that let the poller merge. `changes-needed` needs no digest: it only clears.
+# than one. The digest was a hash of the diff the reviewer read. The deck neither computes nor
+# compares one since #6764: its own reviewers answer through `deck-request`, and the commit
+# they answer for is on the review's record. This reads comments on GitHub, where a pass from
+# an older deck still states one. `changes-needed` needs none.
 # `no-code` (#3322) is a review whose findings need no code change, and states the digest as a
 # pass does: on a Work the deck merges, fixing them needs no new review. The Poller's own intake
 # (`parse_control`) reads it as `changes-needed`, as it always would have. `minor` (#4474) is the

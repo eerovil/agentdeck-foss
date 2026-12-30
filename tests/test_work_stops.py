@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from deck_chat_guide import guide_holds
 
 from agentdeck.work_overview import work_href
 from agentdeck.work_stops import FORGET_AFTER, WorkStop, is_unseen, track_stops
@@ -225,6 +226,11 @@ def _deck(tmp_path, monkeypatch):
     return app
 
 
+def _new(service) -> int:
+    """How many Works in Needs you nobody has opened since they stopped."""
+    return sum(row.unseen for row in service.overview.front.needs_you)
+
+
 def _pretend_it_left(app, work_id):
     """The Work was working again a moment ago, so it is back in Needs you now."""
     app.state.control_db.save_work_stops(
@@ -242,8 +248,6 @@ async def test_turning_it_on_marks_nothing_already_waiting_as_new(tmp_path, monk
 
     (row,) = overview.front.needs_you
     assert row.stopped_at is not None and not row.unseen
-    assert [item.card.work_id for item in overview.front.stopped] == [WORK.work_id]
-    assert overview.front.new == 0 and overview.front.summary[0][0] != "new"
     assert WORK.work_id in app.state.control_db.works_opened()
 
 
@@ -262,7 +266,7 @@ async def test_a_first_pass_with_nothing_waiting_still_ends_the_first_pass(tmp_p
 
     # So the Work that stops next is a real stop, new until its page is opened.
     (row,) = overview.front.needs_you
-    assert row.unseen and overview.front.new == 1
+    assert row.unseen
     assert WORK.work_id not in app.state.control_db.works_opened()
 
 
@@ -349,13 +353,9 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
 
     front = app.state.work_overview.overview.front
     (row,) = front.needs_you
-    assert row.unseen and front.stopped == (row,)
+    assert row.unseen
     menu = needs_you_menu(app.state.work_overview.overview)
     assert menu.rows == (row,) and menu.new == 1 and menu.more == 0
-    assert front.new == 1 and front.stopped_new == 1
-    assert front.summary[0] == ("new", 1, "new")
-    (group,) = front.groups
-    assert group.new == 1
 
     client = TestClient(app)
     page = client.get("/", params={"chats": "0"}).text
@@ -376,22 +376,11 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
     assert f'datetime="{row.stopped_at.isoformat()}"' in top_bar
     # Its footer reaches the Inbox page with the whole Needs you count (#5349).
     assert 'href="/inbox">Inbox (1) &rarr;' in top_bar
-    assert 'id="works-stopped"' in page and 'data-front-group="stopped"' in page
-    stopped_row = page.split('data-front-section="stopped"', 1)[1].split("</article>", 1)[0]
-    # The unseen mark carries the stop, which orders the front page's project tabs (#3226).
-    assert f'data-work-unseen="{row.stopped_at.isoformat()}"' in stopped_row
-    assert "data-front-landed>Release blocked<" in stopped_row
-    assert 'class="fr-dot"' in stopped_row and "<button" not in stopped_row
-    # Its age is the Work's last activity, as on the Work page, not the stop (#2397).
-    assert row.card.last_activity and row.stopped_at != row.card.last_activity
-    assert f'datetime="{row.card.last_activity.isoformat()}"' in stopped_row
-    assert f'datetime="{row.stopped_at.isoformat()}"' not in stopped_row
-    # The stop itself is the row's identity for the stop chime (#2742).
-    assert f'data-work-stopped="{row.stopped_at.isoformat()}"' in stopped_row
-    # The category row carries the same mark, and its header counts it even when folded.
-    assert 'data-front-new="1">1 new<' in page
-    assert page.count('data-front-toggle="') >= 2
-    assert 'data-front-summary="new"' in page
+    chat_row = page.split('id="works-chats"', 1)[1].split("</article>", 1)[0]
+    # The stop itself is the row's identity for the stop chime (#2742), and unread.
+    assert f'data-work-stopped="{row.stopped_at.isoformat()}"' in chat_row
+    assert f'data-work-unseen="{row.stopped_at.isoformat()}"' in chat_row
+    assert 'class="ch-dot"' in chat_row
 
     # The open asks for a rebuild, run here: one left to the test client's own event loop
     # races this test's rebuild, and its clear dies with that loop (#3915).
@@ -409,13 +398,12 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
 
     front = app.state.work_overview.overview.front
     (row,) = front.needs_you
-    assert not row.unseen and front.new == 0
-    assert front.stopped == (row,)  # still where it landed, just no longer new
+    assert not row.unseen
     page = client.get("/", params={"chats": "0"}).text
     assert "data-work-unseen" not in page
     assert 'class="needs-you-menu" data-new="0"' in page and "Nothing new needs you." in page
-    # Seen, its category row still carries the stop, which orders the project tabs (#3226).
-    needs_row = page.split('data-front-section="needs_you"', 1)[1].split("</article>", 1)[0]
+    # Seen, its row still carries the stop.
+    needs_row = page.split('id="works-chats"', 1)[1].split("</article>", 1)[0]
     assert f'data-work-stopped="{row.stopped_at.isoformat()}"' in needs_row
 
 
@@ -454,6 +442,7 @@ async def test_the_deck_chat_reads_the_envelope_and_marks_it_read_on_request(
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://deck") as client:
         read = (await client.get("/api/works/envelope")).json()
         assert read["count"] == 1 and "ready" in read
+        guide_holds("GET /api/works/envelope", read)
         assert read["works"] == [{
             "ref": ref, "title": row.card.title, "waits_for": "Release blocked",
             "arrived_at": row.stopped_at.astimezone(UTC).isoformat(),
@@ -470,6 +459,7 @@ async def test_the_deck_chat_reads_the_envelope_and_marks_it_read_on_request(
         assert (await seen()).status_code == 400
         # A Work not in the envelope is named back, and nothing is marked.
         other = (await seen(works=["nobody/else#9"])).json()
+        guide_holds("POST /api/works/envelope/seen", other)
         assert other == {
             "marked": [], "not_in_envelope": ["nobody/else#9"], "failed": [], "left": 1,
         }
@@ -582,12 +572,65 @@ async def test_a_clear_waits_for_its_send_and_goes_only_where_one_arrived(tmp_pa
         gate.clear()
         _pretend_it_left(app, WORK.work_id)
         await service.refresh()
-        note_work_opened(app, WORK.work_id)
+        await note_work_opened(app, WORK.work_id)
         await service.refresh()  # read while its notification is still being sent
         gate.set()
         await asyncio.gather(*service._push_tasks)
     assert phone == [tag, ("clear", [tag]), tag]
     assert app.state.control_db.load_needs_you_showing() == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_told_it", [False, True])
+async def test_during_an_update_only_the_old_version_sends_and_the_new_one_catches_up(
+    tmp_path, monkeypatch, old_told_it
+):
+    """#6659 S8 and S9: no notification and no keep-warm ping while the old version runs. Once
+    it has exited, one more pass comes with no page open and nothing changed, and tells the
+    phone unless the old version did."""
+    from test_work_ui import WORK
+
+    from agentdeck import keep_warm
+    from agentdeck.old_version import OldVersion
+    from agentdeck.web.work_view import _needs_you_stops_by_key as needs_you_stops_by_key
+
+    app = _deck(tmp_path, monkeypatch)
+    monkeypatch.setattr("agentdeck.web.work_view.NEEDS_YOU_PUSH_HOLD", timedelta(0))
+    phone, pinged, running = [], [], [True]
+    app.state.push = SimpleNamespace(
+        enabled=True, send_to_all=lambda *message: phone.append(message[3]) or 1,
+        clear_all=lambda tags: 1, has_subscriptions=lambda: False,
+    )
+    monkeypatch.setattr(
+        keep_warm, "tend_waiting_chats",
+        # An earlier test's pass may still run on this loop.
+        lambda of, *_args, **_kw: pinged.append(1) if of is app else None,
+    )
+    app.state.old_version = OldVersion(lambda: ["old"], lambda _: running[0])
+    db = app.state.control_db
+    db.save_needs_you_pushed(set())  # this deck has pushed before
+    service = app.state.work_overview
+    service.DEBOUNCE_S = service.MIN_INTERVAL_S = 0.0
+    await service.current()
+    _pretend_it_left(app, WORK.work_id)
+    await service.refresh()
+    assert phone == [] and pinged == [] and db.load_needs_you_pushed() == set()
+    if old_told_it:
+        db.save_needs_you_pushed(set(needs_you_stops_by_key(service.overview)))
+
+    service.start()
+    try:
+        running[0] = False
+        service.old_version_gone()
+        for _ in range(400):
+            if pinged and (phone or old_told_it):
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+    finally:
+        await service.stop()
+    assert pinged == [1]
+    assert phone == ([] if old_told_it else [f"work:{WORK.work_id}"])
 
 
 @pytest.mark.asyncio
@@ -599,7 +642,7 @@ async def test_opening_the_work_republishes_the_front_page(tmp_path, monkeypatch
     await service.current()
     _pretend_it_left(app, WORK.work_id)
     await service.refresh()
-    assert service.overview.front.new == 1
+    assert _new(service) == 1
 
     from agentdeck.web.work_view import NEEDS_YOU_TOPIC
 
@@ -625,7 +668,7 @@ async def test_opening_the_work_republishes_the_front_page(tmp_path, monkeypatch
     service.refresh_soon()  # not started yet: the same pass reads it, no extra one
     await service._soon
 
-    assert service.overview.front.new == 0
+    assert _new(service) == 0
     assert bus.revision(NEEDS_YOU_TOPIC) != before  # every device's list is pushed again
     assert len(builds) == 2
 
@@ -664,7 +707,7 @@ async def test_marking_read_from_the_top_bar_list_clears_it_without_opening(tmp_
     refused = client.post(
         "/works/seen", data={"work_id": WORK.work_id}, headers={"origin": "https://elsewhere"}
     )
-    assert refused.status_code == 403 and service.overview.front.new == 1
+    assert refused.status_code == 403 and _new(service) == 1
 
     # Not a Work id, or already read: nothing changes and the list comes back as it was.
     reply = client.post("/works/seen", data={"work_id": "nonsense"})
@@ -675,7 +718,7 @@ async def test_marking_read_from_the_top_bar_list_clears_it_without_opening(tmp_
     assert 'data-new="0"' in reply.text and "Nothing new needs you." in reply.text
     assert "Mark all read" not in reply.text
     await service.refresh()
-    assert service.overview.front.new == 0
+    assert _new(service) == 0
     assert WORK.work_id in app.state.control_db.works_opened()
 
 
@@ -887,85 +930,6 @@ def test_a_work_whose_agent_stopped_long_ago_is_listed_without_telling_anyone():
 
 @pytest.mark.browser
 @pytest.mark.asyncio
-async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path, monkeypatch):
-    from conftest import async_playwright
-    from playwright.async_api import expect
-    from test_web import _live_server
-    from test_work_ui import WORK
-
-    app = _deck(tmp_path, monkeypatch)
-    await app.state.work_overview.refresh()
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(viewport={"width": 390, "height": 844},
-                                      service_workers="block")
-        await page.add_init_script(
-            "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
-        )
-        await page.goto(base + "/")
-        await page.wait_for_function("() => window.__sseOpen === true")
-        head = page.locator('#works-release_blocked [data-front-group="release_blocked"]')
-        needs_row = page.locator(f'#works-release_blocked [data-work-id="{WORK.work_id}"]')
-        stopped_row = page.locator(f'#works-stopped [data-work-id="{WORK.work_id}"]')
-        await needs_row.wait_for()
-        toggle = head.locator("[data-front-toggle]")
-        assert await toggle.get_attribute("aria-expanded") == "true"
-        # Measured on the heading the page holds now, until it settles: a live push that
-        # lands while the page loads swaps the heading, and one measurement of the element it
-        # replaced reads 0 (#2365).
-        await page.wait_for_function(
-            """() => {
-                const head = document.querySelector(
-                    '#works-release_blocked [data-front-group="release_blocked"]');
-                return !!head && head.isConnected && head.getBoundingClientRect().height >= 36;
-            }"""
-        )
-        # Group headers scroll with the list: stacked sticky rows floated over an open chat (#2372).
-        # Read from the heading the page holds now, for the same reason as above.
-        assert (
-            await page.evaluate(
-                """() => getComputedStyle(document.querySelector(
-                    '#works-release_blocked [data-front-group="release_blocked"]')).position"""
-            )
-            == "static"
-        )
-
-        await head.locator(".fr-group-label").click()
-
-        await needs_row.wait_for(state="hidden")
-        # Retried until they hold rather than read once: a push landing now swaps the list.
-        await expect(head).to_be_visible()
-        await expect(stopped_row).to_be_visible()
-        await expect(toggle).to_have_attribute("aria-expanded", "false")
-        assert await page.evaluate(
-            "() => JSON.parse(localStorage.getItem('agentdeck-front-collapsed'))"
-        ) == {"release_blocked": True}
-
-        # A push that brings the row in again at a new revision keeps it folded.
-        _pretend_it_left(app, WORK.work_id)
-        await app.state.work_overview.refresh()
-        await page.wait_for_selector(
-            f'#works-release_blocked [data-work-id="{WORK.work_id}"][data-work-unseen]',
-            state="attached",
-        )
-        await expect(needs_row).to_be_hidden()
-        await expect(page.locator('#works-release_blocked [data-front-new="1"]')).to_be_visible()
-
-        await page.reload()
-        # The fold is applied by the deferred list script after the heading is parsed, so wait
-        # for the toggle to say folded before asking whether the row is hidden.
-        await expect(toggle).to_have_attribute("aria-expanded", "false")
-        await expect(needs_row).to_be_hidden()
-        await toggle.click()
-        await needs_row.wait_for(state="visible")
-        assert await page.evaluate(
-            "() => JSON.parse(localStorage.getItem('agentdeck-front-collapsed'))"
-        ) == {}
-        await browser.close()
-
-
-@pytest.mark.browser
-@pytest.mark.asyncio
 async def test_the_top_bar_list_stays_open_through_a_push_and_opening_a_work_clears_it(
     tmp_path, monkeypatch
 ):
@@ -1109,7 +1073,7 @@ async def test_only_opening_a_new_work_rebuilds_the_front_page_at_once(tmp_path,
     await service.current()
     _pretend_it_left(app, WORK.work_id)
     await service.refresh()
-    assert service.overview.front.new == 1
+    assert _new(service) == 1
     rebuilds = []
     monkeypatch.setattr(service, "refresh_soon", lambda: rebuilds.append(1))
     client = TestClient(app)
@@ -1117,7 +1081,7 @@ async def test_only_opening_a_new_work_rebuilds_the_front_page_at_once(tmp_path,
     assert client.get(work_href(WORK.work_id)).status_code == 200
     assert rebuilds == [1]
     await service.refresh()
-    assert service.overview.front.new == 0
+    assert _new(service) == 0
 
     assert client.get(work_href(WORK.work_id)).status_code == 200
     assert rebuilds == [1]

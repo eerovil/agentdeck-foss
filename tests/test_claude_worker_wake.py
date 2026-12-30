@@ -1,4 +1,4 @@
-"""Voice mode starts a chat's Claude process ahead of its phrase (#4360)."""
+"""A talk starts a chat's Claude process ahead of its phrase (#4360)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from worker_harness import FakeProcess
 from worker_harness import claude_host as _host
 from worker_harness import settle as _settle
 
-from agentdeck import voice_helper
 from agentdeck.app import create_app
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig
 from agentdeck.models import Account, Capability, Session, SessionStatus
@@ -383,10 +382,10 @@ async def test_voice_warm_wakes_the_chat_in_the_background_once_at_a_time(monkey
     assert not routes_speech._waking
 
 
-async def test_a_kiosk_locked_chat_warmed_over_http_steers_its_phrase_into_one_locked_process(
+async def test_a_kiosk_locked_chat_woken_by_a_talk_steers_its_phrase_into_one_locked_process(
     tmp_path, monkeypatch
 ):
-    """The whole way (#4360 review): ``POST /api/voice/warm`` on the deck, its own
+    """The whole way (#4360 review): a talk's head start on the deck, its own
     session resolution, the Claude provider, the runtime client and route, and the
     worker host, for a chat the kiosk made locked; then the phrase sent the same way."""
     folder = tmp_path / "kitchen"
@@ -459,13 +458,8 @@ async def test_a_kiosk_locked_chat_warmed_over_http_steers_its_phrase_into_one_l
     deck.state.app_state.update_session(session)
     provider = PROVIDERS["claude_code"]
     monkeypatch.setitem(provider._workers, account.key, client)
-    monkeypatch.setattr(voice_helper, "warm", AsyncMock())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=deck), base_url="http://deck"
-    ) as web:
-        warmed = await web.post("/api/voice/warm", json={"session_key": session.key})
-        assert warmed.status_code == 204
-        await asyncio.gather(*routes_speech._wakes)
+    routes_speech._wake_chat(SimpleNamespace(app=deck), session.key)
+    await asyncio.gather(*routes_speech._wakes)
 
     assert len(spawned) == 2
     args = [str(item) for item in spawned[1]["args"]]

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import shutil
 import time
 import uuid
@@ -28,7 +27,6 @@ from .config import AppConfig, owned_session_base_url
 from .db import Db, open_db
 from .flaky_quarantine import FILENAME as QUARANTINE_FILENAME
 from .flaky_quarantine import Quarantine
-from .github_cache import GitHubMetadataCache
 from .host_slots import MemoryGate, describe_heavy_slots, heavy_slot_paths
 from .jobs import CI_PROVES_REFUSAL as JOB_CI_PROVES_REFUSAL
 from .jobs import LOCAL as JOB_LANE_LOCAL
@@ -91,6 +89,7 @@ from .revival import (
     revival_message,
     revival_paths,
 )
+from .rule_shelf import Shelf
 from .session_secrets import SessionSecretStore
 from .slot_leases import LeaseError, SlotLeases
 from .stray_db import merge_stray_db
@@ -621,6 +620,7 @@ class ClaudeWorkerRuntime:
             self.settings.state_path / chat_scopes.LEDGER_DIR if config.containers.enabled else None
         )
         self._budget_db = budget_db
+        self._shelf = Shelf(config.history.rules_path)
         self.accounts = {
             account.label: account
             for account in config.build_accounts()
@@ -702,9 +702,11 @@ class ClaudeWorkerRuntime:
                 hold_processes=effective.hold_across_restarts,
                 base_url=self._base_url,
                 bind_session_token=self._budget_db.record_session_token,
+                settled_session_tokens=self._budget_db.settled_session_tokens,
                 artifact_root=self._artifact_root,
                 container_tags=self._container_tags,
                 scope_ledger=self.scope_ledger,
+                shelf=self._shelf,
             )
             self.hosts[label] = host
             self.on_host(label, host)
@@ -809,6 +811,7 @@ class CodexRuntime:
         self._artifact_root = config.keyed_workers.state_path / "command-artifacts"
         self._backend_scope = str(runtime_socket_path().resolve())
         self._open_questions_root = config.keyed_workers.state_path / "codex-open-questions"
+        self._shelf = Shelf(config.history.rules_path)
         self._persistent_backend = config.keyed_workers.persistent_backend
         self._budget_db = budget_db
         self._start_bypassed = {
@@ -925,6 +928,7 @@ class CodexRuntime:
                     ),
                     artifact_root=self._artifact_root,
                     open_questions_path=self._open_questions_root / f"{label}.json",
+                    shelf=self._shelf,
                     deliver_answer=lambda thread_id, message, delivery_id, send, at=label: (
                         self._deliver_answer(at, thread_id, message, delivery_id, send)
                     ),
@@ -1178,6 +1182,18 @@ class CodexRuntime:
             for thread_id in client.owned_threads()
         )
 
+    def turns_a_restart_would_cut(self) -> int:
+        return sum(client.turns_a_restart_would_cut() for client in self.clients.values())
+
+    def open_turn_keys(self) -> set[str]:
+        """Full keys of Codex threads with a turn open, those awaiting input too."""
+        return {
+            f"codex:{label}:{thread_id}"
+            for label, client in self.clients.items()
+            for thread_id in client.owned_threads()
+            if client.active_turn(thread_id) is not None
+        }
+
     def active_session_keys(self) -> set[str]:
         """Full keys of working Codex threads, excluding chats awaiting input."""
         return {
@@ -1258,6 +1274,7 @@ class CodexWorkerRuntime:
                 self.runtime.client(label),
                 state_dir=self.state_dir,
                 bind_session_token=self.runtime._budget_db.record_session_token,
+                settled_session_tokens=self.runtime._budget_db.settled_session_tokens,
                 artifact_root=self.runtime._artifact_root,
             )
             self.hosts[label] = host
@@ -1679,6 +1696,7 @@ class RestartNudges:
         one stay at one message per chat.
         """
         already = delivered if delivered is not None else set()
+        await self._recall_codex_results()
         try:
             snapshots = self._worker_snapshots()
         except Exception:  # noqa: BLE001 -- boot must survive a refusing host
@@ -1735,6 +1753,16 @@ class RestartNudges:
             if wrote:
                 already.add(survivor.session_key)
 
+    async def _recall_codex_results(self) -> None:
+        """Learn which Codex turns ended while no core ran, before any is called cut off."""
+        workers = self._workers.get("codex")
+        try:
+            hosts = workers.all_hosts() if workers is not None else {}
+            for host in hosts.values():
+                await host.recall_results()
+        except Exception:  # noqa: BLE001 -- boot must survive an unreadable history
+            log.exception("revival: could not read the results of Codex turns")
+
     async def _session_candidates(
         self, snapshots: Mapping[tuple[str, str], dict[str, Any]]
     ) -> list[SessionCandidate]:
@@ -1755,7 +1783,8 @@ class RestartNudges:
             if provider is None:
                 continue
             try:
-                live = set(session_runtime.active_session_keys())
+                # A chat whose question waits was not cut off either.
+                live = set(session_runtime.open_turn_keys())
             except Exception:  # noqa: BLE001 -- one bad runtime must not end the scan
                 log.exception("revival: could not read live %s sessions", provider_id)
                 live = set()
@@ -2210,10 +2239,6 @@ def _wire_change_feed(
         feed.add_check(
             runtime_feed.ChangeCheck(item, keys, entry, deadline=host.next_change_at)
         )
-        # The reply each worker is writing (#4543), compared once its sentences moved.
-        drafts = runtime_feed.drafts_item("claude_code", label)
-        host.on_draft_change = lambda key: feed.mark(drafts, key)
-        feed.add_check(runtime_feed.ChangeCheck(drafts, host.draft_keys, host.draft_entry))
 
     claude_workers.on_host = watch_claude
     for label, host in claude_workers.hosts.items():
@@ -2308,93 +2333,6 @@ def job_chat_leg(budget_db: Db, job: Job) -> str:
     if added is None or added.timestamp() <= job.submitted_at:
         return own
     return newest
-
-
-def _tested_pull(
-    db: Db, cache: GitHubMetadataCache, job: Job, repo: str, branch: str, head: str
-) -> str:
-    """The unique open PR for this Work and checkout, using only fresh local records."""
-    from .git_context import _pull_cache_key
-
-    chat = db.chat_for_session(job.session_key or "")
-    if chat is None:
-        return ""
-    registered = db.load_session_pull_requests_or_raise()
-    owners: dict[int, set[str]] = {}
-    for leg in chat.legs:
-        for ref in registered.get(leg, ()):
-            if ref.identity[0] == repo:
-                owners.setdefault(ref.number, set()).add(ref.work_id.casefold())
-
-    match = ""
-    work = job.work_id.casefold()
-    for number, works in owners.items():
-        if work not in works and "" not in works:
-            continue
-        lookup = cache.peek(_pull_cache_key(repo, number))
-        row = lookup.value
-        if not lookup.complete or not row:
-            return ""
-        state = str(row.get("state")).upper()
-        if state in ("MERGED", "CLOSED"):
-            continue
-        if state != "OPEN" or not row.get("headRefName"):
-            return ""
-        if row["headRefName"] != branch:
-            continue
-        if match or works != {work} or row.get("headRefOid") != head:
-            return ""
-        match = f"{repo}#{number}"
-    return match
-
-
-def job_review_pointer(db: Db, cache: GitHubMetadataCache, job: Job, message: str) -> str:
-    """Add a reference only to an existing failed test notice. Never delay it for review."""
-    from .jobs import FAILED
-    from .models import IssueRef
-    from .poller_engine.workspace import WorkspaceSnapshot
-    from .review_history import pending_direct_finding
-
-    if job.state != FAILED or job.purpose != JOB_VERIFICATION or not job.failures:
-        return message
-    try:
-        issue = IssueRef.parse(job.work_id.removeprefix("github_issue:"))
-        tested = WorkspaceSnapshot.from_record(job.tested_workspace)
-        after = WorkspaceSnapshot.from_record(job.verified_workspace)
-        repo = tested.repository.lower()
-        head = tested.head
-        branch = tested.branch
-        if (
-            not job.session_key
-            or not issue
-            or not repo
-            or not branch
-            or not tested.clean
-            or not after.clean
-            or after.snapshot_id != tested.snapshot_id
-            or after.repository.lower() != repo
-            or not re.fullmatch("[0-9a-f]{40}", head)
-        ):
-            return message
-        pull = _tested_pull(db, cache, job, repo, branch, head)
-        if not pull:
-            return message
-        finding = pending_direct_finding(db.review_events(pull), head)
-        if not finding:
-            return message
-        link = str(finding.data.get("url") or "").strip()
-        if not link and not str(finding.data.get("text") or "").strip():
-            return message
-        # Registrations and cached heads can change independently of review history.
-        if _tested_pull(db, cache, job, repo, branch, head) != pull:
-            return message
-        return (
-            f"{message}\n\nBefore pushing, check the pending review findings for "
-            f"{pull} at {head[:12]} and consider fixing both together. {link or issue.url}"
-        )
-    except Exception:  # noqa: BLE001 - optional local context must never block delivery
-        log.warning("jobs: review context unavailable for %s", job.id, exc_info=True)
-        return message
 
 
 def chat_waits_on_proof(store: WorkStore, job: Job) -> bool:
@@ -2577,7 +2515,6 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         chat_id = chat.chat_id if chat is not None else (job.session_key or "")
         return bool(chat_id) and budget_db.add_pending_event(note_id, chat_id, text)
 
-    pull_cache = GitHubMetadataCache()
     # The Work Controller's store, read for a Work's latest Ready (#5953).
     work_store = WorkStore(config.history.db_path)
 
@@ -2605,7 +2542,6 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         starred=budget_db.starred_works,
         checking_live=budget_db.works_checking_live,
         notify=_tell_submitter,
-        prepare_failure=lambda job, text: job_review_pointer(budget_db, pull_cache, job, text),
         notify_progress=_tell_progress,
         slot_paths=(
             heavy_slot_paths(config.jobs.slots) if config.jobs.slots else None
@@ -3138,10 +3074,9 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             "claude": claude_workers.active_turn_count(),
         }
         # What a restart would actually end (#3248): held Claude workers and jobs in their
-        # own scopes outlive it; Codex turns survive only on a persistent backend (#992).
+        # own scopes outlive it; Codex turns survive only in a service of their own (#6670).
         cut = claude_workers.turns_a_restart_would_cut()
-        if not config.keyed_workers.persistent_backend:
-            cut += counts["codex"]
+        cut += runtime.turns_a_restart_would_cut()
         if config.jobs.enabled:
             cut += jobs.running_jobs_a_restart_would_cut()
         return {
@@ -3424,11 +3359,6 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         # runtime will bring back from one nobody will (#3008).
         snapshot = claude_workers.host(label).snapshot()
         return {**snapshot, "revival": restart_nudges.revivals_due()}
-
-    @app.get("/claude/accounts/{label}/drafts")
-    async def claude_drafts(label: str) -> dict[str, Any]:
-        # The 🔊 replies being written, by chat session id, for voice mode (#4543).
-        return {"drafts": claude_workers.host(label).drafts()}
 
     @app.post("/claude/accounts/{label}/deliver")
     async def claude_deliver(label: str, body: DeliverRequest) -> dict[str, Any]:

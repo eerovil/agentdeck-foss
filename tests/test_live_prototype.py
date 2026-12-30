@@ -11,6 +11,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck import live_prototype
+from agentdeck.agent_guide.folder import PRIVATE, RULES
 from agentdeck.app import create_app
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, InjectConfig
 from agentdeck.models import Capability, Session, SessionStatus
@@ -74,11 +75,14 @@ async def test_agent_registers_link_records_steps_and_page_shows_them(tmp_path):
         assert "`GET $AGENTDECK_URL/api/guide/prototype`" in pointer
         trigger = " ".join((await client.get("/api/guide/prototype")).text.split())
         # Every topic moved out of the guide is served word for word (#4459).
-        for topic, text in guide_topics().items():
+        # The public copy has no page for the owner's own tools.
+        private = set() if (RULES / PRIVATE).exists() else {"mac-runner", "messages"}
+        topics = {t: text for t, text in guide_topics().items() if t not in private}
+        for topic, text in topics.items():
             served = await client.get(f"/api/guide/{topic}")
             assert served.status_code == 200 and served.text == text, topic
         index = await client.get("/api/guide")
-        assert all(f"/api/guide/{topic}" in index.text for topic in guide_topics())
+        assert all(f"/api/guide/{topic}" in index.text for topic in topics)
         missing = await client.get("/api/guide/nope")
         assert missing.status_code == 404 and "waits" in missing.text
         assert '"Live prototype" in any wording' in trigger

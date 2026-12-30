@@ -1,0 +1,10 @@
+:scope { max-width: 1400px; margin: 0 auto; padding: .5rem; }
+:scope img { width: 100%; height: auto; border: 1px solid var(--border, #ccc);
+  cursor: pointer; display: block; background: #fff; }
+:scope .browser-view { overflow: auto; touch-action: pan-x pan-y; }
+:scope .browser-view.zoomed { overscroll-behavior: contain; max-height: 75vh; max-height: 75dvh; }
+:scope .browser-view img { box-sizing: border-box; max-width: none; -webkit-tap-highlight-color: transparent; }
+:scope .browser-bar { display: flex; flex-wrap: wrap; gap: .4rem; margin: .5rem 0; align-items: center; }
+:scope .browser-bar input[type=password], :scope .browser-bar input[type=text] {
+  flex: 1 1 12rem; min-width: 0; font-size: 16px; padding: .4rem; }
+:scope .browser-note { margin: .3rem 0; overflow-wrap: anywhere; }

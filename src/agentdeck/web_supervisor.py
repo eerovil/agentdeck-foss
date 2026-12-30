@@ -28,8 +28,10 @@ _DEFAULT_COMMAND_TIMEOUT_S = 5.0
 _DEFAULT_QUIESCE_TIMEOUT_S = 30.0
 _DEFAULT_STOP_TIMEOUT_S = 5.0
 # How long a ready replacement waits for a voice conversation to rest, which it does after
-# eight seconds of quiet (#6103). The deploy's WEB_TIMEOUT has room for it.
+# eight seconds of quiet (#6103), and then for a moment when nothing that was said would be
+# lost (#6536): the longest phrase is 27 s. The deploy's WEB_TIMEOUT has room for both.
 _DEFAULT_TALK_TIMEOUT_S = 120.0
+_DEFAULT_PHRASE_TIMEOUT_S = 60.0
 # How often the supervisor looks for a reload, a stop or an exited worker.
 _LOOP_POLL_S = 0.25
 
@@ -106,6 +108,7 @@ class WebSupervisor:
         quiesce_timeout_s: float = _DEFAULT_QUIESCE_TIMEOUT_S,
         stop_timeout_s: float = _DEFAULT_STOP_TIMEOUT_S,
         talk_timeout_s: float = _DEFAULT_TALK_TIMEOUT_S,
+        phrase_timeout_s: float = _DEFAULT_PHRASE_TIMEOUT_S,
     ) -> None:
         self.listener = listener
         self.pid_file = pid_file
@@ -114,6 +117,7 @@ class WebSupervisor:
         self.quiesce_timeout_s = quiesce_timeout_s
         self.stop_timeout_s = stop_timeout_s
         self.talk_timeout_s = talk_timeout_s
+        self.phrase_timeout_s = phrase_timeout_s
         self.worker: subprocess.Popen[bytes] | None = None
         self._worker_controls: dict[int, _WorkerControl] = {}
         # Guards the control pipes: a drain thread writes to the current worker's while
@@ -276,16 +280,22 @@ class WebSupervisor:
 
     def _wait_for_a_pause(self, old: subprocess.Popen[bytes]) -> None:
         """Let a voice conversation on ``old`` come to its rest: stopping ``old`` cuts it off
-        (#6103). ``old`` serves everything meanwhile. One that cannot answer is not waited
-        for, and no conversation holds an update up for ever."""
-        deadline = time.monotonic() + self.talk_timeout_s
+        (#6103). One that does not rest is cut off where no words are lost (#6536). ``old``
+        serves everything meanwhile. One that cannot answer is not waited for, and no
+        conversation holds an update up for ever."""
         try:
-            while self._send_worker_command(old, b"T") == b"t":
-                if time.monotonic() >= deadline:
-                    _LOG.warning("a voice conversation goes on; handing over anyway")
+            for command, limit in ((b"T", self.talk_timeout_s), (b"P", self.phrase_timeout_s)):
+                deadline = time.monotonic() + limit
+                while self._send_worker_command(old, command) == command.lower():
+                    if time.monotonic() >= deadline:
+                        break
+                    if self._stop.wait(_LOOP_POLL_S):
+                        return
+                else:
+                    if command == b"P":
+                        _LOG.info("a voice conversation goes on; handing over between phrases")
                     return
-                if self._stop.wait(_LOOP_POLL_S):
-                    return
+            _LOG.warning("a voice conversation goes on; handing over anyway")
         except Exception:
             _LOG.warning("web worker %d did not say whether anybody talks", old.pid)
 

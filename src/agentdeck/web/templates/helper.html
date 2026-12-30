@@ -10,6 +10,7 @@
   {% if not chat %}<p>This helper has not run yet. Its chat opens here after its first look.</p>{% endif %}
   <p>{{ circle.why }}</p>
   {% if chat %}<p><a href="{{ chat }}">Open its chat</a></p>{% endif %}
+  <p><a href="/helpers#helper-{{ circle.slug }}">Token use and limit</a></p>
   <p class="muted">To change or run it, ask in {% if chat %}its chat{% else %}the <a href="/meta">deck chat</a>{% endif %}.</p>
 </main>
 {% endblock %}

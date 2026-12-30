@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+import pytest
+from deck_chat_guide import CALLS, GUIDE, SHAPES, guide_holds, shape_holds
 from httpx import ASGITransport, AsyncClient
+from public_copy import shipped
 
 from agentdeck import meta_chat, rare_fault
 from agentdeck.app import create_app
@@ -94,7 +99,13 @@ def test_a_fresh_leg_only_after_the_whole_quiet_window():
 
 
 def test_the_chat_view_hides_the_brief_behind_a_mark():
-    from agentdeck.voice_mode import VOICE_LINE
+    from agentdeck.voice_lines import (
+        ASK_VOICE_LINE_FI,
+        DECK_NEWS_LINE_FI,
+        DECK_VOICE_LINE,
+        DECK_VOICE_LINE_FI,
+        VOICE_LINE,
+    )
 
     first = meta_chat.with_brief("What is running?")
     # #3481: answers follow the question API's answer_with, a box never by chat message.
@@ -103,30 +114,31 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert "/question and follow each question's answer_with" in brief
     assert "chat message only where it says message" in brief
     # #5564: and quotes the owner's own words, so the Work takes them as their answer.
-    assert 'add "owner_answer": true, "owner_words"' in brief
-    assert '"from" your session token' in brief
+    # The fields themselves are told once, in the guide (#6767).
+    assert "with the owner's-answer fields that `GET $AGENTDECK_URL/api/guide/deck-chat`" in brief
+    assert "owner_words" not in brief
     guide = " ".join(meta_chat.API_GUIDE.split())
     assert '`"owner_answer": true`, `"owner_words"' in guide
-    assert "named as `owner/repo#n` with no link and no other issue or pull request" in guide
+    assert "your reply held a link or did not name that Work alone" in guide
     assert '`"answered_reply": "<your reply just before it, exactly>"`' in guide
     # #5564 review: and the reply that asks them names that one Work, before they answer.
     assert "When you ask the owner about a Work's question, name that one Work" in brief
     assert "as owner/repo#n, with no link and no other issue" in brief
-    assert '"answered_reply" (your reply they answered, exactly)' in brief
     assert "(the token, not your key)" in meta_chat.API_GUIDE
     assert "Never answer a question box by chat message" in brief
     # #3773: "do you need me?" is one call, answered by the 🔊 paragraph alone.
     assert "make one call, GET $AGENTDECK_URL/api/works/needs-you" in brief
     # #4928: "what is in my envelope" is one read, and marking read only when asked.
     assert "make one call, GET $AGENTDECK_URL/api/works/envelope" in brief
-    assert "reading it marks nothing read" in brief
+    assert "Reading it marks nothing read" in guide
+    assert "envelope/seen as the deck-chat guide shows" in brief
     assert "Only when the owner's own words ask to mark items read" in brief
     # #4828: a Work about a topic is found locally, not with gh search.
     assert "GET $AGENTDECK_URL/api/works/search?q=<words>" in brief
     # #4832: Works waiting only for Finish are left out, with no count either.
     assert "needs-you?finish=0" in brief
     assert "then a count of the rest" in brief
-    assert "only wait for Finish; never mention them, not even as a count" in brief
+    assert "Never mention Works that only wait for Finish, not even as a count" in brief
     # #4996: only Works waiting under a day are named, the older ones counted in one line.
     assert "needs-you?finish=0&max_age_hours=24" in brief
     assert "end with one short line counting its older field" in brief
@@ -140,7 +152,12 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert f"or {rare_fault.COSTLY}; if the Work did not offer it" in brief
     # #6354: a question is one plain question, never numbered; a plain yes picks its advice.
     assert "options by number" not in brief
-    assert "never number the choices or offer 'none of these'" in brief
+    # Told once, in the line each spoken message ends with, which a relayed question follows.
+    assert "number the choices" not in brief
+    assert "Relay a Work's question there too, asked the way the voice mode line" in brief
+    for line in (DECK_VOICE_LINE, DECK_VOICE_LINE_FI, DECK_NEWS_LINE_FI, ASK_VOICE_LINE_FI):
+        assert "Never number the choices or offer 'none of these'" in line
+        assert "Do not use your question tool" in line
     assert "are a plain yes to the one you recommended" in brief
     # #3816: the owner can send the deck chat's page to another chat by asking.
     assert "to $AGENTDECK_URL/api/view/open-chat; your page moves there" in brief
@@ -201,6 +218,54 @@ async def test_the_deck_chat_guide_names_each_endpoint_with_its_shape(tmp_path):
     # #4833 review: a flag that says the deck could not look is named beside its list.
     assert 'say "no open pull requests" only when `pulls_complete`' in flat
     assert "call an empty answer provisional until it is true" in flat
+
+
+@shipped("tests/test_staging.py")
+def test_every_call_the_rules_name_is_in_the_list_and_every_shape_is_checked():
+    """#6767: a call the rules name has its entry, and a test holds each shape in it against
+    a real answer. When this fails on a new entry, call ``guide_holds`` where a test has one."""
+
+    def places(paths):
+        return {re.sub(r"<(\w+)>", lambda m: f"<{m[1][0]}>", path) for path in paths}
+
+    named = re.findall(r"\$AGENTDECK_URL(/[^\s?;:,`)]+)", meta_chat.BRIEF)
+    named = places(path.rstrip(".") for path in named)
+    listed = places(call.split(" ", 1)[1] for call in CALLS)
+    assert len(named) > 8 and named - listed == {"/api/guide/deck-chat"}
+    tests = "".join(path.read_text() for path in Path(__file__).parent.glob("test_*.py"))
+    held = set(re.findall(r'guide_holds\(\s*"((?:GET|POST) [^"]+)"', tests))
+    assert len(SHAPES) > 14 and held == set(SHAPES)
+
+
+def test_a_list_that_names_an_absent_field_or_shows_no_row_fails():
+    shape = '{"ready", "older"?, "works": [{"ref", "under"?}], "by": {"<key>": {"at"}}}'
+    real = {"ready": True, "works": [{"ref": "a#1", "new": 1}], "by": {"k": {"at": 1}}}
+    shape_holds(shape, real)
+    for wrong in (
+        {key: value for key, value in real.items() if key != "ready"},
+        {**real, "works": [{"ref": "a#1"}, {"name": "a#2"}]},
+        {**real, "works": []},
+        {**real, "by": {"k": {}}},
+    ):
+        with pytest.raises(AssertionError):
+            shape_holds(shape, wrong)
+
+
+async def test_the_list_holds_for_a_works_open_question_box(tmp_path, monkeypatch):
+    from agentdeck.models import InteractionOption, InteractionQuestion, PendingInteraction
+    from agentdeck.web import routes_works
+
+    box = PendingInteraction(
+        "box", "question", "t", None, "Which?",
+        questions=(InteractionQuestion("q", "", "Which?", (InteractionOption("Red"),)),),
+    )
+    monkeypatch.setattr(routes_works, "_open_asks", lambda *_: [(KEY, "A chat", "Which?", box)])
+    app, _starts, _sends = _app(tmp_path, idle_minutes=5)
+    async with _client(app) as client:
+        answer = (await client.get("/api/works/acme/games/7/question")).json()
+    guide_holds("GET /api/works/<owner>/<repo>/<n>/question", answer)
+    (inner,) = re.findall(r"`interaction` \(also null\) is `(\{.*?\})`", GUIDE)
+    shape_holds(inner, answer["questions"][0]["interaction"])
 
 
 async def test_an_idle_deck_chat_starts_a_fresh_leg_of_the_same_chat(tmp_path):
@@ -301,9 +366,8 @@ async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
         # Before it is the deck chat, the chat offers no "Stay on deck chat" (#4959).
         plain = (await client.get(f"/sessions/{KEY}")).text
         assert "data-deck-voice-hold" not in plain and "data-deck-chat" not in plain
-        assert "data-voice-talk" not in plain
-        assert 'title="Read replies aloud">🎧' in plain
-        assert "numbering the options" in plain
+        assert "data-voice-start" not in plain
+        assert "🎧" not in plain and 'title="Dictate"' in plain
         started = await client.post("/meta/new", data={"message": "Hello deck"})
         assert started.status_code == 202, started.text
         [start] = starts
@@ -321,20 +385,10 @@ async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
         state.set_generated_title(KEY, "Agent's own name", "sig", source="agent")
         deck_page = await client.get(f"/sessions/{KEY}")
         assert deck_page.status_code == 200
-        # The deck chat's page is marked as it, and its 🎤 menu offers to keep voice mode
-        # on it while another chat is open (#4959, deck_voice_hold.js).
+        # The deck chat's page is marked as it, and its 🎤 menu offers to keep the talk on it
+        # while another chat is open (#4959, deck_voice_hold.js).
         assert f'data-deck-chat="{state.chat_path_for_session(KEY)}"' in deck_page.text
         assert 'role="menuitemcheckbox" aria-checked="false" data-deck-voice-hold' in deck_page.text
-        # Its sends ask for one plain question, not numbered options (#6354).
-        assert "numbering the options" not in deck_page.text
-        assert deck_page.text.count("Never number the choices") == 2  # English and Finnish
-        # The voice conversation is its only voice mode, with no switch (#6348). Its script
-        # must load between the microphone helpers it uses and the voice mode that asks it.
-        assert ">Conversation</button>" not in deck_page.text
-        assert 'title="Talk with the deck chat">🎧' in deck_page.text
-        assert 'role="menuitemcheckbox" aria-checked="true" data-voice-talk-over' in deck_page.text
-        assert (deck_page.text.index("composer_speech.js") < deck_page.text.index("voice_talk.js")
-                < deck_page.text.index("voice_mode.js"))
         assert state.generated_title_for(KEY).title == meta_chat.TITLE
         # A name the owner typed stands.
         state.set_generated_title(KEY, "My helper", "sig", source="user")
@@ -421,7 +475,9 @@ async def test_a_chat_moves_only_its_own_pages_to_another_chat(tmp_path):
             await asyncio.wait_for(anext(stream), 5)
         assert [listening(key) for key in (KEY, other.key, work.key)] == [1, 1, 1]
         async with _client(app) as client:
-            chats = (await client.get("/api/view/chats")).json()["chats"]
+            chats = (await client.get("/api/view/chats")).json()
+            guide_holds("GET /api/view/chats", chats)
+            chats = chats["chats"]
             title = state.sessions[other.key].display_title
             assert "The login bug" in title
             assert (other.key, title) in [(c["key"], c["title"]) for c in chats]
@@ -435,6 +491,7 @@ async def test_a_chat_moves_only_its_own_pages_to_another_chat(tmp_path):
                 assert (await client.post("/api/view/open-chat", json=body)).status_code == status
             assert app.state.chat_jumps.fresh(state.chat_identity_key(KEY)) is None
             answer = await client.post("/api/view/open-chat", json={"chat": other.key})
+            guide_holds("POST /api/view/open-chat", answer.json())
             path = state.chat_path_for_session(other.key)
             assert answer.json() == {"opened": path, "title": title, "pages": 1}
             frame = await frames_until_jump(deck)

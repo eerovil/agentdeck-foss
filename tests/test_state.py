@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -636,6 +637,12 @@ def test_a_pull_request_the_old_worker_registered_is_learned_once_it_drained(tmp
     assert new.pull_requests_for("claude_code:main:a")[0].work_id == work
     assert new.reload_pull_requests() == []
 
+    # A read that fails is not "none registered": what is known stays (#6659).
+    db.close()
+    with pytest.raises(sqlite3.Error):
+        new.reload_pull_requests()
+    assert new.pull_requests_for("claude_code:main:a")[0].work_id == work
+
 
 def test_pull_requests_can_be_registered_before_the_session_is_scanned():
     # A worker may register its PR while the provider scan that discovers the
@@ -1123,7 +1130,7 @@ def test_tokens_a_thread_resolved_answer_the_loop_without_a_query():
     asked: list[str] = []
 
     class Tokens:
-        def session_key_for_token(self, token):
+        def session_key_for_token(self, token, *, strict=False):
             asked.append(token)
             return None
 

@@ -69,6 +69,24 @@ def test_quota_retry_is_only_scheduled_for_the_current_chat_leg(tmp_path):
     assert store.load_visible_scheduled_messages("chat-1") == ()
 
 
+def test_a_chat_without_a_retry_is_never_looked_up(tmp_path):
+    """#6753: the lookup ran for every chat on the loop, and almost none has a retry."""
+    failed = _session(datetime(2026, 10, 12, 17, 10, tzinfo=UTC))
+    quiet = _session(failed.automatic_retry_at, key="claude_code:main:quiet")
+    quiet.turn_failed = False
+    scheduled = ScheduledMessageService(Db(tmp_path / "agentdeck.db"), None, lambda _chat: None)
+    looked_up = []
+    service = QuotaRetryService(
+        lambda: (quiet, failed),
+        lambda key: looked_up.append(key) or key,
+        scheduled.schedule,
+        scheduled.exists,
+    )
+
+    assert service.reconcile() == 1
+    assert looked_up == [failed.key]
+
+
 def test_only_scheduled_or_dispatching_quota_rows_are_pending(tmp_path):
     session = _session(datetime(2026, 10, 12, 17, 10, tzinfo=UTC))
     store = Db(tmp_path / "agentdeck.db")

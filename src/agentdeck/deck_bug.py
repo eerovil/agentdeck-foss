@@ -2,10 +2,10 @@
 
 A Work's agent that thinks the deck asked for something wrong does what it asks and reports it
 here, rather than quietly overriding the deck. The report becomes one request file for the
-Poller instance that manages AgentDeck's own issues, the path the deck's own bug reports take
-(``work_bugs``, ``poller_engine.bug_reports``): its next wake folds every report of one topic
-into one issue, or a comment on it. The agent never files an issue itself: a worker on another
-project speaks as that project's GitHub account, and duplicates must stay one issue.
+Poller instance that manages AgentDeck's own issues (``poller_engine.bug_reports``): its next
+wake folds every report of one topic into one issue, or a comment on it. The agent never files
+an issue itself: a worker on another project speaks as that project's GitHub account, and
+duplicates must stay one issue.
 
 A worker's words may carry anything, so its issue is filed spec-only (#5103): its Work starts
 by itself but only writes a spec a person approves before anything is built (without the
@@ -32,9 +32,10 @@ from typing import Any
 from .poller_engine import bug_reports
 from .poller_engine.state import StateSchemaError, _unwrap
 from .public_origin import public_url
-from .work_bugs import HOME, instance
 from .work_overview import work_href
 
+# The repository AgentDeck's own bugs are filed in.
+HOME = "eerovil/agentdeck"
 PER_CHAT = 3
 WINDOW = 24 * 3600.0
 MIN_TEXT = 20
@@ -43,12 +44,26 @@ TOPIC_RE = re.compile(r"[a-z0-9_]{3,40}")
 HEAD_RE = re.compile(r"[0-9a-fA-F]{7,40}")
 
 
+def instance(board: Any) -> tuple[str, str] | None:
+    """``(state path, repository id)`` of the instance managing ``HOME``, or None."""
+    managing = getattr(board, "managing", None)
+    scopes = managing(HOME) if managing is not None else ()
+    if not scopes:
+        return None
+    scope = scopes[0]
+    owner, _, name = HOME.partition("/")
+    # A manifest names its repositories by id, which is the bare name inside its own org.
+    repo = name if (scope.org or "").lower() == owner.lower() else HOME
+    return scope.state_path, repo
+
+
 #: Told with every malformed report and the topic list (#4579): the guide line names only the
 #: path, so the answer teaches the body.
 USAGE = (
     'Send JSON {"topic": "a_known_or_new_topic", "expected": "what the deck should have done",'
-    ' "observed": "what it did"}, plus "pull_request" (one this chat registered) and "head"'
-    " (a commit id) when they apply. GET this path first and reuse a listed topic."
+    ' "observed": "what it did"}, plus "pull_request" (one this chat registered), "head"'
+    ' (a commit id) and "work_id" (one of this chat\'s Works, when it has several) when they'
+    " apply. GET this path first and reuse a listed topic."
 )
 
 

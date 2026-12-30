@@ -7,8 +7,8 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
-import shlex
 import shutil
 import time
 import tomllib
@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ... import gh_shim, github_identity, heavy_shim
+from ... import gh_shim, github_identity, heavy_shim, mac_runner
 from ...approval_cache import LEDGER_PATH_ENV
 from ...chat_cwd import continued_chat_cwd, cwd_exists
 from ...command_artifacts import (
@@ -38,13 +38,16 @@ from ...models import (
     InteractionQuestion,
     PendingInteraction,
 )
-from ...public_origin import PUBLIC_URL_ENV
+from ...public_origin import PUBLIC_URL_ENV, public_origin
+from ...rule_shelf import EMERGENCY, Shelf
+from ...rule_text import COPIED, entries, lacking, marked, start_block
 from ..instructions import (
     OWN_GUIDE_NOTICE,
     SessionRole,
     agentdeck_session_instructions,
     relocation_notice,
     resolve_session_role,
+    stored_session_role,
     wrap_session_guide,
 )
 from . import (
@@ -55,8 +58,10 @@ from . import (
     WRITABLE_ROOTS_CONFIG_OVERRIDE,
 )
 from .diagnostics import redact_diagnostic
-from .guide_context import context_lost_guide, holds_guide, started_role
+from .guide_context import context_lost_guide, holds_guide, is_side_chat, started_role
 from .open_questions import OpenQuestions, answer_message, asked_questions
+from .rules_in_log import read_rules, role_in_log
+from .service_socket import connect as connect_service
 from .web_only import (
     WEB_ONLY_CUT_OFF,
     WEB_ONLY_FORK_REFUSAL,
@@ -96,6 +101,9 @@ THREAD_LIST_PAGE_SIZE = 20
 STDERR_CHUNK_LIMIT = 8 * 1024
 STDERR_LINE_LIMIT = 8 * 1024
 APP_SERVER_SOCKET_WAIT_S = 10.0
+# How long the core waits between tries to reach a Codex service it lost (#6670).
+RECONNECT_FIRST_S = 0.2
+RECONNECT_MAX_S = 30.0
 # One app-server hosts every owned thread of an account, and a loaded thread
 # holds its lock and rollout files plus its MCP server processes open. Nothing
 # unloads a thread a client still subscribes to, so a run of ~170 delegated
@@ -106,7 +114,7 @@ THREAD_IDLE_UNLOAD_S = 600.0
 # Headroom above the user manager's default soft limit; the sweep above is the fix.
 APP_SERVER_NOFILE = 65536
 # What a desktop session hands the user manager; no deck process may keep one (#4340).
-ASKPASS_VARIABLES = frozenset({b"SSH_ASKPASS", b"SUDO_ASKPASS", b"GIT_ASKPASS"})
+ASKPASS_VARIABLES = frozenset({"SSH_ASKPASS", "SUDO_ASKPASS", "GIT_ASKPASS"})
 _PROC_ROOT = Path("/proc")
 COMMAND_ARTIFACT_HOOK_VERSION_ENV = "AGENTDECK_CODEX_COMMAND_HOOK_VERSION"
 COMMAND_ARTIFACT_HOOK_VERSION = "command-result-v1"
@@ -425,6 +433,13 @@ def _mcp_questions(params: dict[str, Any]) -> tuple[InteractionQuestion, ...]:
     return tuple(result)
 
 
+def _role_in_log(rollout: Path | None) -> SessionRole | None:
+    """The role a chat with no saved one was started in, by its first lines."""
+    if rollout is None:
+        return None
+    return stored_session_role(role_in_log(rollout)) or started_role(rollout)
+
+
 class CodexAppServer:
     """One long-lived, single-owner app-server process for a Codex account."""
 
@@ -444,6 +459,7 @@ class CodexAppServer:
         artifact_root: Path | None = None,
         open_questions_path: Path | None = None,
         deliver_answer: AnswerDelivery | None = None,
+        shelf: Shelf | None = None,
     ) -> None:
         self.account = account
         # Loopback base for AgentDeck's HTTP API, injected as AGENTDECK_URL so
@@ -463,6 +479,12 @@ class CodexAppServer:
         self._web_only_on = web_only or (lambda _thread_id: False)
         # A thread's saved session token and role, from the runtime's DB (#5703).
         self._identity = identity
+        # Where start texts and today's rules come from (#6675). None for a client made
+        # without one, which composes them from ``instructions`` as before.
+        self._shelf = shelf
+        # Threads made here whose first turn is not sent: Codex writes their start text to
+        # their log only then, and their token may not be saved yet.
+        self._new_threads: set[str] = set()
         # Threads known to hold their own guide since their last compaction (#5703).
         self._guide_held: set[str] = set()
         # Web-only threads started by this process, until their row is surely written,
@@ -520,6 +542,7 @@ class CodexAppServer:
         self._deliver_answer: AnswerDelivery = deliver_answer or _unfenced_answer
         self._answer_tasks: dict[str, asyncio.Task] = {}
         self._backend_env_stale = False
+        self._reconnect_task: asyncio.Task | None = None
         self._artifact_hooks_trusted = False
         self._artifact_hooks_requested = False
         self._artifact_hook_states: dict[str, str] = {}
@@ -563,6 +586,8 @@ class CodexAppServer:
             # on an optional artifact policy or one provider hook generation.
             # A test run cut by its `timeout` still prints its summary (#6370).
             env["PATH"] = heavy_shim.timeout_path(env)
+            # And a test run whose test hangs is ended, naming the test (#6612).
+            env["PYTHONPATH"] = heavy_shim.plugin_pythonpath(env)
             env["PATH"] = heavy_shim.worker_path(env)
             # PATH order is not enough on its own: Codex runs commands in a
             # login shell, whose profile can put the real `pytest` back in
@@ -575,14 +600,16 @@ class CodexAppServer:
                 env["AGENTDECK_URL"] = self._base_url
             if self._persistent_backend:
                 socket_path = await self._ensure_persistent_backend(env)
-                command = (
-                    "codex",
-                    "app-server",
-                    "proxy",
-                    "--sock",
-                    str(socket_path),
-                )
+                try:
+                    self._process = await connect_service(
+                        socket_path,
+                        wait_s=APP_SERVER_SOCKET_WAIT_S,
+                        message_limit=STDOUT_LINE_LIMIT,
+                    )
+                except TimeoutError as exc:
+                    raise AppServerError("the Codex service did not answer") from exc
             else:
+                await self._stop_leftover_service()
                 hook_config_args = (
                     sum(
                         (
@@ -610,27 +637,28 @@ class CodexAppServer:
                     *hook_config_args,
                     "--stdio",
                 )
-            try:
-                self._process = await self._process_factory(
-                    *command,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env,
-                    start_new_session=True,
-                    limit=STDOUT_LINE_LIMIT,
-                )
-            except (OSError, ValueError) as exc:
-                self._process = None
-                raise AppServerError(f"could not start Codex app-server: {exc}") from exc
+                try:
+                    self._process = await self._process_factory(
+                        *command,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env,
+                        start_new_session=True,
+                        limit=STDOUT_LINE_LIMIT,
+                    )
+                except (OSError, ValueError) as exc:
+                    self._process = None
+                    raise AppServerError(f"could not start Codex app-server: {exc}") from exc
             self._reader_task = asyncio.create_task(
                 self._read_loop(), name=f"codex-app-server:{self.account.key}"
             )
-            self._stderr_task = asyncio.create_task(
-                self._stderr_loop(), name=f"codex-app-server-stderr:{self.account.key}"
-            )
+            if self._process.stderr is not None:
+                self._stderr_task = asyncio.create_task(
+                    self._stderr_loop(), name=f"codex-app-server-stderr:{self.account.key}"
+                )
             try:
-                await self._request(
+                hello = await self._request(
                     "initialize",
                     {
                         "clientInfo": {
@@ -645,9 +673,11 @@ class CodexAppServer:
                     },
                 )
                 await self._notify("initialized", {})
+                if self._persistent_backend and not self._backend_env_stale:
+                    self._backend_env_stale = await self._backend_version_stale(hello, env)
                 await self._recover_owned()
             except BaseException:
-                await self.stop()
+                await self.stop(keep_waiters=self._persistent_backend)
                 raise
 
     def _backend_identity(self) -> tuple[str, Path]:
@@ -660,14 +690,8 @@ class CodexAppServer:
     async def _ensure_persistent_backend(self, env: dict[str, str]) -> Path:
         """Start the account app-server outside AgentDeck's restartable cgroup."""
         unit, socket_path = self._backend_identity()
-        active = await asyncio.create_subprocess_exec(
-            "systemctl",
-            "--user",
-            "is-active",
-            "--quiet",
-            unit,
-        )
-        if await active.wait() == 0:
+        # ``activating`` is systemd starting it again after a crash.
+        if await self._backend_property(unit, "ActiveState") in ("active", "activating"):
             self._backend_env_stale = await self._persistent_backend_env_stale(
                 env, unit, include_worker_paths=True
             ) or await self._persistent_backend_nofile_stale(unit) or (
@@ -695,34 +719,13 @@ class CodexAppServer:
                 "--setenv=SSH_ASKPASS_REQUIRE=never",
                 f"--property=RuntimeDirectory={socket_path.parent.name}",
                 "--property=RuntimeDirectoryMode=0700",
-                f"--setenv=CODEX_HOME={self.account.root}",
+                "--property=RuntimeDirectoryPreserve=restart",
             ]
-            for name in (
-                "AGENTDECK_GH_CONSUMER",
-                "AGENTDECK_URL",
-                ACCOUNT_KEY_ENV,
-                CONTEXT_DIR_ENV,
-                COMMAND_ARTIFACT_HOOK_VERSION_ENV,
-                LEDGER_PATH_ENV,
-                "PATH",
-                "PYTHONPATH",
-                "TMPDIR",
-                "GIT_CONFIG_COUNT",
-            ):
-                if name in env:
-                    command.append(f"--setenv={name}={env[name]}")
-            # systemd starts the persistent backend outside this process's
-            # environment. Import only credentials explicitly named by the
-            # account's MCP config, and keep their values off the command line.
-            for name in _mcp_bearer_token_env_vars(self.account.root):
-                if name in env:
-                    command.append(f"--setenv={name}")
-            count = int(env.get("GIT_CONFIG_COUNT", "0"))
-            for index in range(count):
-                for prefix in ("GIT_CONFIG_KEY", "GIT_CONFIG_VALUE"):
-                    name = f"{prefix}_{index}"
-                    if name in env:
-                        command.append(f"--setenv={name}={env[name]}")
+            # A chat gets what one under the core itself gets. By name alone, so no value
+            # is on the command line; nothing else of the core's environment goes along.
+            command.extend(
+                f"--setenv={name}" for name in sorted(self._service_values(env))
+            )
             hook_config_args = (
                 sum(
                     (
@@ -756,58 +759,81 @@ class CodexAppServer:
             started = await asyncio.create_subprocess_exec(*command, env=env)
             if await started.wait() != 0:
                 raise AppServerError(f"could not start persistent Codex app-server {unit}")
-
-        deadline = asyncio.get_running_loop().time() + APP_SERVER_SOCKET_WAIT_S
-        while not socket_path.exists():
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AppServerError(f"persistent Codex app-server {unit} did not become ready")
-            await asyncio.sleep(0.05)
         return socket_path
 
-    async def _persistent_backend_env_stale(
-        self,
-        env: dict[str, str],
-        unit: str,
-        *,
-        include_worker_paths: bool = False,
-    ) -> bool:
-        required = set(_mcp_bearer_token_env_vars(self.account.root)) & env.keys()
-        if include_worker_paths:
-            # A persistent app-server survives web deploys. Detect an older
-            # backend that predates newly generated worker interception, then
-            # replace it through the existing idle-only refresh path.
-            required |= {
-                ACCOUNT_KEY_ENV,
-                CONTEXT_DIR_ENV,
-                COMMAND_ARTIFACT_HOOK_VERSION_ENV,
-                LEDGER_PATH_ENV,
-                "PATH",
-                "PYTHONPATH",
-                # Only here: the idle refresh compares against this process's
-                # own environment, whose TMPDIR is not the one a chat gets.
-                "TMPDIR",
-            } & env.keys()
-        if not required:
-            return False
+    def _service_values(self, env: Mapping[str, str]) -> set[str]:
+        """The names in ``env`` that a chat in the service needs from the core."""
+        named = {
+            "CODEX_HOME",
+            "PATH",
+            "PYTHONPATH",
+            "TMPDIR",
+            "XDG_DATA_HOME",
+            *_mcp_bearer_token_env_vars(self.account.root),
+        }
+        return {
+            name for name in env if name in named or name.startswith(("AGENTDECK_", "GIT_CONFIG_"))
+        }
+
+    async def _backend_property(self, unit: str, name: str) -> str:
+        """One property of the service as systemd shows it; empty when it cannot say."""
         shown = await asyncio.create_subprocess_exec(
             "systemctl",
             "--user",
             "show",
-            "--property=Environment",
+            f"--property={name}",
             "--value",
             unit,
             stdout=asyncio.subprocess.PIPE,
         )
         stdout, _ = await shown.communicate()
-        if shown.returncode != 0:
-            raise AppServerError(f"could not inspect persistent Codex app-server {unit}")
-        inherited = {
-            name: value
-            for item in shlex.split(stdout.decode(errors="replace"))
-            for name, separator, value in (item.partition("="),)
-            if separator
-        }
-        return any(inherited.get(name) != env[name] for name in required)
+        return stdout.decode(errors="replace").strip() if shown.returncode == 0 else ""
+
+    async def _backend_environ(self, unit: str) -> dict[str, str]:
+        """What the running service was started with; empty when it cannot be read."""
+        try:
+            pid = int(await self._backend_property(unit, "MainPID"))
+            raw = (_PROC_ROOT / str(pid) / "environ").read_bytes() if pid > 0 else b""
+        except (ValueError, OSError):
+            return {}
+        items = (item.partition("=") for item in os.fsdecode(raw).split("\0") if item)
+        return {name: value for name, _, value in items}
+
+    async def _persistent_backend_env_stale(
+        self,
+        env: Mapping[str, str],
+        unit: str,
+        *,
+        include_worker_paths: bool = False,
+    ) -> bool:
+        """True when the service runs with other values than a new one would get.
+
+        It outlives the core, so only this and the idle-only refresh bring it new ones.
+        An unreadable answer keeps a working service.
+        """
+        required = set(_mcp_bearer_token_env_vars(self.account.root)) & env.keys()
+        if include_worker_paths:
+            # Only here: the idle refresh compares against this process's own
+            # environment, whose values are not the ones a chat gets.
+            required |= self._service_values(env)
+        if not required:
+            return False
+        inherited = await self._backend_environ(unit)
+        return bool(inherited) and any(inherited.get(name) != env[name] for name in required)
+
+    async def _backend_version_stale(self, hello: dict[str, Any], env: dict[str, str]) -> bool:
+        """True when the service runs another Codex version than the installed one."""
+        running = re.search(r"/(\d+\.\S+)", str(hello.get("userAgent") or ""))
+        codex = shutil.which("codex", path=env.get("PATH")) or "codex"
+        try:
+            asked = await asyncio.create_subprocess_exec(
+                codex, "--version", env=env, stdout=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await asked.communicate()
+        except OSError:
+            return False
+        installed = stdout.decode(errors="replace").split()
+        return bool(running and installed) and running[1] != installed[-1]
 
     async def _persistent_backend_nofile_stale(self, unit: str) -> bool:
         """True when a running backend predates ``APP_SERVER_NOFILE`` (#2643).
@@ -816,20 +842,8 @@ class CodexAppServer:
         backend runs, so the idle-only refresh replaces it at the next turn start.
         An unreadable answer is not a reason to replace a working backend.
         """
-        shown = await asyncio.create_subprocess_exec(
-            "systemctl",
-            "--user",
-            "show",
-            "--property=LimitNOFILESoft",
-            "--value",
-            unit,
-            stdout=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await shown.communicate()
-        if shown.returncode != 0:
-            return False
         try:
-            return int(stdout.decode(errors="replace").strip()) < APP_SERVER_NOFILE
+            return int(await self._backend_property(unit, "LimitNOFILESoft")) < APP_SERVER_NOFILE
         except ValueError:
             return False
 
@@ -842,29 +856,11 @@ class CodexAppServer:
         threads are idle, so the idle-only refresh replaces it, never the host guard.
         An unreadable answer keeps a working backend.
         """
-        shown = await asyncio.create_subprocess_exec(
-            "systemctl",
-            "--user",
-            "show",
-            "--property=MainPID",
-            "--value",
-            unit,
-            stdout=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await shown.communicate()
-        if shown.returncode != 0:
-            return False
-        try:
-            pid = int(stdout.decode(errors="replace").strip())
-            environ = (_PROC_ROOT / str(pid) / "environ").read_bytes() if pid > 0 else b""
-        except (ValueError, OSError):
-            return False
-        if not environ:
-            return False
-        items = environ.split(b"\0")
+        environ = await self._backend_environ(unit)
         # With DISPLAY set, ssh runs its built-in askpass unless told never to.
-        return b"SSH_ASKPASS_REQUIRE=never" not in items or any(
-            item.partition(b"=")[0] in ASKPASS_VARIABLES for item in items
+        return bool(environ) and (
+            environ.get("SSH_ASKPASS_REQUIRE") != "never"
+            or any(name in environ for name in ASKPASS_VARIABLES)
         )
 
     async def _persistent_backend_args_stale(self, unit: str) -> bool:
@@ -873,23 +869,25 @@ class CodexAppServer:
         Like the file limit, a backend's command line cannot change while it runs, so the
         idle-only refresh replaces it. An unreadable answer keeps a working backend.
         """
-        shown = await asyncio.create_subprocess_exec(
-            "systemctl",
-            "--user",
-            "show",
-            "--property=ExecStart",
-            "--value",
-            unit,
-            stdout=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await shown.communicate()
-        if shown.returncode != 0:
-            return False
-        started = stdout.decode(errors="replace")
+        started = await self._backend_property(unit, "ExecStart")
         return "app-server" in started and LOGIN_SHELL_CONFIG_OVERRIDE not in started
 
+    async def _stop_leftover_service(self) -> None:
+        """With the setting off, end the service an earlier core left running (#6670).
+
+        Two servers must never write one chat. The service's folder is there only while
+        it runs, so this costs nothing when there is none.
+        """
+        unit, socket_path = self._backend_identity()
+        if not socket_path.parent.exists():
+            return
+        stopped = await asyncio.create_subprocess_exec("systemctl", "--user", "stop", unit)
+        # 5: systemd knows no such service, so the folder alone was left.
+        if await stopped.wait() not in (0, 5):
+            raise AppServerError(f"could not stop the left-over Codex service {unit}")
+
     async def _refresh_persistent_backend_if_idle(self) -> bool:
-        """Replace a credential-stale backend only after all its threads are idle."""
+        """Replace an outdated service only once no chat of it works or waits."""
         if not self._persistent_backend:
             return True
         if not self._backend_env_stale:
@@ -912,7 +910,16 @@ class CodexAppServer:
         await self.start()
         return True
 
-    async def stop(self) -> None:
+    async def stop(self, *, keep_waiters: bool = False) -> None:
+        """End the connection, and with it a Codex child of this process.
+
+        ``keep_waiters`` is for a connection to the service that is tried again: a turn
+        somebody waits for may still be running there.
+        """
+        if self._reconnect_task is not None and not keep_waiters:
+            if self._reconnect_task is not asyncio.current_task():
+                self._reconnect_task.cancel()
+            self._reconnect_task = None
         self._artifact_hooks_trusted = False
         process = self._process
         self._process = None
@@ -943,19 +950,50 @@ class CodexAppServer:
             reader.cancel()
         if readers:
             await asyncio.gather(*readers, return_exceptions=True)
-        self._fail_pending(AppServerError("Codex app-server stopped"))
+        self._loaded.clear()
+        self._idle_since.clear()
+        self._fail_pending(
+            AppServerError("Codex app-server stopped"), keep_waiters=keep_waiters
+        )
 
-    def _fail_pending(self, exc: Exception) -> None:
-        for future in (
-            *self._responses.values(),
-            *self._turn_started_waiters.values(),
-            *self._turn_waiters.values(),
-        ):
-            if not future.done():
-                future.set_exception(exc)
-        self._responses.clear()
-        self._turn_started_waiters.clear()
-        self._turn_waiters.clear()
+    def _fail_pending(self, exc: Exception, *, keep_waiters: bool = False) -> None:
+        waiting = [self._responses, self._turn_started_waiters]
+        if not keep_waiters:
+            waiting.append(self._turn_waiters)
+        for futures in waiting:
+            for future in futures.values():
+                if not future.done():
+                    future.set_exception(exc)
+            futures.clear()
+
+    def _service_lost(self) -> None:
+        """The connection to the service broke: nobody knows yet what still runs there.
+
+        What was being written is unknown and never written again. Codex sends each
+        waiting question again to the next connection, under the same id.
+        """
+        self._fail_pending(
+            AppServerError("the connection to the Codex service broke"), keep_waiters=True
+        )
+        self._interactions.clear()
+        # Codex may read a marked message meanwhile, and nobody is told that it did.
+        self._unread_steers.clear()
+        log.warning("lost the Codex service of %s; connecting again", self.account.key)
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.create_task(
+                self._reconnect(), name=f"codex-reconnect:{self.account.key}"
+            )
+
+    async def _reconnect(self) -> None:
+        delay = RECONNECT_FIRST_S
+        while True:
+            try:
+                await self.start()
+                return
+            except Exception as exc:  # noqa: BLE001 - tried until the service answers
+                log.warning("the Codex service of %s is still away: %s", self.account.key, exc)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_S)
 
     async def _write(self, message: dict[str, Any]) -> None:
         process = self._process
@@ -1033,6 +1071,8 @@ class CodexAppServer:
                 # updates or a new turn.
                 self._loaded.clear()
                 self._idle_since.clear()
+                if self._persistent_backend:
+                    self._service_lost()
 
     async def _stderr_loop(self) -> None:
         process = self._process
@@ -1139,6 +1179,8 @@ class CodexAppServer:
             seen.add(cursor)
 
     async def _recover_owned(self) -> None:
+        # Turns this process saw start, before the connection broke.
+        before = dict(self._active_turn)
         owned = []
         for thread in await self._list_persisted_threads():
             if not isinstance(thread, dict) or not self._was_started_by_agentdeck(thread):
@@ -1154,15 +1196,89 @@ class CodexAppServer:
                     owned.append(thread_id)
         # The persistent app-server replays unresolved approvals and questions
         # when a replacement AgentDeck client resumes the thread.
+        known: set[str] = set()  # turns that still run, or whose end was just told
         for thread_id in owned:
-            resumed = await self._request("thread/resume", self._resume_params(thread_id))
+            # The turn can end before its place in the history is read (as in turn/start).
+            early = self._starting[thread_id] = {}
+            try:
+                resumed = await self._request("thread/resume", self._resume_params(thread_id))
+                turn_id = _active_turn_id(resumed.get("thread") or {})
+                if turn_id is None:
+                    # Codex may leave the turns of a long chat out of this answer.
+                    latest = await self.read_turn(thread_id)
+                    if latest is not None and latest.get("status") == "inProgress":
+                        turn_id = latest["id"]
+            except AppServerError as exc:
+                if exc.rpc_error is None:
+                    raise
+                log.warning("could not rejoin Codex thread %s: %s", thread_id, exc)
+                continue
+            finally:
+                del self._starting[thread_id]
             thread = resumed.get("thread")
             if isinstance(thread, dict):
                 self._threads[thread_id] = thread
+            known.update(early)
+            if turn_id is not None and turn_id not in early:
+                known.add(turn_id)
+                self._note_turn(thread_id, turn_id)
+            elif thread_id not in self._active_turn:
+                self._threads[thread_id]["status"] = {"type": "idle"}
             self._record_approval_policy(thread_id, resumed)
             self._loaded.add(thread_id)
             if thread_id not in self._active_turn:
                 self._idle_since[thread_id] = time.monotonic()
+        for thread_id, turn_id in before.items():
+            if turn_id not in known:
+                await self._settle_lost_turn(thread_id, turn_id)
+
+    async def _settle_lost_turn(self, thread_id: str, turn_id: str) -> None:
+        """Report how a turn ended while this process was not connected (#6670)."""
+        turn = await self.read_turn(thread_id, turn_id)
+        if turn is None or turn.get("status") == "inProgress":
+            # The server that ran it is gone.
+            turn = {"id": turn_id, "status": "interrupted"}
+        self._notification("turn/completed", {"threadId": thread_id, "turn": turn})
+
+    async def read_turn(self, thread_id: str, turn_id: str | None = None) -> dict[str, Any] | None:
+        """A turn from the thread's history, the latest one when ``turn_id`` is None."""
+        try:
+            page = await self._request(
+                "thread/turns/list",
+                {"threadId": thread_id, "limit": 1 if turn_id is None else 10},
+            )
+        except AppServerError as exc:
+            if exc.rpc_error is None:
+                raise
+            log.warning("could not read the turns of Codex thread %s: %s", thread_id, exc)
+            return None
+        for turn in page.get("data") or []:
+            if isinstance(turn, dict) and turn_id in (None, turn.get("id")):
+                return turn
+        return None
+
+    async def recall_result(self, thread_id: str, since: float) -> None:
+        """Take in the result of a turn that ended while no core was connected (#6670).
+
+        A turn that was cut off is left out: the restart's own scan wakes that chat.
+        """
+        if not self._persistent_backend or self.active_turn(thread_id) is not None:
+            return
+        turn = await self.read_turn(thread_id)
+        ended = turn.get("completedAt") if turn is not None else None
+        # Codex gives whole seconds.
+        if (
+            turn is None
+            or turn.get("status") not in ("completed", "failed")
+            or not isinstance(ended, int)
+            or ended < int(since)
+        ):
+            return
+        self._last_results[thread_id] = (
+            max(float(ended), since),
+            turn["status"],
+            usage_limit_refusal(turn),
+        )
 
     def _is_web_only(self, thread_id: str) -> bool:
         """Whether this thread is locked to web search; a failed read says yes (#4381)."""
@@ -1195,6 +1311,7 @@ class CodexAppServer:
             except AppServerError as exc:
                 log.info("could not interrupt cut-off web-only thread %s: %s", thread_id, exc)
         self._cut_off_web_only.add(thread_id)
+        self._active_turn.pop(thread_id, None)
         # Nothing subscribes to it now, so its cached `active` would never change and
         # would keep the backend from refreshing.
         self._threads[thread_id] = {**thread, "status": {"type": "notLoaded"}}
@@ -1259,6 +1376,10 @@ class CodexAppServer:
                     self._starting[thread_id][turn_id] = turn
                 if self._active_turn.get(thread_id) == turn_id:
                     self._active_turn.pop(thread_id)
+                    if self._persistent_backend and thread_id in self._threads:
+                        # A record read while the turn ended still says active, and an
+                        # outdated service is replaced only when no chat is (#6670).
+                        self._threads[thread_id]["status"] = {"type": "idle"}
                 if (
                     self._shutdown is not None
                     and self._shutdown.get(thread_id) == turn_id
@@ -1341,6 +1462,11 @@ class CodexAppServer:
         if not isinstance(thread_id, str) or thread_id not in self._owned:
             return
         token = secrets.token_urlsafe(18)
+        if self._persistent_backend:
+            # Codex sends a waiting request again, unchanged, to each new connection: the
+            # same id keeps the box on a person's screen, and their answer, valid.
+            asked = json.dumps([request_id, method, params], sort_keys=True)
+            token = hashlib.sha256(asked.encode()).hexdigest()[:24]
         turn_id = params.get("turnId") if isinstance(params.get("turnId"), str) else None
         if method == "item/tool/requestUserInput":
             interaction = PendingInteraction(
@@ -1449,6 +1575,16 @@ class CodexAppServer:
             if self._was_started_by_agentdeck(thread):
                 self._owned.add(thread_id)
                 self._threads.setdefault(thread_id, thread)
+
+    def turns_a_restart_would_cut(self) -> int:
+        """Running turns that would not go on: all of them without the service, and a
+        web-only one in any case, as its lock is never loaded again (#4381)."""
+        return sum(
+            self.blocking_interaction(thread_id) is None
+            and (not self._persistent_backend or self._is_web_only(thread_id))
+            for thread_id in self._active_turn
+            if thread_id in self._owned
+        )
 
     def _note_turn(self, thread_id: str, turn_id: str) -> None:
         self._started_here.add(thread_id)
@@ -1588,14 +1724,64 @@ class CodexAppServer:
         self, thread_id: str, token: str | None, role: SessionRole | None
     ) -> str | None:
         """This thread's guide as it reads now, or ``None`` when its role is not known."""
-        role = role or started_role(self._rollout(thread_id))
+        rollout = self._rollout(thread_id)
+        role = role or _role_in_log(rollout)
         if role is None:
             log.warning(
                 "could not read the role of Codex thread %s; its guide is not resent", thread_id
             )
             return None
+        if self._shelf is not None:
+            text = self._todays_rules(role, token, EMERGENCY)
+            return start_block(role, text, copied=is_side_chat(rollout))
         guide = agentdeck_session_instructions(role=role, provider="codex", session_token=token)
         return f"{guide}\n\n{OWN_GUIDE_NOTICE}"
+
+    @property
+    def tells_rules(self) -> bool:
+        """Whether each turn is preceded by the rules its thread lacks (#6675)."""
+        return self._shelf is not None
+
+    def _todays_rules(self, role: SessionRole, token: str | None, otherwise: str = "") -> str:
+        return self._shelf.start(
+            role,
+            "codex",
+            token=token,
+            address=public_origin(),
+            mac=mac_runner.switched_on(token),
+            otherwise=otherwise,
+        ).text
+
+    async def _tell_rules(self, thread_id: str) -> None:
+        """Give a thread the rules it lacks, just before a turn (#6675).
+
+        What it holds is read from its own log each time, so a rule told before a crash or a
+        refused turn is not told again, and one lost to a compaction is. Any doubt adds
+        nothing: the turn goes on, and the next one asks again."""
+        if thread_id in self._new_threads:
+            self._new_threads.discard(thread_id)
+            return
+        try:
+            rollout = self._rollout(thread_id)
+            identity = self._saved_identity(thread_id) if rollout is not None else None
+            if rollout is None or identity is None or self._is_web_only(thread_id):
+                return
+            token, role = identity
+            role = role or _role_in_log(rollout)
+            shown = await asyncio.to_thread(read_rules, rollout)
+            # Without its token today's text would be another chat's.
+            if token is None or role is None or shown is None:
+                log.warning("what Codex thread %s holds is not known: no rules told", thread_id)
+                return
+            text = self._todays_rules(role, token)
+            if not text or not (missing := lacking(shown.held, entries(text))):
+                return
+            copied = f"{COPIED}\n" if shown.copied and not shown.held else ""
+            if await self._add_guide(thread_id, marked("turn", copied + missing[0]).strip()):
+                log.info("Codex thread %s was told the rules it lacked", thread_id)
+        except Exception as exc:  # noqa: BLE001 - a rule never stops the turn it precedes
+            # The kind alone: the error's own text could hold the token.
+            log.warning("no rules told to Codex thread %s: %s", thread_id, type(exc).__name__)
 
     async def _lost_guide(self, thread_id: str) -> str | None:
         """The guide to give a thread whose context lacks its own, else ``None``."""
@@ -1698,12 +1884,8 @@ class CodexAppServer:
                 return InjectResult(False, refusal)
         await self.start()
         async with self._backend_lifecycle_lock:
-            if not await self._refresh_persistent_backend_if_idle():
-                return InjectResult(
-                    False,
-                    "Codex app-server environment changed while an existing thread is active; "
-                    "retry after it becomes idle",
-                )
+            # An old service that is busy still takes new work (#6670).
+            await self._refresh_persistent_backend_if_idle()
             thread_config = _current_mcp_config(self.account.root)
             if web_only:
                 # Every server either the account's file or this long-lived process
@@ -1714,16 +1896,23 @@ class CodexAppServer:
                     return InjectResult(False, "Codex did not report its configuration")
                 thread_config = web_only_config(mcp_server_names(thread_config, loaded))
                 sandbox, approval_policy = "read-only", "never"
+            rules = (
+                self._todays_rules(resolved_role, session_token, EMERGENCY)
+                if self._shelf is not None and not web_only
+                else ""
+            )
             guide = (
                 WEB_ONLY_INSTRUCTIONS
                 if web_only
+                else start_block(resolved_role, rules, copied=fork_from is not None)
+                if rules
                 else agentdeck_session_instructions(
                     role=resolved_role,
                     provider="codex",
                     session_token=session_token,
                 )
             )
-            if fork_from is not None:
+            if fork_from is not None and not rules:
                 guide = f"{guide}\n\n{OWN_GUIDE_NOTICE}"
             params = {
                 "cwd": str(cwd),
@@ -1770,6 +1959,7 @@ class CodexAppServer:
             self._owned.add(thread_id)
             self._loaded.add(thread_id)
             self._guide_held.add(thread_id)
+            self._new_threads.add(thread_id)
             self._threads[thread_id] = thread
             self._record_approval_policy(thread_id, result)
             self._on_change(thread_id)
@@ -2188,12 +2378,8 @@ class CodexAppServer:
         still_current: Callable[[], bool] | None = None,
     ) -> InjectResult:
         async with self._backend_lifecycle_lock:
-            if not await self._refresh_persistent_backend_if_idle():
-                return InjectResult(
-                    False,
-                    "Codex app-server environment changed while an existing thread is active; "
-                    "retry after it becomes idle",
-                )
+            # An old service that is busy still takes new work (#6670).
+            await self._refresh_persistent_backend_if_idle()
             if thread_id not in self._owned:
                 return InjectResult(False, "agentdeck does not own this Codex thread")
             if self._is_web_only(thread_id):
@@ -2215,7 +2401,13 @@ class CodexAppServer:
                 # Told once, in the guide block the transcript reader strips, so the
                 # turn still reads as the person's own message (#2524).
                 message = wrap_session_guide(relocation_notice(*relocated), message)
-            lost_guide = None if carries_guide else await self._lost_guide(thread_id)
+            if self._shelf is not None:
+                await self._tell_rules(thread_id)
+            lost_guide = (
+                None
+                if carries_guide or self._shelf is not None
+                else await self._lost_guide(thread_id)
+            )
             if lost_guide is not None:
                 # Not taken, the turn still goes ahead and the next one tries again.
                 await self._add_guide(thread_id, lost_guide)

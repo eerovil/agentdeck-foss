@@ -34,12 +34,10 @@ from .work import AMBIGUOUS, WorkEvidence, WorkRef
 
 BACKFILL_NAME = "delegated_work_v1"
 # When this rule first ran on the deck. Only delegations recorded before it are the
-# backfill's; a later one is decided by the creation rule, Run first (#2207).
+# backfill's; a later one is decided by the creation rule (#2207).
 CUTOVER_NAME = "delegated_work_cutover"
 
-# Saved delegation outcomes that are not memberships: the child took its parent's
-# Run (the Run binding carries the membership), or its parent was in no Work.
-DELEGATION_RUN = "run"
+# A saved delegation outcome that is not a membership: its parent was in no Work.
 DELEGATION_NONE = "none"
 
 # A parent reference that matched no chat, or more than one.

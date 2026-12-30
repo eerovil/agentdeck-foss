@@ -352,8 +352,8 @@ async def test_later_on_a_phone(tmp_path, monkeypatch):
         )
         assert app.state.control_db.work_dates()[WORK.work_id].questions == ()
 
-        await page.goto(base + "/?chats=0")
-        waits = page.locator(f'[data-work-id="{WORK.work_id}"] .fr-line', has_text="Waiting until")
+        await page.goto(base + "/#front-group-parked")
+        waits = page.locator(f'[data-work-id="{WORK.work_id}"] .ch-label', has_text="Waiting until")
         await waits.first.wait_for()
         await _no_overflow(page, 320)
         if shots:

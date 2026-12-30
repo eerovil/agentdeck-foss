@@ -11,6 +11,7 @@ import pytest
 from agentdeck.deck_notices import KEEP_WARM_TEXT
 from agentdeck.gh_shim.classify import target_owner
 from agentdeck.note_text import with_notes
+from agentdeck.rule_text import marked
 
 spec = importlib.util.spec_from_file_location(
     "token_report", Path(__file__).parent.parent / "scripts" / "token_report.py"
@@ -116,18 +117,20 @@ def test_a_transcript_counts_one_call_per_request_and_each_tool_it_asks_for(tmp_
         {"path": "/var/home/me/proj/.worktrees/issue-1/AGENTS.md", "content": "g" * 7000},
         {"path": "/home/me/.claude/CLAUDE.md", "content": "ä\n" * 100},
     ]
+    brief = "Context: Work for a/b#1." + "i" * (3576 - len(marked("m1", "[a] A rule.")))
     rows = [
         attached(type="instructions", files=guide),
         {"type": "assistant", "timestamp": "2026-11-04T08:00:00Z", "message": {"usage": {}}},
         attached(type="prompt_snapshot", systemPrompt=["x" * 90, "old"]),
         attached(
             type="prompt_snapshot",
-            systemPrompt=["x" * 90, "\n" + token_report.SESSION_GUIDE + "." * 499],
+            systemPrompt=["x" * 90, "[opening] " + token_report.SESSION_GUIDE + "." * 490],
         ),
         {
             "type": "user",
             "timestamp": "2026-11-04T08:00:00Z",
-            "message": {"content": "Context: Work for a/b#1." + "i" * 3576},
+            # Rules the deck put in front leave it the same message (#6663).
+            "message": {"content": marked("m1", "[a] A rule.") + brief},
         },
         block("tool_use", name="Bash", id="t1", input={"command": "cd /x && git log"}),
         block("tool_use", name="Read", id="t2", input={}),
@@ -177,7 +180,7 @@ def test_a_transcript_counts_one_call_per_request_and_each_tool_it_asks_for(tmp_
     assert round(second[token_report.OWN] + second[token_report.THINKING]) == 10
     del calls[1]
 
-    assert len(calls) == 1 and len(turns) == 1
+    assert len(calls) == 1 and [text for _, text in turns] == [brief]
     assert calls[0].tools == ["Bash: git", "Read"]
     # #4754: what each block of the call wrote, sized by its characters
     assert [kind for kind, _ in calls[0].wrote] == [token_report.SHELL, token_report.OTHER_CALLS]

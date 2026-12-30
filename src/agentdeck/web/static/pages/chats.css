@@ -1,0 +1,220 @@
+.session { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 9px 11px; margin-bottom: 7px; position: relative;
+  /* Left stripe = worker type (grouping). Status is shown by the dot below. */
+  border-left: 5px solid var(--idle); }
+.session.wt-kanban { border-left-color: var(--wt-kanban); }
+.session.wt-you { border-left-color: var(--wt-you); }
+.session.wt-cloud { border-left-color: var(--wt-cloud); }
+.session-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 7px;
+  min-height: 20px; margin-bottom: 4px; }
+.session-project { flex: 1 0 72px; min-width: 72px; margin-right: auto; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .04em; }
+.session-main { display: flex; align-items: flex-start; gap: 7px; min-width: 0; }
+.card-title { min-width: 0; flex: 1; font-weight: 600; display: -webkit-box;
+  -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere; }
+/* Your own latest message, pinned above the reply window. The window below
+   scrolls to its newest text, so a long agent reply used to push the prompt out
+   of the card entirely; this row never scrolls (issue #290). Clamped to two
+   lines — enough to recognise which chat you sent it to. */
+.card-mine { color: var(--fg); font-size: 12.5px; line-height: 1.4; margin: 5px 0 0 15px;
+  display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere; }
+.mine-arrow { margin-right: 4px; opacity: .7; color: var(--muted); }
+/* Latest-text window: ~4 lines tall, opened at its newest line. */
+.card-latest { color: var(--muted); font-size: 12.5px; line-height: 1.4;
+  margin: 4px 0 0 15px; height: 5.7em; overflow: hidden; position: relative; }
+/* No agent reply yet: nothing to stream, so don't reserve a blank gap under the
+   pinned prompt. Expanding still shows the full feed. */
+.card-latest[data-text=""] { height: 0; margin-top: 0; }
+.session.expanded .card-latest[data-text=""] { height: auto; margin-top: 4px; }
+.card-latest .latest-scroll { display: block; }
+.card-latest .latest-line { display: block; margin-bottom: 2px; }
+.card-latest .latest-line.agent { color: var(--remote); }
+.latest-arrow { margin-right: 4px; opacity: .7; }
+/* Trailing question from the agent's last reply — the session is awaiting an
+   answer. Its own amber dot flags it apart from the status dot. */
+.card-question { display: flex; align-items: flex-start; gap: 7px; margin-top: 6px;
+  color: var(--warn); font-size: 12.5px; line-height: 1.4; }
+/* The desk is babysitting this chat, so its ordinary push is muted (#823).
+   Same slot and colour the deleted deferral marker used. */
+.card-question.muted { color: var(--remote); }
+.question-state { flex: none; padding: 0 5px; border: 1px solid currentColor;
+  border-radius: 999px; font-size: 9px; font-weight: 700; line-height: 15px;
+  letter-spacing: .03em; text-transform: uppercase; }
+.card-pending { display: flex; align-items: center; gap: 7px; min-width: 0; margin-top: 6px;
+  color: var(--warn); font-size: 12px; line-height: 1.35; }
+.pending-badge { flex: none; padding: 1px 6px; border: 1px solid currentColor;
+  border-radius: 999px; font-size: 10px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .03em; }
+.pending-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-question.muted .q-dot { background: var(--remote);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--remote) 22%, transparent); }
+/* Direct claude.ai jump — opens the deep link in a new tab without navigating
+   into the transcript. Only rendered when a deep link exists (live cloud/RC). */
+.cc-btn { margin-left: auto; flex: none; cursor: pointer; user-select: none;
+  font-size: 11px; font-weight: 600; line-height: 1; white-space: nowrap;
+  color: var(--remote); border: 1px solid color-mix(in srgb, var(--remote) 45%, transparent);
+  background: color-mix(in srgb, var(--remote) 12%, transparent);
+  padding: 3px 7px; border-radius: 999px; text-decoration: none; }
+.cc-btn:active { background: color-mix(in srgb, var(--remote) 24%, transparent); }
+/* GitHub issue/PR jump — kanban worker cards only. Neutral pill so the claude.ai
+   action stays the visually primary one. */
+.gh-btn { margin-left: auto; flex: none; cursor: pointer; user-select: none;
+  display: inline-flex; align-items: center; line-height: 0; color: var(--muted);
+  border: 1px solid var(--line); background: var(--panel2);
+  padding: 3px 6px; border-radius: 999px; }
+.gh-btn:active { color: var(--fg); }
+/* The card's babysit button (#824). Both directions are rendered; CSS shows the
+   one `data-bs-view` names. */
+.babysit-control { display: contents; }
+[data-bs-view="off"] > [data-bs-when="on"],
+[data-bs-view="on"] > [data-bs-when="off"] { display: none; }
+.babysit-btn { flex: none; cursor: pointer; user-select: none; color: var(--muted);
+  line-height: 0; padding: 3px 5px; border-radius: 999px; }
+.babysit-btn:hover, .babysit-btn:focus { color: var(--fg); background: var(--panel2); }
+.babysit-btn.is-on { color: var(--wt-secretary);
+  background: color-mix(in srgb, var(--wt-secretary) 18%, transparent); }
+.expand-btn { margin-left: auto; flex: none; cursor: pointer; color: var(--muted); font-size: 13px;
+  line-height: 1; padding: 2px 7px; border-radius: 6px; user-select: none;
+  transition: transform .15s ease; }
+/* Only the first right-aligned action pushes to the edge; the rest sit beside it. */
+.gh-btn + .cc-btn, .gh-btn + .expand-btn, .cc-btn + .expand-btn { margin-left: 6px; }
+.expand-btn:active { background: var(--panel2); }
+.session.expanded .expand-btn { color: var(--fg); transform: rotate(180deg); }
+.session.expanded .card-latest { height: auto; max-height: 65vh; overflow-y: auto; }
+/* Expanding is the full reading view — the feed shows the prompt in its
+   chronological place, so the pinned copy would just be a duplicate. */
+.session.expanded .card-mine { display: none; }
+.session-meta { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; margin-top: 5px; }
+/* Right, beside the card's buttons: on the left it stacks over the status dot. */
+.session-actions .use-dot { margin: 0 0 0 auto; }
+.session-actions .use-dot + .gh-btn, .session-actions .use-dot + .cc-btn,
+.session-actions .use-dot + .expand-btn { margin-left: 6px; }
+a.session { display: block; text-decoration: none; color: inherit; }
+a.session:active { background: var(--panel2); }
+a.session.opening { border-color: var(--remote); background: var(--panel2); }
+a.session.opening::after { content: "Opening…"; position: absolute; top: 7px; right: 8px;
+  padding: 2px 7px; border-radius: 7px; background: var(--panel2); color: var(--remote);
+  font-size: 11px; font-weight: 700; box-shadow: 0 0 0 1px var(--line); }
+.session.selected { border-top-color: var(--remote); border-right-color: var(--remote);
+  border-bottom-color: var(--remote); background: color-mix(in srgb, var(--remote) 7%, var(--panel)); }
+/* An expanded session card is a glance-sized preview, not a place to act. */
+.lt-text .code-copy { display: none; }
+.lt-text .md-code pre { padding-right: 10px; }
+/* Subagent tree: compact child rows nested under their parent card. */
+.subagent-children { display: flex; flex-direction: column; gap: 2px; margin: 2px 0 8px 18px;
+  padding-left: 10px; border-left: 2px solid var(--line); }
+.subagent-children.collapsed { display: none; }
+.session.subagent-row { display: flex; align-items: center; gap: 6px; padding: 4px 8px;
+  font-size: 12px; min-height: 0; opacity: .9; }
+.session.subagent-row .card-title { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-weight: 500; }
+.session.subagent-row .subagent-branch { color: var(--muted); flex: none; }
+.session.subagent-row .subagent-activity { color: var(--muted); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.session.subagent-row .ago { margin-left: auto; color: var(--muted); flex: none; }
+/* List-view filter box. Matches the card surface (panel + hairline line) so it
+   reads as part of the deck, not a heavy grey slab. 16px font avoids iOS
+   zoom-on-focus; sits inside <main> so it inherits the 12px page padding. */
+.searchbar { position: relative; margin-bottom: 10px; }
+.searchbar .search-ico { position: absolute; left: 11px; top: 50%; width: 15px; height: 15px;
+  transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+.searchbar input { width: 100%; box-sizing: border-box; font-size: 16px; line-height: 1.2;
+  padding: 8px 12px 8px 34px; color: var(--fg); background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius); outline: none;
+  -webkit-appearance: none; appearance: none; }
+.searchbar input:focus { border-color: var(--remote); }
+.searchbar:focus-within .search-ico { color: var(--remote); }
+.searchbar input::placeholder { color: var(--muted); }
+/* How many account/project/source chips are pressed. The pickers are collapsed
+   by default, so this is the only thing that says the deck is filtered. */
+.filter-count { display: inline-block; margin-left: 5px; min-width: 15px; padding: 0 3px;
+  border-radius: 999px; font-size: 10px; line-height: 15px; text-align: center;
+  color: var(--bg); background: var(--live); }
+/* Collapsed by default (the button above expands it), so the deck's default
+   height is unchanged. */
+.filter-panel { margin-bottom: 10px; padding: 8px 10px; display: grid; gap: 8px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  /* A busy host can be working a dozen projects at once; the panel scrolls
+     rather than pushing the deck off the screen. */
+  max-height: 40vh; overflow-y: auto; }
+.filter-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.filter-label { flex: none; min-width: 52px; color: var(--muted); font-size: 10px;
+  font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+@media (min-width: 1000px) {
+  :scope.session-sidebar .card-latest { height: 4.25em; }
+  :scope.session-sidebar .session.expanded .card-latest { max-height: 45vh; }
+}
+
+/* --- Front page board strip (#1007) -----------------------------------------
+   One line under Deckhand, shut by default: the mobile vertical-space rule says
+   a new control may not cost height until the operator opens it. Open, it lists
+   the two things the counts name — cards nothing is working, and finished cards
+   whose pull request is still open. */
+.board-strip { margin: 0 0 .5rem; }
+.board-strip > summary { display: flex; align-items: center; gap: .4rem; list-style: none;
+  padding: .45rem .65rem; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--panel); cursor: pointer; font-size: .9rem; }
+.board-strip > summary::-webkit-details-marker { display: none; }
+.board-strip > summary:focus-visible { outline: 2px solid var(--remote); outline-offset: 2px; }
+.board-strip-chev { opacity: .6; transition: transform .15s ease; }
+.board-strip[open] .board-strip-chev { transform: rotate(90deg); }
+.board-strip-label { font-weight: 650; }
+.board-strip-dot { opacity: .35; }
+.board-strip-count { opacity: .85; }
+.board-strip-unknown { font-size: .72rem; color: var(--warn); }
+.board-strip-all { margin-left: auto; font-size: .78rem; color: var(--muted); text-decoration: none; }
+.board-strip-all:hover { color: var(--fg); }
+.board-strip-body { margin-top: -1px; padding: .35rem .65rem .55rem;
+  border: 1px solid var(--line); border-top: none;
+  border-radius: 0 0 var(--radius) var(--radius); background: var(--panel); }
+.board-strip-instance { margin: .5rem 0 .2rem; font-size: .7rem; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--muted); }
+.board-strip-rows { margin: 0; padding: 0; list-style: none; }
+.board-strip-rows li { display: flex; align-items: baseline; gap: .4rem; padding: .28rem 0;
+  font-size: .85rem; }
+.board-strip-rows a { display: flex; align-items: baseline; gap: .4rem;
+  color: inherit; text-decoration: none; }
+/* The issue takes the row's slack so the pills beside it keep their size. */
+.board-strip-issue { flex: 1; min-width: 0; }
+.board-strip-rows a:focus-visible { outline: 2px solid var(--remote); outline-offset: 2px; }
+.board-strip-num { flex: none; font-variant-numeric: tabular-nums; color: var(--muted); }
+/* The title yields first: a row can carry two pills, and a truncated title is
+   readable where a squeezed pill is not. */
+.board-strip-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.board-strip-rows .pill { flex: none; font-size: .7rem; padding: .05rem .4rem;
+  border: 1px solid var(--line); border-radius: 999px; color: var(--muted); }
+/* The column that wants the operator, so it reads as a signal rather than as
+   one more grey label (#1025). */
+.board-strip-rows .pill.board-strip-pr { border-color: var(--live); color: var(--live); }
+/* The way into the chat working the card. Deliberately quiet: it is a door,
+   not a signal, and the column beside it is what should catch the eye (#1694). */
+.board-strip-rows .pill.board-strip-chat { color: var(--fg); opacity: .8; }
+.board-strip-rows .pill.board-strip-chat:hover { opacity: 1; border-color: var(--fg); }
+/* What a boardless project's list was cut to, kept quiet: it is a pointer to
+   the rest, not another card (#1691). */
+.board-strip-rows li.board-strip-more { font-size: .8rem; color: var(--muted); }
+.board-strip-rows li.board-strip-more a { color: inherit; }
+
+.board-strip-none { margin: .4rem 0 .1rem; font-size: .85rem; color: var(--muted); }
+
+/* The chats page's list (#2603): a one-line head like the board strip above it, then
+   the filters and the cards. The body is not boxed: the cards bring their own chrome. */
+.chat-list { margin: 0 0 .5rem; }
+.chat-list-head { display: flex; align-items: center; gap: .4rem; margin-bottom: .5rem;
+  padding: .45rem .65rem; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--panel); font-size: .9rem; }
+.chat-list-label { font-weight: 650; }
+.chat-list-dot { opacity: .35; }
+.chat-list-count { opacity: .85; font-variant-numeric: tabular-nums; }
+/* A filter is a checkbox the form submits; its label is the pill you press, so the box
+   itself is kept for the form and for keyboards but not drawn. */
+.chat-filters .toggle-btn { position: relative; }
+.chat-filters .filter-box { position: absolute; width: 1px; height: 1px; margin: 0;
+  opacity: 0; pointer-events: none; }
+.chat-filters .toggle-btn:has(.filter-box:focus-visible) {
+  outline: 2px solid var(--remote); outline-offset: 2px; }
+.chat-filters a.filter-clear { align-self: center; }

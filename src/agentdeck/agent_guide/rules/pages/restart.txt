@@ -1,0 +1,18 @@
+=== restart
+why: Chats took a restart for the owner's refusal.
+issue: #4459
+asked: unknown
+when: If a runtime restart cut this chat off, or you come back to a transcript that looks like the boss interrupted you or refused a tool right at the end.
+listed: yes
+also: reviewer
+
+- A runtime restart no longer stops a Claude chat the deck runs: the chat keeps
+  running under a small holder process, and the new runtime reconnects to it, so
+  your turn, your open question and your background commands carry on. Only a
+  chat that is not held — a Codex chat, or one the host could not hold — is cut
+  off, as is every chat when the host itself goes down. You do not have to arrange
+  anything for that: the fresh runtime reads which chats it cut off and delivers
+  one message to each, saying what happened. If you come back to a transcript
+  that looks like the boss interrupted you or refused a tool right at the end,
+  that was the cut and not the boss — re-ask any question you were blocked on,
+  and treat any background command or agent you were waiting on as gone.

@@ -27,8 +27,8 @@ def shipped(*paths: str) -> pytest.MarkDecorator:
 def private_feature(module) -> pytest.MarkDecorator:
     """Skip a test of a feature the public copy replaces with a stand-in (#3623).
 
-    ``public/stubs/`` holds the public stand-in for each private module (ChatGPT's review
-    chats, the Mac tool); a stand-in sets ``PUBLIC_STUB``. Pass the module itself, imported
+    ``public/stubs/`` holds the public stand-in for each private module (the Mac tool);
+    a stand-in sets ``PUBLIC_STUB``. Pass the module itself, imported
     by the test file: a test of the real behaviour runs here and skips in the public copy.
     """
     reason = f"{module.__name__} is a stand-in in the public copy"

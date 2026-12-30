@@ -154,6 +154,7 @@ async def test_app_server_enables_live_web_search(tmp_path, monkeypatch):
     assert str(tmp_path / "timeout-shim") in path
     pythonpath = spawned["kwargs"]["env"]["PYTHONPATH"].split(os.pathsep)
     assert str(tmp_path / "heavy-shim" / "python") in pythonpath
+    assert str(tmp_path / "timeout-shim" / "python") in pythonpath
     git_env = spawned["kwargs"]["env"]
     # Every GitHub transport goes through AgentDeck's helper, never the host login (#2289).
     assert [
@@ -171,59 +172,6 @@ async def test_app_server_enables_live_web_search(tmp_path, monkeypatch):
     await server.stop()
     assert server._stderr_task is None
     assert stderr_task.done()
-
-
-async def test_persistent_app_server_connects_through_a_replaceable_proxy(tmp_path):
-    class IdleStream:
-        async def readline(self):
-            await asyncio.Future()
-
-        async def read(self, _size):
-            await asyncio.Future()
-
-    class Stdin:
-        def close(self):
-            pass
-
-    class Process:
-        returncode = None
-        stdin = Stdin()
-        stdout = IdleStream()
-        stderr = IdleStream()
-
-        def terminate(self):
-            self.returncode = 0
-
-        async def wait(self):
-            return self.returncode
-
-    spawned = {}
-
-    async def factory(*args, **_kwargs):
-        spawned["args"] = args
-        return Process()
-
-    server = CodexAppServer(
-        Account("codex:test", "codex", "test", tmp_path),
-        process_factory=factory,
-    )
-    socket = tmp_path / "persistent.sock"
-    server._ensure_persistent_backend = AsyncMock(return_value=socket)
-    server._request = AsyncMock(return_value={})
-    server._notify = AsyncMock()
-    server._recover_owned = AsyncMock()
-
-    await server.start()
-
-    assert spawned["args"] == (
-        "codex",
-        "app-server",
-        "proxy",
-        "--sock",
-        str(socket),
-    )
-    server._ensure_persistent_backend.assert_awaited_once()
-    await server.stop()
 
 
 async def test_persistent_backend_runs_as_a_separate_redacted_user_service(
@@ -260,6 +208,9 @@ bearer_token_env_var = "ABACUS_MCP_TOKEN"
         async def wait(self):
             return self.returncode
 
+        async def communicate(self):
+            return b"inactive\n", b""
+
     async def create_subprocess_exec(*args, **kwargs):
         calls.append(args)
         call_kwargs.append(kwargs)
@@ -277,14 +228,17 @@ bearer_token_env_var = "ABACUS_MCP_TOKEN"
         "GIT_CONFIG_VALUE_0": "!gh auth git-credential",
         "ABACUS_MCP_TOKEN": "token-must-not-reach-command-line",
         "UNRELATED_SECRET": "not-forwarded",
+        "AGENTDECK_CONFIG": "/etc/staging.toml",
+        "CODEX_HOME": str(tmp_path),
     }
 
     assert await server._ensure_persistent_backend(env) == socket
     assert calls[0] == (
         "systemctl",
         "--user",
-        "is-active",
-        "--quiet",
+        "show",
+        "--property=ActiveState",
+        "--value",
         "agentdeck-codex-app-server-test.service",
     )
     command = calls[1]
@@ -297,12 +251,12 @@ bearer_token_env_var = "ABACUS_MCP_TOKEN"
     assert "--setenv=GIT_TERMINAL_PROMPT=0" in command
     assert "--setenv=SSH_ASKPASS_REQUIRE=never" in command
     assert "--property=RuntimeDirectory=agentdeck-app-server-test" in command
-    assert "--setenv=CODEX_HOME=" + str(tmp_path) in command
-    assert "--setenv=AGENTDECK_GH_CONSUMER=codex:test" in command
-    assert "--setenv=PYTHONPATH=/opt/agentdeck/heavy-shim/python" in command
-    assert "--setenv=TMPDIR=/mnt/other-disk/tmp" in command
-    assert "--setenv=GIT_CONFIG_VALUE_0=!gh auth git-credential" in command
-    assert "--setenv=ABACUS_MCP_TOKEN" in command
+    # By name alone: systemd-run takes the values from its own environment.
+    for name in (
+        "CODEX_HOME", "AGENTDECK_GH_CONSUMER", "AGENTDECK_CONFIG", "PYTHONPATH", "TMPDIR",
+        "GIT_CONFIG_VALUE_0", "ABACUS_MCP_TOKEN",
+    ):
+        assert f"--setenv={name}" in command
     assert not any("token-must-not-reach-command-line" in arg for arg in command)
     assert not any("UNRELATED_SECRET" in arg for arg in command)
     assert call_kwargs[1]["env"] is env
@@ -324,118 +278,65 @@ bearer_token_env_var = "ABACUS_MCP_TOKEN"
     )
 
 
-async def test_active_persistent_backend_detects_missing_mcp_credentials(
-    tmp_path, monkeypatch
-):
-    (tmp_path / "config.toml").write_text(
-        """
-[mcp_servers.abacus]
-url = "https://abacus.example/mcp/"
-bearer_token_env_var = "ABACUS_MCP_TOKEN"
-""".lstrip()
-    )
-    socket = tmp_path / "control.sock"
-    socket.touch()
+def _running_service(tmp_path, monkeypatch, environ, **properties):
+    """A server whose service systemd shows as running, started with ``environ``."""
     server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path))
-    monkeypatch.setattr(server, "_backend_identity", lambda: ("backend.service", socket))
-
-    class Process:
-        returncode = 0
-
-        async def wait(self):
-            return self.returncode
-
-        async def communicate(self):
-            return b"CODEX_HOME=/tmp PATH=/usr/bin\n", b""
-
-    monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", AsyncMock(return_value=Process())
-    )
-
-    assert await server._ensure_persistent_backend(
-        {"ABACUS_MCP_TOKEN": "secret"}
-    ) == socket
-    assert server._backend_env_stale is True
-
-    Process.communicate = AsyncMock(
-        return_value=(b'ABACUS_MCP_TOKEN="secret"\n', b"")
-    )
-    assert await server._ensure_persistent_backend(
-        {"ABACUS_MCP_TOKEN": "secret"}
-    ) == socket
-    assert server._backend_env_stale is False
-
-
-async def test_active_persistent_backend_detects_stale_worker_interception(
-    tmp_path, monkeypatch
-):
     socket = tmp_path / "control.sock"
-    socket.touch()
-    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path))
     monkeypatch.setattr(server, "_backend_identity", lambda: ("backend.service", socket))
+    monkeypatch.setattr("agentdeck.providers.codex.appserver._PROC_ROOT", tmp_path / "proc")
+    shown = {
+        "ActiveState": "active",
+        "MainPID": "4242",
+        "LimitNOFILESoft": "65536",
+        "ExecStart": f"codex app-server --config {LOGIN_SHELL_CONFIG_OVERRIDE}",
+        **properties,
+    }
 
-    class Process:
-        returncode = 0
+    async def backend_property(_unit, name):
+        return shown[name]
 
-        async def wait(self):
-            return self.returncode
-
-        async def communicate(self):
-            return b"PATH=/old/bin PYTHONPATH=/old/python\n", b""
-
-    monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", AsyncMock(return_value=Process())
-    )
-
-    assert (
-        await server._ensure_persistent_backend(
-            {"PATH": "/shim:/usr/bin", "PYTHONPATH": "/shim/python"}
-        )
-        == socket
-    )
-    assert server._backend_env_stale is True
+    monkeypatch.setattr(server, "_backend_property", backend_property)
+    if environ is not None:
+        (tmp_path / "proc" / "4242").mkdir(parents=True)
+        (tmp_path / "proc" / "4242" / "environ").write_bytes(environ)
+    return server, socket, shown
 
 
 @pytest.mark.parametrize(
-    ("shown", "stale"),
+    ("started_with", "stale"),
     [
-        (b"PATH=/usr/bin\n", True),
-        (b"PATH=/usr/bin TMPDIR=/var/tmp\n", True),
-        (b"PATH=/usr/bin TMPDIR=/mnt/other-disk/tmp\n", False),
+        (b"", False),  # unreadable: keep a working service
+        (b"TMPDIR=/mnt/tmp\0", True),
+        (b"TMPDIR=/var/tmp\0PATH=/shim\0", True),  # moves its temp files too (#4143)
+        (b"TMPDIR=/mnt/tmp\0PATH=/usr/bin\0", True),
+        (b"TMPDIR=/mnt/tmp\0PATH=/shim\0", False),
     ],
 )
-async def test_a_running_backend_with_another_temp_folder_is_replaced_when_idle(
-    tmp_path, monkeypatch, shown, stale
+@pytest.mark.parametrize(
+    "value", ["ABACUS_MCP_TOKEN", "AGENTDECK_URL", "GIT_CONFIG_VALUE_0", None]
+)
+async def test_a_service_with_other_values_than_a_new_one_would_get_is_outdated(
+    tmp_path, monkeypatch, started_with, stale, value
 ):
-    """It outlives a deploy, so only this check moves its temp files (#4143)."""
-    socket = tmp_path / "control.sock"
-    socket.touch()
-    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path))
-    monkeypatch.setattr(server, "_backend_identity", lambda: ("backend.service", socket))
-
-    class Process:
-        returncode = 0
-
-        async def wait(self):
-            return self.returncode
-
-        async def communicate(self):
-            return shown, b""
-
-    monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", AsyncMock(return_value=Process())
+    (tmp_path / "config.toml").write_text(
+        '[mcp_servers.a]\nurl = "https://a.example"\n'
+        'bearer_token_env_var = "ABACUS_MCP_TOKEN"\n'
     )
-    monkeypatch.setattr(
-        server, "_persistent_backend_nofile_stale", AsyncMock(return_value=False)
-    )
-    monkeypatch.setattr(
-        server, "_persistent_backend_args_stale", AsyncMock(return_value=False)
-    )
+    ok = b"SSH_ASKPASS_REQUIRE=never\0" if started_with else b""
+    env = {"TMPDIR": "/mnt/tmp", "PATH": "/shim", "UNRELATED": "x"}
+    if value:
+        env[value] = '!a "b" $c'
+    server, socket, _ = _running_service(tmp_path, monkeypatch, started_with + ok)
 
-    await server._ensure_persistent_backend(
-        {"PATH": "/usr/bin", "TMPDIR": "/mnt/other-disk/tmp"}
-    )
-    assert server._backend_env_stale is stale
+    assert await server._ensure_persistent_backend(env) == socket
+    assert server._backend_env_stale is (stale or bool(started_with and value))
+
+    if value and started_with:
+        (tmp_path / "proc/4242/environ").write_bytes(
+            started_with + ok + f'{value}=!a "b" $c\0'.encode()
+        )
+        await server._ensure_persistent_backend(env)
+        assert server._backend_env_stale is stale
 
 
 async def test_the_idle_refresh_does_not_compare_this_process_temp_folder(
@@ -489,25 +390,6 @@ async def test_stale_persistent_backend_refreshes_only_after_threads_are_idle(
     server.start.assert_awaited_once()
 
 
-async def test_existing_turn_waits_for_stale_backend_refresh(tmp_path):
-    server = _server(tmp_path)
-    server._persistent_backend = True
-    server.start = AsyncMock()
-    server._refresh_persistent_backend_if_idle = AsyncMock(return_value=False)
-    server._owned.add("thread-existing")
-    server._loaded.add("thread-existing")
-    server._request = AsyncMock()
-
-    result = await server.start_turn("thread-existing", "continue", wait=False)
-
-    assert result.accepted is False
-    assert result.reason == (
-        "Codex app-server environment changed while an existing thread is active; "
-        "retry after it becomes idle"
-    )
-    server._request.assert_not_awaited()
-
-
 async def test_backend_refresh_cannot_race_an_accepting_turn(tmp_path, monkeypatch):
     server = _server(tmp_path)
     server._persistent_backend = True
@@ -527,7 +409,8 @@ async def test_backend_refresh_cannot_race_an_accepting_turn(tmp_path, monkeypat
             turn_request_started.set()
             await accept_turn.wait()
             return {"turn": {"id": "turn-new"}}
-        raise AssertionError(method)
+        assert method == "thread/start"
+        return {"thread": {"id": "thread-new"}}
 
     server._request = request
     subprocess_exec = AsyncMock()
@@ -538,16 +421,14 @@ async def test_backend_refresh_cannot_race_an_accepting_turn(tmp_path, monkeypat
     )
     await turn_request_started.wait()
     # Drift discovered while a turn is crossing the backend boundary must wait
-    # for that acceptance, then refuse to refresh over the active turn.
+    # for that acceptance, then leave the service to the active turn.
     server._backend_env_stale = True
     create = asyncio.create_task(server.create_thread(tmp_path))
     await asyncio.sleep(0)
     accept_turn.set()
 
     assert (await turn).accepted is True
-    rejected = await create
-    assert rejected.accepted is False
-    assert "existing thread is active" in rejected.reason
+    assert (await create).accepted is True
     subprocess_exec.assert_not_awaited()
 
 
@@ -940,6 +821,8 @@ async def test_recover_owned_includes_vscode_persisted_agentdeck_threads(tmp_pat
             "thread/resume",
             {"threadId": "ours", "approvalsReviewer": "auto_review"},
         ),
+        # The answer named no running turn, so the history is asked.
+        call("thread/turns/list", {"threadId": "ours", "limit": 1}),
     ]
     assert server.owns("ours")
     assert "ours" in server._loaded
@@ -2241,57 +2124,21 @@ async def test_idle_clock_starts_at_turn_end_or_resume_never_at_thread_start(tmp
 
 
 async def test_persistent_backend_below_the_file_limit_is_stale(tmp_path, monkeypatch):
-    socket = tmp_path / "control.sock"
-    socket.touch()
-    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path))
-    monkeypatch.setattr(server, "_backend_identity", lambda: ("backend.service", socket))
-    shown = []
-
-    class Process:
-        returncode = 0
-        limit = b"1024\n"
-        started = f"{{ argv[]=codex app-server --config {LOGIN_SHELL_CONFIG_OVERRIDE} }}".encode()
-
-        def __init__(self, args=()):
-            self.args = args
-
-        async def wait(self):
-            return self.returncode
-
-        async def communicate(self):
-            if "--property=ExecStart" in self.args:
-                return Process.started, b""
-            return Process.limit, b""
-
-    async def create_subprocess_exec(*args, **kwargs):
-        shown.append(args)
-        return Process(args)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
-    # The askpass read takes the faked answer as a PID: give it no such process.
-    monkeypatch.setattr("agentdeck.providers.codex.appserver._PROC_ROOT", tmp_path / "proc")
-
-    assert await server._ensure_persistent_backend({}) == socket
-    assert server._backend_env_stale is True
-    assert (
-        "systemctl", "--user", "show", "--property=LimitNOFILESoft", "--value",
-        "backend.service",
-    ) in shown
-
-    for limit in (b"65536\n", b"infinity\n"):
-        Process.limit = limit
+    server, socket, shown = _running_service(
+        tmp_path, monkeypatch, None, LimitNOFILESoft="1024"
+    )
+    for name, value, stale in (
+        ("LimitNOFILESoft", "1024", True),
+        ("LimitNOFILESoft", "65536", False),
+        ("LimitNOFILESoft", "infinity", False),
+        # Started before #3350, it runs its commands in a login shell, whose profile
+        # hides the gh shim; an unreadable answer keeps it.
+        ("ExecStart", "codex app-server --listen unix:///x", True),
+        ("ExecStart", "", False),
+    ):
+        shown[name] = value
         assert await server._ensure_persistent_backend({}) == socket
-        assert server._backend_env_stale is False
-
-    # A backend started before #3350 still runs its commands in a login shell, whose
-    # profile hides the gh shim, so it is refreshed once idle too; an unreadable
-    # answer keeps it.
-    Process.started = b"{ argv[]=codex app-server --listen unix:///x }"
-    assert await server._ensure_persistent_backend({}) == socket
-    assert server._backend_env_stale is True
-    Process.started = b""
-    assert await server._ensure_persistent_backend({}) == socket
-    assert server._backend_env_stale is False
+        assert server._backend_env_stale is stale
 
 
 @pytest.mark.parametrize(
@@ -2309,43 +2156,10 @@ async def test_a_backend_with_an_askpass_variable_is_replaced_when_idle(
     tmp_path, monkeypatch, environ, stale
 ):
     """The host guard never restarts it: only its owner knows its threads are idle (#4340)."""
-    socket = tmp_path / "control.sock"
-    socket.touch()
-    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path))
-    monkeypatch.setattr(server, "_backend_identity", lambda: ("backend.service", socket))
-    monkeypatch.setattr("agentdeck.providers.codex.appserver._PROC_ROOT", tmp_path / "proc")
-    if environ is not None:
-        (tmp_path / "proc" / "4242").mkdir(parents=True)
-        (tmp_path / "proc" / "4242" / "environ").write_bytes(environ)
-    shown = []
-
-    class Process:
-        returncode = 0
-
-        def __init__(self, args):
-            self.args = args
-
-        async def wait(self):
-            return 0
-
-        async def communicate(self):
-            if "--property=MainPID" in self.args:
-                return b"4242\n", b""
-            return b"", b""
-
-    async def create_subprocess_exec(*args, **kwargs):
-        shown.append(args)
-        return Process(args)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
-    for check in ("_persistent_backend_nofile_stale", "_persistent_backend_args_stale"):
-        monkeypatch.setattr(server, check, AsyncMock(return_value=False))
+    server, socket, _ = _running_service(tmp_path, monkeypatch, environ)
 
     assert await server._ensure_persistent_backend({}) == socket
     assert server._backend_env_stale is stale
-    assert (
-        "systemctl", "--user", "show", "--property=MainPID", "--value", "backend.service"
-    ) in shown
     # A stale backend is then replaced only through the idle-only refresh, which
     # test_stale_persistent_backend_refreshes_only_after_threads_are_idle pins.
 

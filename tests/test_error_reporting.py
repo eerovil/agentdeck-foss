@@ -92,6 +92,7 @@ def test_before_send_scrubs_nested_strings_and_credential_keys() -> None:
         "request": {
             "headers": {"Authorization": "Bearer abcdefghijklmnop", "Accept": "text/html"},
             "cookies": {"session": "whatever"},
+            "query_string": "place=gmail-me%40shop.example%2Fto%3Asari%40tents.example&x=kept",
         },
         "exception": {
             "values": [{"value": "token ghp_abcdefghijklmnopqrstuvwxyz012345 rejected"}]
@@ -104,6 +105,7 @@ def test_before_send_scrubs_nested_strings_and_credential_keys() -> None:
     assert scrubbed["request"]["headers"]["Authorization"] == "[redacted]"
     assert scrubbed["request"]["headers"]["Accept"] == "text/html"
     assert scrubbed["request"]["cookies"] == "[redacted]"
+    assert scrubbed["request"]["query_string"] == "place=[redacted]&x=kept"  # (#6525)
     assert "ghp_" not in scrubbed["exception"]["values"][0]["value"]
 
 

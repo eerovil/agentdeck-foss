@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import socket
+import threading
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -46,6 +47,7 @@ from agentdeck.models import (
 )
 from agentdeck.providers.claude_code.provider import worker_type
 from agentdeck.providers.delivery import DeliveryReceipts
+from agentdeck.web.static_files import stylesheet as compiled_css
 
 
 def _app_with_state(tmp_path, *, with_transcript=False, extra_accounts=()):
@@ -1233,7 +1235,7 @@ async def _deployment_pill_metrics(page_html, width, *, shot=None):
     it opens (AGENTS.md's mobile-height invariant). `collapsedHeight` is the
     topbar before the click, so a caller can assert the open panel changed nothing.
     """
-    css = (Path(__file__).parents[1] / "src/agentdeck/web/static/app.css").read_text()
+    css = compiled_css(Path(__file__).parents[1] / "src/agentdeck/web/static").decode()
     html = page_html.replace("</head>", f"<style>{css}</style></head>")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -1394,8 +1396,8 @@ async def test_a_blocked_deploy_turns_the_pill_red_and_names_the_guard(
         shot = None if label == "narrow" else f"issue-747-deploy-blocked-{label}.png"
         metrics = await _deployment_pill_metrics(response.text, width, shot=shot)
         # --crit, the deck's red — not --warn, which the pending state already owns.
-        assert metrics["dot"] == "rgb(229, 83, 75)", label
-        assert metrics["note"] == "rgb(229, 83, 75)", label
+        assert metrics["dot"] == "rgb(182, 42, 36)", label
+        assert metrics["note"] == "rgb(182, 42, 36)", label
         assert metrics["left"] >= 0, label
         assert metrics["right"] <= metrics["viewport"], label
         assert metrics["headerHeight"] == metrics["collapsedHeight"], label
@@ -1788,6 +1790,8 @@ def _static_route_body(static_dir: Path, path: str):
     if not asset.is_file():
         return None
     kind = "text/css" if asset.suffix == ".css" else "text/javascript"
+    if asset.name == "app.css":
+        return kind, compiled_css(static_dir).decode()
     return kind, asset.read_text()
 
 
@@ -1823,7 +1827,7 @@ async def test_host_usage_fits_collapsed_header_with_both_windows(tmp_path):
     async with _client(app) as client:
         response = await client.get("/chats")
 
-    css = (Path(__file__).parents[1] / "src/agentdeck/web/static/app.css").read_text()
+    css = compiled_css(Path(__file__).parents[1] / "src/agentdeck/web/static").decode()
     html = response.text.replace("</head>", f"<style>{css}</style></head>")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -1907,7 +1911,7 @@ async def test_mobile_session_header_emphasizes_current_account(tmp_path):
     async with _client(app) as client:
         response = await client.get("/sessions/claude_code:test:sid1")
 
-    css = (Path(__file__).parents[1] / "src/agentdeck/web/static/app.css").read_text()
+    css = compiled_css(Path(__file__).parents[1] / "src/agentdeck/web/static").decode()
     html = response.text.replace("</head>", f"<style>{css}</style></head>")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -2752,7 +2756,7 @@ async def test_deckhand_pill_fits_narrow_mobile(tmp_path):
     async with _client(app) as client:
         response = await client.get("/chats")
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     html = response.text.replace("</head>", f"<style>{css}</style></head>")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -2807,7 +2811,7 @@ async def test_long_card_title_gets_full_width_three_line_layout(tmp_path, monke
     assert f'class="card-title" title="{long_title}"' in response.text
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     html = response.text.replace("</head>", f"<style>{css}</style></head>")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -2870,7 +2874,7 @@ async def test_generated_title_starts_with_project_in_existing_card_header(tmp_p
     assert '>#159 · Prefix generated titles</span>' in card
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     html = response.text.replace("</head>", f"<style>{css}</style></head>")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -2941,11 +2945,11 @@ def test_pwa_cache_stamp_covers_every_static_asset(tmp_path, monkeypatch):
     (tmp_path / "app.css").write_text("before")
     (tmp_path / "less_common.js").write_text("before")
     monkeypatch.setattr(routes_pwa, "_STATIC_DIR", tmp_path)
-    before = routes_pwa.cache_stamp()
+    before = routes_pwa.cache_stamp({})
 
     (tmp_path / "less_common.js").write_text("after")
 
-    assert routes_pwa.cache_stamp() != before
+    assert routes_pwa.cache_stamp({}) != before
 
 
 @pytest.mark.browser
@@ -2983,6 +2987,20 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
                     clients: {},
                 };
                 const noop = () => Promise.resolve();
+
+                async function install(status, control) {
+                    const saved = [];
+                    const cache = { add: noop, put: async url => saved.push(url) };
+                    const fetch = async () => new Response('css', {
+                        status, headers: { 'cache-control': control },
+                    });
+                    new Function('self', 'caches', 'fetch', swSource)(
+                        mockSelf, { open: async () => cache }, fetch);
+                    let promise;
+                    handlers.install({ waitUntil: p => { promise = p; } });
+                    await promise;
+                    return saved;
+                }
 
                 async function run(opts) {
                     const cache = {
@@ -3052,6 +3070,9 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
                                status: 200, body: 'FROM THE SERVER', cachedAsset: true,
                                cacheControl: 'public, max-age=31536000, immutable' };
                 return {
+                    sheet: await install(200, KEPT.cacheControl),
+                    partialSheet: await install(206, KEPT.cacheControl),
+                    stale: await install(200, 'public, no-cache'),
                     proxy502: await run({ url: NAV, mode: 'navigate', status: 502,
                                           body: '502 Bad Gateway' }),
                     proxy503: await run({ url: NAV, mode: 'navigate', status: 503 }),
@@ -3078,6 +3099,7 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
                     // #6046: the server said this address never changes, so it is not asked.
                     keptAsset: await run({ ...KEPT }),
                     keptAssetOfAnotherVersion: await run({ ...KEPT, otherVersion: true }),
+                    lateSheet: await run({ ...KEPT, otherVersion: true, slowHeaders: true }),
                     askedAsset: await run({ ...KEPT, cacheControl: 'public, no-cache' }),
                     // No cached copy (a file outside the precache, or the first
                     // load after a deploy): a late answer is still waited for.
@@ -3090,6 +3112,9 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
         )
         await browser.close()
 
+    version = app.state.templates.env.globals["asset_ver"]
+    assert results["sheet"] == [f"/static/app.css?v={version}"]
+    assert results["partialSheet"] == results["stale"] == []
     # The proxy's "upstream is gone" statuses and an outright unreachable origin
     # all become the restarting screen instead of a 502 page.
     assert results["proxy502"]["body"] == "RESTARTING SCREEN"
@@ -3120,6 +3145,7 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
     assert results["slowAsset"]["aborted"] is False
     assert results["keptAsset"]["body"] == "CACHED ASSET"
     assert results["keptAssetOfAnotherVersion"]["body"] == "FROM THE SERVER"
+    assert results["lateSheet"]["body"] == "FROM THE SERVER"
     assert results["askedAsset"]["body"] == "FROM THE SERVER"
     assert results["lateUncachedAsset"]["body"] == "LATE SCRIPT"
     assert results["lateUncachedAsset"]["aborted"] is False
@@ -3663,8 +3689,9 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     scripts = {
         f"/static/{name}": (static_dir / name).read_text()
-        for name in ("htmx.min.js", "sse.js", "page_refresh.js", "app.css")
+        for name in ("htmx.min.js", "sse.js", "page_refresh.js")
     }
+    scripts["/static/app.css"] = compiled_css(static_dir).decode()
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -4480,9 +4507,7 @@ async def test_transcript_markdown_tables_render_and_stay_within_mobile_message(
 
     async with _client(app) as client:
         response = await client.get("/sessions/claude_code:test:sid1")
-    stylesheet = (
-        Path(__file__).parents[1] / "src/agentdeck/web/static/app.css"
-    ).read_text()
+    stylesheet = compiled_css(Path(__file__).parents[1] / "src/agentdeck/web/static").decode()
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -5311,7 +5336,7 @@ async def test_clipboard_screenshot_attaches_to_chat_composer(tmp_path):
     # Where Chrome reports what was copied (clipboardchange), 📋 hides until an image was
     # copied, and again after text. Chrome reports only once the page may read the
     # clipboard or a report came, so before that 📋 stays shown (#4345 follow-up).
-    css = (Path(__file__).parents[1] / "src/agentdeck/web/static/app.css").read_text()
+    css = compiled_css(Path(__file__).parents[1] / "src/agentdeck/web/static").decode()
     watch = {}
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -5513,7 +5538,7 @@ async def test_clipboard_button_follows_real_clipboard_reports(tmp_path):
 @pytest.mark.browser
 async def test_session_bottom_follow_stops_on_manual_scroll_and_resumes_near_end():
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     bottom_follow = (static_dir / "session_bottom_follow.js").read_text()
     filler = "".join(
         f'<div class="ev" style="min-height:80px">older message {index}</div>'
@@ -6089,7 +6114,7 @@ async def test_working_marker_is_an_overlay_that_does_not_change_page_height(tmp
         response = await client.get("/sessions/claude_code:test:sid1")
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     # The elapsed ticker is a static module now (so a detail pane mounted by
     # client-side navigation also gets it); set_content has no server, so inline it.
     ticker = (static_dir / "activity_elapsed.js").read_text()
@@ -6135,7 +6160,7 @@ async def test_working_marker_is_an_overlay_that_does_not_change_page_height(tmp
 
 @pytest.mark.browser
 async def test_mobile_session_composer_is_compact():
-    css = (Path(__file__).parents[1] / "src/agentdeck/web/static/app.css").read_text()
+    css = compiled_css(Path(__file__).parents[1] / "src/agentdeck/web/static").decode()
     html = f"""
       <style>{css}</style>
       <body class="session-page"><main><section>
@@ -6440,7 +6465,7 @@ async def test_your_latest_message_is_pinned_outside_the_scrolling_reply_window(
     assert f'data-prompt="{PROMPT_290}"' in card
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     html = response.text.replace("</head>", f"<style>{css}</style></head>")
     html = _with_inline_cards_script(html)
     async with async_playwright() as playwright:
@@ -6499,7 +6524,7 @@ async def test_pinned_prompt_shows_before_any_reply_without_a_blank_window(tmp_p
         response = await client.get("/chats")
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     html = response.text.replace("</head>", f"<style>{css}</style></head>")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -6628,7 +6653,7 @@ async def test_long_user_and_system_messages_collapse_but_assistant_stays_open(t
 
     app = _app_with_state(tmp_path)
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     collapse = (static_dir / "message_collapse.js").read_text()
     events = [
         TranscriptEvent(seq=1, role="user", text="Check this\nKeep it narrow\nThanks"),
@@ -6796,7 +6821,7 @@ async def test_expanded_message_keeps_its_place_while_events_arrive(tmp_path):
 
     app = _app_with_state(tmp_path)
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     collapse = (static_dir / "message_collapse.js").read_text()
     follow = (static_dir / "session_bottom_follow.js").read_text()
     long_text = "\n".join(f"Instruction line {i} for the agent." for i in range(200))
@@ -6905,7 +6930,7 @@ async def test_repeated_tool_calls_merge_into_one_card_and_expand(tmp_path):
     app = _app_with_state(tmp_path)
     templates = app.state.templates
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     groups = (static_dir / "tool_call_groups.js").read_text()
 
     def shell(seq, index):
@@ -7053,7 +7078,7 @@ async def test_in_between_replies_read_in_full_and_deck_notices_are_one_line(tmp
 
     app = _app_with_state(tmp_path)
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     groups = (static_dir / "tool_call_groups.js").read_text()
     ts = datetime(2026, 10, 16, 14, 20, tzinfo=UTC)
 
@@ -7284,7 +7309,7 @@ async def test_a_reply_to_the_person_stays_in_full_behind_task_notification_turn
     rendered = render_transcript_events(app.state.templates, events, session_key="k")
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     html = f"""
-      <style>{(static_dir / "app.css").read_text()}</style>
+      <style>{compiled_css(static_dir).decode()}</style>
       <body class="session-page"><main><section class="session-detail">
         <div class="transcript" data-session-key="k">{rendered}</div>
       </section></main></body>
@@ -8306,7 +8331,7 @@ async def test_opening_session_card_acknowledges_and_times_navigation(tmp_path):
     navigation_script = _navigation_script(static_dir)
     htmx_script = (static_dir / "htmx.min.js").read_text()
     sse_script = (static_dir / "sse.js").read_text()
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -8607,6 +8632,115 @@ async def test_your_message_is_a_bubble_at_the_right_and_a_reply_has_no_frame(tm
     assert labels == [False, True]
     assert seen == [{"right": True, "share": True, "filled": True, "replyFrame": "0px",
                      "replyFill": "rgba(0, 0, 0, 0)"}] * 2
+
+
+@pytest.mark.browser
+async def test_an_open_questions_text_is_shown_once(tmp_path, monkeypatch):
+    """#6708: the plan's comment, the question's line and its box said the same three times."""
+    from agentdeck.models import InteractionQuestion, PendingInteraction
+    from agentdeck.providers import PROVIDERS
+
+    app = _app_with_state(tmp_path, with_transcript=True)
+    issue = "https://github.com/example/project/issues/3#issuecomment-"
+    plan = "**The problem.** Every parcel label prints twice today, which wastes paper."
+    prompt = f"Print each label once?\n\n{plan}\n\nFull plan: {issue}901 and {issue}902"
+
+    def ask(tool_id, question):
+        return json.dumps({
+            "type": "assistant", "timestamp": "2026-12-29T20:31:00Z",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": tool_id, "name": "AskUserQuestion",
+                "input": {"questions": [{"question": question, "header": "Go", "options": []}]},
+            }]},
+        }) + "\n"
+
+    with next(tmp_path.rglob("sid1.jsonl")).open("a") as log:
+        # The same words asked and answered before: that line is history and stays.
+        log.write(ask("old", prompt) + ask("other", "Which colour?") + ask("now", prompt))
+    bodies = {
+        901: plan + "<details><summary>Details</summary>Long unrelated evidence follows "
+             "about printers, drivers, queues, spools, fonts and margins.</details>",
+        902: "Something else entirely: measured numbers nobody repeated anywhere.",
+        90: plan,  # not linked, though its number starts a linked one's
+    }
+    for number, body in bodies.items():
+        app.state.control_db.save_chat_note(ChatNote(
+            repository="example/project", comment_id=number, number=3, is_pull=False,
+            chat_id=app.state.app_state.chat_identity_key("claude_code:test:sid1"),
+            author="helper[bot]", url=f"{issue}{number}", body=body, body_html=None,
+            created_at="2099-01-01T00:00:00Z", updated_at="2099-01-01T00:00:00Z",
+        ))
+        app.state.control_db.set_chat_note_html(
+            "example/project", number, "2099-01-01T00:00:00Z", f"<div>{body}</div>"
+        )
+    box = PendingInteraction(
+        "i-1", "question", "sid1", None, "Claude is asking",
+        questions=(InteractionQuestion("q1", "Go", prompt),),
+    )
+    monkeypatch.setattr(
+        PROVIDERS["claude_code"], "pending_interaction", lambda account, session: box
+    )
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 390, "height": 740}, service_workers="block"
+        )
+        await page.goto(f"{base}/sessions/claude_code:test:sid1")
+        lines = page.locator(".transcript .ev-question")
+        await expect(lines).to_have_count(3)
+        await expect(lines.nth(2)).to_be_hidden()
+        await expect(lines.nth(0)).to_be_visible()
+        await expect(lines.nth(1)).to_be_visible()
+        await expect(page.locator("#pending-interaction .interaction-context")).to_be_visible()
+        # The row goes whole: no lone time is left where the question stood.
+        assert await lines.nth(2).evaluate("line => line.closest('.ev').offsetHeight") == 0
+
+        def note(number):
+            return page.locator(f"#chat-note-{number}")
+
+        await expect(note(901)).not_to_have_attribute("open", "")
+        await expect(note(902)).to_have_attribute("open", "")
+        await expect(note(90)).to_have_attribute("open", "")
+
+        # Opened by the reader, it stays open; answered, the line is back in the history.
+        await note(901).locator(".chat-note-badge").click()
+        await page.evaluate("""() => {
+            const slot = document.getElementById('pending-interaction-slot');
+            window.askedBox = slot.innerHTML;
+            slot.innerHTML = '<section id="pending-interaction"></section>';
+        }""")
+        await expect(lines.nth(2)).to_be_visible()
+        await expect(note(901)).to_have_attribute("open", "")
+
+        # Asked with the page open: the box may land before its line, or after it.
+        await page.evaluate("""() => {
+            window.askedLine = [...document.querySelectorAll('.ev-question')].pop().closest('.ev');
+            window.askedLine.remove();
+            document.getElementById('pending-interaction-slot').innerHTML = window.askedBox;
+        }""")
+        await expect(lines.nth(0)).to_be_hidden()
+        await page.evaluate("document.querySelector('.transcript').append(window.askedLine)")
+        await expect(lines.nth(2)).to_be_hidden()
+        await expect(lines.nth(0)).to_be_visible()
+
+        # Two questions share a line: hidden while the box asks both, shown once it asks one.
+        await page.evaluate("""() => {
+            const both = window.askedLine.cloneNode(true);
+            const line = both.querySelector('.ev-question');
+            line.dataset.asked = 'Which size?\\n\\n' + line.dataset.asked;
+            const first = document.createElement('div');
+            first.dataset.asked = 'Which size?';
+            document.querySelector('#pending-interaction form').append(first);
+            document.querySelector('.transcript').append(both);
+        }""")
+        await expect(lines).to_have_count(4)
+        await expect(lines.nth(3)).to_be_hidden()
+        await page.evaluate("""() => {
+            document.getElementById('pending-interaction-slot').innerHTML = window.askedBox;
+        }""")
+        await expect(lines.nth(3)).to_be_visible()
+        await expect(lines.nth(0)).to_be_visible()
+        await browser.close()
 
 
 async def _open_a_long_chat(page, base):
@@ -9147,7 +9281,7 @@ async def test_the_new_chat_directories_are_checked_again_only_when_they_change(
     from agentdeck.web import routes_pages
 
     monkeypatch.setattr(PROVIDERS["claude_code"], "can_start_session", lambda account: True)
-    monkeypatch.setattr(routes_pages, "_cwd_options_memo", None)
+    monkeypatch.setattr(routes_pages, "_cwd_shown", {})
     app = _app_with_state(tmp_path, with_transcript=True)
     state = app.state.app_state
     first = tmp_path / "first"
@@ -9171,22 +9305,32 @@ async def test_the_new_chat_directories_are_checked_again_only_when_they_change(
 
     def counting_option(cwd):
         checked.append(str(cwd))
+        assert threading.current_thread() is not threading.main_thread(), "holds every page"
         return real_option(cwd)
 
     monkeypatch.setattr(routes_pages, "_show_new_chat_cwd_option", counting_option)
     keys = {"claude_code:test"}
-    found = routes_pages._new_chat_cwd_options(state, keys)
+    found = await routes_pages._new_chat_cwd_options(state, keys)
     assert checked, "the first render checks the directories"
     checked.clear()
-    assert routes_pages._new_chat_cwd_options(state, keys) == found
+    assert await routes_pages._new_chat_cwd_options(state, keys) == found
     assert checked == []
 
     second = tmp_path / "second"
     second.mkdir()
     add("two", second)
-    again = routes_pages._new_chat_cwd_options(state, keys)
-    assert checked, "a new directory is checked"
+    again = await routes_pages._new_chat_cwd_options(state, keys)
+    assert checked == [str(second)], "only the new directory is checked (#6753)"
     assert (str(second) in again) == real_option(second)
+
+    # After a web start the same check runs before a page needs it.
+    third = tmp_path / "third"
+    third.mkdir()
+    add("three", third)
+    await routes_pages.check_new_chat_cwds(app.state.accounts, state)
+    assert checked[1:] == [str(third)]
+    await routes_pages._new_chat_cwd_options(state, keys)
+    assert checked[1:] == [str(third)]
 
 
 async def test_a_slow_front_page_or_chat_page_logs_its_steps(tmp_path, monkeypatch, caplog):
@@ -9227,6 +9371,58 @@ async def test_direct_session_navigation_is_timed_and_compressed(tmp_path):
     assert "total;dur=" in response.headers["server-timing"]
 
 
+async def test_styles_and_worker_change_together_at_restart(tmp_path, monkeypatch):
+    static = tmp_path / "static"
+    shutil.copytree(app_module._STATIC_DIR, static)
+    monkeypatch.setattr(app_module, "_STATIC_DIR", static)
+    monkeypatch.setattr("agentdeck.web.routes_pwa._STATIC_DIR", static)
+    app = _app_with_state(tmp_path)
+    version = app.state.templates.env.globals["asset_ver"]
+    url = f"/static/app.css?v={version}"
+    async with _client(app) as client:
+        before = await client.get(url)
+        page = static / "pages/inbox.css"
+        page.unlink()
+        with pytest.raises(FileNotFoundError, match="inbox.css"):
+            _app_with_state(tmp_path)
+        assert (await client.get(url)).content == before.content
+        page.write_text(".new-inbox { color: green }")
+        assert (await client.get(url)).content == before.content
+        worker = await client.get("/sw.js")
+        assert f"/static/app.css?v={version}" in worker.text
+        source = static / "sw.js"
+        original = source.read_bytes()
+        source.write_text("// replaced __CACHE_STAMP__")
+        assert (await client.get("/sw.js")).content == worker.content
+        source.write_bytes(original)  # Only the stylesheet changes across the restart.
+    restarted = _app_with_state(tmp_path)
+    current = restarted.state.templates.env.globals["asset_ver"]
+    assert current != version
+    async with _client(restarted) as client:
+        after = await client.get(f"/static/app.css?v={current}")
+        assert ".ib-h {" in before.text
+        assert ".new-inbox" in after.text and ".ib-h {" not in after.text
+        assert f"/static/app.css?v={current}" in (await client.get("/sw.js")).text
+        stale = await client.get(url)
+        assert stale.content == after.content
+        assert stale.headers["cache-control"] == "public, no-cache"
+
+
+def test_a_missing_or_empty_sheet_stops_stylesheet_assembly(tmp_path):
+    from agentdeck.web.static_files import stylesheet
+
+    with pytest.raises(FileNotFoundError, match="app.css"):
+        stylesheet(tmp_path)
+    (tmp_path / "app.css").write_text(" ")
+    with pytest.raises(ValueError, match="app.css"):
+        stylesheet(tmp_path)
+    (tmp_path / "app.css").write_text("body {}")
+    (tmp_path / "pages").mkdir()
+    (tmp_path / "pages/voice.css").write_text(" ")
+    with pytest.raises(ValueError, match="voice.css"):
+        stylesheet(tmp_path)
+
+
 async def test_a_browser_keeps_only_this_deploys_own_static_files(tmp_path, monkeypatch):
     static = tmp_path / "static"
     shutil.copytree(app_module._STATIC_DIR, static)
@@ -9264,7 +9460,7 @@ async def test_a_browser_keeps_only_this_deploys_own_static_files(tmp_path, monk
     assert untouched.headers["cache-control"] == kept
     # The worker changes with the process, not the disk, so a page loaded now reloads then.
     assert f"agentdeck-static-{asset_version}'" in worker.text
-    assert half_deployed.text == "body { color: red }"
+    assert half_deployed.text == versioned.text
     assert half_deployed.headers["cache-control"] == "public, no-cache"
     # The version does not cover subfolders, so a version in the address proves nothing there.
     assert vendored_versioned.headers["cache-control"] == "public, no-cache"
@@ -9282,7 +9478,19 @@ async def test_static_byte_ranges_are_not_gzipped(tmp_path):
             headers={"Accept-Encoding": "gzip", "Range": "bytes=0-999"},
         )
 
+        url = "/static/app.css"
+        full = await client.get(url, headers={"Accept-Encoding": "identity"})
+        head = await client.head(url, headers={"Accept-Encoding": "identity"})
+        assert not head.content and int(head.headers["content-length"]) == len(full.content)
+        assert head.headers["content-type"].startswith("text/css")
+        missed = await client.get(url, headers={"Range": "bytes=0-9", "If-Range": '"old"'})
+        assert missed.status_code == 200 and missed.content == full.content
+        beyond = await client.get(url, headers={"Range": f"bytes={len(full.content)}-"})
+        assert beyond.status_code == 416
+        assert beyond.headers["content-range"] == f"bytes */{len(full.content)}"
+
     assert response.status_code == 206
+    assert response.content == full.content[:1000]
     assert response.headers["content-range"].startswith("bytes 0-999/")
     assert "content-encoding" not in response.headers
     assert len(response.content) == 1000
@@ -9308,7 +9516,7 @@ async def test_closing_a_session_restores_the_live_list_without_reloading_it(tmp
         "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
         "/static/sse.js": (static_dir / "sse.js").read_text(),
     }
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
     list_requests = 0
 
     async with async_playwright() as playwright:
@@ -10011,7 +10219,7 @@ async def test_markdown_renders_when_a_session_is_opened_client_side(tmp_path):
         "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
         "/static/sse.js": (static_dir / "sse.js").read_text(),
     }
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -10095,7 +10303,7 @@ async def test_mobile_chat_layers_over_live_list_and_back_and_swipe_are_instant(
         )
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
     stack_script = (static_dir / "mobile_session_stack.js").read_text()
     navigation_script = _navigation_script(static_dir)
     list_requests = 0
@@ -10237,7 +10445,7 @@ async def test_back_arrow_loads_the_deck_when_no_list_is_mounted(tmp_path):
     assert "X-AgentDeck-Session-Navigation" in detail.headers["Vary"]
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
     stack_script = (static_dir / "mobile_session_stack.js").read_text()
     navigation_script = _navigation_script(static_dir)
 
@@ -10307,7 +10515,7 @@ async def test_mobile_fast_swipe_toward_earlier_messages_jumps_to_top(tmp_path):
         detail = await client.get("/sessions/claude_code:test:sid1")
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
     stack_script = (static_dir / "mobile_session_stack.js").read_text()
     navigation_script = _navigation_script(static_dir)
 
@@ -10451,7 +10659,7 @@ async def test_mobile_keyboard_hides_the_action_bar_and_keeps_the_chat_at_its_en
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     assets = {
-        "/static/app.css": ("text/css", (static_dir / "app.css").read_text()),
+        "/static/app.css": ("text/css", compiled_css(static_dir).decode()),
         "/static/mobile_session_stack.js": (
             "text/javascript",
             (static_dir / "mobile_session_stack.js").read_text(),
@@ -10609,9 +10817,7 @@ async def test_subagent_name_stays_bounded_on_narrow_mobile(tmp_path):
 
     async with _client(app) as client:
         response = await client.get("/sessions/claude_code:test:sid1")
-    stylesheet = (
-        Path(__file__).parents[1] / "src/agentdeck/web/static/app.css"
-    ).read_text()
+    stylesheet = compiled_css(Path(__file__).parents[1] / "src/agentdeck/web/static").decode()
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -10758,7 +10964,7 @@ async def test_dashboard_leaves_a_finished_chat_unhighlighted(tmp_path):
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     surfaces = {
         "dashboard": response.text,
-        "app.css": (static_dir / "app.css").read_text(),
+        "app.css": compiled_css(static_dir).decode(),
     }
     for name, text in surfaces.items():
         for marker in ("recently-stopped", "recentlyStopped", "just finished", "\u2605"):
@@ -11624,7 +11830,7 @@ async def test_session_detail_uses_responsive_split_view(tmp_path):
     assert "Deckhand done" not in action_bar  # Done is gone (#2599)
     assert "PR #91" not in detail_meta
 
-    css = (Path(__file__).parents[1] / "src/agentdeck/web/static/app.css").read_text()
+    css = compiled_css(Path(__file__).parents[1] / "src/agentdeck/web/static").decode()
     html = response.text.replace("</head>", f"<style>{css}</style></head>")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -11682,11 +11888,11 @@ async def test_session_detail_uses_responsive_split_view(tmp_path):
         deferred_cards = await page.evaluate(
             """async () => {
                 const sidebar = document.querySelector('.session-sidebar');
-                sidebar.innerHTML = '<div class="session-list">' +
+                sidebar.innerHTML = '<section id="chat-list"><div class="session-list">' +
                     Array.from({length: 100}, (_, index) =>
                         '<a class="session" href="#' + index + '">' +
                         '<span class="card-title">session ' + index + '</span></a>'
-                    ).join('') + '</div>';
+                    ).join('') + '</div></section>';
                 sidebar.scrollTop = 0;
                 await new Promise(resolve => requestAnimationFrame(() =>
                     requestAnimationFrame(resolve)));
@@ -12547,7 +12753,7 @@ async def test_model_picker_filters_options_by_account_provider(tmp_path):
     only wires a Codex account, so drive the JS directly against a two-provider
     form that mirrors the dashboard markup."""
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     picker = (static_dir / "model_picker.js").read_text()
     html = f"""<!doctype html><html><head><style>{css}</style></head>
       <body><div class="new-chat" open><form data-model-picker>
@@ -12669,7 +12875,7 @@ async def test_account_buttons_drive_the_picker_and_the_read_only_line(tmp_path)
     <select>, and the collapsed "Edit advanced" line reads out what the chat
     would actually use — so hiding the two selects hides no information."""
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    css = (static_dir / "app.css").read_text()
+    css = compiled_css(static_dir).decode()
     picker = (static_dir / "model_picker.js").read_text()
     html = f"""<!doctype html><html><head><style>{css}</style></head>
       <body><details class="new-chat" open><form data-model-picker>
@@ -13249,13 +13455,9 @@ async def test_account_index_back_loads_the_dashboard(tmp_path, viewport_width):
         await page.locator("a.back[href='/']").click()
         await page.wait_for_url(base + "/")
         # The deck, not the accounts page: the Work-first front page, which lists
-        # no chats at all (#2219). Its Works search button is drawn at every width; the
-        # empty Needs you column is only attached, as a wide screen shows the front page
-        # as columns and hides an empty one (#5131).
+        # no chats at all (#2219). Its Works search button is drawn at every width.
         await page.locator("#front-bar [data-find-open]").wait_for()
-        await page.locator("#works-needs_answer").wait_for(state="attached")
-        if viewport_width == 320:
-            await page.locator("#works-needs_answer").wait_for()
+        await page.locator("#works-chats").wait_for(state="attached")
         assert await page.locator("#sessions").count() == 0
         assert await page.locator("#accounts-title").count() == 0
         if screenshot_dir and viewport_width == 320:
@@ -13806,7 +14008,7 @@ async def test_shared_brand_link_opens_the_front_page(tmp_path):
             await brand.click()
             await page.wait_for_url(base + "/")
             # The Work-first front page (#2219).
-            assert await page.locator("#works-needs_answer").count() == 1
+            assert await page.locator("#works-chats").count() == 1
             await page.close()
         await browser.close()
 
@@ -14047,7 +14249,7 @@ async def test_a_failed_turn_paints_a_distinct_dot_from_an_idle_chat(tmp_path):
         colour = "el => getComputedStyle(el).backgroundColor"
         failed_colour = await dot(failed).evaluate(colour)
         assert failed_colour != await dot(healthy).evaluate(colour)
-        assert failed_colour == "rgb(229, 83, 75)"  # --crit
+        assert failed_colour == "rgb(182, 42, 36)"  # --crit
 
         # The detail header agrees with the list, and says so in words.
         await page.goto(f"{base}/sessions/{failed}")

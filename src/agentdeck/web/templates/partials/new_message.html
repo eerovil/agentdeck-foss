@@ -1,0 +1,43 @@
+{# The form for a new message (#6482), in the dialog of `new_message.js`. `part` picks one: whom
+   to write to, the chats found, the message, or what became of it. The names are other people's. #}
+{%- set faces = {"Google Chat": "💬", "Slack": "#️⃣"} %}
+{%- if part == "people" %}
+<form hx-post="/new-message/chats" hx-trigger="load, submit, input changed delay:250ms from:find input[type=search]" hx-target="find .nm-chats" hx-swap="innerHTML" hx-sync="this:replace">
+  <input type="hidden" name="work" value="{{ work }}">
+  <label for="nm-words">To</label>
+  <input id="nm-words" name="words" type="search" autocomplete="off" placeholder="A name, a space or an email address" enterkeyhint="search" autofocus>
+  <div class="nm-chats" aria-live="polite"></div>
+</form>
+{%- elif part == "chats" %}
+{%- for fault in faults %}<p class="bg-note bg-bad" role="status">{{ fault }}</p>{% endfor %}
+{%- for chat in chats %}
+<button type="button" class="nm-chat" hx-post="/new-message/write" hx-vals="{{ {'work': work, 'place': chat.id} | tojson | forceescape }}" hx-include="unset" hx-target="#new-message-body" hx-swap="innerHTML"><span aria-hidden="true">{{ faces.get(chat.service, "💬") }}</span> <b>{{ chat.title }}</b> <small>{{ chat.service }}{% if chat.kind == "SPACE" %} space{% endif %}</small></button>
+{%- endfor %}
+{%- for one in people %}
+<button type="button" class="nm-chat" hx-post="/new-message/write" hx-vals="{{ {'work': work, 'place': one.id} | tojson | forceescape }}" hx-include="unset" hx-target="#new-message-body" hx-swap="innerHTML"><span aria-hidden="true">✉️</span> <b>{{ one.title }}</b> <small>new email</small>{% if one.address != one.title %}<small class="nm-at">{{ one.address }}</small>{% endif %}</button>
+{%- endfor %}
+{%- if not chats and not people %}<p class="new-work-note">Nobody found. For a new email, type the whole address.</p>{% endif %}
+{%- elif part == "write" %}
+<form class="nm-write" hx-post="/new-message" hx-target="find .nm-said" hx-swap="innerHTML" hx-disabled-elt="find button[type=submit]">
+  <input type="hidden" name="work" value="{{ work }}"><input type="hidden" name="place" value="{{ place.id }}"><input type="hidden" name="id" value="{{ id }}">
+  <p class="nm-to">To: <b>{{ place.title }}</b> <small>{{ "new email, sent from your work account" if place.address else place.service }}</small>
+    <button type="button" class="chip" hx-post="/new-message/people" hx-vals="{{ {'work': work} | tojson | forceescape }}" hx-include="unset" hx-target="#new-message-body" hx-swap="innerHTML">Change</button></p>
+  {%- if place.kind == "SPACE" %}<p class="new-work-note">A new topic that everyone there sees.</p>{% endif %}
+  {%- if projects %}
+  <div class="nm-who"><label><input type="radio" name="who" value="me" checked> I write it</label><label><input type="radio" name="who" value="agent"> {{ "This Work's agent" if work else "An agent" }} writes it</label></div>
+  {%- endif %}
+  {%- if place.address %}
+  <input class="nm-mine" name="subject" maxlength="200" autocomplete="off" aria-label="Subject" placeholder="Subject">
+  {%- endif %}
+  <textarea name="text" rows="4" maxlength="4000" required autofocus aria-label="The message" placeholder="Your message"></textarea>
+  {%- if projects %}
+  <div class="nm-agent"><p class="new-work-note">Say in a few words what the message should say. You read it before it goes.</p>
+    {%- if not work and projects | length > 1 %}<select name="repository" aria-label="Project">{% for one in projects %}<option>{{ one }}</option>{% endfor %}</select>{% endif %}</div>
+  {%- endif %}
+  <div class="nm-said" aria-live="polite"></div>
+  <button type="submit" class="nm-mine">Send</button>
+  {%- if projects %}<button type="submit" class="nm-agent">Write a draft</button>{% endif %}
+</form>
+{%- elif part == "asked" %}<p class="new-work-receipt nm-asked" role="status">Asked. The draft comes to this Work's page for you to read and send.</p>
+{%- else %}<p class="bg-note bg-bad" role="status">{{ note }}{% if href %} <a href="{{ href }}">Open it</a>{% endif %}</p>
+{%- endif %}

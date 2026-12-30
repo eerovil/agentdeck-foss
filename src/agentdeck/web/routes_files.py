@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import difflib
 import hashlib
 import hmac
 import mimetypes
@@ -29,6 +30,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from starlette.routing import Match
 
 from .deps import get_templates, require_access, resolve_session
 from .uploads import is_private_upload_path
@@ -502,6 +504,62 @@ def _diagram_parts(content: str) -> dict | None:
     }
 
 
+_PARAM = re.compile(r"\{[^}]*\}")
+
+
+def _nearest_routes(routes: list, path: str) -> list[str]:
+    """Up to three real addresses spelled most like ``path``, best first, with their methods.
+    What a caller filled in (a chat's key, a number) is not compared."""
+    asked = path.strip("/").split("/")
+    scored: dict[str, tuple[float, set[str]]] = {}
+    for route in routes:
+        parts = route.path.strip("/").split("/")
+        same = [
+            "{}" if n < len(parts) and _PARAM.fullmatch(parts[n]) else part
+            for n, part in enumerate(asked)
+        ]
+        real = _PARAM.sub("{}", "/".join(parts))
+        score = difflib.SequenceMatcher(None, "/".join(same), real).ratio()
+        shown = re.sub(r":\w+\}", "}", route.path)
+        scored.setdefault(shown, (score, set()))[1].update(route.methods)
+    best = sorted(scored.items(), key=lambda item: -item[1][0])[:3]
+    return [f"{', '.join(sorted(methods))} {shown}" for shown, (_, methods) in best]
+
+
+@router.api_route(
+    "/api/{path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    include_in_schema=False,
+)
+async def unknown_api_route(request: Request, path: str) -> Response:
+    """Every address under /api/ that no route took. It names the nearest real ones (#6732):
+    an agent that guessed used to hear "method not allowed", as if the address were real."""
+    routes = [
+        route
+        for part in request.app.routes
+        # An included router stands as one entry that keeps its own routes.
+        for route in getattr(getattr(part, "original_router", None), "routes", [part])
+        if getattr(route, "methods", None)
+        and route.path.startswith("/api/")
+        and route.endpoint is not unknown_api_route
+    ]
+    takes = {
+        method
+        for route in routes
+        if route.matches(request.scope)[0] is not Match.NONE
+        for method in route.methods
+    }
+    if takes:
+        allowed = ", ".join(sorted(takes))
+        raise HTTPException(
+            status_code=405,
+            detail=f"{request.method} is not taken here; this address takes {allowed}",
+            headers={"Allow": allowed},
+        )
+    nearest = "; ".join(_nearest_routes(routes, f"/api/{path}"))
+    raise HTTPException(status_code=404, detail=f"no such API route. Nearest: {nearest}")
+
+
 @router.get("/{local_path:path}", response_class=Response)
 async def local_file(
     request: Request,
@@ -511,12 +569,8 @@ async def local_file(
     download: bool = False,
 ) -> Response:
     """Serve any readable host file; render HTML, and other text without executing it."""
-    # This catch-all is registered last and claims every unmatched path, so a
-    # mistyped or imagined API route lands here and comes back "local file not
-    # found" — which reads as "that session/file is gone" rather than "there is
-    # no such endpoint", and has sent more than one agent chasing a data bug that
-    # was really a wrong URL. Nothing under /api/ is ever a host file, so say so.
-    if local_path == "api" or local_path.startswith("api/"):
+    # Nothing under /api is ever a host file: ``unknown_api_route`` above answers the rest.
+    if local_path == "api":
         raise HTTPException(status_code=404, detail="no such API route")
     path, line_number = _resolve_file(local_path)
     if is_private_upload_path(path):

@@ -9,6 +9,9 @@ A Work the services process has no decision for yet (none made and none kept fro
 restart, #6076, and the Work is not stored as completed, #6047) or cannot be asked about reads
 as unknown: never stopped, finished or waiting for the owner, and it offers no control that
 needs a decision.
+
+When a read fails, each Work keeps its last answer for up to :data:`KEPT_FOR`, marked with when
+it was read (``ControllerView.old_since``, #6699): shown as old, and permitting no action.
 """
 
 from __future__ import annotations
@@ -16,7 +19,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .policy import LIVE_ACTION, NEEDS_PRESS
@@ -75,6 +79,19 @@ class ControllerView:
     #: change, so Merge is not offered until the agent stops. It refuses no press. Its own request
     #: before a live check waits too (``HELD_WHILE_WORKING``).
     agent_working: bool = False
+    #: The Mac command the owner approved after the agent's request before a live check still
+    #: runs (#6513): that request waits for its outcome, which wakes the agent. Set by the
+    #: screens too (``web.work_view``).
+    action_answered: bool = False
+    #: When this answer was read, once a later read failed (#6699); None while it is current.
+    #: An old answer is shown with its age and permits no press.
+    old_since: datetime | None = None
+
+    @property
+    def silent(self) -> bool:
+        """The last read of the Controller failed (#6699): what is shown is old or unknown, and
+        nothing that needs the present state is offered or accepted."""
+        return self.old_since is not None or self.why == UNREACHABLE
 
     @property
     def owner_blockers(self) -> tuple[Blocker, ...]:
@@ -87,10 +104,12 @@ class ControllerView:
 
     @property
     def held(self) -> tuple[Blocker, ...]:
-        """The owner's blockers that are not asked while the agent works."""
-        if not self.agent_working:
-            return ()
-        return tuple(b for b in self.blockers if b.party == OWNER and b.cause in HELD_WHILE_WORKING)
+        """The owner's blockers that are not asked while the agent works, or while the Mac
+        command they approved runs."""
+        causes = HELD_WHILE_WORKING if self.agent_working else frozenset()
+        if self.action_answered:
+            causes = causes | {LIVE_ACTION}
+        return tuple(b for b in self.blockers if b.party == OWNER and b.cause in causes)
 
     @property
     def press_held(self) -> bool:
@@ -100,8 +119,10 @@ class ControllerView:
     @property
     def action_held(self) -> bool:
         """The agent's request before its live check waits while it works, as on the answer to
-        it (#6257). It is back when the agent stops without a new result."""
-        return self.known and self.agent_working and self.has(LIVE_ACTION)
+        it (#6257), and while the Mac command they approved runs (#6513). It is back when the
+        agent stops without a new result."""
+        working = self.agent_working or self.action_answered
+        return self.known and working and self.has(LIVE_ACTION)
 
     @property
     def lead(self) -> Blocker | None:
@@ -122,7 +143,8 @@ class ControllerView:
         close. A live check still to do is work left (#6119), and an unread decision may
         hide one."""
         failed = ("close unknown", "close refused")
-        return (self.known or self.not_run) and all(b.cause in failed for b in self.blockers)
+        read = (self.known and self.old_since is None) or self.not_run
+        return read and all(b.cause in failed for b in self.blockers)
 
     @property
     def not_run(self) -> bool:
@@ -135,6 +157,7 @@ class ControllerView:
         """Merge is offered: the Controller waits for the owner's press of this Ready."""
         return (
             self.known
+            and self.old_since is None
             and not self.agent_working
             and self.ready_seq is not None
             and (self.early_merge or self.has(NEEDS_PRESS))
@@ -151,6 +174,9 @@ def unknown(why: str) -> ControllerView:
 
 #: The read is memory-only on the Controller's side: a page waits at most this long for it.
 READ_WAIT_S = 5.0
+#: How long a Work keeps its last answer while reads fail; then it reads as unknown (#6699).
+#: Silences last seconds, the longest in a week about four minutes.
+KEPT_FOR = timedelta(minutes=10)
 #: Works asked about per call; the Controller answers at most ``VIEWS_LIMIT`` at once.
 CHUNK = 500
 
@@ -217,8 +243,8 @@ def managed(config: Any, repository: str) -> bool:
 async def read_views(app: Any, work_ids: Iterable[str]) -> None:
     """Ask the services process for these Works' decisions and keep them on ``app.state``.
 
-    Only Works of managed repositories are asked about; a failed read marks every one of
-    them unknown rather than keeping an older answer as if it were current.
+    Only Works of managed repositories are asked about. A failed read keeps each Work's last
+    answer, marked as old (``_kept``, #6699), never as if it were current.
     """
     from .policy import issue_of
 
@@ -226,26 +252,47 @@ async def read_views(app: Any, work_ids: Iterable[str]) -> None:
     wanted = sorted({w for w in work_ids if managed(config, issue_of(w).partition("#")[0])})
     if not wanted:
         return
-    found: dict[str, ControllerView] = {}
-    answer: dict | None = {}
+    began = datetime.now(UTC)
+    answer: dict[str, Any] = {}
+    answered = 0
     try:
         for start in range(0, len(wanted), CHUNK):
             part = await asyncio.wait_for(_call(app, wanted[start : start + CHUNK]), READ_WAIT_S)
             if not isinstance(part, Mapping):
                 raise TypeError(f"not a mapping: {type(part).__name__}")
             answer.update(part)
-    except Exception as exc:  # noqa: BLE001 - shown as unknown, never as stopped
-        log.warning("Work Controller views could not be read: %s", exc)
-        answer = None
-    for work_id in wanted:
-        if not isinstance(answer, Mapping):
-            found[work_id] = unknown(UNREACHABLE)
-        else:
-            found[work_id] = parse(answer.get(work_id))
+            answered = start + CHUNK
+    except Exception as exc:  # noqa: BLE001 - shown as old or unknown, never as stopped
+        # A timeout has no words of its own.
+        log.warning("Work Controller views could not be read: %s", str(exc) or type(exc).__name__)
     store = getattr(app.state, "controller_views", None)
     if store is None:
         store = app.state.controller_views = {}
-    store.update(found)
+    read_at = getattr(app.state, "controller_views_read", None)
+    if read_at is None:
+        read_at = app.state.controller_views_read = {}
+    now = datetime.now(UTC)
+    for work_id in wanted[:answered]:
+        store[work_id] = parse(answer.get(work_id))
+        read_at[work_id] = now
+    for work_id in wanted[answered:]:
+        store[work_id] = _kept(store.get(work_id), read_at.get(work_id), began, now)
+
+
+def _kept(
+    last: ControllerView | None, read: datetime | None, began: datetime, now: datetime
+) -> ControllerView:
+    """What a Work shows after a read of it failed (#6699): its last answer, marked with when
+    it was read, or unknown when there is none or it is too old. An answer that came while the
+    failed read ran is newer than it, and stays current.
+
+    "Never ran" is kept unmarked: such a Work shows no state of the Controller's.
+    """
+    if last is None or read is None or now - read >= KEPT_FOR:
+        return unknown(UNREACHABLE)
+    if last.not_run or (read >= began and last.old_since is None):
+        return last
+    return replace(last, old_since=read) if last.known else unknown(UNREACHABLE)
 
 
 async def _call(app: Any, work_ids: list[str]) -> Any:

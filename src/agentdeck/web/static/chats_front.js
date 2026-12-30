@@ -1,9 +1,10 @@
 // The chats front page (#5763, `chats_front.html`): its filter chips, its clock and what has been
 // read. Which rows there are and what each says is the server's; a project tab, the search, Show
-// older and opening a row are `front_filters.js` and `session_navigation.js`, as on the old page.
+// older and opening a row are `front_filters.js` and `session_navigation.js`.
 //
 // A chip only sets `data-ch-show` on the list: the stylesheet hides the rest, so a pushed row is
-// right at once and the choice holds. It lasts until the page is loaded again.
+// right at once and the choice holds. It lasts until the page is loaded again, but for Messages:
+// a conversation is a page of its own on a phone, so Back loads the list anew (#6545).
 (function () {
   if (window.AgentDeckChats) { window.AgentDeckChats.apply(); return; }
 
@@ -12,13 +13,13 @@
   var SWIPED_KEY = 'agentdeck-chats-swiped';
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  // The old page's groups (`/#front-group-<key>`, #5349) as chips.
+  // A link to one group (`/#front-group-<key>`, the Inbox's counts, #5349) and its chip; one
+  // to a group that is gone shows the whole list.
   var GROUPS = {working: 'run', needs_answer: 'ask', ready_for_merge: 'ask',
-    needs_review: 'ask', release_blocked: 'ask', needs_retry: 'ask', work_error: 'ask',
-    waiting: 'wait', testing: 'test', live: 'live', parked: 'park', finished: 'done'};
+    release_blocked: 'ask', work_error: 'ask', waiting: 'wait', parked: 'park', finished: 'done'};
   // Chips of their own only while a link to the group holds the list. They list the group
   // itself (`data-ch-group`), so the link's count and the list agree.
-  var LINKED = ['wait', 'test', 'live', 'park', 'done'];
+  var LINKED = ['wait', 'park', 'done'];
   var show = 'all';
   var quietOpen = false;  // the quiet rows (#6047) are shown, until the page is loaded again
 
@@ -92,6 +93,18 @@
     projects();
     var rows = left('#works-chats > .ch-row:not([data-order-gone])');
     list.setAttribute('data-ch-show', show);
+    // The Messages tab (#6480) takes the list's place, and is read only while it is there.
+    var messages = document.getElementById('front-messages');
+    if (messages) {
+      // A page opened straight on a conversation starts with the tab it is in.
+      if (!picked && document.querySelector('.ms-page')) { picked = true; show = 'messages'; }
+      var shown = show === 'messages';
+      list.hidden = shown;
+      if (shown === messages.hidden) {
+        messages.hidden = !shown;
+        if (shown && window.htmx) htmx.trigger(messages, 'messages-shown');
+      }
+    }
     each('[data-ch-pick]', function (chip) {
       var key = chip.getAttribute('data-ch-pick');
       chip.setAttribute('aria-pressed', key === show ? 'true' : 'false');
@@ -128,7 +141,9 @@
     times();
   }
 
+  var picked = false;
   function pick(key) {
+    picked = true;
     show = key;
     refresh();
   }
@@ -365,7 +380,61 @@
     refresh();
     return true;
   }
+  // Where the Messages tab was left (#6545): kept in the front page's own history entry, so Back
+  // finds it and a front page opened anew does not. `false` once another chip is picked, which
+  // then goes before a `#messages` still in the address. Noted at each press, as one leaves by it.
+  function notePlace(row) {
+    if (location.pathname !== '/') return;
+    var list = document.getElementById('front-messages');
+    if (!list) return;
+    var place = false;
+    if (show === 'messages') {
+      var value = function (name) { return (list.querySelector('input[type=hidden][name=' + name + ']') || {}).value || ''; };
+      place = {words: document.getElementById('ms-words').value, box: value('box'), pages: value('pages'),
+        top: list.getBoundingClientRect().top};
+      if (row) { place.row = row.getAttribute('data-work-id'); place.rowTop = row.getBoundingClientRect().top; }
+    }
+    history.replaceState(Object.assign({}, history.state, {agentdeckMessages: place}), '');
+  }
+  function notedPlace() {
+    return location.pathname === '/' && document.getElementById('front-messages') && history.state
+      ? history.state.agentdeckMessages : undefined;
+  }
+  // Before the tab is read, so that it is read once, with the same search, box and pages.
+  function returnTo(place) {
+    var list = document.getElementById('front-messages');
+    document.getElementById('ms-words').value = place.words;
+    ['box', 'pages'].forEach(function (name) {
+      if (!place[name]) return;
+      var input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = name;
+      input.value = place[name];
+      list.appendChild(input);
+    });
+    // Once its rows are there, unless the person has begun to do something else.
+    var begun = ['pointerdown', 'wheel', 'keydown'];
+    function stop() {
+      list.removeEventListener('htmx:afterSettle', scroll);
+      begun.forEach(function (name) { window.removeEventListener(name, stop, true); });
+    }
+    function scroll() {
+      stop();
+      var row = place.row && Array.prototype.find.call(list.querySelectorAll('.ch-row'), function (one) {
+        return one.getAttribute('data-work-id') === place.row;
+      });
+      window.scrollBy(0, row ? row.getBoundingClientRect().top - place.rowTop : list.getBoundingClientRect().top - place.top);
+    }
+    list.addEventListener('htmx:afterSettle', scroll);
+    begun.forEach(function (name) { window.addEventListener(name, stop, true); });
+  }
+
   function landLinked() {
+    var place = notedPlace();
+    if (place || (place === undefined && location.hash === '#messages' && document.getElementById('front-messages'))) {
+      pick('messages');
+      return;
+    }
     var hit = linkedGroup();
     if (!hit) { unlinked(); return; }
     if (!document.getElementById('front-chats')) return;
@@ -374,12 +443,19 @@
     if (chip) chip.scrollIntoView({block: 'nearest', inline: 'nearest'});
   }
 
+  ['pointerdown', 'click'].forEach(function (name) {
+    document.addEventListener(name, function (e) {
+      notePlace(e.target.closest && e.target.closest('#front-messages .ch-row'));
+    }, true);
+  });
   document.addEventListener('click', function (e) {
     var chip = e.target.closest && e.target.closest('[data-ch-pick]');
-    if (chip) { pick(chip.getAttribute('data-ch-pick')); return; }
+    if (chip) { pick(chip.getAttribute('data-ch-pick')); notePlace(); return; }
     if (e.target.closest && e.target.closest('[data-ch-fold]')) { quietOpen = !quietOpen; release(); apply(); return; }
     var read = e.target.closest && e.target.closest('[data-ch-read]');
     if (read) { readAll(read); return; }
+    var finishing = e.target.closest && e.target.closest('[data-ch-finish-press]');
+    if (finishing) { swipeRow(finishing.closest('.ch-row')); return; }
     var link = e.target.closest && e.target.closest('.fr:is(.ch-row, .ch-star) :is(a.fr-body, a.ch-part)');
     if (!link || e.ctrlKey || e.metaKey || e.shiftKey) return;
     // A part in an epic's folder is a Work of its own (#6122).
@@ -400,6 +476,7 @@
   window.AgentDeckChats = {
     apply: apply,
     projects: projects,
+    notePlace: notePlace,
     // Back to the All chip (#6080); the project tabs are `front_filters.js`'s own.
     clear: function () {
       if (show === 'all') return false;
@@ -414,6 +491,7 @@
     swipe: swipeRow,
     listed: function (row) { return row.classList.contains('ch-star') || listed(row); }
   };
+  if (notedPlace()) returnTo(notedPlace());
   landLinked();
   apply();
   saveKept();

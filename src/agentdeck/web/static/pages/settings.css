@@ -1,0 +1,38 @@
+/* Quick-phrase editor (#743). The chip label and the message it sends belong to
+   one row, so each row is a bordered block rather than two loose fields — with a
+   dozen of them a flat list of inputs is unreadable on a phone. */
+.phrase-settings { display: grid; gap: 10px; }
+.phrase-settings > .muted { margin: 0; font-size: 12px; }
+.phrase-settings-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.phrase-settings-row { display: grid; grid-template-columns: 10rem minmax(0, 1fr);
+  gap: 8px 10px; padding: 9px 10px; border: 1px solid var(--line);
+  border-radius: 9px; background: var(--bg); }
+.phrase-settings-row label { display: block; margin-bottom: 3px; color: var(--muted);
+  font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.phrase-settings-row input, .phrase-settings-row textarea { width: 100%; padding: 8px;
+  border: 1px solid var(--line); border-radius: 8px; color: var(--fg);
+  background: var(--panel); font: inherit; }
+/* A saved message must be readable without scrolling a 3-row box: field-sizing
+   grows the field to its content where it is supported, and min-height keeps the
+   empty rows tappable (and is the whole box everywhere else). */
+.phrase-settings-row textarea { resize: vertical; field-sizing: content;
+  min-height: 5.2em; }
+.phrase-settings-row input:focus, .phrase-settings-row textarea:focus {
+  outline: none; border-color: var(--remote); }
+.phrase-settings-actions { display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; }
+.phrase-settings-actions .muted { font-size: 12px; }
+.phrase-settings-buttons { display: flex; gap: 8px; }
+.phrase-settings-buttons button { padding: 8px 14px; border: 0; border-radius: 8px;
+  color: white; background: var(--remote); font: inherit; font-weight: 650; cursor: pointer; }
+.phrase-settings-buttons button.secondary { color: var(--fg); background: var(--panel2);
+  border: 1px solid var(--line); font-weight: 600; }
+.phrase-settings .deck-setting-error, .phrase-settings .account-save-ok { margin: 0; }
+@media (max-width: 480px) {
+  /* One column: a 10rem label field beside a textarea leaves the message about
+     40 characters wide on a phone, which is unreadable for a paragraph. */
+  .phrase-settings-row { grid-template-columns: 1fr; }
+  .phrase-settings-actions { align-items: stretch; flex-direction: column-reverse; }
+  .phrase-settings-buttons { flex-direction: column-reverse; }
+  .phrase-settings-buttons button { width: 100%; }
+}

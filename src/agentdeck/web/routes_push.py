@@ -13,6 +13,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+from .. import shutdown
 from .deps import require_access
 from .routes_actions import _require_same_origin
 
@@ -109,8 +110,12 @@ async def app_poll(request: Request, boot: str = "", after: int | None = None) -
         try:
             if remaining <= 0:
                 return JSONResponse(answer.as_json())
+            shutdown.hold(event.set)
             await asyncio.wait_for(event.wait(), remaining)
+            if shutdown.held_ended():
+                return JSONResponse(answer.as_json())
         except TimeoutError:
             return JSONResponse(answer.as_json())
         finally:
+            shutdown.let_go(event.set)
             relay.drop_waiter(waiter)

@@ -1,0 +1,13 @@
+=== old-question
+why: Only its agent can tell that a question no longer matters.
+issue: #6088
+asked: unknown
+when: When a question of yours is still open and no longer fits.
+
+Remove a question from your box when the person already answered it in chat or
+elsewhere, when events made it pointless, or when you ask a changed version of it.
+Another Work may have changed or removed what it describes: fetch the base and look.
+GET $AGENTDECK_URL/api/sessions/<your session key>/interaction and, for a dismissible box, POST JSON to the same URL with only `interaction_id` (interaction.id) and `decision` (`dismiss:<question id>`). Leave unresolved questions open.
+Removing a question is not an answer: it approves nothing. If you still need the
+person's decision, or are unsure whether they gave it, keep the question open.
+Say in your reply which question you removed and why.

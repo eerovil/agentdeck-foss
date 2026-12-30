@@ -18,7 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 
 from .note_text import without_notes
-from .voice_mode import without_voice_line
+from .voice_lines import without_voice_line
 
 #: ``scheduled_messages`` ID prefixes the deck writes for its own messages to a chat.
 DECK_KINDS = frozenset(
@@ -73,7 +73,7 @@ _JOB_RE = re.compile(
     re.DOTALL,
 )
 
-#: The Work start brief (``work_start.FIRST_TEXT`` after ``work_side_chat.context_line``).
+#: The Work start brief of the Works before the Work rewrite, whose old chats still show it.
 #: Spawned rather than scheduled, so it has no ``scheduled_messages`` row; a side chat's
 #: context line ahead of a person's own text does not carry the brief and stays theirs.
 _START_RE = re.compile(r"Context: Work for \S+#\d+[^\n]*\n\nThis chat is the Work for this issue\.")

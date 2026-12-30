@@ -429,7 +429,8 @@ def test_host_memory_protection_script(tmp_path, case):
     )
     bin_dir, cgroup = tmp_path / "bin", tmp_path / "cgroup"
     bin_dir.mkdir()
-    uid = os.getuid()
+    uid = 1000  # never the real one: test pods run as root, which the script refuses (#6769)
+    (bin_dir / "id").write_text(f"#!/bin/sh\necho {uid}\n")
     groups = ["user.slice", f"user-{uid}.slice", f"user@{uid}.service", "app.slice"]
     (cgroup / "/".join(groups)).mkdir(parents=True)
     # Stands in for uresourced: user.slice gets MaxMemoryLow, the two below it [ActiveUser]'s.

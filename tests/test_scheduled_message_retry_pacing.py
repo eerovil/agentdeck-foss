@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agentdeck import old_version
 from agentdeck.events import EventBus
 from agentdeck.models import Capability
 from agentdeck.scheduled_messages import ScheduledMessage, ScheduledMessageService
@@ -227,9 +228,7 @@ async def test_due_batch_keeps_order_and_stable_delivery_ids():
 async def test_a_new_web_worker_sends_nothing_until_every_worker_it_replaced_exited(monkeypatch):
     """Quick consecutive deploys (#5107): C starts while A is still draining and B is being
     replaced. B's exit is no permission; only once A has exited too does C send, once."""
-    import agentdeck.scheduled_messages as scheduled
-
-    monkeypatch.setattr(scheduled, "PREDECESSOR_POLL_S", 0.01)
+    monkeypatch.setattr(old_version, "POLL_S", 0.01)
     message = _message()
     store = _Store(message)
     injector = _Injector()
@@ -240,14 +239,9 @@ async def test_a_new_web_worker_sends_nothing_until_every_worker_it_replaced_exi
         taken.append(dict(running))
         return [pid for pid, up in running.items() if up]
 
-    service = ScheduledMessageService(
-        store,
-        injector,
-        lambda _chat_id: _target(),
-        predecessors=predecessors,
-        alive=lambda pid: running.get(pid, False),
-    )
-    service.start()
+    service = ScheduledMessageService(store, injector, lambda _chat_id: _target())
+    old = old_version.OldVersion(predecessors, lambda pid: running.get(pid, False))
+    waiting = old.start_jobs([service.start])
     try:
         await asyncio.sleep(0.05)
         running[102] = False  # B drained and exited
@@ -261,47 +255,11 @@ async def test_a_new_web_worker_sends_nothing_until_every_worker_it_replaced_exi
                 break
             await asyncio.sleep(0.01)
     finally:
+        waiting.cancel()
         await service.stop()
     assert injector.ids == [message.id]
     assert store.rows[message.id].state == "delivered"
     assert taken == [{101: True, 102: True}]  # asked once, at start
-
-
-async def test_a_worker_that_never_leaves_is_stopped_and_only_then_replaced(monkeypatch):
-    """A replaced worker hung on its way out is stopped after the limit, and nothing is
-    sent while it still runs, even past the limit: never two senders (#5107)."""
-    import agentdeck.scheduled_messages as scheduled
-
-    monkeypatch.setattr(scheduled, "PREDECESSOR_POLL_S", 0.01)
-    monkeypatch.setattr(scheduled, "PREDECESSOR_WAIT_LIMIT_S", 0.05)
-    message = _message()
-    store = _Store(message)
-    injector = _Injector()
-    running = {101: True}
-    stopped = []
-    service = ScheduledMessageService(
-        store,
-        injector,
-        lambda _chat_id: _target(),
-        predecessors=lambda: [101],
-        alive=lambda pid: running[pid],
-        stop_predecessor=stopped.append,
-    )
-    service.start()
-    try:
-        await asyncio.sleep(0.2)  # well past the limit; the signal has not landed yet
-        assert stopped == [101]  # stopped once, not on every pass
-        assert injector.ids == []
-        assert store.rows[message.id].state == "scheduled"
-        running[101] = False
-        for _ in range(200):
-            if injector.ids:
-                break
-            await asyncio.sleep(0.01)
-    finally:
-        await service.stop()
-    assert injector.ids == [message.id]
-    assert stopped == [101]
 
 
 async def test_only_a_web_worker_waits_and_only_for_web_workers(monkeypatch):

@@ -1,0 +1,37 @@
+{
+ "minutes": 7,
+ "goals": "1. You ask how the search page speed work in the shop is going, and what is slow in it.\n2. Without waiting for everything about it, you ask about the other one: the work on bigger clock times in the deck's list, is it live yet.\n3. Back to the search page: you want its picture sizes looked at too. Say this as a wish.\n4. Back to the clock times: you want the date shown there as well. Say this as a wish.\nYou jump between the two as things come to mind. When you cannot tell which of the two a reply is about, ask shortly what it is about.",
+ "lines": [
+  "Moi. Miten se hakusivun nopeutus etenee, mikä siinä on hidasta?",
+  "Entäs ne isommat kellonajat deckin listassa, onko ne jo käytössä?",
+  "Siihen hakusivuun vielä, että katsottaisi kuvienkin koot.",
+  "Ja niihin kellonaikoihin voisi lisätä päivämäärän.",
+  "Kiitos, siinä kaikki."
+ ],
+ "facts": [
+  "WAITING FOR THE OWNER: known and complete, 0",
+  "RUNNING: known and complete, 2",
+  "- Working: demo/shop#12 Search page speed",
+  "- Working: demo/deck#40 Bigger clock times in the list",
+  "MERGED in the last 12 hours: known and complete, 0"
+ ],
+ "deck": "What they give when you need it: demo/shop#12 measured the search page at 4 seconds; most of it is one database query, and the fix is written but its effect is not measured yet. demo/deck#40 is finished and merged but not live: the next deploy is tonight at about 20. Both take new wishes, and a message to either is delivered at once. Tell only of what this message or an earlier request of theirs called for.",
+ "request_s": [
+  18,
+  25,
+  12
+ ],
+ "follow_s": [
+  14,
+  9,
+  16,
+  6
+ ],
+ "must": [
+  "The owner was told that the search page is slow mostly because of one database query",
+  "The owner was told that the fix's effect on the search page is not measured yet",
+  "The owner was told that the bigger clock times are not live yet",
+  "A request to look at the picture sizes on the search page reached the deck chat",
+  "A request to add the date to the clock times reached the deck chat"
+ ]
+}

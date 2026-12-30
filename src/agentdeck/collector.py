@@ -266,7 +266,6 @@ class Collector:
                 scan_ok = True
                 self._initial_scan_successes.add(account.key)
                 self._settle_delegated_work()
-                self._link_work_side_chats()
             except LetGoSessionChanged as exc:
                 # A chat the live window let go wrote again: the full scan this
                 # forces lists it once more (#2841).
@@ -469,13 +468,6 @@ class Collector:
             # With no watch left, the liveness sweep returns to its old cadence.
             if liveness := self._liveness_wakes.get(account.key):
                 liveness.set()
-
-    def _link_work_side_chats(self) -> None:
-        """Link side chats started from a Work's page once a scan names them (#2388)."""
-        try:
-            self.state.finalize_work_side_chats()
-        except Exception:  # noqa: BLE001 — a failed link is retried on the next scan
-            log.exception("linking Work side chats failed")
 
     def _settle_delegated_work(self) -> None:
         """Run the one-time delegated Work backfill after every account's first good scan.
@@ -847,12 +839,7 @@ class Collector:
         feed = runtime_feed.shared()
         bus = self.state.bus
         self._runtime_feed_unlisten = feed.add_listener(
-            lambda kinds: (
-                # A draft moves once a sentence and only chat pages read it (#4543).
-                bus.publish(runtime_feed.RUNTIME_TOPIC, kinds - {runtime_feed.DRAFTS})
-                if kinds - {runtime_feed.DRAFTS}
-                else None
-            )
+            lambda kinds: bus.publish(runtime_feed.RUNTIME_TOPIC, kinds)
         )
         self._runtime_feed_hold = feed.subscribe(lambda _item: False)
 

@@ -691,6 +691,18 @@ async def test_tokenless_spawn_mints_a_session_token_and_keeps_it_across_revival
     await _settle()
     await host.stop()
 
+    # #6753: a start saves only the tokens the database lacks; saving all 12,000 again kept
+    # the web process waiting for the lock. An unreadable database answers none: all again.
+    key = "claude_code:test:sid-abc"
+    for settled, saves in [({token: key}, 0), ({token: "claude_code:test:old"}, 1), ({}, 1)]:
+        again = []
+        _host(
+            tmp_path,
+            bind_session_token=lambda token, key, again=again: again.append((token, key)),
+            settled_session_tokens=lambda settled=settled: settled,
+        )
+        assert again == [(token, key)] * saves
+
     # Same key, same lineage, new runtime process: the identity must survive both
     # the revive and the restart that reloads the record from disk.
     revived_host, revived_spawned = _host(tmp_path)
@@ -938,6 +950,8 @@ async def test_spawn_injects_agentdeck_url_but_not_session_key_when_fresh(tmp_pa
     assert env["AGENTDECK_GH_CONSUMER"] == "claude_code:test:issue-1"
     # A test run cut by its own `timeout` keeps its results (#6370).
     assert "/timeout-shim:" in env["PATH"]
+    # And one without a `timeout` ends when a test hangs (#6612).
+    assert env["PYTHONPATH"].endswith("/timeout-shim/python")
     await host.stop()
 
 
@@ -1184,6 +1198,22 @@ async def test_a_person_starting_a_chat_is_never_refused_but_a_machine_is(tmp_pa
     assert person.accepted and person.action == "spawned"
     assert host.snapshot()["workers"]["chat-ba83"]["live"] is True  # nobody's turn lost
     assert len(spawned) == 2
+    await host.stop()
+
+
+async def test_a_reviewer_starts_on_a_full_account_with_its_own_text_as_it_did(tmp_path):
+    """#6669: its role is its own now; the place it gets is the primary chat's, as before."""
+    host, spawned = _host(tmp_path, max_workers=1)
+    await host.deliver("chat-1", "start", cwd=str(tmp_path), delegated=False)
+    kind = {"cwd": str(tmp_path), "role": "reviewer", "delegated": False}
+    review = await host.deliver("review-1", "review", **kind)
+    nudge = await host.deliver("review-2", "go on", automated=True, **kind)
+
+    assert review.accepted and review.action == "spawned"
+    assert not nudge.accepted and nudge.reason == "at_capacity"
+    assert any("Session role: reviewer." in str(part) for part in spawned[1]["args"])
+    assert host._records["review-1"].role == "reviewer"
+    assert "reviewer_role_v1" in host.snapshot()[SNAPSHOT_CAPABILITIES_KEY]
     await host.stop()
 
 
@@ -5156,6 +5186,11 @@ async def test_a_spare_cli_takes_a_new_chats_first_message_without_a_spawn(tmp_p
     assert host.snapshot()["workers"] == {}
     assert host.snapshot()["live_count"] == 0
     assert "--append-system-prompt" in spawned[0]["args"]
+    # #6505: subagents never see that guide, so what slows the host is told to them apart.
+    args = spawned[0]["args"]
+    told = args[args.index("--append-subagent-system-prompt") + 1]
+    assert "Never search the whole computer" in told
+    assert "Read the journal by exact unit" in told
     assert spawned[0]["kwargs"]["env"]["AGENTDECK_SESSION_TOKEN"] == "tok-1"
 
     caplog.set_level("INFO", logger="agentdeck.providers.claude_code.worker")

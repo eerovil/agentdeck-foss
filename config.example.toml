@@ -162,6 +162,21 @@ enabled = false
 #settle_s = 60
 #sweep_s = 900
 
+# The owner's conversations with people on each Work's page. `socket` is the private
+# socket file of the program on this host that keeps the messages; unset shows none.
+# Needs `[server] bind` on loopback behind a proxy that adds the visitor's login.
+#[messages]
+#socket = "~/.local/share/messages/read.sock"
+#
+# Which clients' messages each project's agents may read, where the host has a
+# command that reads the owner's messages. By "owner/repo", else by "owner";
+# ["*"] is every client. A project not listed reads nothing. The names are the
+# message tool's own.
+#[messages.clients]
+#"example" = ["client-a"]
+#"example/other-shop" = ["client-b"]
+#"my-login" = ["*"]
+
 # One [[accounts]] block per agent-CLI config dir. Labels must be unique,
 # lowercase slug-safe (they appear in URLs and cache filenames).
 [[accounts]]

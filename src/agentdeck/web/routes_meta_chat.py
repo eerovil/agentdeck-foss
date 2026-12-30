@@ -64,8 +64,8 @@ async def deck_chat(request: Request) -> Response:
     if session_key is not None:
         meta_chat.name_deck_chat(state, session_key)
         path = state.chat_path_for_session(session_key) or f"/sessions/{session_key}"
-        # The Android app's "Deck chat 🎙" shortcut (#4978): voice mode starts on
-        # arrival, so the flag rides the redirect; voice_mode.js reads and drops it.
+        # The Android app's "Deck chat 🎙" shortcut (#4978): a talk starts on
+        # arrival, so the flag rides the redirect; voice.js reads and drops it.
         if request.query_params.get("voice") == "on":
             path += "?voice=on"
         return RedirectResponse(path, status_code=303)
@@ -261,10 +261,10 @@ async def view_open_chat(request: Request, body: OpenChat) -> JSONResponse:
     """Open a chat on every page showing the chat that asked (#3816, #3857).
 
     A chat calls this when the owner asks, often by voice, to go to another chat, naming
-    itself as ``from``; voice mode carries on there. Without ``from`` the deck chat's
-    pages move. ``pages`` is how many pages showing the asking chat heard it, so 0 means
-    none moved, and ``why`` then says why. A Work number several projects share answers
-    409 with their ids, and an unknown one 404.
+    itself as ``from``; a talk ends there unless "Stay on deck chat" is on. Without ``from``
+    the deck chat's pages move. ``pages`` is how many pages showing the asking chat heard
+    it, so 0 means none moved, and ``why`` then says why. A Work number several projects
+    share answers 409 with their ids, and an unknown one 404.
     """
     _require_same_origin(request)
     state = get_state(request)

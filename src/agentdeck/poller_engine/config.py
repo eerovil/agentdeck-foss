@@ -121,8 +121,6 @@ FINISH_ROLES: dict[str, str] = {
 }
 
 
-#: ``[policy] review_strictness`` (#5344), as ``work_release.REVIEW_STRICTNESS`` names them.
-_REVIEW_STRICTNESS = ("strict", "normal", "light")
 _MERGE_METHODS = ("merge", "squash", "rebase")
 
 # How far a worker may deploy when a requester on its card explicitly asks it to (#2656). The
@@ -521,14 +519,6 @@ def parse_manifest(raw: dict, report: Report) -> Manifest:
             f"use one of {', '.join(_MERGE_METHODS)}",
         )
         merge_method = "merge"
-    strictness = policy.get("review_strictness", "strict")
-    if not isinstance(strictness, str) or strictness.strip().lower() not in _REVIEW_STRICTNESS:
-        # The deck reads an unknown level as ``strict`` (#5344): said here so a typo shows.
-        report.add(
-            "manifest.policy.review_strictness",
-            f"{strictness!r} is not a review strictness",
-            f"use one of {', '.join(_REVIEW_STRICTNESS)}",
-        )
     worker_cap = policy.get("worker_cap", 10)
     if not isinstance(worker_cap, int) or isinstance(worker_cap, bool) or worker_cap < 1:
         report.add(

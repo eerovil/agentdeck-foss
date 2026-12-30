@@ -27,6 +27,8 @@ def test_switching_a_new_file_to_wal_waits_out_a_writer(tmp_path):
     use_wal(conn)
 
     assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    # #6614: every store gets it here; 1 is NORMAL, where 2 (FULL) synced each commit.
+    assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
 
 
 def test_creating_the_schema_survives_a_commit_between_its_read_and_its_write(tmp_path):

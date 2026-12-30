@@ -143,8 +143,6 @@ def unit_owner(unit: str) -> str:
         return "System"
     if unit in _FIXED_UNITS:
         return _FIXED_UNITS[unit]
-    if unit.startswith("agentdeck-nudge-"):
-        return "ChatGPT nudge"
     if match := _WORKER_SCOPE.match(unit):
         return f"Agent worker ({match.group(1)})"
     if match := _PODMAN_SCOPE.match(unit):

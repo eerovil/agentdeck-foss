@@ -175,7 +175,9 @@ def normalize_part(name: str, value: object, *, required: bool = True) -> str:
     if not text and required:
         raise ResolutionError(f"{name} must not be empty")
     if len(text) > MAX_PART:
-        raise ResolutionError(f"{name} is longer than {MAX_PART} characters")
+        raise ResolutionError(
+            f"{name} is longer than {MAX_PART} characters (it has {len(text)})"
+        )
     return text
 
 
@@ -245,5 +247,7 @@ def normalize_live_check(result: object, note: object) -> tuple[str, str]:
     if value in (LIVE_WAITING, LIVE_NEEDS_ACTION) and not text:
         raise ResolutionError(f"{value} needs a note explaining the wait or action")
     if len(text) > MAX_LIVE_NOTE:
-        raise ResolutionError(f"note is longer than {MAX_LIVE_NOTE} characters")
+        raise ResolutionError(
+            f"note is longer than {MAX_LIVE_NOTE} characters (it has {len(text)})"
+        )
     return value, text

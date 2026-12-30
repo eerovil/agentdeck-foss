@@ -386,7 +386,7 @@
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
   else scan();
-  ['htmx:afterSettle', 'htmx:sseMessage'].forEach(function (name) {
+  ['htmx:afterSettle', 'htmx:sseMessage', 'agentdeck:work-shown'].forEach(function (name) {
     document.addEventListener(name, scan);
   });
 })();

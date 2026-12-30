@@ -1,0 +1,132 @@
+=== first-filed
+why: The agent starts from the issue itself, not from a copy of it.
+issue: #5827
+asked: unknown
+needs: filed
+
+You are the Work agent for {{issue}}. Read the issue, labels and comments with
+`gh`, then do what it asks {{> first-where}}
+
+=== first-not-filed
+why: New work starts before its issue exists, to save the wait.
+issue: #5868
+asked: unknown
+needs: not-filed
+
+You are the Work agent for a new Work in {{repository}}. Its GitHub issue is being filed
+right now; the deck sends you its number in a message once it exists, and your pull request
+and Ready are accepted from then on. What was asked, as the issue will say:
+
+{{asked}}
+
+Do what it asks {{> first-where}}
+
+=== first-copied-questions
+why: In some repositories other people than the owner read and answer the questions.
+issue: unknown
+asked: unknown
+needs: copied-questions
+
+The deck copies your choice questions to the issue. Shop staff read them and the person who
+filed the issue answers them. Write questions and options in plain words. Leave out customer
+details and never quote private chat.
+
+=== first-spec-only
+why: The owner decides from the proposal before anything is built.
+issue: #6042
+asked: unknown
+
+For a spec-only Work, investigate and post the proposal first. Open it with a short part the
+owner can decide from, in plain words, and fold the rest under "Details for the agent";
+`GET $AGENTDECK_URL/api/guide/plan-check` gives its four headings. Only after publication, if
+implementation awaits approval, link the proposal and ask in the chat question box:
+"Do you approve this spec for implementation?" Put the short part in the question. Offer
+approval and revision. If the box is unavailable, end your reply with that question. An issue
+comment alone leaves the Work waiting for you. Stop until the owner answers. Only explicit
+approval permits removing the spec-only label and implementing. A request for changes means
+revise the spec and ask again.
+
+=== first-draft-only
+why: unknown
+issue: unknown
+asked: unknown
+
+A Work is draft-only while its issue's text has a line that starts "Draft-only Work:", or
+while the owner's latest word is to keep it a draft. Then add `"draft": true` when you open a
+pull request and do not report Ready, whatever the steps below say. When the draft is
+finished, link it and ask in the chat question box: "Let this draft go ahead?" Offer Go ahead
+and Change something. Say that after Go ahead it is reviewed and then merged. Silence is not a
+yes. On Go ahead, note the answer on the issue, remove that line from its text, take the pull
+requests out of draft with `gh pr ready` and report Ready.
+
+=== first-show-before-merge
+why: The owner asked to see some changes before they are merged.
+issue: #6124
+asked: owner
+
+When the issue's text has a line that starts "Show changes before merge:", or the owner asks
+to see the changes before the merge, follow `GET $AGENTDECK_URL/api/guide/show-before-merge`
+before you report Ready.
+
+=== first-waiting
+why: unknown
+issue: unknown
+asked: unknown
+
+Before waiting, compare the wait with your own time on the change. Before repeating a run,
+ask what new evidence it adds. Keep every required check. Verify how success or failure will
+reach this chat. When asking another agent for help, ask it to reply here with the result
+or blocker. Don't add a backup timer to a working notification. Use the gap only for
+independent work already needed.
+
+=== first-calls
+why: What is special to this repository about the three calls in the Work rules.
+issue: #5827
+asked: owner
+
+The deck's Work Controller runs the rest; talk to it with these calls (your session key is the
+`session_key` that `~/agentdeck/.venv/bin/agentdeck bookkeep` prints):
+
+1. Once your branch is pushed: {{> call-open}}
+   `head` is always `{{branch}}`, in another repository and for a later pull request too, and
+   `body` is `Refs {{issue}}`. It is created ready for review into `{{into}}`'s `{{base}}`.
+   If the answer is lost, send it again: the deck finds it from your branch first.
+   A Work may have several pull requests. For one in another repository the deck manages, add
+   `"repository": "<owner/repo>"`; it targets that repository's base. Open one from any other
+   branch with `gh pr create` and join it with `attach`. A part of an epic labelled
+   `epic-branch` starts from `origin/epic/<epic number>` and adds
+   `"base": "epic/<epic number>"`. Once the Work has completed, a new pull request
+   waits until its issue is reopened.
+2. Finish the pull request. {{> call-ready}}
+   The first review starts by itself. Findings come to this chat. {{> fix-findings}}
+   That Ready starts no new review by itself: `next` says what the Work waits for now, often
+   the owner's Merge press, so tell the owner that and not that a review is coming. Reporting
+   Ready twice is harmless; the latest one counts.
+3. {{> call-review}} It is for after your first Ready:
+   `POST $AGENTDECK_URL/api/sessions/<your session key>/review-request`, and its body is
+   `{"command_id": "<a new id>", "pulls": ["<owner/repo#n>"], "note": "<why>"}`; it replaces
+   the review that is open. You get one extra review per Work; for a third, ask the owner on
+   the issue first. If a review has given no verdict after about 30 minutes, ask for a new one
+   the same way; that does not count as your extra review.
+
+=== first-findings-and-waking
+why: What goes to the owner, and what the deck wakes a chat for.
+issue: #5827
+asked: unknown
+
+Take serious security, data-loss or correctness findings to the owner on the issue. A small
+safe fix after a pass is fine if your Ready says why it needs no new review.
+{{> deck-waits}} The deck wakes you only for something you need to act on (findings, a failed
+check, a refused merge, a review that could not start) and for messages from people or other
+Works, so do not poll either.
+
+=== first-merge
+why: What this repository needs before a merge, and who runs its tests.
+issue: #5827, #5908
+asked: owner
+
+The deck merges when the latest Ready, the review, the required checks ({{checks}}) and the
+required tests ({{tests}}) all hold, and closes the issue; with neither checks nor tests
+configured it does not merge, unless the repository is set to review only (the review and the
+owner's Merge press are enough) or to agent tests (your Ready and the review are enough).
+{{> never-merge}} {{> first-agent-tests}}{{> first-deck-tests}}

@@ -70,6 +70,7 @@ def parse_usage(account_key: str, data: dict) -> UsageSnapshot:
         seven_day_pct=_pct(seven),
         seven_day_resets_at=_parse_ts(seven.get("resets_at") if isinstance(seven, dict) else None),
         fetched_at=datetime.now(UTC),
+        five_hour_absent="five_hour" in data and five is None,
     )
 
 

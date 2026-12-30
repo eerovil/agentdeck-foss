@@ -1,5 +1,9 @@
 import asyncio
 import subprocess
+from pathlib import Path
+
+import pytest
+from public_copy import shipped
 
 from agentdeck import deployment
 from agentdeck.deployment import (
@@ -9,7 +13,9 @@ from agentdeck.deployment import (
     deployment_status,
     is_deploy_checkout,
     refresh_deployment_status,
+    request_deploy,
 )
+from agentdeck.work_controller.runner import release_own_merge
 
 
 def test_is_deploy_checkout_matches_only_the_checkout_root(tmp_path, monkeypatch):
@@ -172,3 +178,45 @@ def asyncio_loop_running() -> bool:
     except RuntimeError:
         return False
     return True
+
+
+@shipped("systemd/agentdeck-deploy.path")
+@pytest.mark.parametrize(
+    ("repository", "branch", "asked"),
+    [
+        ("eerovil/agentdeck", "master", True),
+        ("EeroVil/AgentDeck", "master", True),
+        ("eerovil/agentdeck", "epic/12", False),
+        ("acme/widgets", "master", False),
+    ],
+)
+def test_only_a_merge_into_the_decks_own_master_asks_for_a_release(
+    tmp_path, monkeypatch, repository, branch, asked
+):
+    """#6409: and it asks with the file the path unit watches."""
+    monkeypatch.delenv("AGENTDECK_DEPLOY_STATE", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    unit = Path(__file__).parents[1] / "systemd" / "agentdeck-deploy.path"
+    watched = [
+        line.removeprefix("PathExists=").replace("%h", str(tmp_path))
+        for line in unit.read_text().splitlines()
+        if line.startswith("PathExists=")
+    ]
+    assert len(watched) == 1
+    request = Path(watched[0])
+    request.parent.mkdir(parents=True)
+
+    release_own_merge(repository, branch)
+
+    assert request.exists() is asked
+
+
+def test_a_release_request_that_cannot_be_written_never_fails_the_merge(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(tmp_path / "missing"))
+
+    request_deploy()
+
+    assert "the timer will find the merge" in caplog.text

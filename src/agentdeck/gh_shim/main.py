@@ -33,7 +33,7 @@ import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .. import github_identity, pre_review_copy, sqlite_open
+from .. import github_identity, sqlite_open
 from ..github_cache import NOT_FETCHED, GitHubMetadata, GitHubMetadataCache
 from ..poller_engine import github_authority
 from ..poller_engine import rate_limits as shared_limits
@@ -91,11 +91,8 @@ CACHE_LOCK_WAIT_S = 3.0
 #: credential (#5198). The shared store keeps them too, but it cannot be written while
 #: another process holds the file's lock, and the floor must not go unknown for that.
 _LIVE_READINGS: dict[str, dict[str, shared_limits.Reading]] = {}
-# Telling the deck about a filed issue must not hold the caller up (#3371).
+# Asking the deck about an issue's close must not hold the caller up.
 _DECK_TIMEOUT_S = 3.0
-#: ``gh pr ready``'s wait for the deck, which answers with the checklist it starts (#4253):
-#: the router's own wait for it, a services restart and the re-read all fit inside.
-_READY_TIMEOUT_S = 20.0
 # Filing an issue without the poller's ownership label, which `gh issue create` otherwise
 # gains in a repository a poller manages (#2505). An environment variable rather than a
 # flag: it is harmless where this shim is not on PATH, and the real `gh` never sees it.
@@ -462,40 +459,9 @@ def _issue_create(
             "so this deck keeps it"
         )
     sys.stdout.write(stdout)
-    if code == 0:
-        _tell_deck_filed(stdout, environment)
-        if label is None:
-            _warn_misplaced_label(argv, remote)
+    if code == 0 and label is None:
+        _warn_misplaced_label(argv, remote)
     return code
-
-
-def _tell_deck_filed(stdout: str, environment: dict[str, str]) -> None:
-    """Tell the deck the issue GitHub just confirmed, so its Work starts now (#3371).
-
-    GitHub's own webhook for the new issue can be held back for many minutes. Only the
-    address is sent: the deck reads the issue's labels back from GitHub. Best effort and
-    quiet: the webhook and the deck's backstop still start the Work if this is lost, and
-    the issue is filed either way.
-    """
-    base = environment.get("AGENTDECK_URL", "").strip().rstrip("/")
-    found = re.findall(r"https://github\.com/[^/\s]+/[^/\s]+/issues/\d+", stdout)
-    if not base or not found:
-        return
-    body = json.dumps({"issue": found[-1]}).encode("utf-8")
-    request = urllib.request.Request(
-        f"{base}/api/works/filed",
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=_DECK_TIMEOUT_S) as response:  # noqa: S310
-            answer = json.loads(response.read() or b"{}")
-    except Exception as exc:  # noqa: BLE001 — the webhook is still on its way
-        _note(f"could not tell the deck about {found[-1]} ({exc}); its webhook will start it")
-        return
-    if isinstance(answer, dict) and answer.get("starting") is True:
-        _note(f"the deck is starting the Work for {found[-1]}")
 
 
 EXIT_COMPLETION_CHECK = 3
@@ -548,153 +514,6 @@ def _check_completion(issue: str, env: dict[str, str]) -> bool:
         " replacing both fields with specifics."
     )
     return True
-
-
-def _tell_deck_ready(argv: list[str], environment: dict[str, str], remote: str | None) -> None:
-    """Tell the deck a pull request was just marked ready, so its cached row is read again
-    and the Work router's backstop sees it even if GitHub's ready event is dropped (#3903).
-
-    Best effort and quiet, as ``_tell_deck_filed``: GitHub's own event still comes. Turning
-    it back to a draft (``--undo``) tells nothing. With no number or URL the branch is sent
-    (the one named, or the checkout's own), and the deck reads the registered pull request
-    whose cached row has that head branch.
-    """
-    base = environment.get("AGENTDECK_URL", "").strip().rstrip("/")
-    if not base or "--undo" in argv:
-        return
-    repository = target_repo(argv, remote=remote)
-    found = re.search(r"github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", " ".join(argv))
-    number: int | None = None
-    branch = ""
-    if found:
-        repository, number = found.group(1), int(found.group(2))
-    else:
-        positionals = [part for part in argv[2:] if not part.startswith("-")]
-        pairs = zip(argv, argv[1:], strict=False)
-        flagged = {value for name, value in pairs if name in ("-R", "--repo")}
-        bare = [part for part in positionals if part not in flagged]
-        if bare and bare[0].lstrip("#").isdigit():
-            number = int(bare[0].lstrip("#"))
-        elif bare:
-            branch = bare[0]  # ``gh pr ready <branch>``
-        else:
-            branch = _current_branch()
-    # ``--repo`` is ``owner/name``; the checkout's remote is a git URL.
-    named = re.search(r"github\.com[:/]([^/\s:]+)/([^/\s]+?)(?:\.git)?/?$", repository)
-    if named:
-        repository = f"{named.group(1)}/{named.group(2)}"
-    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
-        return
-    token = environment.get("AGENTDECK_SESSION_TOKEN", "").strip()
-    body = json.dumps(
-        {"repository": repository, "number": number, "branch": branch, "session_token": token}
-    )
-    request = urllib.request.Request(
-        f"{base}/api/works/pr-ready",
-        data=body.encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=_READY_TIMEOUT_S) as response:  # noqa: S310
-            answer = json.loads(response.read() or b"{}")
-    except Exception as exc:  # noqa: BLE001 — GitHub's own event is still on its way
-        _note(f"could not tell the deck {repository} is ready for review ({exc})")
-        return
-    # The pre-review checklist this press started, in this command's reply rather than a
-    # message of its own (#4253). With none the deck sends it to the chat, as before.
-    checklist = answer.get("checklist") if isinstance(answer, dict) else ""
-    printed = answer.get("number") if isinstance(answer, dict) else None
-    if not (isinstance(checklist, str) and checklist.strip()) or not isinstance(printed, int):
-        return
-    heads = [str(head) for head in answer.get("heads") or () if head]
-    pull = f"{repository}#{printed}"
-    try:
-        sys.stdout.write("\n" + checklist.strip() + "\n")
-        sys.stdout.flush()
-    except OSError:
-        return  # not printed: the deck sends it to the chat in a minute
-    # A copy, and a last line naming it, so an output cut to its end (``| tail -1``) still
-    # says where the checklist went (#5360). With no copy the deck is not told it was
-    # printed, so it still sends it to the chat: a cut output never loses it.
-    saved = [(head, where) for head in heads if (where := _save_checklist(pull, head, checklist))]
-    if not saved:
-        _last_line(
-            f"AgentDeck: that was the pre-review checklist for {pull}; it also comes to"
-            " this chat in a minute."
-        )
-        return
-    head, where = saved[0]
-    # Printed and saved: the deck's pending message for it is taken back (#4253 review).
-    # Unsaid, it is sent anyway, so a lost answer or a failed word here never loses it.
-    received = urllib.request.Request(
-        f"{base}/api/works/pr-ready/received",
-        data=json.dumps(
-            {
-                "repository": repository,
-                "number": printed,
-                "heads": [saved_head for saved_head, _ in saved],
-                "session_token": token,
-            }
-        ).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(received, timeout=_READY_TIMEOUT_S) as response:  # noqa: S310
-            response.read()
-    except Exception as exc:  # noqa: BLE001 — the deck sends the checklist again instead
-        # Neutral about the chat: a lost answer may follow a take-back (#5363 review).
-        _note(f"could not confirm to the deck the checklist was printed ({exc})")
-    # Last, after every note, so ``2>&1 | tail -1`` keeps it; it names only the copy,
-    # which is certain, never whether the chat gets the checklist too (#5363 review).
-    _last_line(
-        f"AgentDeck: that was the pre-review checklist for {pull} at {head[:12]}."
-        f" A copy is at {where}."
-    )
-
-
-def _last_line(text: str) -> None:
-    """The line after a printed checklist, last so ``| tail -1`` keeps it (#5360)."""
-    with contextlib.suppress(OSError):
-        sys.stdout.write(text + "\n")
-        sys.stdout.flush()
-
-
-def _save_checklist(pull: str, head: str, checklist: str) -> str:
-    """Save the printed checklist where the deck's reminders say it is (#5360); the path as
-    shown, or ``""`` when it could not be written."""
-    temporary = None
-    try:
-        target = pre_review_copy.path(pull, head)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(f".{target.name}.{os.getpid()}")
-        temporary.write_text(checklist.strip() + "\n", encoding="utf-8")
-        temporary.replace(target)
-    except (OSError, RuntimeError) as exc:  # RuntimeError: no home to expand ``~`` to
-        if temporary is not None:  # a failed move leaves no stray copy behind (#5463)
-            with contextlib.suppress(OSError):
-                temporary.unlink(missing_ok=True)
-        _note(f"could not save a copy of the checklist ({exc})")
-        return ""
-    return pre_review_copy.shown(pull, head)
-
-
-def _current_branch() -> str:
-    """The checkout's current branch, which ``gh pr ready`` with no argument marks; ``""``
-    when git cannot say (a detached head reads ``HEAD``)."""
-    try:
-        done = subprocess.run(  # noqa: S603 — fixed argv, no shell
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=_DECK_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    branch = (done.stdout or "").strip()
-    return "" if branch == "HEAD" else branch
 
 
 def _fresh_readings(
@@ -1014,9 +833,11 @@ def _main(arguments: list[str], call: dict[str, str]) -> int:
     except github_identity.Refusal as refusal:
         reason = str(refusal)
         if reason.startswith("no target owner"):
+            # `gh api` has no --repo flag (#6547).
+            way = "" if arguments[:1] == ["api"] else " or pass --repo owner/name"
             reason = (
                 f"no target owner for gh {' '.join(arguments[:2])}: run it inside a "
-                "GitHub checkout or pass --repo owner/name"
+                f"GitHub checkout of the repository it is about{way}"
             )
         _note(f"refused — github: {reason}. Nothing ran; no other identity is tried.")
         return EXIT_NO_AUTHORITY
@@ -1052,8 +873,6 @@ def _main(arguments: list[str], call: dict[str, str]) -> int:
                 "reads of what it changed may be stale until they expire"
             )
             call["stale"] = decision.invalidates
-        if (decision.group, decision.verb) == ("pr", "ready") and code == 0:
-            _tell_deck_ready(arguments, environment, remote)
         return code
 
     plain = _view_without_comments(decision, arguments)

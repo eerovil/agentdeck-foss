@@ -25,11 +25,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import runtime_feed
+from .agent_guide import first_message as work_first_message
 from .config import AppConfig
 from .db import open_db
 from .loop_watchdog import EVENT_LOOP
 from .services_link import KINDS, REVIEWS, WORK_INPUTS
 from .state import REVIEWS_TOPIC, AppState
+from .work_controller import first_message
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +45,7 @@ def create_services_app(
     """The services process's app. ``config_file``, the file ``config`` was read from, is
     read again when saved so the Work Controller's settings apply without a restart
     (#5918)."""
+    first_message.use(work_first_message.write)
     feed = runtime_feed.ChangeFeed()
 
     @asynccontextmanager
@@ -97,6 +100,24 @@ def create_services_app(
             log.info("services: the Work Controller runs (#5822)")
         else:
             log.info("services: the Work Controller is off")
+        if config.messages.socket:
+            from . import work_drafts, work_threads
+            from .services_link import MESSAGES, SCHEDULED
+
+            socket, clients_of = config.messages.socket, config.messages.clients_of
+
+            tasks.append(
+                asyncio.create_task(
+                    work_threads.follow(
+                        socket,
+                        db,
+                        lambda: feed.bump(WORK_INPUTS, SCHEDULED),
+                        lambda: work_drafts.tend(socket, db, clients_of),
+                        lambda: feed.bump(MESSAGES),
+                    ),
+                    name="messages",
+                )
+            )
         filer = None
         if config.poller.file_issues:
             from .issue_filer import IssueFiler

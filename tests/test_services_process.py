@@ -37,11 +37,6 @@ def test_a_question_the_reply_ends_on_also_asks_the_person():
 # --- an act crosses the socket (#4003) -------------------------------------------------------
 
 
-class _NoState:
-    def review_events(self, pull):
-        return []
-
-
 def work_services_config(tmp_path: Path):
     from agentdeck.config import AppConfig, HistoryConfig, PollerConfig
 
@@ -101,17 +96,16 @@ def test_a_services_change_or_reconnect_is_republished_on_the_webs_bus():
     from agentdeck.web.work_view import WORK_INPUTS_TOPIC
 
     bus = EventBus()
-    woken, reread = [], []
+    woken = []
     follower = services_link.ServicesFollower(
         lambda: Path("/nonexistent"),
         state=SimpleNamespace(bus=bus),
         scheduled_messages=SimpleNamespace(note_stored=lambda: woken.append(1)),
-        wake_on=SimpleNamespace(registry=SimpleNamespace(all=lambda: reread.append(1))),
     )
     follower.moved(frozenset({services_link.SCHEDULED}))
-    assert woken == [1] and reread == [] and bus.revision(WORK_INPUTS_TOPIC) == (0,)
+    assert woken == [1] and bus.revision(WORK_INPUTS_TOPIC) == (0,)
     follower.moved(services_link.KINDS)
-    assert woken == [1, 1] and reread == [1]
+    assert woken == [1, 1]
     assert bus.revision(WORK_INPUTS_TOPIC, REVIEWS_TOPIC) == (1, 1)
 
 
@@ -133,7 +127,6 @@ async def test_a_services_process_out_of_reach_shows_in_the_top_bar_and_healthz(
         lambda: tmp_path / "services.sock",
         state=SimpleNamespace(deployment_changed=lambda: published.append(1)),
         scheduled_messages=None,
-        wake_on=None,
         clock=lambda: now[0],
     )
     templates = Jinja2Templates(
@@ -241,3 +234,10 @@ def test_a_call_to_a_removed_work_service_answers_unknown(tmp_path):
             "type": "LookupError",
             "message": f"unknown services call {target}.{method}",
         }
+
+
+async def test_idle_connections_are_dropped_before_the_services_process_closes_them():
+    """#6699: uvicorn closes an idle connection after 5 seconds; a call sent then was lost."""
+    transport = services_link.SocketTransport(lambda: Path("/nowhere"))
+    assert transport._http()._transport._pool._keepalive_expiry == 2.0
+    await transport.aclose()

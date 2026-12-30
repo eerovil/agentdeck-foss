@@ -39,6 +39,40 @@ CUT_OFF_TEXT = (
 )
 
 
+# [Help] How to end each request that only waits for news: a page's event stream, the phone
+# app's poll. None ends by itself, so every web deploy waited out the whole graceful window for
+# them, and the messages the new worker sends once the old one is gone waited too (#6625).
+_held: set[Callable[[], object]] = set()
+_held_ended = False
+
+
+def hold(end: Callable[[], object]) -> None:
+    """Call ``end`` when this process stops, or now when it already does."""
+    _held.add(end)
+    if _held_ended:
+        end()
+
+
+def let_go(end: Callable[[], object]) -> None:
+    _held.discard(end)
+
+
+def end_held() -> None:
+    """The server stops: end every held request. Its page asks the new worker instead."""
+    global _held_ended
+    _held_ended = True
+    for end in list(_held):
+        end()
+
+
+def held_ended() -> bool:
+    return _held_ended
+
+
+#: Answers that never finish: a page's events, and the shared browser's pictures.
+ENDLESS = (b"text/event-stream", b"multipart/x-mixed-replace")
+
+
 class CutOffAnswer:
     """Answer a request the stopping server cancelled, rather than a bare 500 (#4738).
 
@@ -47,7 +81,7 @@ class CutOffAnswer:
     deck fault and says nothing of whether the call took effect: a ``pre-review-done`` cut
     off this way had already asked for its review. This outermost layer answers 504 with the
     reason instead, and lets the cancellation go on. A response already started (a stream)
-    is left alone.
+    is left alone. An endless one has nothing to finish, so it ends as the stop begins.
 
     504, as ``ServicesUncertain``, and never 503: on this deck 503 means nothing was sent, and
     the services process sends a call the web answered 503 again (``WebCalls.post``). Uvicorn
@@ -61,16 +95,28 @@ class CutOffAnswer:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        started = False
+        started = stream = False
+        task = asyncio.current_task()
+        assert task is not None
+        end = task.cancel
 
         async def sending(message: dict) -> None:
-            nonlocal started
-            started = started or message.get("type") == "http.response.start"
+            nonlocal started, stream
+            if message.get("type") == "http.response.start":
+                started = True
+                kind = dict(message.get("headers") or ()).get(b"content-type", b"")
+                if kind.startswith(ENDLESS):
+                    stream = True
+                    hold(end)
             await send(message)
 
         try:
             await self.app(scope, receive, sending)
         except asyncio.CancelledError:
+            if stream and _held_ended:
+                task.uncancel()
+                await send({"type": "http.response.body", "body": b""})
+                return
             if not started:
                 body = json.dumps({"detail": CUT_OFF_TEXT}).encode()
                 headers = [
@@ -80,6 +126,8 @@ class CutOffAnswer:
                 await send({"type": "http.response.start", "status": 504, "headers": headers})
                 await send({"type": "http.response.body", "body": body})
             raise
+        finally:
+            let_go(end)
 
 
 class DeliveryShutdownCoordinator:
@@ -209,6 +257,9 @@ def is_shutting_down() -> bool:
 
 def reset() -> None:
     """Reset process-local coordinator state."""
+    global _held_ended
+    _held_ended = False
+    _held.clear()
     _coordinator.reset()
 
 

@@ -4,30 +4,16 @@
     dead button. -#}
 <span class="speech-control"{% if host_speech %} data-host-speech{% endif %}>
   <button type="button" class="speech-button" data-speech-button aria-pressed="false"
-          {%- if voice_mic %} data-voice-mic{% endif %}
-          {%- if voice_mic %} aria-label="Listen" title="Tap to talk · hold for {% if is_deck_chat is defined and is_deck_chat %}the menu{% else %}After replies or Off{% endif %}"{% else %} aria-label="Dictate" title="Dictate"{% endif %}>🎤</button>
+          {%- if voice_mic %} data-voice-mic data-voice-mute{% endif %}
+          {%- if voice_mic %} aria-label="Listen" title="Tap to talk · hold for the menu"{% else %} aria-label="Dictate" title="Dictate"{% endif %}>🎤</button>
   <span class="speech-status" role="status" hidden></span>
   {%- if voice_mic %}
-  {#- How 🎤 listens in the chat composer (#3787): a long press opens this; voice_mode.js
-      marks the current choice. Closed by default, it takes no room. #}
-  <span class="voice-mic-menu" data-voice-mic-menu role="menu" aria-label="How 🎤 listens" hidden>
-    <button type="button" role="menuitemradio" data-voice-mic-mode="jarvis">Jarvis</button>
-    <button type="button" role="menuitemradio" data-voice-mic-mode="after">After replies</button>
-    <button type="button" role="menuitemradio" data-voice-mic-mode="off">Off</button>
-    {#- The Android app only (#5003): the app's AirPods press records go to the voice
-        log now. voice_mode.js shows it inside the app. #}
-    <button type="button" role="menuitem" data-voice-press-log hidden
-            title="Send the AirPods press records to the voice log">Send press log</button>
-    {%- if is_deck_chat is defined and is_deck_chat %}
-    {#- The deck chat only (#4959): voice mode stays here while another chat is open over
-        it (deck_voice_hold.js), kept on the device. Unticked until the script reads it. #}
+  {#- The deck chat's, opened by holding 🎤 (voice.js). #}
+  <span class="voice-mic-menu" data-voice-mic-menu data-voice-menu role="menu" aria-label="Voice" hidden>
     <button type="button" role="menuitemcheckbox" aria-checked="false" data-deck-voice-hold
-            title="Other chats open over this one; your voice stays with the deck chat">Stay on deck chat</button>
-    {#- The voice conversation (#5767, voice_talk.js), the only voice mode here (#6348): on
-        this device, whether talking over it stops it. #}
-    <button type="button" role="menuitemcheckbox" aria-checked="true" data-voice-talk-over
-            title="In a conversation, talking stops what is being read">Interrupt by talking</button>
-    {%- endif %}
+            title="Other chats open over this one, and the talk goes on">Stay on deck chat</button>
+    <button type="button" role="menuitemcheckbox" aria-checked="true" data-voice-over
+            title="Talking stops what is being read">Interrupt by talking</button>
   </span>
   {%- endif %}
 </span>

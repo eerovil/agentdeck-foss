@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse
 from ..models import Account
 from ..providers.claude_code.auth import LoginError
 from .deps import get_accounts, get_templates, require_access
+from .routes_actions import _require_same_origin
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +53,7 @@ async def account_auth(request: Request, account_key: str) -> HTMLResponse:
 @router.post("/accounts/{account_key}/auth/verify")
 async def verify_account_auth(request: Request, account_key: str) -> HTMLResponse:
     """Ask the CLI again, now. The retry a human wants after signing in elsewhere."""
+    _require_same_origin(request)
     account = _account(request, account_key)
     await request.app.state.auth_watch.refresh_async(account)
     return _panel(request, account)
@@ -60,6 +62,7 @@ async def verify_account_auth(request: Request, account_key: str) -> HTMLRespons
 @router.post("/accounts/{account_key}/auth/login")
 async def start_account_login(request: Request, account_key: str) -> HTMLResponse:
     """Start ``claude auth login`` for this account and show the URL it printed."""
+    _require_same_origin(request)
     account = _account(request, account_key)
     watch = request.app.state.auth_watch
     await asyncio.to_thread(watch.start_login, account)
@@ -69,6 +72,7 @@ async def start_account_login(request: Request, account_key: str) -> HTMLRespons
 @router.post("/accounts/{account_key}/auth/code")
 async def submit_account_login_code(request: Request, account_key: str) -> HTMLResponse:
     """Hand the browser's code to the waiting CLI, then report what the account says."""
+    _require_same_origin(request)
     account = _account(request, account_key)
     form = await request.form()
     code = str(form.get("code") or "")
@@ -86,6 +90,7 @@ async def submit_account_login_code(request: Request, account_key: str) -> HTMLR
 
 @router.post("/accounts/{account_key}/auth/cancel")
 async def cancel_account_login(request: Request, account_key: str) -> HTMLResponse:
+    _require_same_origin(request)
     account = _account(request, account_key)
     request.app.state.auth_watch.forget(account.key)
     return _panel(request, account)

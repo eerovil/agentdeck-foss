@@ -691,7 +691,6 @@ project_number = 0
 [policy]
 merge_method = "fast-forward"
 worker_cap = 0
-review_strictness = "lax"
 
 [[repos]]
 id = "store"
@@ -708,10 +707,17 @@ holds_issues = true
     assert "manifest.board.project_number" in locations
     assert "manifest.policy.merge_method" in locations
     assert "manifest.policy.worker_cap" in locations
-    assert "manifest.policy.review_strictness" in locations
     assert "manifest.repos[0]" in locations
     assert "manifest.repos[1].id" in locations
     assert len(draft.report) >= 8
+
+
+def test_an_old_review_strictness_line_never_stops_a_project(tmp_path):
+    """#6764: the setting is gone; a file that still has it loads, whatever it says."""
+    for value in ('"strict"', '"lax"', "3"):
+        old = _MANIFEST.replace("[policy]\n", f"[policy]\nreview_strictness = {value}\n", 1)
+        assert "review_strictness" in old
+        assert _inspect(tmp_path, manifest=old).ok, value
 
 
 def test_every_problem_carries_a_location_and_a_fix(tmp_path):
@@ -1509,5 +1515,13 @@ def test_a_manifest_that_still_names_a_paused_label_loads(tmp_path):
     draft = _board(tmp_path, 'ownership_label = "agent"\npaused_label = "Agent"')
     assert draft.ok, draft.report.render()
     assert not hasattr(draft.manifest.board, "paused_label")
+
+
+def test_a_manifest_that_still_names_a_testing_marker_loads(tmp_path):
+    """#6700: handing a Work to a tester was removed; the setting does nothing."""
+    text = 'ownership_label = "agent"\n\n[testing]\nmarker = "test-owner"\n'
+    draft = _board(tmp_path, text)
+    assert draft.ok, draft.report.render()
+    assert not hasattr(draft.manifest, "testing")
 
 

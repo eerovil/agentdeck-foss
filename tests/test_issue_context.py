@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+from deck_chat_guide import guide_holds
 
 from agentdeck import poller_ops
 from agentdeck.git_context import GitContext, PullRequestContext
@@ -723,6 +724,7 @@ async def test_the_local_api_serves_the_read_model_and_the_join(tmp_path):
         issues = (await client.get("/api/issues")).json()["issues"]
         pending = (await client.get("/api/pending")).json()["pending"]
 
+    guide_holds("GET /api/issues", {"issues": issues})
     assert issues["complete"] is True
     assert issues["repositories"][0]["repository"] == "eerovil/agentdeck"
     assert [item["number"] for item in issues["repositories"][0]["issues"]] == [821]

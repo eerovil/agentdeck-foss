@@ -10,11 +10,7 @@ phases (scope → review → fix → PR), and what the final report contains.
 
 The review phase runs the installed sibling `rate-my-pr` procedure
 (`../rate-my-pr/REVIEW.md`; in the tracked source, `../../rate-my-pr/REVIEW.md`).
-Realize its `SPAWN_SUBREVIEWER(prompt, tier)` exactly as the sibling
-`../rate-my-pr/SKILL.md` (Claude flavour) defines it — the Agent tool, `cheap` →
-Sonnet/`Explore`, `strong` → Opus/`Plan` — including its evidence rules and
-reviewed-sha handling. The model pins live in that adapter, not here; if they
-drift, fix them there once.
+Run it yourself, in this chat, and start no other agent or chat (#5510).
 
 Unlike `rate-my-pr`, this skill **does** edit: the fix phase applies changes in
 the main thread with Edit/Write. The review lanes themselves stay read-only.

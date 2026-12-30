@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{# The Work page's own frame, so a computer opens it beside the list as it does a Work. #}
+{% block title %}Messages · agentdeck{% endblock %}
+{% block body_class %}work-page{% endblock %}
+{% block body_sse %}sse-connect="/events{{ url }}"{% endblock %}
+{% block topbar_sse %} sse-connect="/events/topbar"{% endblock %}
+{% block topbar_nav %}<a class="back" href="/#messages" aria-label="back to the messages">←</a>{% endblock %}
+
+{% block content %}
+{% include "partials/matter_body.html" %}
+{% endblock %}

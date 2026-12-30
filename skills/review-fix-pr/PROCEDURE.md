@@ -2,9 +2,9 @@
 
 Take the current branch's work from "code written" to "pull request open": review
 the change, apply fixes for what the review found, then push and open (or update)
-the PR. Provider-neutral; each flavour's `SKILL.md` says only how the review
-phase's sub-reviewers are spawned. This is the skill the poller's `/merge review`
-dispatch names, so its review phase carries the same evidence contract as
+the PR. Provider-neutral; each flavour's `SKILL.md` says only that the
+review phase runs in this same chat, and how that provider makes its edits. This is the
+skill the poller's `/merge review` dispatch names, so its review phase carries the same evidence contract as
 `rate-my-pr` — a reviewed card the poller releases on its own verdict has the
 least human backstop of any change that ships (#787).
 
@@ -187,7 +187,7 @@ Skip this entirely when step 2 changed nothing. Otherwise run **exactly one**
 re-check yourself, in this chat, whatever the effort level (#5510): spawn nothing,
 and treat the lane brief below as your own. Use the same *Evidence rules*. Which lane
 depends on what the fixes did — see *When a fix adds a new entry point* below;
-by default it is the `cheap` re-check with this brief. That diff
+by default it is the fix re-check with this brief. That diff
 leaves out a file a fix created, so name every one
 (`git ls-files --others --exclude-standard`, which lists only the fixes' new files
 since step 0 committed the rest) in the brief for the lane to read whole:
@@ -210,13 +210,13 @@ review.
 
 ### When a fix adds a new entry point
 
-The cheap lane above suits the fix it was written for: a tightened condition, a
+The fix re-check above suits the fix it was written for: a tightened condition, a
 corrected variable, a missing case restored. It does not suit a fix that adds
 **new code the rest of the system will call on its own**, because "are these
 lines a broken fix" is the wrong question to ask of it. The right question is
 the one the review asks of any new code, and nothing else in the turn asks it.
 
-So when a step-2 fix **adds a new entry point**, its re-check is the `strong`
+So when a step-2 fix **adds a new entry point**, its re-check is the new-code
 one instead, briefed as below, still run yourself in this chat. A new entry
 point means the fix introduced something the codebase now enters on its own:
 
@@ -243,7 +243,7 @@ is. Its brief:
 
 This is still **one** lane and still one full review this turn — the cap in
 *Notes* is unchanged, and so is the poller's review brief that repeats it. Only the
-tier and the question widen, and only for this case.
+question widens, and only for this case.
 
 The case is not hypothetical. On a shop's pull request a first pass fixed a missed
 export by adding a cron-driven rescue command that selected on `status="new"` —

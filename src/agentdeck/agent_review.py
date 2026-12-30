@@ -1,7 +1,7 @@
 """A deck-started Claude or Codex reviewer for each new ready head of a Work (#3640).
 
-The Work Controller starts every review through ``AgentReviewer``. ``[review] reviewer`` picks
-who does it: ``claude`` or ``codex``. It ships in both editions.
+The Work Controller starts every review through ``AgentReviewer``, on
+Claude, or on Codex when the deck has no Claude account. It ships in both editions.
 
 One review is:
 
@@ -11,7 +11,7 @@ One review is:
 * **A deck-owned chat in it**, started the way the New chat box starts one, so it runs in the
   persistent runtime. It runs the bundled ``rate-my-pr`` skill once, read-only.
 * **The verdict and findings through ``agentdeck deck-request``**, as the stand-in reviewer's
-  do: ``/reviewed pass <head> <digest>`` or ``/reviewed changes-needed <head>`` reaches the
+  do: ``/reviewed pass <head>`` or ``/reviewed changes-needed <head>`` reaches the
   Work Controller, and ``/claude Review of <pull> at <head>`` findings reach the Work's chat.
 
 ``max_reviewers``, when set, caps how many run at once host-wide: a start over it raises
@@ -30,7 +30,6 @@ import re
 import shlex
 import signal
 import time
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,14 +44,12 @@ from .review_refs import (
     _read_json,
 )
 from .review_text import (
-    DEFAULT_REVIEW_STRICTNESS,
-    EDGE_CASE_NOTE,  # noqa: F401 - read as agent_review.EDGE_CASE_NOTE
+    EDGE_CASE_NOTE,
     MINOR_LINES,
     MINOR_REVIEWED_TEXT,
     MINOR_TEST,
     NOT_FOR_REVIEW_NOTE,
     TEST_FILES_TEXT,
-    review_note,
 )
 
 #: The marker the old Work start put on its issue comment (#5829: kept to skip old ones).
@@ -68,6 +65,8 @@ PROVIDERS = {CLAUDE: "claude_code", CODEX: "codex"}
 NAMES = {CLAUDE: "Claude", CODEX: "Codex"}
 DECK_REQUEST = "~/agentdeck/.venv/bin/agentdeck deck-request"
 GIT_TIMEOUT_S = 300.0
+#: The exit code ``git`` answers for a command that ran out of that time.
+GIT_TIMED_OUT = 124
 # How every reviewer's brief opens, and so how the chat list knows a reviewer's chat to leave
 # out (#3101). The stand-in reviewer's briefs open the same way.
 _BRIEF_OPENING = re.compile(r"You are AgentDeck's \w+ reviewer\.")
@@ -198,6 +197,41 @@ EPIC_JUDGE_NOTE = (
 )
 
 
+#: [Help] What the reviewer of an epic's last pull request, ``epic/<n>`` into the default
+#: branch, is told (#6436): one reviewer cannot read a 100,000-line epic evenly, and its parts
+#: already had a review each. It says where to look first; no finding is ruled out.
+EPIC_RELEASE_NOTE = (
+    "This pull request brings the whole epic {issue} from `{branch}` to `{base}`. Its parts "
+    "normally reached `{branch}` as pull requests of their own, each reviewed there: list them "
+    "with `gh pr list --repo {repository} --base {branch} --state merged --limit 200`. So do "
+    "not spread your reading evenly over the diff. Look first at what no part's review could "
+    "see: how the parts work together; the commits in `git log --first-parent "
+    "origin/{base}..{head}` that came from no such pull request, such as merges of `{base}` "
+    "with conflict fixes and direct pushes, which you review in full; and what this merge does "
+    "to live data, settings and users, and whether it can be undone. Then read the riskiest "
+    "code again. A bug in a part is still a finding. In your last message, say which areas you "
+    "did not read."
+)
+
+
+def release_note(
+    *, repository: str, issue: str, branch: str, base: str, head: str, fork: object
+) -> str:
+    """``EPIC_RELEASE_NOTE`` for the last pull request of the epic the Work's issue is: its own
+    ``epic/<n>``, in the same repository, into an ordinary branch. "" for any other."""
+    number = epic_number(branch)
+    if number is None or fork is not False or epic_number(base) is not None:
+        return ""
+    if issue.partition("#")[2] != str(number):
+        return ""
+    return (
+        EPIC_RELEASE_NOTE.format(
+            repository=repository, issue=issue, branch=branch, base=base, head=head
+        )
+        + "\n"
+    )
+
+
 def epic_copy(
     part: EpicPart | None, *, issue: str, base: str, whole: bool = False
 ) -> tuple[str, str]:
@@ -252,19 +286,17 @@ def brief(
     issue: str,
     head: str,
     base: str,
-    digest: str,
     note: str = "",
     token: str = "",
     copy: IssueCopy | None = None,
     epic: tuple[str, str] = ("", ""),
-    strictness: str = DEFAULT_REVIEW_STRICTNESS,
 ) -> str:
     """The first message of one reviewer's chat. ``token`` names its message files, so two
     reviewers never send each other's file (#4468); only its first 12 characters, as the
     full token identifies the sender of each report. ``copy`` is the Work's
     issue, which then ends the message (#4726); ``epic`` says the pull request is one step of
-    an epic and copies the epic (``epic_copy``, #5243), empty for one into the default branch.
-    ``strictness`` is the Work's review strictness (#5344): what the reviewer leaves out.
+    an epic and copies the epic (``epic_copy``, #5243), or that it is an epic's last one
+    (``release_note``, #6436); empty for any other into the default branch.
     Every reviewer runs as one chat (#5510)."""
     again = (
         f"\nThis head was reviewed before; the Work's agent asked for another review: {note}\n"
@@ -272,7 +304,7 @@ def brief(
         else ""
     )
     # Claude gets the token from its shell. Codex needs it on every deck-request,
-    # including the receipt and findings before a verdict.
+    # including the findings before a verdict.
     sender = f" --session-token {token}" if token and name == NAMES[CODEX] else ""
     given = (
         "- The Work's issue and its comments end this message. Where the skill or a step below"
@@ -280,28 +312,12 @@ def brief(
         " the copy lists as left out may be read with `gh`, when the review needs it: a passed"
         " design can be among them.\n"
         if copy
-        else ""
+        else f"- Read {issue} and all its comments afresh. Flag failed reads as unknown.\n"
     )
-    # A pull request no Work owns is reviewed for its GitHub check, under its own name (#4152).
-    alone = (
-        "\nThis pull request belongs to no Work, so no agent acts on your findings: a person "
-        "reads them in the GitHub check. Send the findings and the verdict as below, and ask "
-        "for nothing else.\n"
-        if issue.lower() == pull.lower()
-        else ""
-    )
-    acceptance = ""
-    if not alone:
-        if not copy:
-            given = f"- Read {issue} and all its comments afresh. Flag failed reads as unknown.\n"
-        acceptance = (
-            f"- {ACCEPTANCE_NOTE} Send it through the deck as below, using round"
-            f" r-{uuid.uuid4().hex[:12]}. The verdict-only rule applies after this comment.\n"
-        )
     return f"""You are AgentDeck's {name} reviewer. The deck started you to review pull request \
 {pull} at commit `{head}` for the Work {issue}. This directory is a throwaway checkout of that \
 commit, made for you; the deck removes it when you stop.
-{alone}{again}{f"{chr(10)}{epic[0]}" if epic[0] else ""}
+{again}{f"{chr(10)}{epic[0]}" if epic[0] else ""}
 - First check that `git rev-parse HEAD` is `{head}`. If it is not, stop and say so.
 - Run the installed `rate-my-pr` skill exactly once{SOLO} on this commit against its base: \
 `git diff origin/{base}...{head}`. Follow the repository's root \
@@ -317,23 +333,26 @@ or says the design missed the case. \
 - Start a finding with `Design finding:` only for a problem an earlier review of this Work \
 raised that came back after its fix: quote that earlier finding and say why it is the same \
 flaw, not just the same file or feature (#4763). Any other finding is an ordinary one.
-- {review_note(strictness)}
-{acceptance}{ONE_CHAT}- Report through the deck, which delivers to the Work agent and release. \
+- {EDGE_CASE_NOTE}
+- {ACCEPTANCE_NOTE}
+{ONE_CHAT}- Report through the deck, which delivers to the Work agent and release. \
 Write each message to a new file of its own, \
 `/var/tmp/review-{token_tag(token or head, 12)}-1.md`, `-2.md` and so on, and send it with
     `{DECK_REQUEST} {issue}{sender} --body-file <file>`
   with a 10-minute timeout, never in the background. The deck's answer is the delivery. If the \
 command fails or its answer is unclear, run the same command once more: a repeat is the same \
 request.
-  - If anything must change before this merges, send the findings first, as one message whose \
-first line is exactly `/claude Review of {pull} at {head}` and whose next lines are the \
-findings, each with its file, line and why. Then send the verdict \
+  - If anything must change before this merges (the skill's *What must change before the \
+merge* lists what), send the findings first, as one message whose first line is exactly \
+`/claude Review of {pull} at {head}` and whose next lines are the findings, each \
+with its file, line and why. Then send the verdict \
 `/reviewed changes-needed {head} {pull}`, or, when every finding is minor, \
-`/reviewed minor {head} {digest} {pull}` instead (#4474): the agent's small fix of them then \
-needs no new review. A finding is minor when it is {MINOR_TEST}. A fix counts as small when \
-it changes doc files, {TEST_FILES_TEXT} and at most {MINOR_LINES} lines of code in files that \
-already exist. A bigger fix is reviewed again, and so is {MINOR_REVIEWED_TEXT}.
-  - If nothing must change, send only the verdict `/reviewed pass {head} {digest} {pull}`.
+`/reviewed minor {head} {pull}` instead (#4474): the agent's small fix of them then \
+needs no new review. After either verdict the deck starts no second review by itself: the \
+agent fixes, reports Ready, and may ask for one. A finding is minor when it is {MINOR_TEST}. \
+A fix counts as small when it changes doc files, {TEST_FILES_TEXT} and at most \
+{MINOR_LINES} lines of code in files that already exist, but not {MINOR_REVIEWED_TEXT}.
+  - If nothing must change, send only the verdict `/reviewed pass {head} {pull}`.
   Send exactly one verdict.
 - Finish by saying in a few sentences what you found and why you gave that verdict.
 {f"{chr(10)}{copy.text}" if copy else ""}\
@@ -405,8 +424,6 @@ class Starter(Protocol):
 # repository, likeliest first (the Work chat's own). ``_checkout`` takes the first whose
 # ``origin`` is that repository.
 CheckoutOf = Callable[[str], "list[Path]"]
-# ``digest(repository, number, head) -> (digest, why)``: ``review_refs.target_digest``.
-Digest = Callable[[str, int, str], Awaitable[tuple[str, str]]]
 # ``read_pull(repository, number)``: the pull request's state, draft flag, head and base.
 ReadPull = Callable[[str, int], Awaitable["dict | None"]]
 # ``read_issue(repository, number)``: the issue's title, text and comments (``read_issue``).
@@ -426,7 +443,7 @@ async def read_pull(repository: str, number: int) -> dict | None:
             "--repo",
             repository,
             "--json",
-            "number,state,isDraft,headRefOid,baseRefName",
+            "number,state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository",
         ],
         f"{repository}#{number}",
     )
@@ -467,7 +484,7 @@ async def git(*args: str, cwd: Path) -> tuple[int, str]:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
         await proc.wait()
-        return 124, "timed out"
+        return GIT_TIMED_OUT, "timed out"
     return proc.returncode or 0, out.decode(errors="replace").strip()
 
 
@@ -490,14 +507,13 @@ class AgentReviewer:
         ledger: Path,
         start: Starter,
         record_open: Callable[[str], bool],
+        record_unsent: Callable[[str], bool],
         checkout_of: CheckoutOf,
-        digest: Digest,
         read_pull: ReadPull = read_pull,
         read_issue: ReadIssue | None = None,
         read_epic: ReadEpic = epic_part,
         git: Git = git,
         clock: Callable[[], float] = time.time,
-        strictness: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
         if kind not in PROVIDERS:
             raise ValueError(f"no agent reviewer {kind!r}")
@@ -509,17 +525,16 @@ class AgentReviewer:
         self._clones = ledger.with_name(f"{ledger.stem}-clones")
         self._start = start
         self._checkout_of = checkout_of
-        self._digest = digest
         self._read_pull = read_pull
         self._read_issue = read_issue
         self._read_epic = read_epic
         self._git = git
         self._clock = clock
-        #: A Work's review strictness by ``work_id`` (#5344); ``None`` reviews as ``strict``.
-        self._strictness = strictness
         #: The Work Controller's record of each review (#5838): while it is open, the review's
         #: checkout stays, whatever its chat looks like.
         self._record_open = record_open
+        #: Whether that record says no chat was started for the review yet (#6764).
+        self._record_unsent = record_unsent
         self._lock = asyncio.Lock()
 
     # --- the ledger: one line per reviewer started, until its checkout is removed ---
@@ -567,6 +582,23 @@ class AgentReviewer:
         if code and Path(path).exists():
             log.warning("agent review: could not remove %s: %s", path, out)
 
+    def _unsent(self, token: str) -> bool:
+        """Stops starting a reviewer twice, and a repeated start from taking the checkout of
+        a review that runs (#6764): the Controller's record says no chat was started yet."""
+        try:
+            return self._record_unsent(token)
+        except Exception as exc:  # noqa: BLE001 - unreadable: touch nothing, try again later
+            raise ReviewBusy(f"the review's record could not be read: {exc}") from exc
+
+    def _own_line(self, running: list[dict], token: str) -> dict | None:
+        """The line a crash left of this same start, or None. A line is written once its
+        checkout is complete, so the checkout is used again, not replaced: the web may still
+        be starting the chat an earlier process asked for in it."""
+        return next((line for line in running if line["token"] == token), None)
+
+    def _keep(self, line: dict) -> None:
+        self._write([*(x for x in self._read() if x["token"] != line["token"]), line])
+
     async def _issue_facts(self, issue: str) -> dict | None:
         """The issue for a start message (#4726); None, and the reviewer reads it itself, when
         this reviewer was given no reader or the read failed."""
@@ -609,16 +641,16 @@ class AgentReviewer:
         pull: str,
         work: str,
         *,
+        token: str,
         note: str = "",
-        again: bool = False,
-        expected_head="",
-        token: str = "",
+        expected_head: str = "",
     ) -> Started:
-        """Start the review of ``pull``'s ready head for ``work``; the router's ``start_review``.
+        """Start the review of ``pull``'s ready head for ``work`` under ``token``, the Work
+        Controller's one-time token of the ask (#5822).
 
-        Raises ``ReviewBusy`` when every place a set ``max_reviewers`` allows is taken (never
-        with no cap) and ``ReviewError`` when nothing was started and asking again later may
-        work; both leave the head pending in the router.
+        A start tried again after a crash goes on with its own checkout (``_own_line``).
+        Raises ``ReviewBusy`` when nothing is wrong and a later try may work: no place is free,
+        the head moved, or a read timed out. ``ReviewError`` means it did not start.
         """
         from .work import WorkRef
 
@@ -628,54 +660,57 @@ class AgentReviewer:
             raise ReviewError(f"cannot review {pull} for {work!r}")
         repository, number = target.group("repository"), int(target.group("number"))
         issue = f"{ref.repository}#{ref.number}"
-        # Read before the lock: a slow label read must not hold every other start (#5344).
-        # A pull request no Work owns reads its own labels and its project's level.
-        strictness = (
-            DEFAULT_REVIEW_STRICTNESS if self._strictness is None else await self._strictness(work)
-        )
         async with self._lock:
             running = await self.sweep()
-            facts = await self._read_pull(repository, number) or {}
+            if not self._unsent(token):
+                return Started(((pull, expected_head),), f"{pull} already has its reviewer")
+            try:
+                facts = await self._read_pull(repository, number) or {}
+            except TimeoutError as exc:
+                raise ReviewBusy(f"reading {pull} timed out") from exc
             head = str(facts.get("headRefOid") or "").lower()
             base = str(facts.get("baseRefName") or "")
+            branch, fork = str(facts.get("headRefName") or ""), facts.get("isCrossRepository")
             if not isinstance(facts.get("isDraft"), bool):
                 raise ReviewBusy(f"{pull} readiness is unknown")
             if str(facts.get("state") or "").upper() != "OPEN" or facts.get("isDraft") or not head:
                 raise ReviewError(f"{pull} has no ready head to review")
             if expected_head and expected_head != head:
                 raise ReviewBusy("The ready head changed")
-            if not again and any(
-                line.get("pull") == pull.lower() and line.get("head") == head for line in running
-            ):
-                return Started(((pull, head),), f"a reviewer already reviews {pull} at {head[:7]}")
-            if self._max is not None and len(running) >= self._max:
+            own = self._own_line(running, token)
+            if own is None and self._max is not None and len(running) >= self._max:
                 raise ReviewBusy(f"{len(running)} agent reviews already run (the cap)")
-            digest, why = await self._digest(repository, number, head)
-            if not digest:
-                raise ReviewError(f"the diff of {pull} at {head[:7]} could not be read ({why})")
-            # The Work Controller names the review by its attempt id (#5822).
-            token = token or uuid.uuid4().hex
-            alone = issue.lower() == pull.lower()
-            facts = None if alone else await self._issue_facts(issue)
-            path, root = await self._checkout(pull, repository, number, head, base, token)
-            line = _line(token, pull, head, path, root, self._clock())
-            self._write([*self._read(), line])
+            facts = await self._issue_facts(issue)
+            if own is not None and own["head"] == head and Path(own["path"]).is_dir():
+                path, root = Path(own["path"]), Path(own["root"])
+            else:
+                if own is not None:
+                    await self._remove(own)
+                path, root = await self._checkout(pull, repository, number, head, base, token)
+                self._keep(_line(token, pull, head, path, root, self._clock()))
             name = NAMES[self.kind]
-            # A pull request no Work owns is no part of an epic: no parent to read.
-            part = None if alone else await self._epic_part(repository, issue, base)
+            part = await self._epic_part(repository, issue, base)
+            epic = epic_copy(part, issue=issue, base=base)
+            if part is None:
+                release = release_note(
+                    repository=repository,
+                    issue=issue,
+                    branch=branch,
+                    base=base,
+                    head=head,
+                    fork=fork,
+                )
+                epic = (release, "")
             text = brief(
                 name=name,
                 pull=pull,
                 issue=issue,
                 head=head,
                 base=base,
-                digest=digest,
                 note=note,
                 token=token,
-                # A pull request no Work owns has no issue: ``issue`` is the pull request.
                 copy=issue_copy(issue, facts),
-                epic=epic_copy(part, issue=issue, base=base),
-                strictness=strictness,
+                epic=epic,
             )
             try:
                 accepted, refusal = await self._start(self.kind, path, text, token)
@@ -700,8 +735,8 @@ class AgentReviewer:
         """Start the design reviewer of ``issue``'s comment ``design_url`` under ``token``,
         the Work Controller's ask (#5943): Codex on ``astra``'s account and model when given,
         else this reviewer's kind. It reads a throwaway checkout of the default branch, kept in
-        the ledger until the ask's record settles. A start tried again after a crash reuses
-        the checkout its ledger line names. Raises ``ReviewBusy`` and ``ReviewError`` as
+        the ledger until the ask's record settles. A start tried again after a crash goes on
+        as ``start``'s does. Raises ``ReviewBusy`` and ``ReviewError`` as
         ``start`` does."""
         repository, _, number = issue.partition("#")
         comment = design_url.rpartition("#issuecomment-")[2]
@@ -709,7 +744,9 @@ class AgentReviewer:
             raise ReviewError(f"cannot review the design {design_url!r} of {issue!r}")
         async with self._lock:
             running = await self.sweep()
-            line = next((x for x in running if x.get("token") == token), None)
+            if not self._unsent(token):
+                return Started((), f"the design {design_url} already has its reviewer")
+            line = self._own_line(running, token)
             if line is None and self._max is not None and len(running) >= self._max:
                 raise ReviewBusy(f"{len(running)} agent reviews already run (the cap)")
             copy = issue_copy(issue, await self._issue_facts(issue))
@@ -720,7 +757,7 @@ class AgentReviewer:
                 head = f"comment-{comment}"
                 line = {**_line(token, f"design:{issue}", head, path, root, self._clock())}
                 line["base"] = base
-                self._write([*[x for x in self._read() if x.get("token") != token], line])
+                self._keep(line)
             kind = CODEX if astra else self.kind
             name = NAMES[kind]
             text = design_brief(
@@ -744,21 +781,17 @@ class AgentReviewer:
         """A detached checkout of the default branch's tip, and that branch's name (#4332)."""
         root, repository = await self._code_root(repository, checkout)
         code, out = await self._git("ls-remote", "--symref", "origin", "HEAD", cwd=root)
+        if code == GIT_TIMED_OUT:
+            raise ReviewBusy(f"reading the default branch of {repository} timed out")
         found = re.search(r"^ref:\s+refs/heads/(\S+)\s+HEAD", out, re.M) if not code else None
         if found is None:
             raise ReviewError(f"could not read the default branch of {repository}: {out}")
         base = found.group(1)
-        code, out = await self._git(
-            "fetch", "-q", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}", cwd=root
+        await self._fetch(
+            root, f"{repository} {base}", f"+refs/heads/{base}:refs/remotes/origin/{base}"
         )
-        if code:
-            raise ReviewError(f"could not fetch {repository} {base}: {out}")
         path = root / ".worktrees" / f"design-{number}-{token_tag(token, 6)}"
-        code, out = await self._git(
-            "worktree", "add", "--detach", str(path), f"origin/{base}", cwd=root
-        )
-        if code:
-            raise ReviewError(f"could not check out {repository} {base}: {out}")
+        await self._add_worktree(root, path, f"origin/{base}", f"{repository} {base}")
         return path, root, base
 
     async def _code_root(self, issue_repository: str, checkout: str) -> tuple[Path, str]:
@@ -818,19 +851,37 @@ class AgentReviewer:
         root = await self._root_of(repository, pull)
         path = root / ".worktrees" / f"review-{number}-{head[:12]}-{token_tag(token, 6)}"
         refs = [f"pull/{number}/head"] + ([base] if base else [])
-        code, out = await self._git("fetch", "-q", "origin", *refs, cwd=root)
-        if code:
-            raise ReviewError(f"could not fetch {pull}: {out}")
+        await self._fetch(root, pull, *refs)
         if base:
             # ``origin/<base>`` is what the brief diffs against; a plain fetch of a named ref
             # updates it only where the remote's refspec covers it, so set it outright.
-            await self._git(
-                "fetch", "-q", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}", cwd=root
-            )
-        code, out = await self._git("worktree", "add", "--detach", str(path), head, cwd=root)
-        if code:
-            raise ReviewError(f"could not check out {pull} at {head[:7]}: {out}")
+            spec = f"+refs/heads/{base}:refs/remotes/origin/{base}"
+            code, _ = await self._git("fetch", "-q", "origin", spec, cwd=root)
+            if code == GIT_TIMED_OUT:
+                raise ReviewBusy(f"fetching {base} for {pull} timed out")
+        await self._add_worktree(root, path, head, f"{pull} at {head[:7]}")
         return path, root
+
+    async def _fetch(self, root: Path, what: str, *refs: str) -> None:
+        code, out = await self._git("fetch", "-q", "origin", *refs, cwd=root)
+        if code == GIT_TIMED_OUT:
+            raise ReviewBusy(f"fetching {what} timed out")
+        if code:
+            raise ReviewError(f"could not fetch {what}: {out}")
+
+    async def _add_worktree(self, root: Path, path: Path, commit: str, what: str) -> None:
+        """A detached checkout at ``path``, a name only this review's token gives. What is
+        there already is this same start, cut off before its ledger line (#6764): git keeps a
+        half-made one locked, and listed when its folder is gone, hence each second ``--force``."""
+        if path.exists():
+            await self._git("worktree", "remove", "--force", "--force", str(path), cwd=root)
+        code, out = await self._git(
+            "worktree", "add", "--force", "--force", "--detach", str(path), commit, cwd=root
+        )
+        if code == GIT_TIMED_OUT:
+            raise ReviewBusy(f"checking out {what} timed out")
+        if code:
+            raise ReviewError(f"could not check out {what}: {out}")
 
 
 _ORIGIN_RE = re.compile(r"github\.com[:/]+(?P<repository>[^/\s]+/[^/\s]+?)(?:\.git)?/?$")

@@ -19,7 +19,8 @@ file does not parse; the deploy then assumes the runtime moved.
 
 ``--services`` lists the services process's files instead (#4016): the Work router and the
 merge release, which the deploy restarts after the web when one of them moved. The projects'
-settings files are among them, as the process reads their labels when it starts (#4794).
+settings files are among them, as the process reads their labels when it starts (#4794),
+and the rule folder, which it writes a Work's first message from.
 
 Usage: runtime_paths.py [--services] [REPO]   (defaults to this script's repository)
 """
@@ -37,6 +38,7 @@ SRC = Path("src")
 FIXED = (
     "pyproject.toml",
     "uv.lock",
+    ".python-version",  # another Python rebuilds the environment it runs from
     "systemd/agentdeck-codex.service",
     "src/agentdeck/__main__.py",
 )
@@ -60,6 +62,7 @@ ROOTS = (
 SERVICES_FIXED = (
     "pyproject.toml",
     "uv.lock",
+    ".python-version",  # another Python rebuilds the environment it runs from
     "systemd/agentdeck-services.service",
     "src/agentdeck/__main__.py",
 )
@@ -139,7 +142,9 @@ def main(argv: list[str]) -> int:
         paths = runtime_paths(repo.resolve(), roots, fixed)
         if services:
             manifests = sorted(repo.glob("poller/manifests/*/poller.toml"))
-            paths += [str(path.relative_to(repo)) for path in manifests]
+            # A Work's first message is made from the rules, read once a process (#6675).
+            rules = sorted(repo.glob("src/agentdeck/agent_guide/rules/**/*.txt"))
+            paths += [str(path.relative_to(repo)) for path in (*manifests, *rules)]
     except (OSError, SyntaxError, ValueError) as exc:
         print(f"runtime_paths: {exc}", file=sys.stderr)
         return 1

@@ -1,156 +1,26 @@
-{# The Work-first front page's live parts (#2219), most needing the owner first (#3818,
-   replacing #3578's): `starred` (every starred Work, each also in its own group, #4121, #4745),
-   `opened` (the Works last opened, each also in its own group, #4962), `needs` (Needs answer), `release`, `stuck`, `active`, `cleanup` (Issue
-   closed, Not started), `waiting`, `live`, `finished`, `parked` (#4305), `stopped`, `created` (one page of Recently created, #5064). `part` picks one. The
-   Work lists are keyed rows that `work_list.js`
-   swaps by `data-work-id` and `data-work-rev`, so an unchanged row keeps focus; each part
-   draws its own header, so its count moves with the push that changed it. `summary` is the
-   counts line at the top and `board` the footer. A row says what the Work is and what it
-   waits on in a line; every action is on the Work page, except Finish on a Work
-   whose issue closed (#2510), not_live ones too (#4126), and Start agent on one no agent works
-   on (#3558). A row names the chat its Work opens into, and a phone opens that chat instead of the Work page (#2512, `session_navigation.js`). The title
-   shows in full and the detail line wraps (#3386); age and repo# end the detail line, and the side column is
-   only for a row's one button (#2526). A Work idle over 48 h is one line, its title cut short
-   and its age in days, with no detail or button (#4633); Show older keeps whole rows. #}
+{# The Works as the pages beside the chats list draw them: `inbox` and `inbox_rest` (the Inbox's
+   cards, #5349, and its counts), `older` (one page of Show older and the search under the chats
+   list, #4289) and `board` (the chats page's footer links). `part` picks one. The Inbox's cards
+   are keyed by `data-work-id` and `data-work-rev`, which `work_list.js` swaps by, so an
+   unchanged card keeps focus and what is typed in it. #}
 {%- set front = work_overview.front if work_overview is not none else none -%}
 {%- from "partials/work_actions.html" import control -%}
-{%- from "partials/work_macros.html" import size, diff_icon, use_dot -%}
+{%- from "partials/work_macros.html" import size, diff_icon, last_known -%}
 {%- macro ref(item) -%}{{ item.number if front.one_repository else item.source }}{%- endmacro -%}
-{%- macro age(card, finished=false) -%}
-{#- A finished row is dated by when the Work finished, not when its chats last moved; one a
-    chat carried on in says when that chat moved instead (#2357). -#}
-{%- set when = card.finished_at if finished and card.finished_at else card.last_activity %}
+{%- macro age(card) -%}
+{%- set when = card.last_activity %}
 {%- if when %}<time class="fr-age" datetime="{{ when.isoformat() }}" data-activity-age>{{ when | reltime_ago }}</time>{% endif %}
-{%- endmacro -%}
-{%- macro active(item, finished=false) -%}
-{#- The time the row's age shows, a finished row's carried-on chat included: the project
-    tabs put the project with the newest first (#3399). -#}
-{%- set card = item.card -%}
-{%- set when = (item.continued or card.finished_at or card.last_activity) if finished else card.last_activity %}
-{%- if when %} data-work-active="{{ when.isoformat() }}"{% endif %}
-{%- endmacro -%}
-{%- macro head(key, label, count, note="", link="", new=0, keep=false, finishable=0) -%}
-{#- Every header folds its group (#2283): `work_list.js` keeps the folded keys in localStorage,
-    and a folded group still shows its count, NEW pill and note. #}
-<h3 class="fr-group fr-group-{{ key }}" id="front-group-{{ key }}" data-front-group="{{ key }}"{% if keep %} data-front-keep{% endif %}><span class="fr-group-mark" aria-hidden="true"></span><span class="fr-group-label">{{ label }}</span> <span class="fr-group-count">{{ count }}</span>
-  {%- if new %}<span class="fr-new" data-front-new="{{ new }}">{{ new }} new</span>{% endif %}
-  {%- if link %}<a class="fr-group-note" href="{{ link }}"{% if note == "All Works" %} data-all-works{% endif %}>{{ note }}</a>{% elif note %}<span class="fr-group-note">{{ note }}</span>{% endif -%}
-  {#- Finish all (#4623), Issue closed only; its form is outside the rows a push replaces. #}
-  {%- if key == "issue_closed" %}<button type="submit" form="front-finish-all" class="fr-action fr-finish-all" data-finish-all{% if finishable < 2 %} hidden{% endif %}>Finish all</button>{% endif %}
-  <button type="button" class="fr-chev" data-front-toggle="{{ key }}" aria-expanded="true" aria-label="Show or hide {{ label }}"></button></h3>
-{%- endmacro -%}
-{%- macro title(item) -%}
-{#- A starred Work (#3116) leads its title with a star, inside it so it adds no line. -#}
-{%- set star %}{% if item.card.starred %}<span class="fr-star" role="img" aria-label="starred" title="Starred: goes ahead in every queue">★</span>{% endif %}{% endset -%}
-{#- Steps its agent left for a person (#5039): a count before the name, so a cut title keeps it. -#}
-{%- set person %}{% if item.card.for_person %}<span class="fr-person" role="img" aria-label="{{ item.card.for_person }} for you" title="{{ item.card.for_person }} for you, in its chat">✋{{ item.card.for_person_count }}</span>{% endif %}{% endset -%}
-{#- An unseen Work (#2283) says so with weight and a dot as well as its row's colour. -#}
-{#- A wayfinder map's row (#3696) goes by the map issue's own title, not its chat's name. -#}
-{%- set name = item.map.title if item.map else item.card.title -%}
-{#- Its emoji (#4969), to find the row at a glance; inside the title so it adds no line. -#}
-{%- set emoji %}{% if item.card.emoji %}<span class="fr-emoji" aria-hidden="true">{{ item.card.emoji }}</span>{% endif %}{% endset -%}
-{%- if item.unseen %}<span class="fr-title-line"><span class="fr-title">{{ emoji }}{{ diff_icon(item.card) }}{{ star }}{{ person }}{{ name }}</span><span class="fr-dot" role="img" aria-label="new" title="New since you last opened it"></span></span>
-{%- else %}<span class="fr-title">{{ emoji }}{{ diff_icon(item.card) }}{{ star }}{{ person }}{{ name }}</span>{% endif -%}
-{%- endmacro -%}
-{%- macro idle_age(item) -%}
-{#- The days are in the row's revision, so the row redraws when they change. -#}
-<span class="fr-idle-age">{{ item.idle_days }}d</span>
-{%- endmacro -%}
-{%- macro room(side) -%}
-{#- The place the row's buttons take at the end of its detail line (#4210): the same labels,
-    unseen, floated right like the age, so the line wraps around them exactly. -#}
-{%- if side %}<span class="fr-room" aria-hidden="true">{% for button in side %}<span class="fr-action">{{ button.label }}</span>{% endfor %}</span>{% endif -%}
 {%- endmacro -%}
 {%- macro row_chat(item) -%}
 {#- The chat a phone opens from a row (#2512). A parent issue's row, an epic or a map, always
     opens its own, also while a sub-issue needs the person (#6230). -#}
 {%- if item.card.chat_href %} data-chat-href="{{ item.card.chat_href }}"{% endif %}
 {%- endmacro -%}
-{%- macro row(item, group="", older=false) -%}
-{#- A Recently created row (#5064) is a way to the Work, like Show older's: no buttons. -#}
-{%- set bare = group == "created" -%}
-{%- set card = item.card -%}
-{%- set op = item.attention -%}
-{#- Starred, Recently opened and Recently created mix every category under one header, so
-    their rows name their own (#4121, #4962, #5064). -#}
-{%- set mixed = group in ("starred", "opened", "created") -%}
-{%- set named = op and (mixed or item.lead) -%}
-{#- The row's buttons (#4210): drawn over the end of its detail line, where `room` keeps their
-    place, so they neither narrow the text nor add a line of their own. -#}
-{#- An older row under Show older (#4289) has no buttons: it is off the front page already,
-    and every action is on its Work page. -#}
-{%- set idle = item.idle_days and not older -%}
-{%- if older or idle or bare %}{% set side = [] %}
-{%- elif item.testing %}{% set side = [] %}
-{#- A Controller Work's Merge (#5826), as the rows above offer theirs. -#}
-{%- elif item.controlled %}{% set side = item.controlled %}
-{%- elif op and op.category == "unstarted" %}
-  {%- set side = item.buttons | selectattr("action", "equalto", "start") | list %}
-{%- elif op and op.category == "issue_closed" %}{% set side = [item.finish] %}
-{%- else %}{% set side = [] %}{% endif -%}
-{#- A Needs you row opens its Work page or chat, as before #5341: answering in place and Later
-    are the Inbox page's (#5349, `card` below). -#}
-<article class="fr fr-{{ item.section }} fr-tone-{{ item.status.tone }}{% if op %} fr-cat-{{ op.category }}{% endif %}{% if item.unseen %} fr-unseen{% endif %}{% if item.continued and card.working_count %} fr-chatting{% endif %}{% if idle %} fr-idle{% endif %}"
-         data-work-id="{{ card.work_id }}" data-work-rev="{{ item.revision }}"
-         data-front-section="{{ item.section }}" data-wd-tone="{{ item.status.tone }}"
-         {%- if card.project %} data-work-project="{{ card.project }}"{% endif %}
-         {%- if group %} data-front-in="{{ group }}"{% endif %}
-         {%- if group == "issue_closed" and item.finish_all_id and not item.starred %} data-finish-id="{{ item.finish_all_id }}"{% endif %}
-         {%- if item.stopped_at %} data-work-stopped="{{ item.stopped_at.isoformat() }}"{% endif %}
-         {%- if not older %}{{ active(item, finished=item.section == "finished") }}{% endif %}
-         {%- if item.unseen %} data-work-unseen="{{ item.stopped_at.isoformat() if item.stopped_at else '' }}"{% endif %}
-         {%- if op %} data-op-category="{{ op.category }}" data-op-actions="{{ op.actions | join(' ') }}"{% endif %}
->
-  <span class="fr-mark" aria-hidden="true">{{ item.glyph if op else "" }}</span>
-  <a class="fr-body" href="{{ card.href }}" title="{{ card.source_label }}"
-     {#- An older row opens its Work page on a phone too (#4289). #}
-     {%- if not older %}{{ row_chat(item) }}{% endif %}>
-    {{ title(item) }}
-    {%- if idle %}{{ idle_age(item) }}
-    {%- elif item.section == "finished" or older %}
-    {#- An older row whose issue is still open (#4289): idle a week, so it left the page. -#}
-    <span class="fr-line"><span class="fr-what">{% if mixed %}<span class="fr-headline">Finished</span> · {% endif %}<span class="fr-source">{{ ref(item) }}</span>{% if older and card.work_id in older_open %} · <span data-older-open>issue open</span>{% elif item.reason and item.section == "finished" %} · merged{% endif %} ·
-      {#- Size does not expire, and waking a finished Work's chat is what it warns about (#4168). #}
-      {%- if item.continued %} {{ use_dot(card.use) }}chat <time class="fr-age" datetime="{{ item.continued.isoformat() }}" data-activity-age>{{ item.continued | reltime_ago }}</time>
-      {%- else %} {{ use_dot(card.use) }}{{ age(card, finished=true) }}{% endif %}</span>{{ room(side) }}</span>
-    {%- else %}
-    <span class="fr-line"><span class="fr-what">
-      {%- if named %}<span class="fr-headline">{{ item.headline }}</span>{% if item.line or card.staging %} · {% endif %}
-      {%- elif not op %}<span class="fr-headline">{{ item.status.headline }}</span>{% if item.line or card.staging %} · {% endif %}{% endif -%}
-      {#- Staging already runs every open pull request's head (#3180): said before the reason,
-          which the row may cut short; the links are on the Work page. -#}
-      {%- if card.staging %}<span class="fr-staging" data-work-staging>ready to test</span>{% if item.line %} · {% endif %}{% endif -%}
-      {#- A map leads with its leading ticket's question, by the question's own name (#3696). -#}
-      {%- set asked = item.asked -%}
-      {%- set said = item.line or asked or named or not op %}<span class="fr-reason{% if asked %} fr-asks{% endif %}">{{ item.display_line }}</span>{{ size(card, lead=said) }}</span>
-      {#- The buttons' place ends the age's float, so both always share the last line. -#}
-      {%- if not (op and op.category == "issue_closed") %}<span class="fr-when">{{ use_dot(card.use) }}{{ age(card) }}<span class="fr-source fr-ref">{{ ref(item) }}</span>{{ room(side) }}</span>
-      {%- elif card.use %}<span class="fr-when">{{ use_dot(card.use) }}{{ room(side) }}</span>
-      {%- else %}{{ room(side) }}{% endif -%}
-    </span>
-    {%- endif %}
-  </a>
-  {%- if item.progress and not idle %}
-  {#- A parent issue's row (#3622): how far its sub-issues are, a line of its own. When the row
-      shows a child's state, the line opens that child's Work, one tap from its question. #}
-  {#- A map's line opens its first waiting question's chat, at its form (#3696). -#}
-  {%- if item.map and item.map.questions %}{% set first = item.map.questions[0] %}<a class="fr-tree" href="{{ first.href }}" data-work-tree="{{ first.work_id }}">{{ item.progress }} &rarr;</a>
-  {%- elif item.lead %}<a class="fr-tree" href="{{ item.lead.card.href }}" data-work-tree="{{ item.lead.card.work_id }}">{{ item.progress }} &rarr;</a>
-  {%- else %}<span class="fr-tree" data-work-tree>{{ item.progress }}</span>{% endif %}
-  {%- endif %}
-  {%- if older or idle or bare or item.testing %}
-  {%- elif item.controlled %}
-  <span class="fr-side">{% for button in item.controlled %}{{ control(item.actor, button) }}{% endfor %}</span>
-  {%- elif side %}
-  <span class="fr-side">{{ control(item.actor, side[0]) }}</span>
-  {%- endif %}
-</article>
-{%- endmacro -%}
 {%- macro card(item) -%}
-{#- An Inbox card (#5349, `/inbox`): keyed like the front page's row, so the keyed swap and
+{#- An Inbox card (#5349, `/inbox`): keyed by the Work, so the keyed swap and
     `inbox_rows.js` keep an open card and what is typed in it. Tapping the head opens it in
-    place (`/works/<id>/inbox`). A folded parent's or a map's card does not: like its
-    front-page row, its head opens its own chat on a phone (or its Work page), and its
+    place (`/works/<id>/inbox`). A folded parent's or a map's card does not:
+    its head opens its own chat on a phone (or its Work page), and its
     progress line opens the child or question it waits on. Every card has a Later button
     (`/works/<id>/later`, #6113), which on a parent's puts off every part that waits. The title
     and line carry the row's marks. The Work's own writes (Merge, Finish, Start agent, Close issue...) sit on the
@@ -177,7 +47,7 @@
     {#- The marks and size go before the reason, and the line may take two lines, so a long
         reason never cuts them and a long size leaves the reason room. An open card hides only
         the reason, which its panel mostly says, and keeps the size (#5349). #}
-    <span class="ib-line"><span class="fr-source">{{ ref(item) }}</span>
+    <span class="ib-line">{{ last_known(item.old_since) }}<span class="fr-source">{{ ref(item) }}</span>
       {%- if item.lead %} · <span class="fr-headline">{{ item.headline }}</span>{% endif %}
       {%- if card.staging %} · <span class="fr-staging" data-work-staging>ready to test</span>{% endif %}{{ size(card, lead=true) }}
       {%- if asked or item.line %}<span class="ib-reason"> · <span class="fr-reason{% if asked %} fr-asks{% endif %}">{{ item.display_line }}</span></span>{% endif %}</span>
@@ -204,87 +74,7 @@
     every tab, and a placeholder on a stream that already sent it. -#}
 {%- if row_html is defined and row_html %}{{ row_html(m, item, **kwargs) }}{% else %}{{ m(item, **kwargs) }}{% endif -%}
 {%- endmacro -%}
-{%- macro needs_groups(groups) -%}
-{#- Needs you groups (#3578): one live part's (#5131), or a whole place's. -#}
-{%- for group in groups %}
-{{ head(group.category, group.label, group.rows | length, note=group.note, new=group.new,
-         finishable=group.rows | selectattr("finish_all_id") | rejectattr("starred") | list | length if group.category == "issue_closed" else 0) }}
-{%- for item in group.rows %}
-{{ put(row, item, group=group.category) }}
-{%- endfor %}
-{%- endfor %}
-{%- endmacro -%}
-{%- macro stopped_row(item) -%}
-{#- A Recently stopped row (#2283): where the Work landed, and no buttons; the row opens the
-    Work. The same Work is also a row in that category. Its age is the Work's last activity,
-    like every other row and the Work page, not when it stopped: a stop never moves, so the
-    row read as a last activity that did not update (#2397). -#}
-{%- set card = item.card -%}
-{%- set op = item.attention -%}
-<article class="fr fr-stopped{% if op %} fr-cat-{{ op.category }}{% endif %}{% if item.unseen %} fr-unseen{% endif %}{% if item.idle_days %} fr-idle{% endif %}"
-         data-work-id="{{ card.work_id }}" data-work-rev="{{ item.revision }}"
-         data-front-section="stopped" data-front-in="stopped"
-         {%- if item.stopped_at %} data-work-stopped="{{ item.stopped_at.isoformat() }}"{% endif %}
-         {{- active(item) }}
-         {%- if card.project %} data-work-project="{{ card.project }}"{% endif %}
-         {%- if item.unseen %} data-work-unseen="{{ item.stopped_at.isoformat() if item.stopped_at else '' }}"{% endif %}
-         {%- if op %} data-op-category="{{ op.category }}"{% endif %}>
-  <span class="fr-mark" aria-hidden="true">{{ item.glyph }}</span>
-  <a class="fr-body" href="{{ card.href }}" title="{{ card.source_label }}"{{ row_chat(item) }}>
-    {{ title(item) }}
-    {%- if item.idle_days %}{{ idle_age(item) }}
-    {%- else %}
-    <span class="fr-line"><span class="fr-what">&rarr; <span class="fr-landed" data-front-landed>{{ item.headline if op else "Needs you" }}</span>{% set said = item.display_line %}{% if said %} · {{ said }}{% endif %}</span>
-      <span class="fr-when">{{ use_dot(card.use) }}{{ age(card) }}<span class="fr-source fr-ref">{{ ref(item) }}</span></span></span>
-    {%- endif %}
-  </a>
-</article>
-{%- endmacro -%}
-
-{%- if front is none and part != "board" %}
-{%- if part == "summary" %}<span role="status">Loading Works…</span>{% endif %}
-{%- elif part == "summary" %}
-{#- Each count carries its count per project, so a project the reader hides (#2311,
-    `work_list.js`) leaves the counts too; a word that changes with the count carries both. #}
-{#- Each count is a link to what it counts (#5324, `front_filters.js`): the groups it adds up,
-    the first one shown taken, or for "new" the first new row; the href is the first group. #}
-{%- set by_project = front.summary_by_project %}
-{%- for key, count, words in front.summary %}
-{%- set plural = front.summary_plurals.get(key) %}
-{%- set jump = front_jumps.get(key, "") %}
-<a class="fs-item fs-{{ key }}" href="#{{ 'front-starred' if jump == 'new' else 'front-group-' ~ jump.split(' ')[0] }}" data-front-jump="{{ jump }}" data-front-summary="{{ key }}" data-by-project='{{ by_project.get(key, {}) | tojson }}'><span class="fs-mark" aria-hidden="true"></span><b>{{ count }}</b> <span class="fs-words"{% if plural %} data-one="{{ plural[0] }}" data-many="{{ plural[1] }}"{% endif %}>{{ words }}</span></a>
-{%- endfor %}
-
-{%- elif part == "starred" %}
-{#- Every starred Work, whatever it is doing (#4121); its own group lists it too (#4745). Its header and rows take no height while nothing is starred. #}
-{%- if front.starred %}
-{{ head("starred", "Starred", front.starred | length, new=front.starred_new) }}
-{%- endif %}
-{%- for item in front.starred %}
-{{ put(row, item, group="starred") }}
-{%- endfor %}
-
-{%- elif part == "opened" %}
-{#- The Works a person last opened, newest first (#4962, `opened_rows`): a way back, each
-    also in its own group. Its header and rows take no height while nothing is listed. #}
-{%- set items = opened_rows if opened_rows is defined else () %}
-{%- if items %}
-{{ head("opened", "Recently opened", items | length) }}
-{%- endif %}
-{%- for item in items %}
-{{ put(row, item, group="opened") }}
-{%- endfor %}
-
-{%- elif part in front_group_parts or part in ("needs", "release", "stuck", "cleanup") %}
-{#- One Needs you group, the page's live part (#5131); the first part also says when nothing
-    needs you. A place's name (`needs` for `start`) draws all its groups at once. #}
-{%- if part in front_group_parts %}{{ needs_groups(front.groups_of(part)) }}
-{%- else %}{{ needs_groups(front.groups_in("start" if part == "needs" else part)) }}{% endif %}
-{%- if not front.groups and part in ("needs", place_groups["start"][0]) %}
-<p class="front-empty" data-front-empty>Nothing needs you</p>
-{%- endif %}
-
-{%- elif part == "inbox" %}
+{%- if part == "inbox" %}
 {#- The Inbox page's list (#5349): every Needs you group, its heading a keyed item too, so a
     push that changes no count keeps it, then its cards. -#}
 {%- for group in front.groups %}
@@ -297,11 +87,10 @@
 {%- endfor %}
 
 {%- elif part == "inbox_rest" %}
-{#- The rest of the deck under the Inbox (#5349): a count per front-page group, each a link
-    to that group. -#}
+{#- The rest of the deck under the Inbox (#5349): a count per group, each a link to
+    the chats list with only that group. -#}
 {%- set rest = [
   ("working", "working now", front.active), ("waiting", "waiting", front.waiting),
-  ("testing", "in testing", front.testing), ("live", "live checking", front.live),
   ("parked", "parked", front.parked), ("finished", "finished in 24 h", front.recent),
 ] %}
 <span>Also on the deck:</span>
@@ -310,110 +99,26 @@
 {%- endfor %}
 <a class="chip ib-chip" href="/">Front page</a>
 
-{%- elif part == "live" %}
-{%- set items = front.live %}
-{%- if items %}
-{{ head("live", "Live checking", items | length, "merged; the agent checks it live") }}
-{%- endif %}
-{%- for item in items %}
-{{ put(row, item, group="live") }}
-{%- endfor %}
-
-{%- elif part == "testing" %}
-{#- Ready, and a person tests it (#5109): outside Needs you, each row with Merge (#5225). -#}
-{%- set items = front.testing %}
-{%- if items %}
-{{ head("testing", "In testing", items | length, "a person tests these; merge when they are done") }}
-{%- endif %}
-{%- for item in items %}
-{{ put(row, item, group="testing") }}
-{%- endfor %}
-
-{%- elif part == "parked" %}
-{#- The Works a person parked until they write (#4305), and those with a date (#5766): out of Waiting, which lists only what
-    something automatic moves on. Each row opens its chat for that message. #}
-{%- set items = front.parked %}
-{%- if items %}
-{{ head("parked", "Parked", items | length, "waits for its day or your message") }}
-{%- endif %}
-{%- for item in items %}
-{{ put(row, item, group="parked") }}
-{%- endfor %}
-
-{%- elif part == "active" %}
-{%- set items = front.active %}
-{%- if items %}
-{{ head("working", "Working now", items | length, "All Works", "/works") }}
-{%- endif %}
-{%- for item in items %}
-{{ put(row, item, group="working") }}
-{%- endfor %}
-{%- if front.active_more %}
-<p class="work-more" data-work-more data-front-in="working"><a href="/works" data-active-more>{{ front.active_more }} more active &rarr;</a></p>
-{%- endif %}
-
-{%- elif part == "waiting" %}
-{%- set items = front.waiting %}
-{%- if items %}
-{{ head("waiting", "Waiting", items | length, "on a review, job, blocker or deploy") }}
-{%- endif %}
-{%- for item in items %}
-{{ put(row, item, group="waiting") }}
-{%- endfor %}
-
-{%- elif part == "stopped" %}
-{%- if front.stopped %}
-{{ head("stopped", "Recently stopped", front.stopped | length, "where they landed", new=front.stopped_new) }}
-{%- endif %}
-{%- for item in front.stopped %}
-{{ put(stopped_row, item) }}
-{%- endfor %}
-
-{%- elif part == "finished" %}
-{#- Always drawn (#4289): Show older and the search (#4624) put older rows under it, which is how an older Work is found,
-    so the header stays even with nothing finished in the last 24 hours. -#}
-{%- set items = front.recent %}
-{{ head("finished", "Recently finished", items | length, keep=true) }}
-{%- for item in items %}
-{{ put(row, item, group="finished") }}
-{%- else %}
-<p class="front-empty" data-front-in="finished" data-front-quiet>Nothing finished in the last 24 hours</p>
-{%- endfor %}
-
 {%- elif part == "older" %}
 {#- One page of Show older (#4289, `routes_works.works_finished`): its rows, appended under the
     live ones, then the button for the next page, put back in its place out of band. -#}
-{%- if older_chats is defined and older_chats is not none %}
-{#- The chats front page's own look (#5763). #}
 {%- from "partials/chat_rows.html" import row as chat_row %}
 {%- for item in older_chats %}
 {{ chat_row(item, item.revision, older=true, open=item.work_id in older_open) }}
 {%- endfor %}
-{%- else %}
-{%- for item in older %}
-{{ row(item, group="older", older=true) }}
-{%- endfor %}
-{%- endif %}
 {%- if older_first %}
-{#- The search's current Works the page does not draw (#5885), past Working now's limit: put
+{#- The search's current Works the page does not draw (#5885): put
     in their own place beside the current rows, out of band; any other first page empties it. -#}
 <div class="front-rows front-found-rows" id="front-found-rows" hx-swap-oob="true">
-{%- if found_chats is defined and found_chats is not none %}
-{%- from "partials/chat_rows.html" import row as found_chat_row %}
 {%- for item in found_chats %}
-{{ found_chat_row(item, item.revision) }}
+{{ chat_row(item, item.revision) }}
 {%- endfor %}
-{%- else %}
-{%- for item in found or () %}
-{{ row(item, group="working") }}
-{%- endfor %}
-{%- endif %}
 {%- if found_more %}
 <p class="front-found-more" data-found-more>{{ found_more }} more current {{ "Work matches" if found_more == 1 else "Works match" }}: add a word</p>
 {%- endif %}
 </div>
 {%- endif %}
-{%- if not older and not older_cleared and older_first %}
+{%- if not older_chats and not older_cleared and older_first %}
 <p class="front-empty" data-older-none>{{ "No finished Work matches." if older_query else "No older Work." }}</p>
 {%- endif %}
 {%- if older_next %}
@@ -424,26 +129,6 @@
 {#- Hidden at the end, but still aimed at the list: a tab change shows it again (#4289). #}
 <button type="button" class="front-older-more" id="front-older-more" hx-swap-oob="true" hidden
         hx-target="#front-older-rows" hx-swap="beforeend" data-front-older-more>Show older</button>
-{%- endif %}
-
-{%- elif part == "created" %}
-{#- One page of Recently created (#5064, `routes_works.works_created`): its rows, appended in
-    order, then the header's count and the button for the next twenty, put back out of band. -#}
-{%- for item in created %}
-{{ row(item, group="created") }}
-{%- endfor %}
-{%- if not created and created_first %}
-<p class="front-empty" data-front-in="created" data-created-none>No Work yet.</p>
-{%- endif %}
-<span class="fr-group-count" id="front-created-count" hx-swap-oob="true">{{ created_count }}</span>
-{%- if created_next %}
-<button type="button" class="front-older-more" id="front-created-more" hx-swap-oob="true"
-        hx-get="{{ created_next }}" hx-target="#front-created-rows" hx-swap="beforeend"
-        data-front-created-more>Show 20 more</button>
-{%- else %}
-{#- Hidden at the end, but still aimed at the list: a tab change starts it over. #}
-<button type="button" class="front-older-more" id="front-created-more" hx-swap-oob="true" hidden
-        hx-target="#front-created-rows" hx-swap="beforeend" data-front-created-more>Show 20 more</button>
 {%- endif %}
 
 {%- elif part == "board" %}

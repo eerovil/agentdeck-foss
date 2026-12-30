@@ -102,13 +102,13 @@ def _source(request: Request, leg_keys: tuple[str, ...]) -> dict[str, Any] | Non
 def composer_target(request: Request, session_key: str) -> dict[str, str]:
     """Where text meant for ``session_key``'s chat waits to be sent, right now (#2485).
 
-    The chat's working leg owns the composer, and the composer keeps unsent text
-    under its own form path, so that is the key to write and the chat page the
-    place to open.
+    The composer keeps unsent text under the chat's first part, which stays the same when
+    the chat moves on (#6688), so that is the key to write and the chat page the place to open.
     """
     _account, target, _provider = resolve_current_leg(request, session_key)
+    first = get_state(request).chat_session_keys(target.key)[0]
     return {
-        "draft_key": f"agentdeck:message-draft:/sessions/{target.key}/inject",
+        "draft_key": f"agentdeck:message-draft:/sessions/{first}/inject",
         "url": get_state(request).chat_path_for_session(target.key),
     }
 
@@ -254,7 +254,6 @@ async def side_view_context(request: Request, session_key: str, side: SideChat) 
         "own_events": 0,
         "side_url": "",
         "start_message": "",
-        "side_display_state": "",
     }
     if side.state == "starting":
         start = side.start
@@ -264,8 +263,6 @@ async def side_view_context(request: Request, session_key: str, side: SideChat) 
         return context
     state = get_state(request)
     accounts = get_accounts(request)
-    shown = state.sessions.get(side.session_key)
-    context["side_display_state"] = shown.display_state if shown is not None else ""
     transcript = await load_chat_transcript(
         chat_keys=state.chat_session_keys(side.session_key),
         current_session_key=side.session_key,

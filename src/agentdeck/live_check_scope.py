@@ -3,9 +3,12 @@
 Two questions, both read from the merged files:
 
 - Is the merge docs or tests only (``docs_only``)? Then nothing runs differently live, and
-  the agent records ``nothing_to_check`` with no deploy wait. The set is a fixed list, never
-  "any Markdown file": the running deck reads some (``poller/builder/PLAYBOOK.md``), and the
-  deploy installs ``docs/agents/lessons.md`` into every agent's guide.
+  the agent records ``nothing_to_check`` with no deploy wait. The deck does not call it:
+  the merge message (``policy.NOTHING_LIVE_TEXT``) names the same paths, and the tests keep
+  the two alike and fail when the running deck starts to read one (#6717). The set is
+  a fixed list, never "any Markdown file": the running deck reads some
+  (``poller/builder/PLAYBOOK.md``), and the deploy installs ``docs/agents/lessons.md`` into
+  every agent's guide.
 - Which of this deck's processes loads it (``loading_processes``)? The same import walk the
   deploy runs (``scripts/runtime_paths.py``), on the merge commit's own tree, so a change
   that makes an existing module runtime-loaded is named as the runtime's (#2835). It runs

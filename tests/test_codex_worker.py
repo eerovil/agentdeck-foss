@@ -46,7 +46,18 @@ async def test_keyed_codex_worker_persists_lineage_and_queues_followups(tmp_path
         state_dir=tmp_path / "state",
         bind_session_token=lambda token, key: bound.append((token, key)),
     )
-    assert bound[-1] == ("token-1", "codex:codex:thread-1")
+    assert bound == [("token-1", "codex:codex:thread-1")] * 2
+    # #6753: one the database already holds is not saved again; one it has elsewhere is.
+    for held, saves in [("codex:codex:thread-1", 0), ("codex:codex:thread-0", 1)]:
+        again = []
+        CodexWorkerHost(
+            _account(tmp_path),
+            client,
+            state_dir=tmp_path / "state",
+            bind_session_token=lambda token, key, again=again: again.append((token, key)),
+            settled_session_tokens=lambda held=held: {"token-1": held},
+        )
+        assert again == [("token-1", "codex:codex:thread-1")] * saves
     client.adopt_owned.assert_called_with({"thread-1"})
     queued = await second.deliver(
         "owner/repo#12",

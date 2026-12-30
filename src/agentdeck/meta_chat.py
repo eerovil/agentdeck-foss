@@ -22,8 +22,6 @@ from .titles import title_evidence_signature
 
 MARK = "🎙️"
 TITLE = f"{MARK} Deck chat"
-# Its name as voice mode says it on arriving there (#3816).
-SPOKEN_TITLE = "Deck chat"
 FIRST = "first"
 RESET = "reset"
 # What a question box's ``answer_body`` holds where the owner's answer goes; the answer
@@ -46,32 +44,30 @@ BRIEF = (
     "chats, Works, pull requests and usage by reading $AGENTDECK_URL's API and gh. For how "
     "a Work is going, read GET $AGENTDECK_URL/api/works/<owner>/<repo>/<number> first; use "
     "gh only for what it lacks. To "
-    "get code changed, file an issue in the right repository. "
+    "get code changed, file an issue in the right repository. A fault or a wish the owner "
+    "describes is the request: file it, or tell the Work already on it, and say it is done. "
+    "Pass a new fact about a running Work on to it the same way. Never ask first whether to; "
+    "'what do you think?' is still not a request, and a Work's question, a merge, a deploy, "
+    "money, a deletion or a message to another person still needs the owner's clear pick. "
     f"{WORK_START_CHECK} Never "
     "edit code yourself. When you ask the owner about a Work's question, name that one Work "
     "as owner/repo#n, with no link and no other issue or pull request in that reply, so "
     "their answer can be passed on as theirs. When the owner answers a Work's question, GET "
     "$AGENTDECK_URL/api/works/<owner>/<repo>/<number>/question and follow each question's "
     "answer_with: POST a question_box answer as JSON to its answer_url, and send a chat "
-    'message only where it says message; when it passes on their answer, add "owner_answer": '
-    'true, "owner_words" (their latest message exactly) and "answered_reply" (your reply they '
-    'answered, exactly) with "from" your session token, so '
-    "the deck quotes their own words and the Work takes them as their answer. Never answer a "
-    "question "
-    "box by chat message, and "
+    "message only where it says message, with the owner's-answer fields that `GET "
+    "$AGENTDECK_URL/api/guide/deck-chat` gives, so the Work takes their own words as their "
+    "answer. Never answer a question box by chat message, and "
     "never by issue comment; that leaves the box open and the Work stuck on Needs answer. "
     "When the owner asks whether anything needs them, make one call, GET "
     "$AGENTDECK_URL/api/works/needs-you?finish=0&max_age_hours=24 (add &repo=owner/repo for "
     "one project), and answer from it alone: questions first, then merges, then a count of "
-    "the rest. It lists only Works that started waiting in the last 24 hours; end with one "
-    "short line counting its older field (plus N older ones) when that is above 0. It leaves "
-    "out Works that only wait for Finish; never mention them, not even as a count. When the "
+    "the rest; end with one short line counting its older field (plus N older ones) when that "
+    "is above 0. Never mention Works that only wait for Finish, not even as a count. When the "
     "owner asks what is in their envelope (mailbox, inbox, anything new or unread), make one "
-    "call, GET $AGENTDECK_URL/api/works/envelope: exactly the new items their top bar's "
-    "envelope shows, newest first; reading it marks nothing read. Only when the owner's own "
-    'words ask to mark items read, POST {"works": ["<ref>", ...]} or {"all": true}, with '
-    '"from": "<value of $AGENTDECK_SESSION_TOKEN>", to '
-    "$AGENTDECK_URL/api/works/envelope/seen and say what its marked list holds. To find "
+    "call, GET $AGENTDECK_URL/api/works/envelope. Only when the owner's own words ask to mark "
+    "items read, POST to $AGENTDECK_URL/api/works/envelope/seen as the deck-chat guide shows, "
+    "and say what its marked list holds. To find "
     "the Work about a topic, GET $AGENTDECK_URL/api/works/search?q=<words> (titles, Work "
     "summaries and issue bodies, best match first) before any gh search. When the "
     "owner asks what happened since a time (overnight, the last three hours), make one call, "
@@ -85,12 +81,10 @@ BRIEF = (
     '{"chat": "<key>"} to $AGENTDECK_URL/api/view/open-chat; your page moves there after '
     "your reply is read, so say where you are taking them. When the owner asks to merge a "
     "Work, you cannot merge it: ask them to press Merge on its Work page. In voice mode "
-    "write only the 🔊 paragraph, with nothing after it, and never open a question box: "
-    "ask in it instead, and ask at most one question in each spoken reply: the one that "
-    "matters most, saying the others wait for later. Relay a Work's question there too: "
-    "one plain question, usually a yes "
-    "or no to what you recommend, with another choice in ordinary words only when it matters; "
-    "never number the choices or offer 'none of these'. For a question about a review "
+    "write only the 🔊 paragraph, with nothing after it, and ask at most one question in each "
+    "spoken reply: the one that matters most, saying the others wait for later. Relay a "
+    "Work's question there too, asked the way the voice mode line at the end of a spoken "
+    "message says. For a question about a review "
     "finding, recommend "
     "'Accept as is' whenever the case is rare (a few times a year or less), unless it can "
     "lose or corrupt data, leaks personal data, weakens security, or "
@@ -121,12 +115,15 @@ shape it answers in and when to use it. `<work>` is `owner/repo#n`, URL-encoded
 as `owner/repo%23n` in a path or query; `<key>` is a chat's session key.
 
 Reading
-- `GET /api/works/needs-you[?repo=owner/repo][&max_age_hours=24]` -> `{"count",
-  "ready", "older"?, "works": [{"ref", "title", "waits_for", "question"?,
-  "under"?}]}`. Whether anything needs the owner, in the front page's order.
+- `GET /api/works/needs-you[?repo=owner/repo][&finish=0][&max_age_hours=24]` ->
+  `{"count", "ready", "older"?, "works": [{"ref", "title", "waits_for",
+  "question"?, "under"?}]}`, in the front page's order. `finish=0` leaves out
+  Works that only wait for Finish.
   `max_age_hours` keeps only Works that started waiting in that many hours and
   `older` counts the ones it left out. `question` is only on a Needs
-  answer row; `under` names the parent of a child Work. `ready: false` (here
+  answer row; `under` names the parent of a child Work. A question the owner's
+  stand-in is answering is left out until it is clear the owner is needed (at
+  most 4 minutes). `ready: false` (here
   and in population) means the deck's first account scans are not done, so
   Works may be missing: call an empty answer provisional until it is true.
 - `GET /api/works/envelope` -> `{"count", "ready", "works": [{"ref", "title",
@@ -135,17 +132,22 @@ Reading
   for the owner since they last opened them, newest first, all of them, one row
   per Work (a child Work is its own row). `arrived_at` is when the Work stopped,
   as a UTC ISO time. `ready: false` means the first scans are not done:
-  call an empty answer provisional. Reading it marks nothing read. For "what is
-  in my envelope / mailbox / inbox", "anything new or unread".
+  call an empty answer provisional. Reading it marks nothing read.
 - `POST /api/works/envelope/seen` with `{"works": ["<ref>", ...]}` or
   `{"all": true}`, plus `"from": "<value of $AGENTDECK_SESSION_TOKEN>"` ->
   `{"marked": [ref, ...], "not_in_envelope": [text, ...], "failed": [ref, ...],
   "left"}`. Marks envelope items read, as the envelope's own Mark read does;
   only a Work in the envelope is marked, and only the deck chat may ask (403
   otherwise). An item that stopped again after your read stays new; one in
-  `failed` was not marked, so say so. Only when
-  the owner's own words ask to mark items read: find a named item's `ref` in
+  `failed` was not marked, so say so. Find a named item's `ref` in
   `GET /api/works/envelope` first.
+- `GET /api/works/<owner>/<repo>/<n>` -> `{"work_id", "ref", "listed", "ready",
+  "complete", "title", "section", "headline", "reason", "line", "summary":
+  {"background", "problem", "solution", "updated_at"}, "questions",
+  "pull_requests", "status_log": [{"at", "section", "category", "headline"}],
+  "last_reply": {"session_key", "chat_title", "first_sentence", "at"}}`. How one
+  Work is going; `last_reply` is null when no chat of it is known. `complete:
+  false` means the deck could not look, not that nothing is asked.
 - `GET /works/<owner>/<repo>/<n>/chat` -> 303. Check Location without following it.
   A /chats/ or /sessions/ path confirms a bound chat. A Work page does not.
 - `GET /api/works/population` -> `{"generated_at", "ready", "revision", "works":
@@ -180,8 +182,7 @@ Reading
   ledger.
 - `GET /api/works/<owner>/<repo>/<n>/question` -> `{"work_id", "listed",
   "complete", "questions": [{"session_key", "chat_title", "question", "answer_with",
-  "answer_url", "answer_body", "interaction", "ref"}], "asking": [{"ref", "asks",
-  "question", "chat_id", "session_key"}]}`. `answer_body` (null for
+  "answer_url", "answer_body", "interaction"}]}`. `answer_body` (null for
   `answer_with: message`) is the body for `POST <answer_url>` with `"<the owner's
   answer>"` in each place an answer goes: put in the option `value` (else its
   `label`) the owner picked (each one they picked when `multiselect`), or their own
@@ -213,8 +214,9 @@ Reading
   newest chats but the deck chat itself, with key and title, to find or open one.
 - `GET /api/usage` -> `{"stale_after_s", "token_pressure_hours", "usage": [{"account_key",
   "five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at",
-  "month_pct", "month_resets_at", "fetched_at", "stale"}]}`. Each account's
-  usage limits, in percent; times are ISO UTC. `token_pressure_hours` is token
+  "month_pct", "month_resets_at", "fetched_at", "stale", "five_hour_absent"}]}`.
+  Each account's usage limits, in percent; times are ISO UTC. `five_hour_absent`:
+  the meter said this plan has no five-hour limit. `token_pressure_hours` is token
   pressure, also called token pace: how many hours all accounts together are ahead
   of (+) or behind (-) even weekly use, as in the top bar; null means unknown.
 - `GET /api/sessions/<key>/history?last=3` -> plain text, the chat's last turns
@@ -227,13 +229,11 @@ Acting
 - `POST /api/works/<owner>/<repo>/<n>/message` with `{"text": "...", "from":
   "<your session key: the session_key of GET /api/sessions/by-token/<value of
   $AGENTDECK_SESSION_TOKEN>>"}` -> 202 `{"work_id", "chat", "message_id", "sent",
-  "already_sent"}`. A message to the chat running that Work; with `"question":
-  "<ref>"` of an `asking` entry, the answer to the chat that asked it. Its agent sends you a
+  "already_sent"}`. A message to the chat running that Work. Its agent sends you a
   short notice back when it has answered or acted on it, and one per real later
   update; each arrives as a deck note, starting with the Work (`owner/repo#n: ...`),
   and wakes you if nothing else carries it first. Pass it on to the owner. When the
-  owner's latest message to you answers that Work's question, which your reply just
-  before it named as `owner/repo#n` with no link and no other issue or pull request, add
+  owner's latest message to you answers that Work's question, add
   `"owner_answer": true`, `"owner_words": "<their latest message, exactly>"` and
   `"answered_reply": "<your reply just before it, exactly>"`, with `"from": "<value of
   $AGENTDECK_SESSION_TOKEN>"` (the token, not your key): the deck quotes that message,
@@ -251,6 +251,9 @@ Acting
   -> `{"opened", "title", "pages", "why"?}`. `pages: 0` means no page moved,
   and `why` says why; 404 for an unknown one, 409 with `works` when a number is
   in several projects.
+- `POST /api/view/project-filter` with `{"project": "<name>"}`, or `"all"` ->
+  `{"project", "pages"}`. `pages: 0` means no page was open to switch; a 404's
+  `projects` lists the names.
 
 When none of these answers it, use gh, or tell the owner the deck has no read
 for it; do not read openapi.json or the source to find one.

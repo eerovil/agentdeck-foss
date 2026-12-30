@@ -2,8 +2,7 @@
 
 {% block title %}Voice log{% endblock %}
 {% block body_class %}voice-log-page{% endblock %}
-{# What voice mode's fast agent heard and said in one chat (#3475), newest first.
-   Rendered once per load; nothing streams it. #}
+{# What was said by voice in one chat (#3475), newest first. Rendered once per load. #}
 {% block body_sse %}{% endblock %}
 {% block topbar_sse %} sse-connect="/events/topbar"{% endblock %}
 {% block topbar_nav %}<a class="back" href="/sessions/{{ session_key }}" aria-label="back to the chat">←</a>{% endblock %}
@@ -11,115 +10,17 @@
 {% block content %}
 <article class="voice-log">
   <h1>Voice log</h1>
-  <p class="voice-log-hint">What voice mode's fast helper heard, said and fixed, and what
-    the page then sent to this chat, newest first. "Sent" is saved when the page presses
-    Send; a send that then failed still shows here. Words heard but not sent show
-    as "not sent", with why.</p>
-  {% if summary %}
-  {# Where a voice turn's time goes (#4360): from the end of speech to the chat's answer
-     starting to play, part by part, over the recent timed phrases. #}
-  <section class="voice-log-timing-summary">
-    <h2>Response time</h2>
-    <p class="voice-log-hint">From when you stop talking to when the chat's answer starts
-      playing, or reaches the page when it is not read aloud, over the last
-      {{ summary_of }} timed phrases of this chat.</p>
-    <table>
-      <thead><tr><th>Part</th><th>Median</th><th>Slowest</th></tr></thead>
-      <tbody>
-      {% for row in summary %}
-      <tr{% if row.label == "Total" %} class="voice-log-timing-total"{% endif %}>
-        <td>{{ row.label }}</td>
-        <td>{{ "%.1f" | format(row.median / 1000) }} s</td>
-        <td>{{ "%.1f" | format(row.slowest / 1000) }} s</td>
-      </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% if early_summary %}
-    {# How the words were made, or why there was no early pass (#4540). #}
-    <table class="voice-log-early-summary">
-      <thead><tr><th>How the words were made</th><th>Phrases</th><th>Median</th></tr></thead>
-      <tbody>
-      {% for row in early_summary %}
-      <tr><td>{{ row.label }}</td><td>{{ row.count }}</td><td>{{ "%.1f" | format(row.median / 1000) }} s</td></tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% endif %}
-  </section>
-  {% endif %}
-  {% for phrase in phrases %}
-  {% if phrase.dropped is defined %}
-  {# Words the page heard and let go of without sending, and why (#4825). #}
-  <section class="voice-log-phrase voice-log-dropped" data-outcome="dropped">
-    <div class="voice-log-when">{{ phrase.when }} · <strong>not sent</strong>: {{ phrase.why }}</div>
-    <p><span class="voice-log-label">Heard</span> {% if phrase.dropped %}{{ phrase.dropped }}{% else %}<em>no words</em>{% endif %}</p>
-  </section>
-  {% elif phrase.press is defined %}
-  {# An AirPods press record (#5003): the app's view of the key, or what the page did.
-     Or a beep that says whether it listens (#5628), from "mic".
-     Or how a voice conversation listened (#6103), from "conversation". #}
-  <section class="voice-log-phrase voice-log-press" data-outcome="press">
-    <div class="voice-log-when">{{ phrase.when }} · <strong>{{ {"mic": "beep", "conversation": "listening"}.get(phrase.source, "press") }}</strong>
-      {%- if phrase.n is defined %} {{ phrase.n }}{% endif %} · {{ phrase.source or "app" }}: {{ phrase.press }}</div>
-    {%- if phrase.audio or phrase.route %}
-    <p><span class="voice-log-label">Audio</span> {{ phrase.audio }}{% if phrase.route %} · {{ phrase.route }}{% endif %}</p>
-    {%- endif %}
-  </section>
-  {% elif phrase.narrated is defined %}
-  {# The agent was quiet, so the helper said what it was doing (#3799). #}
-  <section class="voice-log-phrase voice-log-narrated" data-outcome="{{ phrase.outcome }}">
-    <div class="voice-log-when">{{ phrase.when }} · {{ phrase.ms }} ms · agent quiet {{ phrase.quiet }} s
-      {%- if phrase.fresh %} · new helper{% endif %}
-      {%- if phrase.outcome != answered %} · <strong>{{ phrase.outcome }}</strong>{% endif %}</div>
-    <details class="voice-log-reply"><summary>What the agent did</summary>
-      <pre>{{ phrase.narrated | join("\n") }}</pre></details>
-    <p><span class="voice-log-label">Proposed</span>
-      {%- if phrase.say %} {{ phrase.say }}{% else %} <em>nothing</em>{% endif %}</p>
-    <p><span class="voice-log-label">Spoken</span>
-      {%- if phrase.spoken %} {{ phrase.spoken }}{% else %} <em>nothing</em>{% endif %}</p>
-  </section>
-  {% else %}
-  <section class="voice-log-phrase" data-outcome="{{ phrase.outcome }}">
-    <div class="voice-log-when">{{ phrase.when }} · {{ phrase.ms }} ms
-      {%- if phrase.fresh %} · new helper{% endif %}
-      {%- if phrase.timing and phrase.timing.voice is defined %} · answer heard {{ "%.1f" | format(phrase.timing.voice / 1000) }} s after speech{% endif %}
-      {%- if phrase.replaces %} · after more words{% endif %}
-      {%- if phrase.outcome != answered %} · <strong>{{ phrase.outcome }}</strong>{% endif %}</div>
-    {% for line in phrase.aloud or [] %}
-    <p class="voice-log-aloud">🔊 {{ line }}</p>
+  <p class="voice-log-hint">What was heard and said in talks with this chat, and what was sent to
+    it, newest first. Words let go of show as "not sent", with why.</p>
+  {% for line in lines %}
+  <section class="voice-log-phrase">
+    <div class="voice-log-when">{{ line.when }}{% if line.note %} · <strong>{{ line.note }}</strong>{% endif %}</div>
+    {% for label, text in line.rows %}
+    <p><span class="voice-log-label">{{ label }}</span> {{ text }}</p>
     {% endfor %}
-    <p><span class="voice-log-label">Heard</span> {{ phrase.heard }}</p>
-    {% if phrase.parts %}
-    <p class="voice-log-timing"><span class="voice-log-label">Time</span>
-      {%- for label, ms in phrase.parts %}{% if not loop.first %} ·{% endif %} <span class="voice-log-timing-part">{{ label }} {{ "%.1f" | format(ms / 1000) }} s</span>{% endfor %}
-      {%- if phrase.early %} · <span class="voice-log-timing-early">{{ phrase.early }}</span>{% endif %}</p>
-    {% endif %}
-    {% if phrase.held %}
-    {# The page holds its line until the chat stays quiet (#3799): often never said. #}
-    {% if phrase.say %}<p><span class="voice-log-label">Proposed</span> {{ phrase.say }}</p>{% endif %}
-    <p><span class="voice-log-label">Spoken</span>
-      {%- if phrase.spoken %} {{ phrase.spoken }}{% else %} <em>nothing: the chat spoke first, or it was not needed</em>{% endif %}</p>
-    {% elif phrase.say %}<p><span class="voice-log-label">Said</span> {{ phrase.say }}</p>{% endif %}
-    {% if phrase.outcome == answered %}
-    <p><span class="voice-log-label">Fixed</span>
-      {%- if phrase.relay is none %} <em>nothing: taken as not meant for the chat</em>
-      {%- elif phrase.relay == phrase.heard %} <em>unchanged</em>
-      {%- else %} {{ phrase.relay }}{% endif %}</p>
-    {% endif %}
-    {% set report = phrase.report %}
-    <p><span class="voice-log-label">Sent</span>
-      {%- if not report %} <em>not reported by the page</em>
-      {%- elif report.sent is none %} <em>{{ report.how }}</em>
-      {%- else %} {{ report.sent }}{% if report.how != "sent" %} <em>({{ report.how }})</em>{% endif %}{% endif %}</p>
-    {% if phrase.reply %}
-    <details class="voice-log-reply"><summary>Helper's reply</summary>
-      <pre>{{ phrase.reply }}</pre></details>
-    {% endif %}
   </section>
-  {% endif %}
   {% else %}
-  <p class="voice-log-empty">Nothing saved yet. Phrases heard in voice mode show here.</p>
+  <p class="voice-log-empty">Nothing saved yet. What is said in a talk shows here.</p>
   {% endfor %}
 </article>
 {% endblock %}

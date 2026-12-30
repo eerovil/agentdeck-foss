@@ -133,7 +133,7 @@ def _keep_notes(request: Request, session_key: str, removed: list) -> None:
         if event.subagent:
             continue
         for number, note in enumerate(split_notes(event.text or "")[0], start=1):
-            service.add(chat_id, f"rolled-back:{session_key}:{event.seq}:{number}", note)
+            service.take_back(chat_id, f"rolled-back:{session_key}:{event.seq}:{number}", note)
 
 
 def _cancel_waits(request: Request, session_key: str, since: float | None) -> int:

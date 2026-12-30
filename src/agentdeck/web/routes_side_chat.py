@@ -28,6 +28,7 @@ from .routes_actions import (
     _revoke_secret,
     _secret_command_or_422,
     _turn_form,
+    claim_page_send,
 )
 from .side_chat import SIDE, find_side_chat, moved_on, side_brief, side_view_context
 from .uploads import cleanup_uploaded_files
@@ -106,6 +107,7 @@ async def _send(request: Request, session_key: str) -> HTMLResponse:
         if refusal is not None:
             raise refuse(refusal, 422)
         issued = None
+        claim_page_send(request, side_session.key, uploads)
         if secret is not None:
             issued = await _issue_secret(secret, side_session.key, action_id)
             text = opening + secret_notice(issued.name, issued.ticket)

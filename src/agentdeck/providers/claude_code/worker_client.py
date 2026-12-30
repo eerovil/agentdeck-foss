@@ -25,7 +25,7 @@ from ...models import (
     InjectResult,
     open_questions_id,
 )
-from ..instructions import SessionRole
+from ..instructions import SESSION_ROLES, SessionRole
 from ..runtime_socket_client import RuntimeSocketClient
 
 log = logging.getLogger(__name__)
@@ -229,28 +229,6 @@ class ClaudeWorkerClient(RuntimeSocketClient):
             self._on_change()
         return changed
 
-    async def read_drafts(self) -> dict[str, dict] | None:
-        """The 🔊 replies being written, by chat session id (#4543); None when unread.
-
-        A runtime from before drafts answers 404, which reads as none.
-        """
-        try:
-            response = await self._client().get(f"{self._base}/drafts")
-        except httpx.HTTPError:
-            return None
-        if response.status_code == 404:
-            return {}
-        if response.status_code != 200:
-            return None
-        drafts = response.json().get("drafts")
-        if not isinstance(drafts, dict):
-            return {}
-        return {
-            str(session_id): draft
-            for session_id, draft in drafts.items()
-            if isinstance(draft, dict)
-        }
-
     def owns(self, session_id: str) -> bool:
         return session_id in self._owned
 
@@ -355,6 +333,15 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         entry = self._owned.get(session_id)
         role = entry.get("role") if entry else None
         return role if isinstance(role, str) and role else None
+
+    def told_role(self, session_id: str) -> str | None:
+        """The role whose rules this chat gets, as its next start would settle it; None for
+        a chat this account does not own or whose record names an unknown role."""
+        entry = self._owned.get(session_id)
+        if not entry:
+            return None
+        role = entry.get("role") or ("delegated" if entry.get("delegated") else "primary")
+        return role if role in SESSION_ROLES else None
 
     def exit_reason(self, session_id: str) -> str:
         """Why this chat's worker process last died, or "" when unremarkable."""

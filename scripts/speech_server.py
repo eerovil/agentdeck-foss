@@ -69,6 +69,8 @@ after a break can take long, and a phrase Whisper hears does not wait for it.
                        of 16 kHz 16-bit audio in (``A``, a 4-byte big-endian length, the
                        audio), for each one line ``{"p": [...]}`` out, the chance of speech
                        in every 32 ms frame it filled
+                       ?far=1  a speaker across the room: louder, and the memory
+                       emptied after each quiet second
     POST /warm                                  -> 202, the model loading behind it
     GET  /status                                -> {"engine", "loaded", "gpu_mib", ...}
 
@@ -106,6 +108,13 @@ LANGUAGES = ("en", "fi")
 # names none. Keep them equal to that setting's defaults (#3455).
 DEFAULT_VOICES = {"en": "en_US-ryan-high", "fi": "fi_FI-harri-medium"}
 VOICE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# The Finnish voice garbles a line of a word or two spoken alone, "Moro!" every time,
+# and says the same words right with speech before them (#6412). So a sentence of at
+# most SHORT_PHONEMES is made after this lead-in, which is then cut off.
+LEAD_INS = {"fi": "Kerro vaan mikä juttu."}
+SHORT_PHONEMES = 20
+# How much of the pause before the sentence is kept, faded in.
+LEAD_PAUSE_S = 0.03
 SAMPLE_RATE = 16000
 # Whisper's habit on noise and breath: closing lines of the videos it learned from.
 # Nobody says these to the deck, so a segment that is one of them, give or take
@@ -179,7 +188,7 @@ WRITE_TOKENS_MAX = 190
 PROMPT_TOKENS_MAX = 223
 # Silero VAD closes a stretch of speech after this much quiet, ending it where the
 # quiet began plus `VAD_PAD_MS`. Each must be shorter than the page's own pause
-# (`HOST_PAUSE_MS` in voice_mode.js, 800 ms, #4923), or the quiet tail every
+# (0.4 s in a talk, `PAUSE` in voice/ear.py), or the quiet tail every
 # phrase ends with is kept for Whisper to make words of.
 VAD_SILENCE_MS = 400
 VAD_PAD_MS = 200
@@ -189,8 +198,6 @@ VAD_MIN_SPEECH_MS = 100
 # The noise reading needs this much speech and this much of the rest (#3934).
 SNR_MIN_S = 0.2
 MAX_BODY = 30 * 1024 * 1024
-# The page cuts a phrase at 28 s; an early clip length past this is not one (#4540).
-MAX_PHRASE_S = 60.0
 ENGINES = ("whisper", "parakeet")
 CONFIG = "~/.config/agentdeck/config.toml"
 # Keep equal to ``[speech] whisper_model``, ``whisper_beam`` and ``whisper_prompt``'s
@@ -252,10 +259,52 @@ def piper_voice(path: str):
     voice = PiperVoice.load(path)
     options = onnxruntime.SessionOptions()
     options.enable_cpu_mem_arena = False
+    lead = LEAD_INS.get(voice.config.espeak_voice)
+    model = with_sound_lengths(Path(path).read_bytes()) if lead else None
     voice.session = onnxruntime.InferenceSession(
-        path, sess_options=options, providers=["CPUExecutionProvider"]
+        model or path, sess_options=options, providers=["CPUExecutionProvider"]
     )
+    if model:
+        lead_in_short_sentences(voice, lead)
     return voice
+
+
+def with_sound_lengths(model: bytes) -> bytes | None:
+    """The voice's ONNX file with the length of each sound as a second output, or None
+    when it has no such value.
+
+    Piper's own way needs the ``onnx`` package. Protobuf joins a message that is written
+    twice, so a second ``graph`` (field 7) holding one ``output`` (field 12) with only a
+    ``name`` (field 1) adds it."""
+    names = set(re.findall(rb"/Ceil_output_\d+", model))
+    if len(names) != 1:
+        return None
+    added = names.pop()
+    for tag in (b"\x0a", b"\x62", b"\x3a"):
+        added = tag + bytes([len(added)]) + added
+    return model + added
+
+
+def lead_in_short_sentences(voice, lead: str) -> None:
+    """Have ``voice`` make a short sentence after ``lead`` and cut ``lead`` off (#6412)."""
+    make = voice.phoneme_ids_to_audio
+    # Start, a pad, each sound with a pad after it, end.
+    before = voice.phonemes_to_ids([*voice.phonemize(lead)[0], " "])[:-1]
+
+    def made(ids, syn_config=None, include_alignments=False):
+        if include_alignments or len(ids) > 3 + 2 * SHORT_PHONEMES:
+            return make(ids, syn_config, include_alignments)
+        audio, lengths = make(before + ids[2:], syn_config, include_alignments=True)
+        rate = voice.config.sample_rate
+        # The last sounds of the lead-in are its full stop and space: the pause.
+        pause = int(sum(lengths[len(before) - 4 : len(before)]))
+        kept = min(pause // 2, int(LEAD_PAUSE_S * rate))
+        audio = audio[int(sum(lengths[: len(before)])) - kept :].copy()
+        for at in range(kept):
+            audio[at] *= at / kept
+        return audio
+
+    voice.phoneme_ids_to_audio = made
 
 
 def preload_cuda_libraries() -> None:
@@ -361,6 +410,12 @@ LISTEN_UPGRADE = "agentdeck-listen-stream"
 LISTEN_FRAME = 512  # samples: 32 ms, what Silero reads at a time
 LISTEN_PAST = 64  # and the samples before them it wants to see again
 LISTEN_RECORD = 64 * 1024  # a record's longest audio, 2 s
+# A speaker across the room: four times louder, and Silero's memory
+# emptied after each second without speech. After two minutes of a kitchen's room sound it
+# heard none of ten calls from 4 m; with both, nine.
+FAR_GAIN = 4
+FAR_QUIET = 0.35
+FAR_QUIET_FRAMES = 31
 
 
 def listen_net():
@@ -372,12 +427,13 @@ def listen_net():
 
 
 class Listener:
-    """The chance of speech in each 32 ms of one stream (#5767)."""
+    """The chance of speech in each 32 ms of one stream (#5767). ``far``: see ``FAR_GAIN``."""
 
-    def __init__(self) -> None:
+    def __init__(self, far: bool = False) -> None:
         import numpy as np
 
         self.net = listen_net()
+        self.far, self.quiet = far, 0
         self.h = self.c = np.zeros((1, 1, 128), np.float32)
         self.past = np.zeros(LISTEN_PAST, np.float32)
         self.rest = b""
@@ -390,10 +446,15 @@ class Listener:
         self.rest, chances = audio[whole:], []
         for at in range(0, whole, size):
             frame = np.frombuffer(audio[at : at + size], "<i2").astype(np.float32) / 32768
+            if self.far:
+                frame = np.clip(frame * FAR_GAIN, -1.0, 1.0)
             sound = np.concatenate([self.past, frame])
             self.past = frame[-LISTEN_PAST:]
             p, self.h, self.c = self.net.run(None, {"input": sound[None], "h": self.h, "c": self.c})
             chances.append(round(float(p.reshape(-1)[0]), 3))
+            self.quiet = self.quiet + 1 if chances[-1] < FAR_QUIET else 0
+            if self.far and self.quiet >= FAR_QUIET_FRAMES:
+                self.h, self.c, self.quiet = np.zeros_like(self.h), np.zeros_like(self.c), 0
         return chances
 
 
@@ -424,16 +485,6 @@ def speech_spans(samples) -> list[dict]:
         speech_pad_ms=VAD_PAD_MS,
     )
     return get_speech_timestamps(samples, options)
-
-
-def new_speech_after(spans: list[dict], early_s: float) -> bool:
-    """Whether Silero hears speech in a phrase past the first ``early_s`` seconds, the
-    clip its early pass heard (#4540). A span reaching past that clip's end is new
-    speech: the early clip ends 0.3 s after the last full-level sound and Silero pads a
-    span by ``VAD_PAD_MS`` (0.2 s), so the early speech's own span ends inside it, and
-    any doubt hears the whole phrase."""
-    end = int(early_s * SAMPLE_RATE)
-    return any(span["end"] > end for span in spans)
 
 
 def snr_db(samples, spans: list[dict]) -> float | None:
@@ -1014,44 +1065,22 @@ class Speech:
         data: bytes,
         previous: str = "",
         only: str = "",
-        early_s: float | None = None,
         hint: str = "",
         owner: bool = False,
         mic: str = "",
     ) -> dict:
-        """The phrase's words. With ``early_s``, the length of a clip of this phrase the
-        page already asked about (its early pass, #4540): a phrase with no new speech
-        past it answers ``{"reuse": true}`` at once, outside the recognition lock, so
-        it never waits for the early pass still on the card; else it is heard whole, and
-        a check that fails is doubt, so heard whole too.
+        """The phrase's words.
 
         With ``owner`` (#5126), the stretches of speech that are someone else's are
         silenced first, here, before an engine is chosen: Whisper, Parakeet and both
         of Parakeet's fallbacks hear the same filtered audio. No recognition lock is
         held for it. A check that fails keeps every stretch, as before."""
-        spans = None
-        if early_s is not None:
-            started = time.monotonic()
-            try:
-                samples = read_wav(data)
-                spans = speech_spans(samples)
-            except Exception:  # noqa: BLE001 - any doubt hears the whole phrase
-                log.exception("tail check failed: the whole phrase is heard")
-            if spans is not None and not new_speech_after(spans, early_s):
-                log.info("no speech past the early pass's %.2fs: reuse its words", early_s)
-                return {
-                    "reuse": True,
-                    "text": "",
-                    "language": only or previous or "en",
-                    "seconds": round(time.monotonic() - started, 2),
-                }
-        dropped = None
+        dropped = spans = None
         heard_data = data
         if owner:
             try:
                 samples = read_wav(data)
-                if spans is None:
-                    spans = speech_spans(samples)
+                spans = speech_spans(samples)
                 dropped = self.owner_voice.others(samples, spans, mic)
                 if dropped:
                     heard_data = wav_bytes(silenced(samples, dropped))
@@ -1101,7 +1130,8 @@ class Speech:
         if FOREIGN_LETTER.search(heard["text"]):
             log.warning("Whisper wrote another language; Parakeet hears this phrase")
             return self.transcribe_parakeet(data, previous, only or heard["language"])
-        # A wake check keeps Whisper's words: only Whisper was told the word to expect.
+        # A wake check with a hint keeps Whisper's words: only Whisper was told the word to expect.
+        # One without (the detector was unsure) gets a second opinion like any short phrase.
         short = heard.get("speech_s", 0.0) < SECOND_OPINION_S
         if only == "fi" and heard["text"] and short and not hint:
             return self.second_opinion(heard, data, previous)
@@ -1440,16 +1470,6 @@ HINT = re.compile(r"[A-Za-z]{1,20}")
 MIC_CHARS = 80
 
 
-def early_seconds(value: str) -> float | None:
-    """``?early_s=``: an early clip's length in seconds, or None when absent or not
-    a length a phrase can have (#4540)."""
-    try:
-        seconds = float(value)
-    except ValueError:
-        return None
-    return seconds if 0 < seconds <= MAX_PHRASE_S else None
-
-
 class Handler(BaseHTTPRequestHandler):
     server: SpeechServer
 
@@ -1496,14 +1516,12 @@ class Handler(BaseHTTPRequestHandler):
                 params = parse_qs(query)
                 previous = params.get("language", [""])[0]
                 only = params.get("only", [""])[0]
-                early = early_seconds(params.get("early_s", [""])[0])
                 hint = params.get("hint", [""])[0]
                 hint = hint if HINT.fullmatch(hint) else ""
                 heard = self.server.speech.transcribe(
                     body,
                     previous,
                     only,
-                    early_s=early,
                     hint=hint,
                     owner=params.get("owner", [""])[0] == "1",
                     mic=params.get("mic", [""])[0][:MIC_CHARS],
@@ -1528,7 +1546,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._reply(200, wav, "audio/wav")
             elif path == "/listen":
-                self._listen()
+                self._listen(far=parse_qs(query).get("far", [""])[0] == "1")
             else:
                 self._json(404, {"error": "not found"})
         except (ValueError, wave.Error, EOFError) as exc:
@@ -1541,13 +1559,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.voice_done()
             self.server.touch()
 
-    def _listen(self) -> None:
+    def _listen(self, far: bool = False) -> None:
         """A live microphone (#5767), open for as long as its conversation. It is no
         request being answered: a deploy's restart and the memory give-back do not wait
         for it, and the deck opens it again."""
         if self.headers.get("Upgrade", "").lower() != LISTEN_UPGRADE:
             raise ValueError(f"expected Upgrade: {LISTEN_UPGRADE}")
-        listener = Listener()
+        listener = Listener(far)
         self.close_connection = True
         with self.server.not_in_flight():
             try:

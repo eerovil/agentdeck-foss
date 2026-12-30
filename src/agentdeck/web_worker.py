@@ -13,13 +13,13 @@ from collections.abc import Callable
 import uvicorn
 from fastapi import FastAPI
 
-from . import loop_watchdog
+from . import loop_watchdog, shutdown
 from .app import create_app, hold_templates
 from .config import config_path, load_config
-from .error_reporting import initialize_error_reporting
+from .error_reporting import PRIVATE_PLACE, initialize_error_reporting
 from .github_accounts import check_at_start
 from .shared_file import refresh_shared_files
-from .web import routes_voice_talk
+from .web import routes_voice
 from .web_idle import (
     IDLE_EXIT_CODE,
     IdleWatchdog,
@@ -45,7 +45,9 @@ def _install_redaction_filter() -> None:
             if record.name == "uvicorn.access" and isinstance(record.args, tuple):
                 record.msg = pattern.sub(r"\g<1>[redacted]", record.msg)
                 record.args = tuple(
-                    token.sub("[redacted]", value) if isinstance(value, str) else value
+                    PRIVATE_PLACE.sub("[redacted]", token.sub("[redacted]", value))
+                    if isinstance(value, str)
+                    else value
                     for value in record.args
                 )
                 return record
@@ -54,6 +56,7 @@ def _install_redaction_filter() -> None:
             except (TypeError, ValueError):
                 rendered = record.msg
             redacted = pattern.sub(r"\g<1>[redacted]", rendered)
+            redacted = PRIVATE_PLACE.sub("[redacted]", redacted)
             if redacted != rendered:
                 record.msg = redacted
                 record.args = ()
@@ -166,7 +169,13 @@ class _ReadyServer(uvicorn.Server):
                 )
             elif command == b"T":
                 # Is a voice conversation awake (#6103)? The new worker waits while it is.
-                os.write(self._acknowledgement_fd, b"t" if routes_voice_talk.awake() else b"T")
+                awake = routes_voice.awake()
+                os.write(self._acknowledgement_fd, b"t" if awake else b"T")
+                continue
+            elif command == b"P":
+                # It does not rest. Would stopping now lose something that was said (#6536)?
+                lost = routes_voice.mid_phrase()
+                os.write(self._acknowledgement_fd, b"p" if lost else b"P")
                 continue
             elif command == b"D":
                 # The worker this one replaced has exited, so its last writes are on
@@ -228,6 +237,10 @@ class _ReadyServer(uvicorn.Server):
             loop_watchdog.watch(pages=True), name="loop-watchdog"
         )
 
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        shutdown.end_held()
+        await super().shutdown(sockets)
+
     async def serve_listener(self, listener: socket.socket) -> None:
         try:
             await self.serve(sockets=[listener])
@@ -272,8 +285,8 @@ def main(argv: list[str] | None = None) -> None:
             loop=loop_watchdog.EVENT_LOOP,
             # Replacement activation is already complete before the old worker
             # drains. Give ordinary in-flight requests a bounded five-second
-            # window instead of cancelling them after only two seconds;
-            # long-lived SSE connections are still bounded.
+            # window instead of cancelling them after only two seconds.
+            # Event streams do not wait for it (``shutdown.end_held``).
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_S,
         ),
         args.ready_fd,

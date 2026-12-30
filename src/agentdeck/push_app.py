@@ -43,7 +43,7 @@ class PollAnswer:
     boot: str
     cursor: int
     entries: list[dict] = field(default_factory=list)
-    open_tags: list[str] = field(default_factory=list)
+    open_tags: list[str] | None = None  # None: not known yet, so the app closes nothing
     started_listening: bool = False
 
     def as_json(self) -> dict:
@@ -70,6 +70,7 @@ class AppRelay:
         self._last_id = 0
         self._last_poll: float | None = None
         self._open: set[str] = set()  # tags sent and not cleared, on any device
+        self._seeded = False  # until then an earlier version may have sent more (#6659)
         self._android_web: set[str] = set()  # tags an Android browser was pushed
         # Endpoints with no platform yet that were pushed each tag: one may say it runs on
         # Android before the tag's clear, which must still reach it.
@@ -80,6 +81,7 @@ class AppRelay:
         """Notes the deck sent before it started and has not cleared. Whether an Android
         browser got them is not known, so their clears go to Android browsers too."""
         with self._lock:
+            self._seeded = True
             self._open |= set(open_tags)
             self._android_web |= set(open_tags)
 
@@ -168,7 +170,8 @@ class AppRelay:
         with self._lock:
             started = not self._listening()
             self._last_poll = self._clock()
-            answer = PollAnswer(self.boot, self._last_id, open_tags=sorted(self._open))
+            open_tags = sorted(self._open) if self._seeded else None
+            answer = PollAnswer(self.boot, self._last_id, open_tags=open_tags)
             answer.started_listening = started
             if boot != self.boot or after is None or after > self._last_id:
                 # A new app, or a deck that restarted: start from now, replay nothing,

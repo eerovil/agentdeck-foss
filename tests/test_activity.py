@@ -8,6 +8,8 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+from deck_chat_guide import guide_holds
+
 from agentdeck import activity
 from agentdeck.github_webhook_log import Repository, build_record
 from agentdeck.work_status_log import StatusPoint
@@ -266,6 +268,7 @@ def test_the_route_answers_from_the_streams_and_the_status_log(tmp_path, monkeyp
     ).json()
 
     assert [row["title"] for row in body["merged_pull_requests"]] == ["Merged one"]
+    guide_holds("GET /api/activity", body)
     assert [row["ref"] for row in body["closed_issues"]] == ["owner/repo#7"]
     assert [row["ref"] for row in body["new_works"]] == ["owner/repo#8"]
     assert [

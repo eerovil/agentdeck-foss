@@ -2,9 +2,9 @@
 # Install AgentDeck's provider-agnostic skills into each coding agent's skill dir.
 #
 # Single source lives in this repo under skills/<name>/ as:
-#   skills/<name>/claude/SKILL.md  Claude flavour (Agent-tool fan-out)
-#   skills/<name>/codex/SKILL.md   Codex flavour (agentdeck-delegate fan-out)
-#   skills/<name>/cursor/SKILL.md  Cursor flavour (Task-tool fan-out)
+#   skills/<name>/claude/SKILL.md  Claude flavour
+#   skills/<name>/codex/SKILL.md   Codex flavour
+#   skills/<name>/cursor/SKILL.md  Cursor flavour
 #   skills/<name>/<asset>          optional shared files beside the flavours
 #
 # Each provider gets a flat skill dir: its SKILL.md plus every shared file from

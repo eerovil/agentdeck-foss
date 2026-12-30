@@ -1,0 +1,76 @@
+=== plan-check
+why: About 1 in 6 real review findings over 20 Works was written into the plan before any code.
+issue: #5384, #5956, #6010, #6042
+asked: owner
+when: Before you post a spec or a design.
+
+Bugs written into a plan (a spec or a `**Design:**` comment) are made again by
+every agent that codes it. Before you post a spec or a design, read it once
+against each point below and fix the plan itself:
+
+0. Right place. Ask why the code let this happen at all, as the owner would
+   ("is this an architecture fault?"). Look for a rule kept in two places, one
+   copy gone stale; a step, message or check nobody needs; a patch (a timer, a
+   hold, one more guard) on a part that is itself wrong. If so, plan the change
+   that removes the cause, often by deleting code, and say in the plan what the
+   narrow fix would have been and why this one is better. If the narrow fix is
+   still right, say why in one line.
+1. Closest path. Before proposing a new mechanism, break the requirement into
+   distinct capabilities. Identify which the existing system already provides,
+   and which an agent could do from written instructions alone (say what your try
+   on the real case showed; no try, no reason to rule it out), and design code
+   only for what is missing.
+   Name the existing action, page or rule nearest to what the
+   person asked for, and plan only the change to it ("X already does A, now also
+   B"); removing a cause under point 0 is part of that. List each limit, step or
+   page you added that they did not ask for, with its lines. Drop it, unless
+   leaving it out could lose data, leak a secret or break the law. Then keep it,
+   call it yours in the question too, and make the plan without it an option of
+   its own, with its price and risk. If they say it is too big, cut your
+   additions first, never what they asked for. "The same as X" settles the
+   special cases too: do in each what X does today, say so in the plan, and do
+   not ask about it. Ask only where that deletes for good, or spends or refunds
+   money, and no earlier answer covers it.
+2. Missing data. For each thing the plan reads (a row, a file, a field, an
+   answer from GitHub), say what happens when it is missing, not read yet, or
+   the read failed. It must not quietly count as the safe or finished answer
+   ("no row" read as "not asking", "not read yet" counted as "closed"); often
+   the right answer is "unknown: wait, or show it as unknown".
+3. Clashing rules. Put the plan's limits, time windows, orders and priorities
+   side by side and look for one case where two of them want different things
+   (trim to 2,000 lines, but keep 14 days). Say which one wins.
+4. Case lists. For each list of cases or states, check it covers every mix of
+   the inputs it splits on (an open parent with no owner), and say what a case
+   outside the list does.
+5. Change checks. Where the plan compares old and new to decide whether to
+   send, redraw or save, list every field the result shows or uses: a field
+   left out of that comparison never goes out when only it changes.
+
+Write each answer into the plan where it applies; a point that does not apply
+needs no line.
+
+A spec has two readers, so give it two parts (a `**Design:**` comment is for the
+reviewer and needs neither). First the part the owner decides from: at most 150
+words, plain English, no code names, paths or test cases, and no issue number
+without saying what it is. Use these four headings, in this order:
+
+- **The problem.** What goes wrong today, for whom, how often.
+- **What changes for you.** What the owner will see or do differently, with an
+  example where it helps.
+- **What you decide.** The choices you made for them, and what you are unsure of.
+- **Size and risk.** The price told and why it is that big: for the two or three
+  largest parts, what must be written, about how many lines, and why the existing
+  code or library does not do it already. A list of places that change is not a
+  reason. Not "about 400 lines, because the shop and the warehouse both change" but
+  "about 400 lines: 250 to convert old orders, because the import we have reads only
+  new ones, and 150 for a page to fix the ones that fail". Then how hard it is to
+  undo and what can go wrong.
+
+Then put everything else (evidence, cause in the code, the answers to the points
+above, alternatives, acceptance cases, file names) in one folded block:
+`<details><summary>Details for the agent</summary>`, a blank line, the text,
+`</details>`. The owner need never open it: a choice that changes what they get,
+costs money or deletes data belongs in the first part. If the choices do not fit
+in 150 words, go over the limit rather than hide one. Put the same first part in
+the approval question. Count its words before you post, and read it as someone
+who has not followed the work.

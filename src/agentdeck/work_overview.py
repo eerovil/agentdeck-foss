@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
+from . import work_waits
 from .agent_review import is_reviewer_prompt
 from .chat_cwd import cannot_resume
 from .chat_use import ChatUse
@@ -43,6 +44,7 @@ from .work_facts import (
     merge_word,
     target_branches,
 )
+from .work_waits import Wait
 from .work_wording import plain_words
 from .work_workspace import RunVerification, WorkWorkspace, parse_work_id
 from .work_workspace_claims import WorkspaceClaim
@@ -593,12 +595,9 @@ class WorkCard:
     person_items: tuple[str, ...] = ()  # the steps and questions themselves (#6346)
     # The box its own chat left open while it works (#6045): session key, question ids.
     working_box: tuple[str, tuple[str, ...]] | None = None
-    # The wake-on its chat waits for (``WorkFacts.wait``, #6076), the soonest one.
-    wait: Any = None
-    # The deck starts its agent again by itself until then: a message was just handed to its
-    # chat, or it waits for the runtime's restart (``work_view._resumes_until``, #6257). Also
-    # the end of the minute a stop must last to be the person's turn (``work_view._settled``).
-    resumes_until: datetime | None = None
+    # Everything it waits for, in one shape, the one its row names first (``work_waits``,
+    # #6701). An idle agent with none has stopped.
+    waits: tuple[Wait, ...] = ()
     #: The last message in its chat, when its agent stopped with nothing recorded and is due
     #: the deck's one ask (#6346, ``work_view.ask_stopped_agents``).
     ask_stopped: datetime | None = None
@@ -642,10 +641,6 @@ class WorkCard:
     said_at: datetime | None = field(default=None, repr=False)
     # What followed that sentence, in plain words (#6106): the rest of what it said as it stopped.
     said_more: str = field(default="", repr=False)
-    # Its issue has sub-issues still open: the deck wakes an epic's chat as each completes (#5910).
-    open_parts: bool = False
-    # A job its chat queued has not finished, tests included (``chat_job_pending``, #6106).
-    job_pending: bool = False
     # The Work Controller's last decision (``work_controller.view.ControllerView``, #5826)
     # for a Work of a repository it runs: its status, blockers, pull requests and Ready
     # number are the ones every screen shows. None for every other Work.
@@ -674,6 +669,16 @@ class WorkCard:
         return bool(self.attention)
 
     @property
+    def old_since(self) -> datetime | None:
+        """When the Controller's state shown was read, while it does not answer (#6699)."""
+        return getattr(self.controller, "old_since", None)
+
+    @property
+    def control_silent(self) -> bool:
+        """The Controller did not answer for this Work (``ControllerView.silent``)."""
+        return getattr(self.controller, "silent", False)
+
+    @property
     def revision(self) -> str:
         """Changes exactly when the card's facts do, so an unchanged card is never swapped."""
         return hashlib.sha1(repr(self).encode(), usedforsecurity=False).hexdigest()[:12]
@@ -685,6 +690,24 @@ def _with_agent(controller: Any, chats: Sequence[WorkChat]) -> Any:
     answers nobody (#2760), so neither counts."""
     working = any(chat.working and not chat.background for chat in own_chats(chats))
     return replace(controller, agent_working=True) if controller and working else controller
+
+
+def _card_waits(
+    record: Any, attention: Sequence[WorkAttention], *, job_pending: bool, open_parts: bool
+) -> Iterator[Wait]:
+    """What the Work itself waits for, beside its chats' own waits (``WorkFacts.waits``)."""
+    if carries_label(record, PARKED_LABEL):
+        yield Wait(work_waits.NOBODY, work_waits.PARKED, "Parked until you write")
+    if job_pending:
+        # Its tests included: the queue wakes the chat (#6106).
+        yield Wait(work_waits.PROGRAM, work_waits.JOB, "its queued job")
+    if any(item.recovering for item in attention):
+        yield Wait(work_waits.DECK, work_waits.RETRY, "the deck to try again after a usage limit")
+    if open_parts:
+        # The deck wakes an epic's chat as each completes (#5910).
+        yield Wait(work_waits.WORK, work_waits.PARTS, "its open sub-issues")
+    if carries_label(record, SCHEDULE_LABEL):
+        yield Wait(work_waits.PROGRAM, work_waits.SCHEDULE, "its next scheduled run")
 
 
 def build_work_card(
@@ -774,12 +797,10 @@ def build_work_card(
         start_label=facts.start_label,
         staging=facts.staging,
         jobs=tuple(jobs),
-        job_pending=job_pending,
         scheduled=carries_label(facts.record, SCHEDULE_LABEL),
         parked_label=carries_label(facts.record, PARKED_LABEL),
         unsettled_registered=facts.unsettled_registered,
         has_sub_issues=parts is not None,
-        open_parts=parts is not None and parts[0] < parts[1],
         labels=_labels(facts.record),
         issue_title=_issue_title(facts.record),
         reopened=_reopened(facts.record),
@@ -787,7 +808,13 @@ def build_work_card(
         said_at=said_at,
         said_more=said_more,
         controller=_with_agent(facts.controller, chats),
-        wait=facts.wait,
+        waits=work_waits.ordered((
+            *facts.waits,
+            *_card_waits(
+                facts.record, attention, job_pending=job_pending,
+                open_parts=parts is not None and parts[0] < parts[1],
+            ),
+        )),
     )
 
 

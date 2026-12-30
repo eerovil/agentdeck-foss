@@ -1,0 +1,169 @@
+/* The operator's category above the Work page's technical story (#2236). */
+.wd-op { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .5rem; margin: 0 0 .3rem; }
+/* Close issue beside Answer stays on one line of a phone (#4631). */
+.wd-op:has([data-front-action="close"]) { column-gap: .3rem; }
+@media (max-width: 24rem) {
+  .wd-op:has([data-front-action="close"]) .fr-action { padding-inline: .3rem; }
+}
+.wd-op-head { margin: 0; color: var(--warn); font-weight: 700; }
+.wd-op-reason { color: var(--muted); font-weight: 400; }
+/* Which chat set the Work's date (#5766): one muted line on its page. */
+.wd-date-by { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: 0 0 .4rem; color: var(--muted);
+  font-size: .78rem; }
+/* Finish (#3187): at the end of the status headline, so the section keeps its height. */
+.wd-finish { margin-left: auto; text-transform: none; letter-spacing: normal; font-weight: 400; }
+/* Star (#3116): after the other buttons on the same line; at the line's end itself when there are none. */
+.wd-star { flex: none; white-space: nowrap; margin-left: .4rem; text-transform: none; letter-spacing: normal; font-weight: 400; }
+.wd-mark + .wd-star { margin-left: auto; }
+/* The Work page's tree (#3622): the parent it is part of, and a line per sub-issue. */
+/* An epic's line (#6187): on top of its Work and of each part's, there while the Work scrolls. */
+:scope #work-sec-epic { position: sticky; top: 0; z-index: 5; }
+.work-page :scope #work-sec-epic { position: static; }
+.wd-epic { margin-bottom: .6rem; background: var(--bg); border-bottom: 1px solid var(--line); font-size: .85rem; }
+.wd-epic a { color: var(--fg); text-decoration: none; }
+.wd-epic a[aria-busy] { opacity: .5; }
+.wd-epic summary, .wd-epic-only { display: flex; align-items: center; gap: .5rem; min-height: 40px; cursor: pointer; list-style: none; }
+.wd-epic summary::-webkit-details-marker { display: none; }
+.wd-epic summary::after { content: "▾"; color: var(--muted); }
+.wd-epic details[open] > summary::after { content: "▴"; }
+.wd-epic b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.wd-epic-done, .wd-epic small { color: var(--muted); }
+.wd-epic-asks, .wd-epic small.wd-epic-asks { color: var(--warn); }
+.wd-epic ul { list-style: none; margin: 0; padding: 0 0 .4rem; max-height: 60vh; overflow-y: auto; }
+.wd-epic li > a { display: flex; align-items: center; gap: .55rem; min-height: 42px; padding: .25rem .5rem; border-left: 3px solid transparent; }
+.wd-epic li > a[aria-current] { border-left-color: var(--remote); background: color-mix(in srgb, var(--remote) 14%, transparent); }
+.wd-epic li > a > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.wd-epic li .ep-dot { flex: none; margin: 0; }
+.wd-epic li.is-closed { opacity: .6; }
+.wd-epic small { display: block; }
+.wd-tree-parent { margin: 0 0 .35rem; color: var(--muted); font-size: .85rem; }
+.wd-tree-done { color: var(--muted); font-weight: 400; font-size: .8rem; }
+.wd-tree-list { list-style: none; margin: .2rem 0 0; padding: 0; }
+.wd-tree-item { display: flex; flex-wrap: wrap; gap: .1rem .5rem; padding: .25rem 0; border-bottom: 1px solid var(--line); }
+.wd-tree-item > a { flex: 1 1 12rem; min-width: 0; color: var(--fg); text-decoration: none; overflow-wrap: anywhere; }
+.wd-tree-item > a:hover, .wd-tree-item > a:focus-visible { text-decoration: underline; }
+.wd-tree-item.is-closed > a { color: var(--muted); }
+.wd-tree-ref { font-family: ui-monospace, monospace; font-size: .75rem; color: var(--muted); }
+.wd-tree-status { color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
+.wd-tree-item.is-needs-you .wd-tree-status { color: var(--warn); }
+/* An epic's page (#5958): each part's dot, size and age, and the status card's progress. */
+.wd-tree-meta { display: flex; flex-wrap: wrap; gap: 0 .55rem; align-items: baseline; font-size: .75rem; color: var(--muted); }
+.ep-dot { display: inline-block; width: .55rem; height: .55rem; margin-right: .3rem; border-radius: 50%; background: var(--line); }
+.ep-progress { display: flex; gap: 2px; height: 10px; margin: .3rem 0 .2rem; }
+.ep-progress > span { flex: 1; border-radius: 3px; background: var(--line); }
+.ep-dot.is-done, .ep-progress > .is-done { background: color-mix(in oklab, var(--live) 70%, var(--panel2)); }
+.ep-dot.is-working, .ep-progress > .is-working { background: var(--remote); }
+.ep-dot.is-waiting, .ep-progress > .is-waiting { background: var(--muted); }
+.ep-dot.is-you, .ep-progress > .is-you { background: var(--warn); }
+.ep-counts { display: flex; flex-wrap: wrap; gap: 0 .7rem; margin: 0 0 .2rem; font-size: .75rem; color: var(--muted); }
+.ep-counts b { color: var(--fg); font-weight: 600; }
+.ep-counts .is-you b { color: var(--warn); }
+.ep-size { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ep-add { color: var(--live); }
+.ep-del { color: var(--crit); }
+/* The ⋯ button (#6070), at the right of the reference line, adds no height. */
+.wd-head .wd-source { position: relative; padding-right: 42px; }
+.wd-more-open { position: absolute; top: 0; right: 0; width: 34px; height: 26px; padding: 0; border: 1px solid var(--line);
+  border-radius: 7px; background: var(--panel2); color: var(--muted); font: inherit; line-height: 1; cursor: pointer; }
+.wd-more-open:hover, .wd-more-open:focus-visible { color: var(--fg); border-color: var(--remote); }
+/* The ⋯ panel (#6070), over the page. */
+.wd-panel { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 72px); margin: 56px auto auto;
+  padding: 12px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--bg); color: inherit; font-size: .88rem; }
+.wd-panel::backdrop { background: rgb(0 0 0 / .45); }
+.wd-more-star { display: flex; align-items: center; gap: .5rem; margin: 0 0 .7rem; color: var(--muted); }
+.wd-panel .wd-rows { margin: 0 0 .7rem; }
+.wd-panel .wd-rename button { padding: .35rem .7rem; border: 1px solid var(--line); border-radius: 8px;
+  background: transparent; color: var(--fg); font: inherit; font-size: .85rem; cursor: pointer; }
+.wd-rename { display: flex; flex-wrap: wrap; gap: .35rem .45rem; margin: 0 0 .55rem; }
+.wd-rename input { flex: 1 1 14rem; min-width: 0; box-sizing: border-box; padding: .35rem .5rem; color: var(--fg);
+  background: var(--panel2); border: 1px solid var(--line); border-radius: var(--radius); font: inherit; }
+.wd-resolution-text { margin: 0 0 .7rem; overflow-wrap: anywhere; }
+.wd-resolution-text p { margin: 0 0 .45rem; white-space: pre-line; }
+.wd-resolution-text ul { margin: 0 0 .45rem; padding-left: 1.1rem; }
+.wd-resolution-text li { margin: 0 0 .2rem; }
+.wd-resolution-text > :last-child { margin-bottom: 0; }
+/* The issue's own text (#4101). Shut, a long one shows three lines in its summary, whose
+   small capitals it must not take; `work_view.ISSUE_PREVIEW_LINES` says the same three. */
+.wd-issue-tick { margin: .6rem 0; font-size: .85rem; color: var(--muted); }
+.wd-issue-preview { max-height: 4.35em; overflow: hidden; margin-top: .2rem; color: var(--fg);
+  font-size: .85rem; letter-spacing: 0; text-transform: none;
+  -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
+  mask-image: linear-gradient(to bottom, #000 70%, transparent); }
+/* A blank line would spend one of the three lines on nothing. */
+.wd-issue-preview br + br, .wd-issue-preview .code-copy { display: none; }
+.wd-issue[open] .wd-issue-preview { display: none; }
+.wd-resolution-behind { color: var(--warn); }
+.wd-summary-fold > summary { cursor: pointer; }
+.wd-summary-fold > .wd-status-detail { margin-top: .2rem; }
+.wd-status-detail { margin: .1rem 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.wd-last { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.wd-status-asks { margin: .3rem 0 0; }
+.wd-status-lines { display: grid; grid-template-columns: auto 1fr; gap: .1rem .6rem; margin: .35rem 0 0; }
+.wd-status-lines:not(:has(> div)) { display: none; }
+.wd-status-lines > div { display: contents; }
+.wd-status-lines dt { color: var(--muted); font-size: .75rem; letter-spacing: .04em; text-transform: uppercase;
+  align-self: baseline; }
+.wd-status-lines dd { margin: 0; overflow-wrap: anywhere; }
+.wd-status.is-attention .wd-you dd { color: var(--warn); font-weight: 600; }
+/* The way to the Work's chat (#5282): the width of the status box and a thumb high. The owner
+   asked for it large, so it is the one row the Work page spends on a control. */
+.wd-open-chat { display: flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.9rem;
+  margin: .55rem 0 .15rem; color: var(--fg); background: color-mix(in srgb, var(--remote) 22%, var(--panel2));
+  border: 1px solid var(--remote); border-radius: var(--radius); font-size: 1rem; font-weight: 600;
+  text-decoration: none; }
+.wd-open-chat:hover, .wd-open-chat:focus-visible { background: color-mix(in srgb, var(--remote) 34%, var(--panel2)); }
+/* Beside the Work a desktop already shows that chat (#2345), and a click would load it again
+   and drop what is typed in it, so the You line's small link stands in for the button: the
+   column beside may show another chat. */
+.wd-where-repeat, .wd-status-lines > .wd-you.is-quiet { display: none; }
+@media (min-width: 1000px) {
+  .front-columns :scope .wd-open-chat { display: none; }
+  .front-columns :scope .wd-where-repeat { display: inline; }
+  .front-columns :scope .wd-status-lines > .wd-you.is-quiet { display: contents; }
+}
+/* The list above holds the way to the agent's chat, so the button is not said twice. */
+:scope:has(.wt-agent) .wd-open-chat { display: none; }
+/* The Work's screenshots (#4992): one row of thumbnails that scrolls sideways. */
+.wd-shots-src { color: var(--muted); font-weight: normal; letter-spacing: 0; text-transform: none; margin-left: .35rem; }
+/* The Work's timeline (#5948): who had it, then what happened in order. */
+.wd-timeline > summary > span { text-transform: none; letter-spacing: 0; }
+.tl-ballbar { display: flex; height: 12px; margin-top: .35rem; border-radius: 6px; overflow: hidden; background: var(--panel2); }
+.tl-ball { display: block; min-width: 1px; }
+.tl-ball.is-agent, .tl-key.is-agent i { background: var(--remote); }
+.tl-ball.is-idle, .tl-key.is-idle i { background: color-mix(in oklab, var(--remote) 40%, var(--panel2)); }
+.tl-ball.is-review, .tl-key.is-review i { background: var(--wt-cloud); }
+.tl-ball.is-deck, .tl-key.is-deck i { background: var(--muted); }
+.tl-ball.is-you, .tl-key.is-you i { background: var(--warn); }
+.tl-ball.is-unknown, .tl-key.is-unknown i { background: var(--line); }
+.tl-ballaxis { display: flex; justify-content: space-between; font-size: .72rem; color: var(--muted); margin-top: .15rem; }
+.tl-legend { display: flex; flex-wrap: wrap; gap: .2rem .8rem; font-size: .75rem; color: var(--muted); margin: .2rem 0 0; }
+.tl-key i { display: inline-block; width: .6rem; height: .6rem; border-radius: 2px; margin-right: .25rem; vertical-align: -1px; }
+.tl { list-style: none; margin: .3rem 0 0; padding: 0; position: relative; }
+.tl::before { content: ""; position: absolute; left: 3.35rem; top: 0; bottom: 0; width: 2px; background: var(--line); }
+.tl-day { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: .5rem 0 .2rem; padding-left: 4.4rem; }
+.tl-gap { font-size: .72rem; color: var(--muted); padding: .1rem 0 .1rem 4.4rem; font-style: italic; }
+.tl-ev { display: grid; grid-template-columns: 2.6rem 1.5rem 1fr; gap: .3rem; align-items: start; padding: .22rem 0; }
+.tl-ev time { font-size: .75rem; color: var(--muted); text-align: right; padding-top: .15rem; font-variant-numeric: tabular-nums; }
+.tl-dot { width: 1.4rem; height: 1.4rem; border-radius: 50%; background: var(--panel2); border: 1px solid var(--line); display: grid; place-items: center; font-size: .7rem; position: relative; z-index: 1; }
+.tl-ev.tone-ok .tl-dot { border-color: var(--live); color: var(--live); }
+.tl-ev.tone-bad .tl-dot { border-color: var(--crit); color: var(--crit); }
+.tl-ev.tone-warn .tl-dot { border-color: var(--warn); color: var(--warn); }
+.tl-body { min-width: 0; font-size: .85rem; }
+/* Inline, so a long label wraps beside its badge rather than dropping under it. */
+.tl-head { display: block; }
+.tl-head > * { margin-right: .3rem; }
+.tl-head a { color: var(--fg); }
+.tl-who { font-size: .62rem; font-weight: 700; padding: 0 .3rem; border-radius: 4px; background: var(--panel2); color: var(--muted); }
+.who-agent .tl-who { color: var(--remote); }
+.who-reviewer .tl-who { color: var(--wt-cloud); }
+.who-person .tl-who { color: var(--warn); }
+.tl-took { font-size: .72rem; color: var(--muted); }
+.tl-sub, .tl-more summary { font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; }
+.tl-more summary { cursor: pointer; list-style: none; }
+.tl-text { white-space: pre-wrap; font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; margin-top: .2rem; }
+.tl-ev.is-msg .tl-head { color: var(--muted); }
+/* A Work's changes, one continuous page outside the live Result section. */
+.wd-changes { border: 0; background: none; padding: 0 .4rem; color: light-dark(#125a99,#80bcff); font: inherit;
+  letter-spacing: normal; text-transform: none; cursor: pointer; }
+.wd-title-xs { margin: .5rem 0 .2rem; font-size: .72rem; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }

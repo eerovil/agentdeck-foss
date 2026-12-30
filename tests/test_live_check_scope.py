@@ -24,6 +24,7 @@ from agentdeck.live_check_scope import (
     loading_processes,
     touches_skills,
 )
+from agentdeck.work_controller.policy import NOTHING_LIVE_TEXT
 
 ROOT = Path(__file__).resolve().parents[1]
 DECK = "eerovil/agentdeck"
@@ -59,6 +60,18 @@ DECK = "eerovil/agentdeck"
 )
 def test_docs_only_is_a_fixed_list(repository, files, expected):
     assert docs_only(repository, files) is expected
+
+
+def test_the_merge_message_names_the_same_paths():
+    """The agent reads the rule in the message, so it must agree with the list (#6717)."""
+    names, but = NOTHING_LIVE_TEXT.split("In this deck those files are")[1].split("but never")
+    named = [re.findall(r"`([^`]+)`", part) for part in (names, but)]
+    assert named[0] == ["docs/", "tests/", ".claude/"]
+    assert len(named[1]) == 6
+    for expected, paths in zip((True, False), named, strict=True):
+        for path in paths:
+            file = path.replace("*", "x.py") + ("x.md" if path.endswith("/") else "")
+            assert docs_only(DECK, [file]) is expected, path
 
 
 def test_touches_skills_and_the_deploy():

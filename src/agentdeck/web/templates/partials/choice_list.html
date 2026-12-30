@@ -1,0 +1,22 @@
+{# The questions asked in a chat and what was chosen (#6604); `everywhere` in the stand-in's
+   own chat, where each row also names its Work. `rows` = choices.Choice, newest first. #}
+{% if everywhere %}<p class="bg-note">What the stand-in answered or left for you, in every Work{% if rows | length == shown %}: the newest {{ shown }}{% endif %}.</p>{% endif %}
+{% for row in rows %}
+<details class="choice-row">
+  <summary>
+    <span class="choice-q">{{ row.prompt or 'A question that is still open' }}</span>
+    <span class="choice-a">{% if row.answer %}<b>{{ row.answer }}</b>{% else %}{{ row.state }}{% endif %}</span>
+    <span class="choice-by">{% if row.who.startswith('Stand-in') %}🤖 {% elif row.who == 'You' %}👤 {% endif %}{{ row.who }}
+      {%- if row.at %}{% if row.who %} · {% endif %}<time datetime="{{ row.at.isoformat() }}" title="{{ row.at | chat_time_title }}">{{ row.at | chat_time }}</time>{% endif %}
+      {%- if everywhere and row.work_id %} · {{ row.work_id.removeprefix('github_issue:').split('/')[-1] }}{% endif %}
+      {%- if row.big %} · <b class="choice-big">bigger choice</b>{% endif %}</span>
+  </summary>
+  {% if row.why %}<p class="choice-why"><b>Why:</b> {{ row.why }}</p>{% endif %}
+  {% if row.left %}<p class="choice-why"><b>The stand-in left it for you:</b> {{ row.left }}</p>{% endif %}
+  {% if row.options %}<ul class="choice-options">
+    {% for label, about, picked in row.options %}<li{% if picked %} class="is-picked"{% endif %}><b>{{ '✓ ' if picked }}{{ label }}</b>{% if about %} {{ about }}{% endif %}</li>
+    {% endfor %}{% if row.words %}<li class="is-picked"><b>✓ In own words:</b> {{ row.words }}</li>{% endif %}
+  </ul>{% endif %}
+  {% if everywhere %}<a class="chip" href="/chats/{{ row.chat_id }}">Open {{ row.work_id.removeprefix('github_issue:') or 'the chat' }}</a>{% endif %}
+</details>
+{% else %}<p class="bg-note">No questions have been asked in this chat.</p>{% endfor %}

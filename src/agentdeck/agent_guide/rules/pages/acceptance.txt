@@ -1,0 +1,36 @@
+=== acceptance
+why: Written cases give agent and reviewer the same list. Its last part stayed after a trial.
+issue: #6630
+asked: unknown
+when: Before coding a Work.
+
+Before coding a Work, post acceptance cases on its issue. Include them in the
+design when required, otherwise use a plain comment. Give each a stable ID,
+concrete inputs or event order, every relevant route and the observable result.
+Separate owner decisions (link the source) from assumptions. Include a failure
+case. Respect withdrawals and excluded PRs. A reviewer example cannot override
+an owner decision.
+
+Use a complete numbered snapshot (Acceptance v1, v2, ...). For each revision
+post a new comment linking its predecessor, listing changes and removals with
+reasons. Keep IDs for the same cases. Never rewrite a prior round.
+
+Under either walkthrough opening, even “not applicable”, give the PR and full
+commit, link the exact snapshot comment and map each ID and route to a test,
+its assertion and actual result, or a gap (unknown and why). Append a fresh
+mapping for changed evidence, cases or commit, even for a same-head recheck.
+When a finding repeats, before patching compare earlier fixes and ask whether
+one shared decision could cover all routes.
+
+In `eerovil/agentdeck`, when a time limit, a stored state or the order of events
+decides the result of a code change, the cases are scenarios that run:
+- Write 5 to 12 short ones in plain words. Cover just before, at and just after
+  each limit, two events at once or in the other order, and the shape of real
+  records, which you read first.
+- They need no approval of their own. When writing them shows that it is unclear
+  what the owner wants, or whether they want it at all, ask about that point as
+  usual before you code.
+- Write at least one plain pytest per scenario, named after it, for every order
+  its words allow. See each fail without the change.
+- When you think the code is finished, run them all. A failure there is a fault
+  to fix, never a reason to weaken the scenario.

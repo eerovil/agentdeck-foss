@@ -3,23 +3,16 @@
     tab live, with the owner's taps, scrolls, typing and keys passed to it. #}
 {% block title %}Browser sign-in{% endblock %}
 {% block content %}
-<style>
-  .browser-signin { max-width: 1400px; margin: 0 auto; padding: .5rem; }
-  .browser-signin img { width: 100%; height: auto; border: 1px solid var(--border, #ccc);
-    touch-action: manipulation; cursor: pointer; display: block; background: #fff; }
-  .browser-signin .browser-bar { display: flex; flex-wrap: wrap; gap: .4rem; margin: .5rem 0; align-items: center; }
-  .browser-signin .browser-bar input[type=password], .browser-signin .browser-bar input[type=text] {
-    flex: 1 1 12rem; min-width: 0; font-size: 16px; padding: .4rem; }
-  .browser-signin .browser-note { margin: .3rem 0; }
-</style>
 <section class="browser-signin" aria-label="Browser sign-in">
 {% if not login %}
   <h1>Browser sign-in</h1>
   <p class="browser-note">No sign-in is open. When an agent needs you to sign in to a site, it runs
   <code>browser.py login &lt;address&gt;</code> and sends you here.</p>
 {% else %}
+  <p class="browser-note">{% if chat %}<a href="{{ chat.href }}">{{ chat.title }}</a>{% else %}A chat the deck does not know ({{ login.owner }}){% endif %}
+  asks you to sign in{% if login.url %} at <strong>{{ login.url }}</strong>{% endif %}.</p>
   <p class="browser-note">Sign in on the picture below: tap fields and buttons, and type in the box,
-  then press <strong>Send</strong>. Open until {{ until }}. Press <strong>Done</strong> when signed in.</p>
+  then press <strong>Send</strong>. Two fingers zoom the picture. Open until {{ until }}. Press <strong>Done</strong> when signed in: the chat then carries on.</p>
   <div class="browser-bar">
     <input id="browser-text" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
            placeholder="Text for the tapped field" aria-label="Text to type">
@@ -33,7 +26,7 @@
     <button type="button" data-done>Done</button>
     <span id="browser-status" role="status"></span>
   </div>
-  <img id="browser-screen" alt="The agent browser's tab">
+  <div class="browser-view"><img id="browser-screen" alt="The agent browser's tab"></div>
 {% endif %}
 </section>
 {% if login %}
@@ -42,11 +35,12 @@
   const img = document.getElementById('browser-screen');
   const text = document.getElementById('browser-text');
   const status = document.getElementById('browser-status');
+  const login = {{ (login.id or '') | tojson }};
   const send = async (body) => {
     status.textContent = '…';
     try {
       const r = await fetch('/browser/input', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                                body: JSON.stringify(body)});
+                                                body: JSON.stringify({...body, login})});
       const data = await r.json().catch(() => ({}));
       status.textContent = r.ok ? '' : (data.detail || ('error ' + r.status));
     } catch (e) { status.textContent = 'not sent: ' + e; }
@@ -58,6 +52,35 @@
   img.addEventListener('click', (ev) => send({kind: 'click', ...at(ev)}));
   img.addEventListener('wheel', (ev) => { ev.preventDefault(); send({kind: 'scroll', dy: ev.deltaY, ...at(ev)}); },
                        {passive: false});
+  // Two fingers zoom the picture inside its box, so the buttons stay in place, and one finger
+  // then moves it by the box's own scroll. Done here as in work_shots.js: the Android app's web
+  // view has no pinch zoom. A tap is a fraction of the picture, so it lands right at any zoom.
+  const view = img.parentNode;
+  let pinch = null;
+  const between = ([a, b]) => ({
+    x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2,
+    apart: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)});
+  view.addEventListener('touchstart', (ev) => {
+    pinch = null;
+    if (ev.touches.length !== 2) return;
+    ev.preventDefault();
+    const f = between(ev.touches), box = img.getBoundingClientRect();
+    if (!f.apart || !box.height) return;
+    pinch = {apart: f.apart, width: box.width, x: (f.x - box.left) / box.width, y: (f.y - box.top) / box.height};
+  }, {passive: false});
+  view.addEventListener('touchmove', (ev) => {
+    if (!pinch || ev.touches.length !== 2) return;
+    ev.preventDefault();
+    const f = between(ev.touches), fit = view.clientWidth;
+    const width = Math.min(Math.max(fit * 5, img.naturalWidth), pinch.width * f.apart / pinch.apart);
+    const zoomed = width > fit;
+    view.classList.toggle('zoomed', zoomed);
+    img.style.width = zoomed ? width + 'px' : '';
+    const box = img.getBoundingClientRect();  // hold the point between the fingers, as far as the box scrolls
+    view.scrollLeft += box.left + pinch.x * box.width - f.x;
+    view.scrollTop += box.top + pinch.y * box.height - f.y;
+  }, {passive: false});
+  ['touchend', 'touchcancel'].forEach((type) => view.addEventListener(type, () => { pinch = null; }));
   // Frames come as one multipart stream. Browsers do not reliably draw such a stream in an
   // <img> (headless Chromium and iOS Safari show nothing), so read it here and show each
   // JPEG as its own picture. The stream breaks when the network drops: open it again a few
@@ -82,7 +105,7 @@
   let retries = 0;
   const watch = async () => {
     try {
-      const r = await fetch('/browser/stream', {cache: 'no-store'});
+      const r = await fetch('/browser/stream?login=' + encodeURIComponent(login), {cache: 'no-store'});
       if (!r.ok) { status.textContent = 'The sign-in time is over. Reload the page.'; return; }
       const reader = r.body.getReader();
       let buf = new Uint8Array(0);
@@ -122,8 +145,15 @@
   document.querySelectorAll('[data-scroll]').forEach((b) => b.addEventListener('click',
     () => send({kind: 'scroll', dy: Number(b.dataset.scroll), x: 0.5, y: 0.5})));
   document.querySelector('[data-done]').addEventListener('click', async () => {
-    await fetch('/browser/done', {method: 'POST'});
-    location.reload();
+    let data = {};
+    try {
+      const r = await fetch('/browser/done?login=' + encodeURIComponent(login), {method: 'POST'});
+      data = await r.json().catch(() => ({}));
+      if (r.status === 409) { location.reload(); return; }
+      if (!r.ok) { status.textContent = data.detail || ('error ' + r.status); return; }
+    } catch (e) { status.textContent = 'not sent: ' + e; return; }
+    if (data.told) { location.reload(); return; }
+    status.textContent = 'The sign-in is closed, but the chat could not be told. Tell it yourself.';
   });
 })();
 </script>

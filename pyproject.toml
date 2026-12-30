@@ -93,7 +93,6 @@ markers = [
     # serial browser time without dropping the rest of the browser tier (#1837).
     "serviceworker: drives a real service-worker claim (implies browser)",
     "issue_refresh: lets the issue-list refresher actually run (see conftest)",
-    "chats_front: `/` is the chats page, as for a browser that chose nothing (see conftest)",
 ]
 
 [tool.ruff]

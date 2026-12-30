@@ -19,11 +19,16 @@ from dataclasses import dataclass, field, replace
 
 from ..config import WorkControllerRepository
 from ..epic_branch import epic_number
+from ..work_resolution import MAX_LIVE_NOTE
 
 #: The provider the deck's reviewer runs on; a Work agent runs on its project's account.
 SUPPORTED_PROVIDER = "claude_code"
 #: The owner's blockers that have their own control on the Work page (``view``, #5826).
 NEEDS_PRESS = "needs Merge press"
+#: Statuses of a Work whose every gate is met: the deck goes on to the merge alone.
+RELEASING = frozenset(
+    {"taking the release slot", "waiting to release", "releasing", "updating", "merging"}
+)
 #: What the agent asked of the owner before it can check the merge live (``needs_action``).
 LIVE_ACTION = "action needed before live check"
 #: Verdicts that need the agent's attention before a release.
@@ -101,6 +106,8 @@ def update_intent(work_id: str, pull: str, head: str, ready_seq: int) -> str:
 
 #: The blocker of a Work waiting for a release slot; its subject is the slot's name (#6376).
 SLOT_TAKEN = "release slot taken"
+#: The cause of a start that waits for another issue to close; that close finds it (#6578).
+BLOCKED_BY = "blocked by"
 
 
 def slot_name(pull: str, target: str) -> str:
@@ -299,6 +306,8 @@ class Snapshot:
     live_check: tuple[str, str, str] | None = None
     #: The issue is closed, and was closed after that request was delivered (#6109).
     closed_since_ask: bool = False
+    #: The ids of the conversations connected to this Work, the oldest first (#6515).
+    conversations: tuple[str, ...] = ()
     #: The pass's clock, for the update grace (#5825).
     now: float = 0.0
     #: ``slot name -> holding Work`` for each unexpired release slot this Work may use or
@@ -498,6 +507,8 @@ class Decision:
     actions: tuple = ()
     blockers: tuple[Blocker, ...] = ()
     early_merge: bool = False
+    #: The merge needs the owner's press and has none yet, whatever else it waits for (#6438).
+    press_left: bool = False
 
 
 # --- deciding ----------------------------------------------------------------------------
@@ -508,6 +519,7 @@ class _Answer:
     actions: list = field(default_factory=list)
     blockers: list[Blocker] = field(default_factory=list)
     early_merge: bool = False
+    press_left: bool = False
 
     def block(self, cause: str, subject: str, party: str, next_step: str) -> None:
         self.blockers.append(Blocker(cause, subject, party, next_step))
@@ -559,7 +571,38 @@ def _progress(s: Snapshot) -> Decision:
 def _done(answer: _Answer, status: str) -> Decision:
     if answer.blockers and status != "completed" and not answer.actions:
         status = "blocked"
-    return Decision(status, tuple(answer.actions), tuple(answer.blockers), answer.early_merge)
+    return Decision(
+        status,
+        tuple(answer.actions),
+        tuple(answer.blockers),
+        answer.early_merge,
+        answer.press_left,
+    )
+
+
+def after_ready(d: Decision) -> str:
+    """[Help] What the Work waits for after a Ready, for the call's answer: agents told the
+    owner that a second review was coming while the Work waited for the press (#6438)."""
+    waits, review = [], False
+    for b in d.blockers:
+        if b.cause == "review pending":
+            review = True
+            waits.append(f"the review of {b.subject}")
+        elif b.cause not in (NEEDS_PRESS, "message not delivered"):
+            who = {"agent": "you: ", "owner": "the owner: "}.get(b.party, "")
+            waits.append(f"{who}{b.cause} ({b.subject})" + (f", {b.next_step}" * bool(b.next_step)))
+    said = [] if review else ["No new review starts by itself."]
+    if waits:
+        said.append(f"The Work now waits for {'; '.join(waits)}.")
+        if d.press_left:
+            said.append("After that it waits for the owner's Merge press.")
+    elif d.press_left:
+        said.append(
+            "The Work now waits for the owner's Merge press: tell the owner it is their turn."
+        )
+    elif d.status in RELEASING:
+        said.append("Nothing is left to wait for: the deck merges it by itself.")
+    return " ".join(said)
 
 
 def eligibility(s: Snapshot) -> list[Blocker]:
@@ -586,7 +629,7 @@ def eligibility(s: Snapshot) -> list[Blocker]:
     else:
         for dependency, state in s.dependencies:
             if state != "closed":
-                out.append(Blocker("blocked by", dependency, "owner", f"finish {dependency} first"))
+                out.append(Blocker(BLOCKED_BY, dependency, "owner", f"finish {dependency} first"))
     return out
 
 
@@ -775,10 +818,10 @@ def _cutover(s: Snapshot, answer: _Answer) -> None:
         # Helps the agent: with every pull merged there is no Ready to give, and the
         # live-check request says what is left; an unread pull waits for the next pass.
         return
-    from .controller import agent_brief
+    from .first_message import first_message
 
-    # The brief without its first-start paragraph, keeping where the session key comes from.
-    brief = agent_brief(s.issue, s.repo).partition("\n\n")[2]
+    # The message without its first-start paragraph, keeping where the session key comes from.
+    brief = first_message(s.issue, s.repo).partition("\n\n")[2]
     pulls = ", ".join(link.pull for link in s.links) or "none yet"
     _send(s, answer, intent, CUTOVER_TEXT.format(issue=s.issue, pulls=pulls, brief=brief))
 
@@ -918,15 +961,19 @@ NO_PULL_STEP = (
 
 
 def _reopened_without_pull(s: Snapshot) -> bool:
-    """The Work was reopened and its pull requests have not changed since: none joined or
-    left, and none that had closed unmerged is open again, or merged since (#6109)."""
+    """The Work was reopened and has no new pull request since: none joined, or only earlier
+    completions' merges are left after a removal (#6493), and none that had closed unmerged is
+    open again, or merged since (#6109)."""
     last = s.lifecycle[-1] if s.lifecycle else None
     done = [e for e in s.lifecycle if e.event == "completed"]
     counted = {pull for e in done for pull in e.detail.get("merges") or {}}
     return (
         last is not None
         and last.event == "reopened"
-        and s.membership_seq == int(last.detail.get("membership_seq") or 0)
+        and (
+            s.membership_seq == int(last.detail.get("membership_seq") or 0)
+            or all(link.pull in counted for link in s.links)
+        )
         and _none_open(s)
         and not any(s.pulls[k.pull].state == "MERGED" and k.pull not in counted for k in s.links)
     )
@@ -1098,6 +1145,7 @@ def _release(s: Snapshot, answer: _Answer) -> str:
     if outstanding and (big or _needs_press(s, outstanding)):
         found = s.attempts.get(press_intent(s.work_id, ready_seq))
         if found is None or found.outcome != "done":
+            answer.press_left = True
             # Stops wrong code: on a project that needs it, only the owner's press approves.
             if not gate:
                 answer.block(NEEDS_PRESS, s.work_id, "owner", "press Merge on the Work page")
@@ -1389,17 +1437,39 @@ EPIC_GOES_ON_STEP = (
 )
 
 
+#: Helps the agent: a merge of documents or tests alone waits for no deploy (#4500, #6717). The
+#: agent knows its files, so the deck reads none; the paths follow ``live_check_scope.docs_only``.
+NOTHING_LIVE_TEXT = (
+    " First go through every file of every pull request named here. If all are documents or tests"
+    " that nothing running or published reads, nothing runs differently: do not wait for the"
+    " deploy, record `nothing_to_check` now as below, and count the change as in use already for"
+    " what this message says about conversations and questions. In this deck those files are"
+    " `docs/`, `tests/`, `.claude/` and the guides in the root, but never `skills/`,"
+    " `docs/agents/lessons.md`, `docs/diagrams/`, `.claude/skills/`, `.claude/commands/` or"
+    " `tests/test_poller_*`. With any other file, or in doubt, do the whole check:"
+)
+
 LIVE_CHECK_TEXT = (
-    "AgentDeck: {merged} merged. Check that it works live now. Wait until the deployed"
-    " version contains {shas} (for this deck, a `deck_deploy` wake-on on the merge commit;"
-    " elsewhere the repository guide's deploy check), then make the changed path run once."
+    "AgentDeck: {merged} merged. Check that it works live now."
+    + NOTHING_LIVE_TEXT
+    + " Wait until the deployed version contains {shas} (for this deck, a `deck_deploy`"
+    " wake-on on the merge commit; elsewhere the repository guide's deploy check), then make the"
+    " changed path run once."
+    " If it runs only when something happens to come along, set that off yourself now when you"
+    " can with nothing sent to a person, no real data changed and next to nothing spent, such as"
+    " one marked test question in your own box, removed right after. If you cannot, but the change"
+    " is one step that needs no other running part, run that step in the deployed code on real"
+    " stored input, its output in a temporary folder. Say in the note what real use has not shown"
+    " yet. Otherwise wait for the real event: a copy does not show live timing, a message arriving"
+    " and being handled, or how often it works in real use."
     " Record the result with `PUT $AGENTDECK_URL/api/sessions/<your session key>/live-check`"
     ' and `{{"result": "<verified|failed|not_live|nothing_to_check|'
     'waiting|needs_action>",'
-    ' "note": "<what you saw>"}}`. Record `verified` only for that version; if it is not'
-    " deployed when your wait ends, record `not_live`. The Work completes on `verified` or"
-    " `nothing_to_check`. For external approval, reuse or set a wake-on naming the dependency."
-    " Confirm it before recording `waiting` with that"
+    ' "note": "<what you saw>"}}`. The note is one or two sentences, at most'
+    f" {MAX_LIVE_NOTE} characters: a longer one is refused. Record `verified` only for that"
+    " version; if it is not deployed when your wait ends, record `not_live`. The Work completes"
+    " on `verified` or `nothing_to_check`. For external approval, reuse or set a wake-on naming"
+    " the dependency. Confirm it before recording `waiting` with that"
     " reason. On wake, read the current Work and live check before acting. A wake is not"
     " approval. Keep secrets and private content out of reports and wake commands."
     " If the owner must act first (e.g. sign in), record"
@@ -1413,6 +1483,21 @@ LIVE_CHECK_TEXT = (
     'person-steps` and `{{"questions": ["<one question>"]}}`: both stay until answered or removed.'
 )
 
+#: Helps the agent: the Work's conversations, and when a draft is due there (#6515).
+CONVERSATIONS_TEXT = (
+    " Conversations of this Work: {places}. Your first step once the change is deployed, not"
+    " earlier, and before you try it: read each whole as `GET $AGENTDECK_URL/api/guide/messages`"
+    " says. If a person there reported or asked for this and still waits to hear, leave one draft"
+    " there, a sentence or two as the owner would write it: the change is in use, and please try"
+    " it where that helps. Say that it works only once you have seen it. The check waits for no"
+    " answer and no Send: where only they can try it, record `verified` with a note that nobody has"
+    " tried it yet, not `waiting` or `needs_action`. When the check passes or fails while the draft"
+    " is still unsent, replace the draft with what is true then. If it fails after the message was"
+    " sent, leave a draft that says so, and one more when the new fix is in use. Otherwise one"
+    " message a person: none where somebody, also the owner, has told them already, where what they"
+    " asked was answered or settled, for bots, or for a talk about something else."
+)
+
 
 def _live_check(s: Snapshot, answer: _Answer, merges: Mapping[str, str]) -> bool:
     """Ask the agent for the live check of these merges once, then wait for its result.
@@ -1423,7 +1508,10 @@ def _live_check(s: Snapshot, answer: _Answer, merges: Mapping[str, str]) -> bool
     intent = live_check_intent(s.work_id, merges)
     found = s.attempts.get(intent)
     merged = ", ".join(f"{pull} ({sha[:12]})" for pull, sha in sorted(merges.items()))
-    _send(s, answer, intent, LIVE_CHECK_TEXT.format(merged=merged, shas=", ".join(merges.values())))
+    text = LIVE_CHECK_TEXT.format(merged=merged, shas=", ".join(merges.values()))
+    if s.conversations:
+        text += CONVERSATIONS_TEXT.format(places=", ".join(f"`{one}`" for one in s.conversations))
+    _send(s, answer, intent, text)
     if found is None or found.outcome != "done":
         return True
     if s.closed_since_ask:
@@ -1487,8 +1575,7 @@ def _tell_epic(s: Snapshot, answer: _Answer) -> None:
         epic_intent(s.work_id, done.seq),
         f"Part {s.issue} of your epic {epic} finished: its Work completed ({how}). Read its"
         f" closing comments on {s.issue} for the result, then measure against the epic's goal"
-        " and file or start the next part if one is needed. While any part runs, follow"
-        " `GET $AGENTDECK_URL/api/guide/epic-watch`.",
+        " and file or start the next part if one is needed.",
         to_work=work_id_of(epic),
     )
 

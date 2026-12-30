@@ -788,7 +788,7 @@ def test_a_second_continue_refuses_a_chat_whose_card_was_restarted_elsewhere(tmp
                 f"2026-10-11T09:0{index}:00+00:00",
             )
         )
-    assert db.latest_session_run(second_leg).run_id == "run-1"
+    assert [b.run_id for b in db.session_run_bindings(session_key=second_leg)] == ["run-1"]
 
     from types import SimpleNamespace
 

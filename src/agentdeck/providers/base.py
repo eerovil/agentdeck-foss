@@ -19,6 +19,7 @@ from watchfiles import Change
 from ..models import (
     CAPACITY_WINDOWS,
     Account,
+    AskedQuestion,
     Capability,  # re-exported: providers/base is the canonical import site  # noqa: F401
     ForkFrom,
     InjectResult,
@@ -33,6 +34,7 @@ from ..models import (
 
 if TYPE_CHECKING:
     from ..events import EventBus
+    from ..rule_teller import RuledChat
     from ..state import AppState
 
 
@@ -152,6 +154,14 @@ class NewSessionDefaults(NamedTuple):
 
     model: str | None = None
     effort: str | None = None
+
+
+class HeldStartText(NamedTuple):
+    """The deck's start text as a chat's own log shows it (#6669)."""
+
+    #: The compaction it was written after, or ``start``.
+    since: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -307,6 +317,10 @@ class SessionProvider(ABC):
         """
         return None
 
+    def folder_transcripts(self, account: Account, cwd: Path) -> list[Path]:
+        """Like ``use_transcript``, for every chat run in ``cwd``, subagents too (#6496)."""
+        return []
+
     @abstractmethod
     def watch_paths(self, account: Account) -> list[Path]:  # for watchfiles (v0.2+)
         ...
@@ -324,15 +338,6 @@ class SessionProvider(ABC):
         already following one is woken. Empty: the page waits for the sweep.
         """
         return []
-
-    def draft(self, account: Account, session_id: str) -> dict | None:
-        """The 🔊 reply this chat's agent is writing now, for voice mode (#4543).
-
-        ``message_id``, ``text`` (whole sentences until ``complete``), ``stop_reason``
-        and ``voice`` (``first``, ``later`` or ``unknown``). None: no early read, and
-        voice mode reads the finished transcript line.
-        """
-        return None
 
     def watch_root_change(self, account: Account, path: Path) -> bool:
         """Whether a direct child change requires rebuilding source watches."""
@@ -367,6 +372,16 @@ class SessionProvider(ABC):
         """
         return None
 
+    def held_start_text(self, account: Account, session: Session) -> HeldStartText | None:
+        """The start text the chat holds, or None when unknown or when this provider hands
+        a changed one over itself (#6669)."""
+        return None
+
+    def ruled_chat(self, account: Account, session: Session) -> RuledChat | None:
+        """How to tell which rules the chat holds, or None when unknown or when its rules are
+        not told with messages (#6674)."""
+        return None
+
     async def transcript_cursor(self, account: Account, session: Session) -> tuple[int, int]:
         """Current end-of-transcript cursor ``(byte_offset, seq)`` — the point a
         live tail should start from so it streams only subsequent events."""
@@ -394,6 +409,11 @@ class SessionProvider(ABC):
         ``limit`` caps the bytes one call reads; the returned cursor resumes it.
         """
         return ([], byte_offset, seq)
+
+    def asked_questions(self, account: Account, session: Session) -> list[AskedQuestion]:
+        """Every question with options in the session's transcript, oldest first. Reads the
+        whole file: only for a page a person opened (#6604)."""
+        return []
 
     async def last_event(self, account: Account, session: Session) -> TranscriptEvent | None:
         """The most recent renderable event (for activity detection); None if
@@ -514,7 +534,7 @@ class SessionProvider(ABC):
         return 0
 
     def newest_fork(self, account: Account, session: Session) -> tuple[int, str] | None:
-        """``(line, cut)`` for a Work's side chat of ``session`` (#4199), or None.
+        """``(line, cut)`` for a side chat of ``session`` (#4199), or None.
 
         By default the newest finished turn ``newest_fork_seq`` picks, checked by
         ``fork_ref``. A provider whose chats can lose their older history overrides it.

@@ -31,6 +31,8 @@ from .db_migrations import apply_ordered_migrations
 from .epic_preview_store import SCHEMA as _EPIC_PREVIEW_SCHEMA
 from .epic_preview_store import EpicPreviewStore
 from .host_stats import HostStats
+from .matters import SCHEMA as _MATTERS_SCHEMA
+from .matters import MatterStore
 from .models import (
     AttentionReport,
     GeneratedTitle,
@@ -43,7 +45,7 @@ from .models import (
 from .question_answer_store import SCHEMA as _QUESTION_SCHEMA
 from .question_answer_store import QuestionAnswerStore
 from .questions import OpenQuestion
-from .review_history import ReviewEvent, ShippedHead
+from .review_history import ShippedHead
 from .scheduled_messages import (
     AGENT_NOT_LOADED_REASON,
     MAYBE_SENT_REASON,
@@ -57,12 +59,17 @@ from .scheduled_messages import (
 from .sqlite_open import OPEN_LOCK_WAIT_S, create_schema, use_wal
 from .work import WorkRef
 from .work_controller.schema import SCHEMA as _WORK_CONTROLLER_SCHEMA
+from .work_drafts import SCHEMA as _WORK_DRAFTS_SCHEMA
+from .work_drafts import DraftStore
 from .work_keeper_store import SCHEMA as _KEEPER_SCHEMA
 from .work_keeper_store import WorkKeeperStore
 from .work_presentations import SCHEMA as _PRESENTATION_SCHEMA
 from .work_presentations import PresentationStore
+from .work_threads import SCHEMA as _WORK_THREADS_SCHEMA
+from .work_threads import WorkThreadStore
 
 if TYPE_CHECKING:
+    from .start_text import StartText
     from .work_actions import WorkActionPress
     from .work_date import WorkDate
     from .work_resolution import LiveCheck, WorkResolution
@@ -85,6 +92,8 @@ ISSUE_POST_ACTION = "post_to_issue"
 REVIEWER_COMMENT_ACTION = "reviewer_comment"
 #: The start of a pending note's id when it says a separate guide changed (#6012).
 GUIDE_NOTE_PREFIX = "guide-changed:"
+#: A changed start text's note (#6669): base, held text, the change told before, today's text.
+START_NOTE_PREFIX = "start-text:"
 
 
 def _escape_like(value: str) -> str:
@@ -223,15 +232,6 @@ class _WorkLinks(NamedTuple):
     starts: dict[str, tuple[str, str]]  # Work id -> (chat id, session key) of its first start
 
 
-class PendingSideChat(NamedTuple):
-    """A side chat started from a Work's page and not yet linked to it (#2388)."""
-
-    action_id: str  # also the new chat's session token
-    work_id: str
-    pull_requests: tuple[str, ...]
-    created_at: datetime
-
-
 # Each Work's own agent chat (#3597): the chat its start token names, else, for a start that
 # took a chat begun before its issue (#3590), the first side chat bound after the start.
 _OWN_CHAT_CTE = (
@@ -294,6 +294,10 @@ def _json_strings(text: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return [str(item).lower() for item in value if isinstance(item, str)]
+
+
+class NotSaved(sqlite3.Error):
+    """A write its caller asked to be sure of did not land; nothing of it was stored."""
 
 
 class RoutingStoreError(Exception):
@@ -626,10 +630,7 @@ CREATE TABLE IF NOT EXISTS session_work_bindings (
 -- ``_OWN_CHAT_CTE`` asks once per started Work for its first side chat (#4639).
 CREATE INDEX IF NOT EXISTS idx_session_work_bindings_work
     ON session_work_bindings(work_id, evidence, bound_at);
--- A side chat started from a Work's page, until it is linked (#2388). The press's own
--- action id is also the new chat's session token, so ``session_tokens`` names the chat;
--- the issue comes from the work_id. Only the pull requests seen at the press cannot be
--- rebuilt. The row is deleted once the chat carries its links.
+-- Empty and unused since #6700: side chats are started from a chat's page, not a Work's.
 CREATE TABLE IF NOT EXISTS work_side_chats (
     action_id TEXT PRIMARY KEY,
     work_id TEXT NOT NULL,
@@ -710,6 +711,13 @@ CREATE TABLE IF NOT EXISTS chat_person_sends (
     send_id TEXT NOT NULL,
     at TEXT NOT NULL,
     PRIMARY KEY (chat_id, send_id)
+);
+-- One row per message a page sent, by its own id: the part of the chat it was handed to
+-- (#6688). Each part has its own record of what arrived, so a resend goes to no other part.
+CREATE TABLE IF NOT EXISTS page_send_parts (
+    send_id TEXT PRIMARY KEY,
+    session_key TEXT NOT NULL,
+    at TEXT NOT NULL
 );
 -- One row per board command the boss sent from a chat (#1131). Nothing writes or reads it
 -- since the Poller's board commands were retired (#3025); the table stays so old databases
@@ -842,8 +850,7 @@ CREATE TABLE IF NOT EXISTS work_opened (
     work_id TEXT PRIMARY KEY,
     opened_at TEXT NOT NULL
 );
--- When a person last really opened each Work, its page or a chat it opens into (#4962): the
--- front page's Recently opened group. Unlike ``work_opened`` nothing marks a Work seen here.
+-- Unused since #6700: the front page's Recently opened group (#4962) is gone.
 CREATE TABLE IF NOT EXISTS work_visited (
     work_id TEXT PRIMARY KEY,
     visited_at TEXT NOT NULL
@@ -1183,7 +1190,8 @@ CREATE INDEX IF NOT EXISTS idx_poller_review_verdicts_recorded
     ON poller_review_verdicts(recorded_at);
 
 -- Each pull request head's review history (#3957): one dated row per event (checklist sent,
--- review asked, chat opened, verdict ...), read by ``review_history.head_review``. ``key`` is
+-- review asked, chat opened, verdict ...). Nothing reads or writes it since #6764; the old rows
+-- stay. ``key`` is
 -- the event's own id, so a replayed webhook adds nothing; ``at`` is its own time in epoch
 -- seconds. A pull request's rows go when it merges or closes.
 CREATE TABLE IF NOT EXISTS review_events (
@@ -1264,7 +1272,7 @@ CREATE TABLE IF NOT EXISTS chat_notes (
     PRIMARY KEY (repository, comment_id)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_notes_chat ON chat_notes(chat_id, created_at);
--- The Work's tester hand-over is read per issue on every pass (#5109).
+-- An issue's comments are read per issue (#5948).
 CREATE INDEX IF NOT EXISTS idx_chat_notes_item ON chat_notes(repository, number, comment_id);
 
 -- The deck chat's starts (#3403), by the token each start was minted under: ``first``
@@ -1314,6 +1322,22 @@ CREATE TABLE IF NOT EXISTS guide_texts (
     fingerprint TEXT NOT NULL,
     changed_at TEXT
 );
+-- Start texts a running chat was told the changes of (#6669), by fingerprint, so its next
+-- change is compared with what it was told. Kept while such a note is.
+CREATE TABLE IF NOT EXISTS start_texts (
+    fingerprint TEXT PRIMARY KEY,
+    text TEXT NOT NULL
+);
+-- The rules each message to a chat carried (#6674), empty when none, so a retry under the same
+-- id carries the same and the next message knows of one still on its way. Written before the
+-- hand-over; deleted when the message was surely not sent.
+CREATE TABLE IF NOT EXISTS rule_messages (
+    message_id TEXT PRIMARY KEY,
+    session_key TEXT NOT NULL,
+    rules TEXT NOT NULL,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rule_messages_session ON rule_messages(session_key, at);
 -- The host's memory use, one row a minute, beside how many chats each account had running
 -- (#5598). ``running_chats`` is JSON by account key; null is an account whose runtime did not
 -- answer, never 0. ``accounts_read`` counts the others.
@@ -1390,7 +1414,10 @@ def ensure_deck_schema(conn: sqlite3.Connection) -> None:
         + _PRESENTATION_SCHEMA
         + _LEGACY_WORK_REVIEW_SCHEMA
         + _WORK_CONTROLLER_SCHEMA
-        + _WORK_LINK_STAMP_SCHEMA,
+        + _WORK_LINK_STAMP_SCHEMA
+        + _WORK_THREADS_SCHEMA
+        + _WORK_DRAFTS_SCHEMA
+        + _MATTERS_SCHEMA,
     )
 
 
@@ -1418,6 +1445,17 @@ def _declared_columns() -> dict[str, tuple[tuple[str, str, bool, str | None], ..
         }
     finally:
         scratch.close()
+
+
+def _is_locked(exc: sqlite3.Error) -> bool:
+    """True when another connection held the database past this one's wait limit."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _save_name(sql: str) -> str:
+    """The statement's first words, which name its table; the values are bound apart."""
+    return "write " + " ".join(sql.split()[:5])
 
 
 def _is_schema_error(exc: sqlite3.Error) -> bool:
@@ -1582,7 +1620,10 @@ class MacDispatch(NamedTuple):
     replayed: int
 
 
-class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationStore):
+class Db(
+    WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationStore, WorkThreadStore,
+    DraftStore, MatterStore,
+):
     def __init__(
         self,
         path: Path,
@@ -1594,6 +1635,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
         self.context_retention_days = context_retention_days
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._saving = threading.local()  # set inside ``saving``
         self._conn = sqlite3.connect(str(path), timeout=OPEN_LOCK_WAIT_S, check_same_thread=False)
         # Each thread's own read-only connection, for plain reads that touch no in-memory
         # mirror (#4881). Under WAL they never wait on each other or on the writer, where on
@@ -1605,15 +1647,14 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
         self._reader_conns: weakref.WeakSet[_ReadConnection] = weakref.WeakSet()
         self._readers_guard = threading.Lock()
         self._closed = False
-        use_wal(self._conn)
-        # Under WAL, NORMAL syncs the disk at checkpoints rather than on every commit. Each
-        # commit's sync took seconds on this host's swapped, slow disk, with the event loop
-        # waiting on it (#4894). A crash of the process loses nothing; a power cut may lose
-        # the last commits, and the file stays whole. Those can include the markers that stop a
+        # Under WAL, ``use_wal``'s NORMAL syncs the disk at checkpoints rather than on every
+        # commit. Each commit's sync took seconds on this host's swapped, slow disk, with the
+        # event loop waiting on it (#4894). A crash of the process loses nothing; a power cut
+        # may lose the last commits, and the file stays whole. Those can include markers that stop a
         # turn being sent twice (a handed-over callback, a pending event's action id, a
         # dispatching scheduled message), so after a power cut a message sent in its last
         # seconds may be sent again. The owner chose this trade on #4894, that risk included.
-        self._conn.execute("PRAGMA synchronous = NORMAL")
+        use_wal(self._conn)
         # Read-mostly mirror of chat_legs/chat_aliases; see the chat identity
         # section for why it exists and how it stays fresh (#1291).
         self._chat_index: ChatSnapshot | None = None
@@ -2146,7 +2187,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 ).fetchone()
                 return str(row[0]) if row else None
         except sqlite3.Error as exc:
-            log.debug("continued-chat reservation failed: %s", exc)
+            self._log_failure("continued_chat_starts write", exc)
             return None
 
     def mark_continued_chat_dispatched(self, token: str) -> bool:
@@ -2164,7 +2205,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 )
                 return cursor.rowcount == 1
         except sqlite3.Error as exc:
-            log.debug("continued-chat dispatch mark failed: %s", exc)
+            self._log_failure("continued_chat_starts write", exc)
             return False
 
     def release_continued_chat_start(self, token: str) -> None:
@@ -2173,7 +2214,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             with self._lock, self._conn:
                 self._conn.execute("DELETE FROM continued_chat_starts WHERE token = ?", (token,))
         except sqlite3.Error as exc:
-            log.debug("continued-chat reservation release failed: %s", exc)
+            self._log_failure("continued_chat_starts write", exc)
 
     # --- durability seam ------------------------------------------------
     # Every persisting method funnels through these, so the lock, the transaction,
@@ -2183,21 +2224,46 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
     def _log_failure(self, what: str, exc: sqlite3.Error) -> None:
         """Degrade quietly on a transient failure, loudly on a broken schema.
 
-        A locked or busy database is ordinary and self-healing. A statement naming a
-        column or table this database does not have is a deploy-shaped bug that makes
-        the feature above it a permanent no-op, and #579 showed that a debug line is
-        not enough to notice one.
+        A statement naming a column or table this database does not have is a
+        deploy-shaped bug that makes the feature above it a permanent no-op, and #579
+        showed that a debug line is not enough to notice one. A database still locked
+        after the whole wait heals by itself, but what was being saved is dropped, so
+        it is a warning (#6753).
         """
-        level = logging.ERROR if _is_schema_error(exc) else logging.DEBUG
+        if _is_schema_error(exc):
+            level = logging.ERROR
+        elif _is_locked(exc):
+            level = logging.WARNING
+        else:
+            level = logging.DEBUG
         log.log(level, "db %s failed: %s", what, exc)
 
+    @contextmanager
+    def saving(self) -> Iterator[None]:
+        """Make the ``_write`` calls inside land together or not at all, and raise ``NotSaved``
+        when they did not (#6732): an agent is told "saved" only after this. Only ``_write``
+        may be called inside; anything else that takes the lock would wait for itself."""
+        try:
+            with self._lock, self._conn:
+                self._saving.on = True
+                try:
+                    yield
+                finally:
+                    self._saving.on = False
+        except sqlite3.Error as exc:
+            self._log_failure("grouped write", exc)
+            raise NotSaved(str(exc)) from exc
+
     def _write(self, sql: str, params: tuple = ()) -> bool:
+        if getattr(self._saving, "on", False):
+            self._conn.execute(sql, params)
+            return True
         try:
             with self._lock, self._conn:
                 self._conn.execute(sql, params)
             return True
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure(_save_name(sql), exc)
             return False
 
     def _write_many(self, sql: str, rows: Iterable[tuple]) -> None:
@@ -2205,7 +2271,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             with self._lock, self._conn:
                 self._conn.executemany(sql, rows)
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure(_save_name(sql), exc)
 
     def _reader(self) -> _ReadConnection:
         slot = getattr(self._readers, "slot", None)
@@ -2628,6 +2694,22 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
         except sqlite3.Error as exc:
             self._log_failure("chat identity read", exc)
             return None
+
+    def chat_work_links(self, session_key: str) -> tuple[ChatIdentity | None, tuple[str, ...]]:
+        """This session's chat, and the Works its sessions registered or were opened from.
+        Raises when unread, so a report is never told "in no Work" for it (#6734)."""
+        with self._lock:
+            chat = self._chat_for_session_conn(session_key)
+            legs = chat.legs if chat is not None else (session_key,)
+            marks = ",".join("?" * len(legs))
+            rows = self._conn.execute(
+                "SELECT 'github_issue:' || lower(repository) || '#' || number"
+                f" FROM session_issues WHERE session_key IN ({marks})"
+                " UNION SELECT work_id FROM session_work_bindings"
+                f" WHERE evidence = 'side_chat' AND session_key IN ({marks})",
+                (*legs, *legs),
+            ).fetchall()
+        return chat, tuple(str(row[0]) for row in rows)
 
     def chat_leg_added_at(self, session_key: str) -> datetime | None:
         """When ``session_key`` became a leg of its chat, or None when it is none (#4556)."""
@@ -3099,6 +3181,17 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             for token, session_key in self._query("SELECT token, session_key FROM session_tokens")
         }
 
+    def settled_session_tokens(self) -> dict[str, str]:
+        """Each token's session, where binding it again would change nothing: a token a
+        Continue still waits on is left out. Empty when the read fails."""
+        return {
+            str(token): str(session_key)
+            for token, session_key in self._query(
+                "SELECT token, session_key FROM session_tokens WHERE token NOT IN"
+                " (SELECT token FROM chat_successors WHERE target_session_key IS NULL)"
+            )
+        }
+
     def record_session_token(self, token: str, session_key: str) -> ChatIdentity | None:
         """Bind a provider leg and consume any armed Continue relation atomically."""
         try:
@@ -3389,7 +3482,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             self.edit_chat_pulls(current, keys, refs, "register")
             return True
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure("session_pull_requests write", exc)
             return False
 
     def edit_chat_pulls(self, current, keys, refs, mode, *, infer=False):
@@ -3561,7 +3654,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 )
                 self._known_work_ids.update(work.work_id for work in fresh)
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure("works write", exc)
 
     def load_works(self) -> dict[str, tuple[str, str, str]]:
         """``work_id`` → (source_kind, source_key, created_at)."""
@@ -3645,12 +3738,10 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
         return [SessionRunBinding(str(r[0]), str(r[1]), str(r[2]), r[3], str(r[4])) for r in rows]
 
     def session_run_work_ids(self) -> list[tuple[str, str]]:
-        """Every (session_key, work_id) pair a Run binding names, once each (#2207).
+        """Every (session_key, work_id) pair of a Work the deck started in a chat (#5898).
 
-        A chat the Work Controller started a Work in counts as that Work's Run too (#5898):
-        its start is recorded only in ``work_lifecycle``, and without it the Work had no chat,
-        so the front page, its chat list and ``/works`` left it out. Read, never copied into
-        ``session_run_bindings``. A Continue's later legs join by the chat, like any Run's."""
+        The start is recorded only in ``work_lifecycle``. A Continue's later legs join by the
+        chat. The poller's old Run bindings, last made on 19 Oct 2026, are not read (#6734)."""
         return list(self._work_links().runs)
 
     def _work_links(self) -> _WorkLinks:
@@ -3672,7 +3763,6 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             stamp = row[0][0] if row else None
             if held is not None and stamp is not None and held.stamp == stamp:
                 return held
-            runs = self._query_or_raise("SELECT session_key, work_id FROM session_run_bindings")
             bindings = self._query_or_raise(
                 "SELECT session_key, work_id, evidence, parent_chat_id, bound_at"
                 " FROM session_work_bindings ORDER BY session_key, work_id"
@@ -3683,7 +3773,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
         except sqlite3.Error as exc:
             self._log_failure("query", exc)
             return held if held is not None else _WorkLinks(None, (), (), {})
-        found = {(str(key), str(work_id)) for key, work_id in runs}
+        found: set[tuple[str, str]] = set()
         first: dict[str, tuple[str, str] | None] = {}
         for work_id, raw in started:
             try:
@@ -3750,7 +3840,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 )
             return True
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure("session_work_bindings write", exc)
             return False
 
     def session_work_bindings(self) -> list[SessionWorkBinding]:
@@ -3809,27 +3899,6 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             tuple(route),
         )
-
-    def latest_session_run(self, session_ref: str) -> SessionRunBinding | None:
-        """The Run this session most recently joined, by full key or raw provider id.
-
-        A delegating parent names itself either way (``delegated_sessions`` stores it
-        as given), so a raw id matches the leg whose key ends in it.
-        """
-        ref = (session_ref or "").strip()
-        if not ref:
-            return None
-        rows = self._query(
-            "SELECT session_key, work_id, run_id, first_delivery_id, bound_at"
-            " FROM session_run_bindings"
-            " WHERE session_key = ? OR session_key LIKE ? ESCAPE '\\'"
-            " ORDER BY bound_at DESC, rowid DESC LIMIT 1",
-            (ref, f"%:{_escape_like(ref)}"),
-        )
-        if not rows:
-            return None
-        r = rows[0]
-        return SessionRunBinding(str(r[0]), str(r[1]), str(r[2]), r[3], str(r[4]))
 
     # --- session attention reports -----------------------------------
 
@@ -3988,7 +4057,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     rows,
                 )
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure("composer_phrases write", exc)
 
     def clear_composer_phrases(self) -> None:
         """Forget the customization, which is what restores the built-in list."""
@@ -4603,6 +4672,19 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             return None
         return rows[0][0] or "reserved"
 
+    def mac_runs_going(self, since: datetime) -> dict[str, datetime]:
+        """When each chat's newest approved Mac command, still running, was reported started
+        (#6513). By session key; only those reported after ``since`` whose outcome has not come."""
+        rows = self._query(
+            "SELECT session_key, MAX(reserved_at) FROM mac_runner_callbacks AS started"
+            " WHERE outcome = 'running' AND reserved_at > ? AND NOT EXISTS"
+            " (SELECT 1 FROM mac_runner_callbacks AS ended"
+            " WHERE ended.run_id || '.running' = started.run_id)"
+            " GROUP BY session_key",
+            (since.astimezone(UTC).isoformat(),),
+        )
+        return {str(key): datetime.fromisoformat(at) for key, at in rows}
+
     def mac_runner_callback_handed_over(self, run_id: str) -> bool:
         """Whether a send under this run's action id has reached the provider.
 
@@ -4631,7 +4713,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (datetime.now(UTC).isoformat(), run_id),
                 )
         except sqlite3.Error as exc:
-            log.debug("mac runner handover marker failed: %s", exc)
+            self._log_failure("mac_runner_callbacks write", exc)
 
     def reserve_mac_runner_callback(
         self, run_id: str, session_key: str, outcome: str
@@ -4667,7 +4749,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 )
                 return retried.rowcount == 1
         except sqlite3.Error as exc:
-            log.debug("mac runner callback reservation failed: %s", exc)
+            self._log_failure("mac_runner_callbacks write", exc)
             return None
 
     def mac_dispatch(self, run_id: str) -> MacDispatch | None:
@@ -4760,7 +4842,43 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     ),
                 )
         except sqlite3.Error as exc:
-            log.debug("mac runner callback settle failed: %s", exc)
+            self._log_failure("mac_runner_callbacks write", exc)
+
+    # --- rules told with messages (#6674) ------------------------------
+    # These raise: the caller sends the message without rules when a row cannot be kept.
+
+    def rule_message(self, message_id: str) -> str | None:
+        """The rules this message carried, "" for none; None when it never asked."""
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT rules FROM rule_messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+        return None if row is None else str(row[0])
+
+    def add_rule_message(self, message_id: str, session_key: str, rules: str, at: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO rule_messages VALUES (?, ?, ?, ?)",
+                (message_id, session_key, rules, at),
+            )
+
+    def forget_rule_message(self, message_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM rule_messages WHERE message_id = ?", (message_id,))
+
+    def rules_sent(self, session_key: str, since: float) -> list[tuple[str, float]]:
+        """The rules sent to a chat after ``since`` with when, oldest first."""
+        with self._reading() as conn:
+            rows = conn.execute(
+                "SELECT rules, at FROM rule_messages WHERE session_key = ? AND at > ?"
+                " AND rules != '' ORDER BY at",
+                (session_key, since),
+            ).fetchall()
+        return [(str(rules), float(at)) for rules, at in rows]
+
+    def prune_rule_messages(self, before: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM rule_messages WHERE at < ?", (before,))
 
     # --- pending events (#4303) ----------------------------------------
 
@@ -4837,6 +4955,65 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                         )
         except sqlite3.Error as exc:
             log.warning("guide notes not added: %s", exc)
+
+    def refresh_start_note(
+        self,
+        chat_ids: Sequence[str],
+        start: StartText | None,
+        note_for: Callable[[str, str], str | None],
+    ) -> None:
+        """Make the chat's one waiting start-text note say what it lacks now (#6669).
+
+        What it holds is ``start.held`` and the newest change a delivery took since, whose
+        id ends with the told text's fingerprint. A waiting note is always made anew, so
+        only the latest wording waits. With no ``start`` nothing is known: none waits."""
+        marks = ",".join("?" for _ in chat_ids)
+        try:
+            with self._lock, self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    f"DELETE FROM pending_events WHERE chat_id IN ({marks})"
+                    " AND action_id IS NULL AND substr(id, 1, ?) = ?",
+                    (*chat_ids, len(START_NOTE_PREFIX), START_NOTE_PREFIX),
+                )
+                if start is None:
+                    return
+                base = f"{START_NOTE_PREFIX}{start.base}:{start.held_id}:"
+                told = self._conn.execute(
+                    "SELECT e.seq, t.text, substr(e.id, -16) FROM pending_events AS e"
+                    " LEFT JOIN start_texts AS t ON t.fingerprint = substr(e.id, -16)"
+                    " WHERE substr(e.id, 1, ?) = ? AND e.action_id IS NOT NULL"
+                    " ORDER BY e.seq DESC LIMIT 1",
+                    (len(base), base),
+                ).fetchone()
+                seq, text, holds = told or (0, start.held, start.held_id)
+                note = note_for(text, start.today) if text and holds != start.today_id else None
+                if note is None:
+                    return
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO start_texts VALUES (?, ?)", (start.today_id, start.today)
+                )
+                self._conn.execute(
+                    "INSERT INTO pending_events (id, chat_id, text, created_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (
+                        f"{base}{seq}:{start.today_id}",
+                        chat_ids[0],
+                        note,
+                        datetime.now(UTC).isoformat(),
+                    ),
+                )
+        except sqlite3.Error as exc:
+            log.warning("start text note not refreshed: %s", exc)
+
+    def forget_start_note(self, chat_id: str, text: str) -> None:
+        """The message that carried this start-text note was rolled back: it is untold."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM pending_events WHERE chat_id = ? AND text = ?"
+                " AND substr(id, 1, ?) = ?",
+                (chat_id, text, len(START_NOTE_PREFIX), START_NOTE_PREFIX),
+            )
 
     def claim_pending_events(
         self, chat_ids: Sequence[str], action_id: str, fits: Callable[[list[str]], bool]
@@ -4951,6 +5128,25 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             return []
         return [str(row[0]) for row in rows]
 
+    def work_notices_between(
+        self, chat_ids: Sequence[str], after: str, before: str, limit: int
+    ) -> list[str]:
+        """The newest ``limit`` Work notices these chats took between two times, oldest first
+        (#6502); none when unreadable."""
+        marks = ",".join("?" for _ in chat_ids)
+        try:
+            with self._reading() as conn:
+                rows = conn.execute(
+                    f"SELECT text FROM pending_events WHERE chat_id IN ({marks})"
+                    " AND id LIKE 'work-notice:%' AND claimed_at > ? AND claimed_at < ?"
+                    " ORDER BY seq DESC LIMIT ?",
+                    (*chat_ids, after, before, limit),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            log.warning("Work notices not read: %s", exc)
+            return []
+        return [str(row[0]) for row in reversed(rows)]
+
     def pending_events(self, chat_id: str) -> list[dict[str, Any]]:
         """The notes still waiting for ``chat_id``'s next message, oldest first."""
         try:
@@ -4981,19 +5177,25 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     " AND NOT (id LIKE 'work-notice:%' AND EXISTS (SELECT 1 FROM"
                     " scheduled_messages AS m WHERE pending_events.id LIKE"
                     " 'work-notice:' || m.id || ':%'))"
-                    " AND NOT (id LIKE ? AND claimed_at >= ?)",
+                    " AND NOT ((id LIKE ? OR id LIKE ?) AND claimed_at >= ?)",
                     (
                         delivered_before.isoformat(),
                         f"{GUIDE_NOTE_PREFIX}%",
+                        f"{START_NOTE_PREFIX}%",
                         (guides_before or delivered_before).isoformat(),
                     ),
+                )
+                self._conn.execute(
+                    "DELETE FROM start_texts WHERE fingerprint NOT IN"
+                    " (SELECT substr(id, -16) FROM pending_events WHERE id LIKE ?)",
+                    (f"{START_NOTE_PREFIX}%",),
                 )
                 self._conn.execute(
                     "DELETE FROM pending_event_claims WHERE claimed_at < ?",
                     (delivered_before.isoformat(),),
                 )
         except sqlite3.Error as exc:
-            log.debug("pending events not pruned: %s", exc)
+            self._log_failure("pending_events write", exc)
 
     def record_dismissed_delivery(self, action_id: str, session_key: str) -> None:
         """Remember that a person threw this action's optimistic row away (#2031).
@@ -5009,7 +5211,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (action_id, session_key, datetime.now(UTC).isoformat()),
                 )
         except sqlite3.Error as exc:
-            log.debug("dismissed delivery record failed: %s", exc)
+            self._log_failure("dismissed_deliveries write", exc)
 
     def delivery_was_dismissed(self, action_id: str, *, strict: bool = False) -> bool:
         """Whether that decision is on record. False on any doubt.
@@ -5114,51 +5316,6 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
         except sqlite3.Error as exc:
             log.warning("delegation prune failed: %s", exc)
 
-    # --- side chats started from a Work's page (#2388) ------------------
-
-    def record_work_side_chat(
-        self, action_id: str, work_id: str, pull_requests: Sequence[str]
-    ) -> bool:
-        """Save a side chat's pending links before it is started; False if it was not saved.
-
-        Written before the spawn, so a web restart before the provider names the chat
-        still links it. ``pull_requests`` are the refs the Work showed at the press.
-        """
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO work_side_chats"
-                    " (action_id, work_id, pull_requests, created_at) VALUES (?, ?, ?, ?)",
-                    (
-                        action_id,
-                        work_id,
-                        json.dumps(list(pull_requests)),
-                        datetime.now(UTC).isoformat(),
-                    ),
-                )
-            return True
-        except sqlite3.Error as exc:
-            self._log_failure("write", exc)
-            return False
-
-    def pending_work_side_chats(self) -> list[PendingSideChat]:
-        rows = self._query(
-            "SELECT action_id, work_id, pull_requests, created_at FROM work_side_chats"
-            " ORDER BY created_at, action_id"
-        )
-        pending = []
-        for action_id, work_id, pulls, created_at in rows:
-            try:
-                refs = tuple(str(item) for item in json.loads(pulls or "[]"))
-            except (TypeError, ValueError):
-                refs = ()
-            try:
-                created = datetime.fromisoformat(str(created_at))
-            except ValueError:
-                created = datetime.min.replace(tzinfo=UTC)
-            pending.append(PendingSideChat(str(action_id), str(work_id), refs, created))
-        return pending
-
     def record_work_start_choice(self, work_id: str, choice: StartChoice) -> bool:
         """Save what a New work press picked for ``work_id``; False if it was not saved."""
         try:
@@ -5176,7 +5333,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 )
             return True
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure("work_start_choices write", exc)
             return False
 
     def work_start_choice(self, work_id: str) -> StartChoice | None:
@@ -5188,9 +5345,6 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
         if not rows:
             return None
         return StartChoice(*(str(value or "") for value in rows[0]))
-
-    def delete_work_side_chat(self, action_id: str) -> None:
-        self._write("DELETE FROM work_side_chats WHERE action_id = ?", (action_id,))
 
     def reserve_work_action(
         self,
@@ -5231,7 +5385,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     )
                 return cursor.rowcount == 1
         except sqlite3.Error as exc:
-            log.debug("work action reservation failed: %s", exc)
+            self._log_failure("work_actions write", exc)
             return None
 
     def settle_work_action(self, action_id: str, outcome: str, result: str = "") -> None:
@@ -5244,7 +5398,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (datetime.now(UTC).isoformat(), outcome, result[:2000], action_id),
                 )
         except sqlite3.Error as exc:
-            log.debug("work action settle failed: %s", exc)
+            self._log_failure("work_actions write", exc)
 
     _WORK_ACTION_COLUMNS = "action_id, work_id, action, reserved_at, settled_at, outcome, result"
 
@@ -5301,21 +5455,6 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             log.debug("work action read failed: %s", exc)
             return ()
         return tuple(self._work_action_press(row) for row in rows)
-
-    def newest_work_action(self, work_id: str, action: str, outcome: str) -> WorkActionPress | None:
-        """The Work's newest press of this kind with this outcome, however many other presses
-        came after it (a Work's side chat, #4199)."""
-        try:
-            with self._lock:
-                row = self._conn.execute(
-                    f"SELECT {self._WORK_ACTION_COLUMNS} FROM work_actions WHERE work_id = ?"
-                    " AND action = ? AND outcome = ? ORDER BY reserved_at DESC, rowid DESC LIMIT 1",
-                    (work_id, action, outcome),
-                ).fetchone()
-        except sqlite3.Error as exc:
-            log.debug("work action read failed: %s", exc)
-            return None
-        return self._work_action_press(row) if row is not None else None
 
     def spoken_send_work(self, chat_id: str, send_id: str) -> str | None:
         """The Work a message said to this chat already pressed, if any (#5113 review)."""
@@ -5407,7 +5546,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                         self._conn.rollback()
                         return False
         except sqlite3.Error as exc:
-            log.debug("work put-off failed: %s", exc)
+            self._log_failure("work_hidden write", exc)
             return None
         return True
 
@@ -5491,7 +5630,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 else:
                     self._conn.execute("DELETE FROM work_starred WHERE work_id = ?", (work_id,))
         except sqlite3.Error as exc:
-            log.debug("work star failed: %s", exc)
+            self._log_failure("work_starred write", exc)
             return False
         return True
 
@@ -5546,7 +5685,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                         ),
                     )
         except sqlite3.Error as exc:
-            log.debug("person steps write failed: %s", exc)
+            self._log_failure("work_person_steps write", exc)
             return False
         return True
 
@@ -5624,7 +5763,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     ],
                 )
         except sqlite3.Error as exc:
-            log.debug("work emoji failed: %s", exc)
+            self._log_failure("work_emoji write", exc)
             return {}
         have.update(picked)
         return {work_id: have[work_id] for work_id in wanted if work_id in have}
@@ -5644,7 +5783,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (work_id, stamp),
                 )
         except sqlite3.Error as exc:
-            log.debug("work close note failed: %s", exc)
+            self._log_failure("work_signoff write", exc)
 
     def finish_work(self, work_id: str, at: datetime) -> bool:
         """Record a person's Finish on a Work (#2510); a later press moves it. False on failure."""
@@ -5657,7 +5796,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (work_id, stamp, stamp),
                 )
         except sqlite3.Error as exc:
-            log.debug("work finish failed: %s", exc)
+            self._log_failure("work_signoff write", exc)
             return False
         return True
 
@@ -5721,7 +5860,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (forget_before.isoformat(),),
                 )
         except sqlite3.Error as exc:
-            log.debug("work stop write failed: %s", exc)
+            self._log_failure("work_stops write", exc)
 
     # --- Work status log (#2751) ----------------------------------------
 
@@ -5901,7 +6040,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (started_at.isoformat(),),
                 )
         except sqlite3.Error as exc:
-            log.debug("work stops start write failed: %s", exc)
+            self._log_failure("work_stops_started write", exc)
 
     def works_opened(self) -> dict[str, datetime]:
         """When each Work's page was last opened (#2283)."""
@@ -5943,49 +6082,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                         (work_id, when.isoformat()),
                     )
         except sqlite3.Error as exc:
-            log.debug("work opened write failed: %s", exc)
-            return False
-        return True
-
-    # How many visits ``note_work_visited`` keeps: the group shows a handful, so the rest only
-    # costs space.
-    WORK_VISITS_KEPT = 100
-
-    def works_visited(self, limit: int = 10) -> list[tuple[str, datetime]]:
-        """The Works a person most recently opened, newest first (#4962)."""
-        try:
-            with self._reading() as conn:
-                rows = conn.execute(
-                    "SELECT work_id, visited_at FROM work_visited ORDER BY visited_at DESC LIMIT ?",
-                    (max(0, int(limit)),),
-                ).fetchall()
-        except sqlite3.Error as exc:
-            log.debug("work visited read failed: %s", exc)
-            return []
-        found = []
-        for work_id, visited_at in rows:
-            try:
-                found.append((str(work_id), datetime.fromisoformat(str(visited_at))))
-            except ValueError:
-                continue
-        return found
-
-    def note_work_visited(self, work_id: str, visited_at: datetime) -> bool:
-        """Record a person opening this Work now; only the newest ``WORK_VISITS_KEPT`` stay."""
-        stamp = visited_at.astimezone(UTC).isoformat()
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO work_visited (work_id, visited_at) VALUES (?, ?)",
-                    (work_id, stamp),
-                )
-                self._conn.execute(
-                    "DELETE FROM work_visited WHERE work_id NOT IN"
-                    " (SELECT work_id FROM work_visited ORDER BY visited_at DESC LIMIT ?)",
-                    (self.WORK_VISITS_KEPT,),
-                )
-        except sqlite3.Error as exc:
-            log.debug("work visited write failed: %s", exc)
+            self._log_failure("work_opened write", exc)
             return False
         return True
 
@@ -6013,7 +6110,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (work_id, title or None, datetime.now(UTC).isoformat()),
                 )
         except sqlite3.Error as exc:
-            log.debug("work title write failed: %s", exc)
+            self._log_failure("work_metadata write", exc)
             return False
         return True
 
@@ -6094,7 +6191,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     ),
                 )
         except sqlite3.Error as exc:
-            log.debug("work agent title write failed: %s", exc)
+            self._log_failure("work_metadata write", exc)
             return False
         return True
 
@@ -6213,7 +6310,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     ),
                 )
         except sqlite3.Error as exc:
-            log.debug("work resolution write failed: %s", exc)
+            self._log_failure("work_metadata write", exc)
             return None
         return self.work_resolution(resolution.work_id)
 
@@ -6232,7 +6329,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     (max(below - 1, 0), work_id, below),
                 )
         except sqlite3.Error as exc:
-            log.debug("work resolution write failed: %s", exc)
+            self._log_failure("work_metadata write", exc)
             return False
         return True
 
@@ -6274,7 +6371,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                         (changed, datetime.now(UTC).isoformat(), work_id, current),
                     )
             except sqlite3.Error as exc:
-                log.debug("work resolution write failed: %s", exc)
+                self._log_failure("work_metadata write", exc)
                 return False
             if cursor.rowcount == 1:
                 return True
@@ -6326,7 +6423,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     ),
                 )
         except sqlite3.Error as exc:
-            log.debug("work live check write failed: %s", exc)
+            self._log_failure("work_metadata write", exc)
             return None
         return self.work_live_check(work_id)
 
@@ -6384,7 +6481,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                     ),
                 )
         except sqlite3.Error as exc:
-            log.debug("wayfinder layout write failed: %s", exc)
+            self._log_failure("wayfinder_layout write", exc)
             return False
         return True
 
@@ -6394,7 +6491,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
             with self._lock, self._conn:
                 self._conn.execute("DELETE FROM wayfinder_layout WHERE work_id = ?", (work_id,))
         except sqlite3.Error as exc:
-            log.debug("wayfinder layout reset failed: %s", exc)
+            self._log_failure("wayfinder_layout write", exc)
             return False
         return True
 
@@ -6446,6 +6543,30 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 return cursor.rowcount == 1
         except sqlite3.Error as exc:
             log.warning("person send not recorded: %s", exc)
+            return None
+
+    def claim_page_send(self, send_id: str, session_key: str) -> str | None:
+        """The part of the chat a page's send belongs to: ``session_key`` the first time the
+        id comes, and that same part ever after (#6688). ``None`` when it cannot be recorded."""
+        now = datetime.now(UTC)
+        try:
+            with self._lock, self._conn:
+                # Far longer than a page goes on resending one send.
+                self._conn.execute(
+                    "DELETE FROM page_send_parts WHERE at < ?",
+                    ((now - timedelta(days=30)).isoformat(),),
+                )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO page_send_parts(send_id, session_key, at)"
+                    " VALUES (?, ?, ?)",
+                    (send_id, session_key, now.isoformat()),
+                )
+                row = self._conn.execute(
+                    "SELECT session_key FROM page_send_parts WHERE send_id = ?", (send_id,)
+                ).fetchone()
+                return row[0]
+        except sqlite3.Error as exc:
+            log.warning("page send not recorded: %s", exc)
             return None
 
     def record_manual_new_chat_cwd(self, cwd: str) -> None:
@@ -6739,7 +6860,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 )
             return True
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure("work_rounds write", exc)
             return False
 
     def drop_from_work_rounds(self, pull: str, rounds: Mapping[str, datetime]) -> list[str]:
@@ -6882,36 +7003,6 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
         """No pre-review checklist prompt is sent any more (#5829)."""
         return False
 
-    def review_events(self, pull: str) -> list[ReviewEvent]:
-        """Every review event of ``owner/repo#n``, all heads, in arrival order."""
-        return self._review_rows(" WHERE pull = ?", (pull.lower(),))
-
-    def _review_rows(
-        self, where: str, params: tuple, table: str = "review_events", *, strict: bool = False
-    ) -> list[ReviewEvent]:
-        rows = (self._query_or_raise if strict else self._query)(
-            f"SELECT seq, pull, head, at, kind, key, data FROM {table}" + where + " ORDER BY seq",
-            params,
-        )
-        events = []
-        for seq, pull_ref, head, at, kind, key, data in rows:
-            try:
-                loaded = json.loads(data or "{}")
-            except ValueError:
-                loaded = {}
-            events.append(
-                ReviewEvent(
-                    pull=pull_ref,
-                    head=head,
-                    at=float(at),
-                    kind=kind,
-                    key=key,
-                    data=loaded if isinstance(loaded, dict) else {},
-                    seq=int(seq),
-                )
-            )
-        return events
-
     # --- pull requests shipped with findings left to the same Work (#4212) ---
 
     def claim_shipped(self, pull: str, head: str, at: float, work: str = "", fix: str = "") -> bool:
@@ -6927,7 +7018,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 )
             return cursor.rowcount > 0
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure("shipped_heads write", exc)
             return False
 
     def note_shipped(self, pull: str, head: str, at: float) -> bool:
@@ -6948,7 +7039,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 )
             return cursor.rowcount
         except sqlite3.Error as exc:
-            self._log_failure("write", exc)
+            self._log_failure("shipped_heads write", exc)
             return 0
 
     def shipped(self, pull: str, head: str) -> ShippedHead | None:
@@ -7115,33 +7206,6 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationSto
                 " ORDER BY comment_id DESC LIMIT ?",
                 (repository.casefold(), int(number), int(limit)),
             )
-        ]
-
-    def issue_notes_with(self, repository: str, number: int, text: str) -> list[ChatNote]:
-        """Every kept note on the issue (not its pull requests) whose text holds ``text``,
-        newest first: where the Work reads its tester hand-over (#5109). No limit: quoted
-        markers are matched here too, and only the reader tells them from a real one."""
-        rows = self._query(
-            f"SELECT {self._CHAT_NOTE_COLUMNS} FROM chat_notes"
-            " WHERE repository = ? AND number = ? AND is_pull = 0 AND instr(body, ?) > 0"
-            " ORDER BY comment_id DESC",
-            (repository.casefold(), int(number), text),
-        )
-        return [
-            ChatNote(
-                str(row[0]),
-                int(row[1]),
-                str(row[2]),
-                int(row[3]),
-                bool(row[4]),
-                str(row[5]),
-                str(row[6]),
-                str(row[7]),
-                row[8],
-                str(row[9]),
-                str(row[10]),
-            )
-            for row in rows
         ]
 
     def chat_note_html_mentions(self, text: str) -> bool:

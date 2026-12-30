@@ -5,7 +5,7 @@ over subprocess, nothing else. Merging it with the deck's own `gh_cli` and `gith
 later step (#2597). The engine holds no cards since #3732, so what is left is what a housekeeping
 wake needs — the budget gate, permission and issue-state reads, opening and finding issues, the
 scheduled-task sweep, comments and their tidying — plus the host worktree
-removal the reaper and Work claims share, and the deck's review-diff digest.
+removal the reaper and Work claims share.
 
 The engine core proper stays deterministic and I/O-free; this module is the one place in the
 package that talks to the outside, and it makes no decisions of its own.
@@ -23,7 +23,6 @@ Two habits run through it:
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import ipaddress
 import json
@@ -1374,146 +1373,6 @@ def registered_worktree(path: str, *, runner=subprocess.run) -> tuple[Path | Non
     if target.exists() and not present:
         return None, False
     return repo, present
-
-
-# How GitHub refuses a pull request diff over its size limit (#2478): `HTTP 406: Sorry, the
-# diff exceeded the maximum number of lines (20000)`, with `too_large` as the API's own code.
-# Unlike every other reason a diff read fails, this one does not go away for the same head.
-_DIFF_TOO_LARGE_RE = re.compile(r"HTTP 406\b|\btoo_large\b|diff exceeded the maximum", re.I)
-
-
-def review_diff_too_large(error: str) -> bool:
-    """Whether a failed ``gh pr diff``'s stderr says GitHub will not serve a diff this big."""
-    return bool(_DIFF_TOO_LARGE_RE.search(error or ""))
-
-
-def review_diff_digest(output: str) -> str | None:
-    """The digest an outside reviewer's ``/reviewed pass`` has to state (#2108, #2122, #2272).
-
-    ``output`` is ``gh pr diff <n> -R <owner>/<repo>`` exactly as printed. This is the one
-    definition: the engine's intake compares against it, and the deck's review chat writes it
-    for the reviewer, which has no shell to compute it with. It is *not* ``sha256sum`` of that
-    output — see ``_contributed_diff`` — so anything that hashes the raw bytes is refused.
-    ``None`` when a binary section cannot be identified: unknown, never assumed equal.
-    """
-    contributed = _contributed_diff(output)
-    if contributed is None:
-        return None
-    # Tagged so a digest written by an older poller — a hash of the raw output — is simply
-    # a different value rather than one that might collide with a normalized one. Cards
-    # holding an old digest read as changed once at the upgrade and pay one more review.
-    return hashlib.sha256(("contributed-v1\n" + contributed).encode()).hexdigest()
-
-
-def _contributed_diff(output: str) -> str | None:
-    """The lines a pull request contributes, with where they sit in the base left out (#2122).
-
-    A unified diff says two things at once: what this branch changes, and where that change
-    currently lands. Only the first is what a reviewer passed a verdict on, and only the
-    second moves when the branch is rebased. Three kinds of line carry the second:
-
-    * ``index <old>..<new>`` — blob OIDs, which change whenever the base touched the file at
-      all, even in a part of it this pull request never goes near;
-    * ``@@ -a,b +c,d @@`` — line numbers, which shift whenever the base added or removed a
-      line above the hunk;
-    * context lines — lines of the *base*, quoted, which change whenever the base edited the
-      few lines either side of a hunk.
-
-    Hashing the raw output therefore made an ordinary rebase read as a changed diff, the
-    review bit went red, and a card whose diff nobody had touched went back to a person for a
-    second review. What is kept is the file headers, the mode and rename lines, one anonymous
-    marker per hunk, and every added or removed line, in order.
-
-    This says what a change contains and deliberately not where it sits, so on its own it
-    cannot tell a block that moved to another function from one that did not. That is why the
-    caller never lets a digest speak for a head an author pushed: ``_content_unchanged`` will
-    only compare digests across a *moved* head when the engine is the one that moved it
-    (``release.rebase_moved``). Position is the base's business, and whose head it is is the
-    engine's — neither is this function's.
-
-    The one exception is a Ship now pass (#4576): the owner shipped that code, so
-    ``work_router.ship_merge_between`` lets an agent's push carry it when the push is only
-    merge commits of the base and every code file's contributed lines are the same. Since
-    #5509 any verdict takes that proof too, when its digest is also the same.
-
-    One deliberate loss remains here. A base edit landing in the few lines *between* two
-    nearby hunks can split one hunk in two, which changes the marker count and costs a review;
-    the markers earn that, because without them one hunk's removals and the next one's
-    additions run together into a digest that cannot tell ``-foo`` here and ``+bar`` there
-    from the two of them in one place.
-
-    Split on newlines and nothing else. ``str.splitlines`` also breaks on a form feed, a
-    vertical tab and a handful of Unicode separators, any of which can sit inside a line of
-    source this pull request adds; the tail after such a break can begin with a space and be
-    dropped as context, quietly leaving contributed text out of the digest.
-
-    A binary file is the one place where dropping ``index`` would throw the content away
-    rather than the position. Git writes no ``+``/``-`` lines for one — just ``Binary files a/x
-    and b/x differ`` — and that sentence names the path twice and says nothing about what is
-    in the file, so two entirely different replacements of the same image would normalize to
-    the same thing and carry a review nobody gave onto content nobody saw. The *post-image*
-    OID is the contribution: unlike the pre-image beside it, it moves only when this pull
-    request changes the file, not when the base does. So a binary section carries its
-    post-image OID, and one whose OID cannot be read returns ``None`` — an unknown digest
-    defers the release, where a content-independent one would have shipped it. Once that OID
-    is in, the rest of the section is skipped: a ``GIT binary patch`` body is encoded against
-    the pre-image, so hashing it would put the base's churn straight back in.
-    """
-    kept: list[str] = []
-    index_line = ""
-    binary = False
-    for line in output.split("\n"):
-        if line.startswith("diff --git "):
-            # A new file section, so the previous one's blobs and its binary payload both stop
-            # applying. Without this reset a binary file carrying no ``index`` of its own would
-            # silently inherit the OID of whatever file came before it.
-            index_line, binary = "", False
-            kept.append(line)
-            continue
-        if binary:
-            continue  # the section's identity is already its post-image OID
-        if not line or line.startswith(_POSITION_RECORDS):
-            if line.startswith("index "):
-                index_line = line
-            continue
-        if line.startswith(("Binary files ", "GIT binary patch")):
-            post = _post_image(index_line)
-            if not post:
-                return None
-            kept.append("binary " + post)
-            binary = True
-            continue
-        kept.append("@@" if line.startswith("@@") else line)
-    return "\n".join(kept)
-
-
-#: Records that say where a change sits, or how much of the base it still resembles — never
-#: what the pull request contributes. Every one of them moves under a rebase that changed
-#: nothing: ``index`` carries blob OIDs, a context line is the base's own text quoted back, and
-#: the similarity percentages are computed from the pre- and post-images, so a base edit to a
-#: renamed file moves the number while the rename and the contributed lines stay put.
-#:
-#: Deliberately a discard list and not a whitelist of what to keep. An unrecognized record that
-#: is kept costs at worst one extra review; an unrecognized record that is dropped makes the
-#: digest blind to part of the contribution, which is the failure this whole function exists to
-#: prevent. Unknown records therefore still count, and this list grows when one is shown to be
-#: derived from the base.
-_POSITION_RECORDS = (" ", "index ", "similarity index ", "dissimilarity index ")
-
-
-def _post_image(index_line: str) -> str:
-    """The second blob OID of an ``index <pre>..<post>[ mode]`` line, or ``""``.
-
-    Only the post-image is read. The pre-image is the base's blob and moves under a rebase —
-    reading it back in is the very churn this whole function exists to ignore.
-
-    An all-zero OID is kept rather than refused: that is how git writes a deleted file, which
-    is a definite statement about the content, not a missing one.
-    """
-    body = index_line[len("index ") :] if index_line.startswith("index ") else ""
-    _, sep, rest = body.partition("..")
-    post = (rest.split() or [""])[0] if sep else ""
-    return post if post and all(c in "0123456789abcdefABCDEF" for c in post) else ""
 
 
 def _split(ref: str) -> tuple[str, int]:

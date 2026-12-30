@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +21,7 @@ from .. import (
     live_prototype,
     meta_chat,
     step_questions,
-    voice_helper,
+    voice_log,
 )
 from ..chat_transcript import chat_event_id, load_chat_transcript
 from ..composer_phrases import composer_phrases
@@ -34,13 +35,13 @@ from .action_timing import action_timing, timing_span
 from .background_view import has_background
 from .deps import (
     get_accounts,
+    get_config,
     get_db,
     get_state,
     get_templates,
     require_access,
     resolve_session,
 )
-from .front_choice import CHATS, CHOICES, front_choice, keep_choice
 from .render import (
     SessionView,
     all_accounts_chart,
@@ -51,13 +52,14 @@ from .render import (
 )
 from .routes_actions import (
     _inject_failure,
+    _require_same_origin,
     session_can_write_handoff,
     session_title_context,
     starting_chat_context,
 )
 from .routes_mac_runner import session_context as mac_runner_session_context
 from .routes_rollback import rollback_context
-from .routes_works import chat_page_work, new_work_form
+from .routes_works import chat_page_work_path, new_work_form
 from .side_chat import side_chat_context
 
 router = APIRouter()
@@ -84,34 +86,52 @@ def _show_new_chat_cwd_option(cwd: Path) -> bool:
     return git_marker.is_dir()
 
 
-def _new_chat_cwd_options(state, account_keys: set[str]) -> list[str]:
-    """Directories the New-chat picker offers, one filesystem check per directory.
+async def _shown_new_chat_cwds(cwds: Iterable[str]) -> set[str]:
+    """Which of these directories the New-chat picker may offer.
 
-    ``_show_new_chat_cwd_option`` resolves the path and stats ``.git`` twice, and
-    a deck's sessions share very few distinct directories — hundreds of chats in
-    a handful of checkouts. Deduplicating first turns "a burst of realpaths per
-    session" into "one per candidate directory", which is what the sorted set was
-    already collapsing to anyway (#766).
+    Each directory is checked once per web process, away from the event loop: checking them
+    all again there whenever one new chat directory appeared held every open page for up to
+    4.5 s (#6753). Whether a directory is a checkout or a linked worktree does not change
+    while it is in use, so an answer stands until the next web start.
     """
-    candidates = frozenset(
-        str(session.cwd)
-        for session in state.all_sessions()
-        if session.account_key in account_keys and session.cwd is not None
+    wanted = set(cwds)
+    if unchecked := wanted - _cwd_shown.keys():
+        _cwd_shown.update(
+            await asyncio.to_thread(
+                lambda: {cwd: _show_new_chat_cwd_option(Path(cwd)) for cwd in unchecked}
+            )
+        )
+    return {cwd for cwd in wanted if _cwd_shown[cwd]}
+
+
+# Every directory ``_shown_new_chat_cwds`` has checked, and its answer.
+_cwd_shown: dict[str, bool] = {}
+
+
+def _new_chat_accounts(accounts) -> list:
+    return [
+        account
+        for account in accounts
+        if PROVIDERS[account.provider_id].offers_new_session(account)
+    ]
+
+
+async def _new_chat_cwd_options(state, account_keys: set[str]) -> list[str]:
+    """Directories the New-chat picker offers: the chats' own, each named once (#766)."""
+    return sorted(
+        await _shown_new_chat_cwds(
+            str(session.cwd)
+            for session in state.all_sessions()
+            if session.account_key in account_keys and session.cwd is not None
+        )
     )
-    # The checks ran on every front-page open, about a tenth of a second on the event loop
-    # for some fifty directories (#2841). Whether a directory is a checkout or a linked
-    # worktree does not change while it is in use, so the last answer stands until the set
-    # of chat directories itself changes.
-    global _cwd_options_memo
-    if _cwd_options_memo is not None and _cwd_options_memo[0] == candidates:
-        return list(_cwd_options_memo[1])
-    found = sorted(cwd for cwd in candidates if _show_new_chat_cwd_option(Path(cwd)))
-    _cwd_options_memo = (candidates, tuple(found))
-    return found
 
 
-# The last ``_new_chat_cwd_options`` answer, keyed by the directories it checked.
-_cwd_options_memo: tuple[frozenset[str], tuple[str, ...]] | None = None
+async def check_new_chat_cwds(accounts, state) -> None:
+    """Check the chats' directories after a start, before a page needs them (#6753)."""
+    await _new_chat_cwd_options(
+        state, {account.key for account in _new_chat_accounts(accounts)}
+    )
 
 
 def _advanced_summary(defaults: dict[str, str]) -> str:
@@ -129,7 +149,7 @@ def _advanced_summary(defaults: dict[str, str]) -> str:
     )
 
 
-def _session_list_controls_context(
+async def _session_list_controls_context(
     request: Request, accounts, state, *, include_cwd_options: bool = True
 ) -> dict[str, object]:
     """Build the controls that accompany every full session list.
@@ -140,11 +160,7 @@ def _session_list_controls_context(
     scanning the deck's directories for it there is pure latency on the one
     action this page exists to make fast (#766).
     """
-    new_chat_accounts = [
-        account
-        for account in accounts
-        if PROVIDERS[account.provider_id].offers_new_session(account)
-    ]
+    new_chat_accounts = _new_chat_accounts(accounts)
     new_chat_account_keys = {account.key for account in new_chat_accounts}
     # Model options for each provider present in the create form; the picker JS
     # shows only those matching the selected account's provider.
@@ -184,14 +200,14 @@ def _session_list_controls_context(
     cwd_options: list[str] = []
     default_cwd = ""
     if include_cwd_options:
-        cwd_options = _new_chat_cwd_options(state, new_chat_account_keys)
+        cwd_options = await _new_chat_cwd_options(state, new_chat_account_keys)
         manual_cwd = get_db(request).load_manual_new_chat_cwd()
         # Membership first: an entry already in the list has been checked, and
         # re-resolving it is another round of filesystem work for nothing.
         if (
             manual_cwd
             and manual_cwd not in cwd_options
-            and _show_new_chat_cwd_option(Path(manual_cwd))
+            and await _shown_new_chat_cwds([manual_cwd])
         ):
             cwd_options.insert(0, manual_cwd)
         # A configured default always wins over the remembered last-used cwd.
@@ -202,7 +218,7 @@ def _session_list_controls_context(
         if (
             default_cwd
             and default_cwd not in cwd_options
-            and _show_new_chat_cwd_option(Path(default_cwd))
+            and await _shown_new_chat_cwds([default_cwd])
         ):
             cwd_options.insert(0, default_cwd)
 
@@ -371,6 +387,7 @@ async def stop_container(request: Request, container_id: str, view: str = "") ->
     """A person's Stop on an unowned container; checked again before anything stops.
 
     ``view=front`` answers with the front page's folded list, else /processes' section."""
+    _require_same_origin(request)
     sweep = getattr(request.app.state, "container_sweep", None)
     if sweep is None or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
         answer = {"stopped": False, "reason": "no such container"}
@@ -440,17 +457,10 @@ async def dashboard(request: Request) -> Response:
         # `/?chats=1` opened the old deck's chat list (#1498): a stale link or history entry
         # lands on the chats view, never on the old deck (#2256).
         return RedirectResponse("/chats", status_code=307)
-    if (asked := request.query_params.get("front")) in CHOICES:
-        # The switch between the two front pages (#5763): kept, then the plain address.
-        response = RedirectResponse("/", status_code=303)
-        keep_choice(response, asked)
-        return response
     from .work_view import (
         StepTimes,
         chats_front,
         chats_starred,
-        front_row_html,
-        opened_rows,
         render_chat_rows,
         render_chats_more,
         row_renders,
@@ -473,14 +483,16 @@ async def dashboard(request: Request) -> Response:
     rows = _usage_rows(accounts, state, request.app.state.auth_watch)
     new_work = new_work_form(request)
     times.lap("forms")
-    controls = _session_list_controls_context(request, accounts, state)
+    controls = await _session_list_controls_context(request, accounts, state)
     times.lap("controls")
     # The rows its stream sends, from one shared render per revision (#3228).
     renders = row_renders(request.app.state)
-    if front_choice(request) == CHATS:
-        page = "chats_front.html"
-        chats = chats_front(request.app, work_overview)
-        listed = {
+    chats = chats_front(request.app, work_overview)
+    resp = templates.TemplateResponse(
+        request,
+        "chats_front.html",
+        {
+            "work_overview": work_overview,
             "chat_list": render_chat_rows(templates, chats, "list", renders=renders),
             "chat_stars": render_chat_rows(
                 templates, chats_starred(work_overview), "starred", renders=renders
@@ -488,19 +500,7 @@ async def dashboard(request: Request) -> Response:
             "chat_more": render_chats_more(templates, work_overview) if work_overview else "",
             "standin_card": render_card(request, work_overview),
             "helpers_row": render_row(request),
-        }
-    else:
-        page = "dashboard.html"
-        listed = {
-            "row_html": front_row_html(work_overview, renders=renders) if work_overview else {},
-            "opened_rows": opened_rows(request.app, work_overview),
-        }
-    resp = templates.TemplateResponse(
-        request,
-        page,
-        {
-            "work_overview": work_overview,
-            **listed,
+            "messages_tab": bool(request.app.state.config.messages.socket),
             "rows": rows,
             "host": state.host_stats,
             "containers": getattr(state, "container_report", None),
@@ -585,7 +585,7 @@ async def chats_page(request: Request) -> HTMLResponse:
             "host": state.host_stats,
             "containers": getattr(state, "container_report", None),
             **session_context,
-            **_session_list_controls_context(request, accounts, state),
+            **await _session_list_controls_context(request, accounts, state),
             **board_strip_context(request, state),
         },
     )
@@ -1043,11 +1043,9 @@ async def _render_session_detail(
     *,
     template: str = "session.html",
     extra: dict | None = None,
-    visit: bool = True,
 ) -> HTMLResponse:
     """The chat page, or with ``template`` another page built on the same context
-    (``extra`` adds to it). ``visit=False`` for a page that redraws itself, not one a person
-    opened: its Work does not move up Recently opened (#4962)."""
+    (``extra`` adds to it)."""
     session_pane = request.query_params.get("pane") == "extra"
     detail_navigation = (
         request.headers.get("x-agentdeck-session-navigation") == "detail"
@@ -1150,7 +1148,7 @@ async def _render_session_detail(
     account_label = labels.get(session.account_key)
     # A chat page carries no chat list and no New chat form (#2603), so the directory
     # picker that form needs is never scanned for here.
-    controls_context = _session_list_controls_context(
+    controls_context = await _session_list_controls_context(
         request, accounts, state, include_cwd_options=False
     )
     # The one Work that owns the chat, if any — for a shared chat, the one it was opened from
@@ -1160,40 +1158,37 @@ async def _render_session_detail(
     # page and that Work — the columns opening it from the front page builds (#2346); only
     # the full page mounts them, through ``work_column_path``.
     from ..work_overview import work_href
+    from .routes_helpers import helper_of_chat
     from .work_view import (
         chat_map_strip,
         chat_work_id,
         note_work_opened,
-        note_work_visited,
         render_chat_work_actions,
     )
 
     work_id = chat_work_id(
         request.app,
         state.chat_identity_key(session.key),
-        session_key=session.key,
         wanted=request.query_params.get("work", ""),
     )
     work_path = work_href(work_id) if work_id is not None else None
     # The Work's own buttons under the chat's Issue/PR chips (#2972), then live (#6126).
     work_buttons = render_chat_work_actions(templates, request.app, work_id, session.key)
     if work_id is not None:
-        note_work_opened(request.app, work_id)
-        if visit:
-            note_work_visited(request.app, work_id)
-    # The Work itself, for a phone to dock the chat on and for a desktop's middle column
-    # (#6187), so neither asks for it separately. A chat opened in place names the header when
-    # its Work is not on the page yet.
+        await note_work_opened(request.app, work_id)
     times.mode = "in_place" if detail_navigation else "full"
     page_work = None
-    if (
-        work_id is not None
-        and template == "session.html"
-        and not session_pane
-        and (not detail_navigation or request.headers.get("x-agentdeck-with-work") == "1")
-    ):
-        page_work = await chat_page_work(request, work_id, times)
-        times.lap("work")
+    # The Work goes behind a phone's chat and beside a computer's (#6187). The browser reads it
+    # after the chat is open, so a slow Work never holds its chat up (#6688).
+    chats_work_path = ""
+    if work_id is not None and template == "session.html" and not session_pane:
+        chats_work_path = chat_page_work_path(request.app, work_id)
+    if work_id is None and template == "session.html" and not session_pane:
+        from .routes_messages import chat_page_matter
+
+        # The matter without a ticket this chat was asked about (#6480), in the Work's place.
+        if (matter := chat_page_matter(request, session.key)) is not None:
+            work_path, page_work = matter["path"], matter
     # Continuing in the same account is allowed: the new chat re-reads the source
     # transcript, so it works whether or not the destination account matches.
     continue_chat_accounts = list(controls_context["new_chat_accounts"])
@@ -1211,11 +1206,10 @@ async def _render_session_detail(
     times.lap("context")
     suggestions = ()
     if can_inject and template == "session.html":
-        # Keep the scan separate from the embedded Work's frozen deadline trace.
         with timing_span(request, "suggestions"):
             suggestions = await _page_thread(times, composer_suggestions, account, session.cwd)
         times.lap("suggestions")
-        times.embedded = f"{times.embedded} {times.trace()}".strip()
+        times.begin("render")
     resp = templates.TemplateResponse(
         request,
         template,
@@ -1245,9 +1239,13 @@ async def _render_session_detail(
                 chat_transcript.after_seq
             ),
             "work_path": work_path,
+            "helper": helper_of_chat(request, session.key),
             "work_column_path": None if detail_navigation else work_path,
             "work_id": work_id,
             "page_work": page_work,
+            "chats_work_path": chats_work_path,
+            # Unsent text is kept under the chat's first part, which never changes (#6688).
+            "draft_part": state.chat_session_keys(session.key)[0],
             # Opened just now: the top bar's list leaves it out before the rebuild has (#3289).
             "seen_now": (work_id,) if work_id is not None else (),
             "work_buttons": work_buttons,
@@ -1299,8 +1297,9 @@ async def _render_session_detail(
             **mac_runner_session_context(request, session.key),
             **side_chat_context(request, session.key),
             **rollback_context(request, session.key),
-            "voice_log_saved": voice_helper.has_saved(
-                get_state(request).chat_session_keys(session.key)
+            "voice_log_saved": voice_log.has_saved(
+                get_config(request).voice.state_path,
+                get_state(request).chat_session_keys(session.key),
             ),
             **_live_page_links(
                 request, session.key, git_context.repository if git_context else ""
@@ -1340,7 +1339,7 @@ async def _render_session_detail(
     # The same URL answers with and without the deck sidebar depending on this
     # header. Say so, so no cache can hand the sidebar-less body to a plain
     # visit — a chat page with no list under it has no way back (#2047).
-    resp.headers["Vary"] = "X-AgentDeck-Session-Navigation, X-AgentDeck-With-Work"
+    resp.headers["Vary"] = "X-AgentDeck-Session-Navigation"
     times.lap("render")
     if not session_pane:
         # In-place opens have their own action timing header, but need the same slow log.

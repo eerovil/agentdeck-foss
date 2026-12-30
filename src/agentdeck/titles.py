@@ -27,8 +27,13 @@ def title_evidence_signature(session: Session) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def normalize_agent_title(session: Session | None, value: object) -> str | None:
+def normalize_agent_title(
+    session: Session | None, value: object, *, cut: bool = True
+) -> str | None:
     """Clean a title while leaving project/issue identity to AppState.
+
+    A title over ``MAX_TITLE_CHARS`` is shortened, or left whole without ``cut`` for a caller
+    that refuses it.
 
     ``session`` is ``None`` for a chat not scanned yet (#2627): its issue is
     unknown, so an issue-shaped prefix is stripped anyway, and the project-name
@@ -50,6 +55,6 @@ def normalize_agent_title(session: Session | None, value: object) -> str | None:
         )
     if not title:
         return None
-    if len(title) > MAX_TITLE_CHARS:
+    if cut and len(title) > MAX_TITLE_CHARS:
         title = title[: MAX_TITLE_CHARS - 1].rstrip(" .,:;-") + "…"
     return title

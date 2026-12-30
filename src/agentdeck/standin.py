@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS standin_auto (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO standin_auto VALUES(1,0);
+CREATE TABLE IF NOT EXISTS standin_limit (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), hours REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS standin_turns (
     id TEXT PRIMARY KEY, generation INTEGER NOT NULL, work_id TEXT NOT NULL,
     chat TEXT NOT NULL, leg TEXT NOT NULL, snapshot TEXT NOT NULL, questions TEXT NOT NULL,
@@ -64,6 +67,12 @@ class Target:
     questions: list
 
 
+#: How the operation of the stand-in that is a helper starts (#6595). It needs no switch here:
+#: a helper that is off starts no looks.
+HELPER = "wc-standin:auto:helper:"
+#: ``question_advice.work_id`` of a question it left to the owner; ``why`` is its reason.
+LEFT = "standin-left"
+
 #: One send of a whole box: its operation, and ``<operation>#1`` onward for the box's other
 #: suggestions. Takes the operation twice.
 SEND = "(operation=? OR operation GLOB ?||'#*')"
@@ -102,6 +111,14 @@ def available(c, chat, keys):
     return True
 
 
+def merge_sent(c, work):
+    return c.execute(
+        "SELECT 1 FROM work_actions WHERE work_id=? AND action='wc_merge' AND"
+        " outcome IS NULL AND json_extract(result,'$.phase')='sent'",
+        (work,),
+    ).fetchone()
+
+
 def automatic_revision(c):
     row = c.execute("SELECT revision FROM standin_auto WHERE singleton=1").fetchone()
     if not row or type(row[0]) is not int or row[0] < 0:
@@ -114,9 +131,9 @@ def check_claim(c, operation, chat, keys):
         "SELECT s.payload,t.chat,t.work_id FROM standin_sends s JOIN standin_turns t ON"
         " t.id=s.turn JOIN work_actions a ON a.action_id=s.operation AND a.work_id=t.work_id"
         " AND a.action='wc_standin'"
-        " JOIN standin_switch w ON w.enabled=1 AND w.generation=t.generation WHERE"
+        " JOIN standin_switch w ON (w.enabled=1 AND w.generation=t.generation) OR ? WHERE"
         " s.operation=? AND s.status='Sending'",
-        (operation,),
+        (operation.startswith(HELPER), operation),
     ).fetchone()
     if not row or row[1] != chat or not available(c, chat, keys):
         raise Changed("The switch or question changed.")
@@ -129,7 +146,7 @@ def check_claim(c, operation, chat, keys):
         ).fetchone()
     ):
         raise Changed("The Work finished after this suggestion.")
-    if operation.startswith("wc-standin:auto:"):
+    if operation.startswith("wc-standin:auto:") and not operation.startswith(HELPER):
         revision = automatic_revision(c)
         if not revision % 2 or revision != payload.get("automatic"):
             raise Changed("Automatic replies switched off.")
@@ -186,6 +203,16 @@ class Journal:
     def automatic(self):
         with self.db._reading() as c:
             return automatic_revision(c)
+
+    def limit(self):
+        """Token pressure, in hours, below which it sends large answers and asks for second
+        versions (#6496). Even weekly use until the owner picks another."""
+        rows = self.db._query_or_raise("SELECT hours FROM standin_limit")
+        return rows[0][0] if rows else 0.0
+
+    def set_limit(self, hours):
+        with self.write() as c:
+            c.execute("INSERT OR REPLACE INTO standin_limit VALUES(1,?)", (hours,))
 
     def toggle_auto(self, generation, revision):
         with self.write() as c:
@@ -280,7 +307,10 @@ class Journal:
             yield dict(
                 id=turn,
                 generation=g,
-                target=Target(w, chat, leg, snap, tuple(keys[turn]), json.loads(questions)),
+                # A question sent again belongs to the newer turn, so an older one may have none.
+                target=Target(
+                    w, chat, leg, snap, tuple(keys.get(turn, ())), json.loads(questions)
+                ),
                 created=created,
                 advice=json.loads(advice or "null"),
                 status=status,
@@ -308,11 +338,7 @@ class Journal:
             if (
                 not current
                 or (previous == row["id"] and current[0] != payload.get("lifecycle"))
-                or c.execute(
-                    "SELECT 1 FROM work_actions WHERE work_id=? AND action='wc_merge' AND"
-                    " outcome IS NULL AND json_extract(result,'$.phase')='sent'",
-                    (t.work_id,),
-                ).fetchone()
+                or merge_sent(c, t.work_id)
             ):
                 raise Changed("Publication started or the Work is closed.")
             if previous == row["id"]:
@@ -365,6 +391,45 @@ class Journal:
                         }
                     ),
                 ),
+            )
+            return op
+
+    def answer(self, t, payload):
+        """Reserve the helper's answer to the whole box ``t`` before anything is sent, with its
+        hold on the merge (#6595). A question whose last send was refused may be sent again."""
+        marks = ",".join("?" * len(t.keys))
+        with self.write() as c:
+            current = eligible(c, t.work_id, payload["asked_at"])
+            if not current or not available(c, t.chat, t.keys):
+                raise Changed("The question is answered or left, or its Work has finished.")
+            if merge_sent(c, t.work_id):
+                raise Changed("The Work is being merged.")
+            if c.execute(
+                "SELECT 1 FROM standin_targets g JOIN standin_sends s ON s.turn=g.turn"
+                f" WHERE g.chat=? AND g.question_key IN ({marks}) AND s.status!='Refused'",
+                (t.chat, *t.keys),
+            ).fetchone():
+                raise Changed("An answer was already sent. It is not sent again.")
+            turn, op, stamp = uuid4().hex, HELPER + uuid4().hex, now()
+            advice = [dict(reply=text, reason=payload["why"]) for text in payload["text"]]
+            c.execute(
+                "INSERT INTO standin_turns VALUES(?,(SELECT generation FROM standin_switch)"
+                ",?,?,?,?,?,?,?,'Automatic')",
+                (turn, t.work_id, t.chat, t.leg, t.snapshot, json.dumps(t.questions), stamp)
+                + (json.dumps(advice),),
+            )
+            c.executemany(
+                "INSERT OR REPLACE INTO standin_targets VALUES(?,?,?)",
+                [(t.chat, key, turn) for key in t.keys],
+            )
+            c.execute(
+                "INSERT INTO standin_sends VALUES(?,?,?,?,?,'Sending')",
+                (op, turn, turn, stamp, json.dumps(dict(payload, lifecycle=current[0]))),
+            )
+            c.execute(
+                "INSERT INTO work_actions(action_id,work_id,action,reserved_at,result)"
+                " VALUES(?,?,'wc_standin',?,?)",
+                (op, t.work_id, stamp, json.dumps({"phase": "new", "big": payload["big"]})),
             )
             return op
 

@@ -99,6 +99,9 @@ async def test_a_held_loop_logs_its_stack_once_and_says_for_how_long(
     assert all(" in _hold_the_loop" in r.getMessage() for r in others)
     ended = [r for r in records if r.getMessage().startswith("event loop was blocked for")]
     assert [r.levelno for r in ended] == [logging.WARNING] * blocks
+    # #6753: the end names it too, as a block just short of the limit gets no stack.
+    assert all(" in _hold_the_loop" in r.getMessage() for r in ended)
+    assert all("kernel wait: " in r.getMessage() for r in ended)
 
 
 def _park(name: str, release: threading.Lock) -> threading.Thread:
@@ -333,6 +336,8 @@ async def test_a_slow_page_names_what_the_loop_ran_while_it_waited(monkeypatch):
 
     monkeypatch.setattr(loop_watchdog, "STEP_S", 0.002)
     monkeypatch.setattr(loop_watchdog, "_OWN_CODE", os.path.dirname(__file__) + os.sep)
+    # #6753: what the kernel says it waited in tells a held database from a slow disk.
+    monkeypatch.setattr(loop_watchdog, "_waits_in", lambda _thread: "hrtimer_nanosleep")
     loop_watchdog._steps.clear()
 
     def hold_until_noted():
@@ -352,7 +357,8 @@ async def test_a_slow_page_names_what_the_loop_ran_while_it_waited(monkeypatch):
         await asyncio.create_task(other_work())
         line = times.summary()
         assert "loop=[" in line
-        assert "test_loop_watchdog.other_work>test_loop_watchdog.hold_until_noted x" in line
+        step = "test_loop_watchdog.other_work>test_loop_watchdog.hold_until_noted"
+        assert f"{step} [hrtimer_nanosleep] x" in line
         # What ran before a page was opened is not blamed for it.
         assert "hold_until_noted" not in StepTimes().summary()
     finally:

@@ -1,11 +1,9 @@
 """A Work that stopped because AgentDeck broke, reported for a fix (#2888).
 
-The deck's Needs retry group holds Works that stopped and that nothing restarts on its own.
-Some got there for an ordinary reason — red CI, a failed test run, a host that was full — and
-some because AgentDeck itself broke: a worker that died through every restart, a reviewer Run
-that failed, a start refused for a reason other than room, a chat whose turn died. The deck
-tells the two apart (``work_attention.OperatorAttention.bug``) and leaves one request file per
-broken Work here, beside the state of the instance that manages AgentDeck's own issues. Its next
+The deck leaves one request file per report here (``deck_bug.py``), beside the state of the
+instance that manages AgentDeck's own issues. Until #6700 it also wrote one by itself for each
+Work that stopped because the deck broke; those causes are still known below, since old records
+name them. The instance's next
 wake folds each request into one record per *cause*, and files that record as one labelled
 issue the way it files a forgiven test's fix issue (``cycle._file_bug_issues``).
 

@@ -15,7 +15,7 @@ Only explicit evidence joins a chat to a Work:
 
 * an issue registered for any leg of the chat (``session_issues``);
 * a leg's provider-inferred ``Session.issue_url`` that parses as a full ref;
-* a leg's participation in a Run of the Work (``session_run_bindings``);
+* the deck started the Work in the leg (``work_lifecycle``);
 * a leg's saved delegated Work binding (``session_work_bindings``, #2207);
 * a side chat started from the Work's page (``session_work_bindings``, #2388). It is a
   member with no Run, so every Run reader leaves it alone.
@@ -24,8 +24,8 @@ cwd, worktree, branch, pull request, title, account, timing and transcript
 prose are never read, and neither is the parent chain. Delegation inherits
 Work context once, when the child is created (or by the one-time backfill of
 children older than that rule), and the result is saved on the child: its
-parent's current Run, else its parent's single Work, else — when the parent
-had several — an ambiguous row naming the candidates, which joins nothing.
+parent's single Work, else — when the parent had several — an ambiguous row
+naming the candidates, which joins nothing.
 A provider-internal subagent is not a member in its own right; it stays nested
 under its parent chat.
 
@@ -48,7 +48,7 @@ class WorkEvidence(StrEnum):
 
     REGISTERED_ISSUE = "registered_issue"  # durable session_issues row
     ISSUE_URL = "issue_url"  # provider-inferred kanban issue on a leg
-    RUN_BINDING = "run_binding"  # the leg took part in a Run of the Work
+    RUN_BINDING = "run_binding"  # the deck started the Work in this leg (#5898)
     DELEGATED = "delegated"  # saved at creation from a parent with exactly one Work
     BACKFILLED = "backfilled"  # saved once from the legacy parent rule (#2207)
     SIDE_CHAT = "side_chat"  # started from the Work's page, never part of a Run (#2388)
@@ -179,7 +179,7 @@ class WorkChatFacts:
     chat_id: str
     registered: tuple[tuple[str, IssueRef], ...] = ()  # (leg key, ref)
     issue_urls: tuple[tuple[str, str], ...] = ()  # (leg key, raw issue_url)
-    runs: tuple[tuple[str, str], ...] = ()  # (leg key, work_id) from Run bindings
+    runs: tuple[tuple[str, str], ...] = ()  # (leg key, work_id) of started Works
     bindings: tuple[WorkBinding, ...] = ()
 
 

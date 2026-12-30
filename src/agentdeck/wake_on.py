@@ -934,10 +934,13 @@ def replaced_heads(delivery: Delivery) -> tuple[tuple[str, int], tuple[str, ...]
     return (delivery.stream.lower(), number), heads, reason
 
 
-def fired_message(request: WakeRequest, outcome: Outcome, *, read: bool = False) -> str:
+def fired_message(
+    request: WakeRequest, outcome: Outcome, *, read: bool = False, at_start: bool = False
+) -> str:
     """The wake for a result; a success opens with the routine line (#4253).
 
-    ``read`` is a result the deck read from GitHub itself at the wait's timeout.
+    ``read`` is a result the deck read from GitHub itself at the wait's timeout, ``at_start``
+    one it read when the wait was registered (#6732).
     """
     asked = f"AgentDeck wake-on: {outcome.summary}. You asked to be woken for {request.target}."
     if request.then:
@@ -946,6 +949,11 @@ def fired_message(request: WakeRequest, outcome: Outcome, *, read: bool = False)
         text = (
             f"AgentDeck wake-on: {outcome.summary}. The deck registered this wait for"
             f" {request.target} when it merged your pull request.\n\n{request.then}"
+        )
+    elif at_start:
+        text = asked + (
+            " The deck looked at GitHub itself when you registered the wait, and it had already"
+            " happened. Carry on with the work that was waiting for it."
         )
     elif read:
         text = asked + (
@@ -2445,7 +2453,10 @@ class WakeOnService:
         # A needs-you pass whose save failed (#3446 review): its list, retried at the time
         # beside it, so a lone question is not left to the next change of any Work.
         self._needs_you_retry: (
-            tuple[list[NeedsYouStop], bool, float, Callable[[str], str] | None] | None
+            tuple[
+                list[NeedsYouStop], bool, float, Callable[[str], str] | None, Collection[str]
+            ]
+            | None
         ) = None
         self._task: asyncio.Task | None = None
         self._deadline_task: asyncio.Task | None = None
@@ -2515,6 +2526,25 @@ class WakeOnService:
             clock=self._clock,
             **fields,
         )
+
+    def look_now(self, request: WakeRequest) -> None:
+        """Read once from GitHub, beside the caller's reply, whether the pull request of a wait
+        just stored has already ended (#6732): no later delivery would tell of it."""
+        if request.kind == KIND_PULL_REQUEST and self._live_read is not None:
+            self._settle(request, self._read_at_start)
+
+    async def _read_at_start(self, request: WakeRequest) -> None:
+        """Wake the chat when it has ended. Open or unread, the wait stands as before."""
+        try:
+            outcome = await self._live_read(request)  # type: ignore[misc]
+        except Exception:  # noqa: BLE001 - unread: a delivery or the timeout still tells
+            log.warning("wake-on: could not read %s now", request.target, exc_info=True)
+            return
+        held = self._held(request.id)
+        if held is None or held.pending_text or held.held_text:
+            return  # told, cancelled, or its message is already owed, while it read
+        if isinstance(outcome, Outcome):
+            self._fire(held, fired_message(held, outcome, at_start=True))
 
     def start(self) -> None:
         if not self._enabled or self._task is not None:
@@ -2719,8 +2749,8 @@ class WakeOnService:
         then tell each chat whose wait timed out, once."""
         now = self._clock()
         if self._needs_you_retry is not None and self._needs_you_retry[2] <= now:
-            stops, complete, _, where = self._needs_you_retry
-            self.needs_you(stops, complete=complete, where=where)
+            stops, complete, _, where, quiet = self._needs_you_retry
+            self.needs_you(stops, complete=complete, where=where, quiet=quiet)
         for request in self._active_waits():
             if request.id in self._settling or self._settle_delay(request, now) is not None:
                 continue
@@ -3206,8 +3236,9 @@ class WakeOnService:
         registered and was not told yet; how many messages were saved.
 
         A Work in ``quiet`` (a sub-issue the person hears of through its epic's chat,
-        #5110) is told to no wait, yet still counts as listed: a wait told of it earlier
-        gets no "left Needs you" note while it still asks.
+        #5110, or a question the stand-in may still answer, #6417) is told to no wait, yet
+        still counts as listed: a wait told of it earlier gets no "left Needs you" note while
+        it still asks.
 
         A wait whose chat the owner is not in (``present``) marks those stops told and sends
         nothing (#3464), so they are not saved up for when the owner comes back.
@@ -3290,7 +3321,8 @@ class WakeOnService:
         if failed:
             # The overview passes again only when some Work changes, so the deadline task
             # retries this list itself; a restart's first pass covers a lost retry.
-            self._needs_you_retry = (stops, complete, self._clock() + PENDING_RETRY_S, where)
+            due = self._clock() + PENDING_RETRY_S
+            self._needs_you_retry = (stops, complete, due, where, quiet)
             self._changed.set()
         return saved
 

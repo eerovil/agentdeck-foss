@@ -100,7 +100,8 @@ async def read(
     for work, details in zip(
         told, await asyncio.gather(*(_details(get, work["ref"]) for work in told)), strict=True
     ):
-        lines.append(f"- {work['ref']} {work['title']}: {clip(work.get('question'), 250)}")
+        asks = work.get("question") or work.get("waits_for")  # such as "Ready for merge"
+        lines.append(f"- {work['ref']} {work['title']}: {clip(asks, 250)}")
         lines.extend(f"- {work['ref']} {line}" for line in details)
     lines.extend(f"- {work['ref']} {clip(work['title'], 100)}" for work in waiting[MAX_WAITING:])
     rows = {("waiting", line) for line in lines if line.startswith("- ")}

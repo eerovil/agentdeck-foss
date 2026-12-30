@@ -17,7 +17,7 @@ from agentdeck import kanban
 from agentdeck.attachments import ATTACHMENT_HEADER, ATTACHMENT_MARKER
 from agentdeck.config import AccountConfig
 from agentdeck.models import (
-    SNAPSHOT_DECK_ROLE_V1,
+    ROLE_CAPABILITIES,
     SNAPSHOT_ROLE_V1,
     Account,
     Capability,
@@ -160,18 +160,19 @@ async def test_a_role_is_refused_by_a_runtime_that_would_drop_it(tmp_path):
     client.start_thread.assert_awaited_once()
 
 
-async def test_a_deck_chat_continued_onto_codex_starts_plain_on_an_older_runtime(tmp_path):
-    """#4831: a runtime without the deck role would refuse it, so the leg starts as a
+@pytest.mark.parametrize("role", ["deck", "reviewer"])
+async def test_a_deck_or_reviewer_chat_starts_plain_on_an_older_codex_runtime(tmp_path, role):
+    """#4831, #6669: a runtime without the deck role would refuse it, so the leg starts as a
     primary chat there, and with the deck role on a runtime that has it."""
     account = Account("codex:test", "codex", "test", tmp_path)
     provider = CodexProvider()
-    for missing, expected in ((SNAPSHOT_DECK_ROLE_V1, None), ("none", "deck")):
+    for missing, expected in ((ROLE_CAPABILITIES[role], None), ("none", role)):
         client = MagicMock()
         client.supports.side_effect = lambda capability, missing=missing: capability != missing
         client.start_thread = AsyncMock(return_value=InjectResult(True, session_id="thread-1"))
         provider._clients[account.key] = client
 
-        result = await provider.start_session(account, tmp_path, "Hi", timeout_s=1, role="deck")
+        result = await provider.start_session(account, tmp_path, "Hi", timeout_s=1, role=role)
 
         assert result.accepted
         assert client.start_thread.await_args.kwargs["role"] == expected
@@ -966,6 +967,12 @@ def test_codex_finds_latest_task_boundary_outside_bounded_meta_windows(tmp_path)
     assert meta.task_status == "finished"
     assert meta.task_started_at.isoformat() == "2026-07-17T06:28:00+00:00"
     assert meta.task_finished_at.isoformat() == "2026-07-17T06:33:00+00:00"
+
+    # A half-written last line longer than two read chunks changes none of it (#6715).
+    with path.open("a") as handle:
+        handle.write('{"type": "event_msg", "payload": {"type": "task_started", "x": "')
+        handle.write("z" * 150_000)
+    assert transcripts.transcript_meta(path) == meta
 
 
 async def test_subagent_roster_stays_scoped_to_latest_completed_parent_turn(tmp_path):

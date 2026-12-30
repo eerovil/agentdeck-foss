@@ -19,6 +19,7 @@
 // the browser installs a fresh worker and re-fetches the assets — no manual
 // version bump, no stale CSS after a deploy.
 const CACHE = 'agentdeck-static-__CACHE_STAMP__';
+const SHEET = '/static/app.css?v=__CACHE_STAMP__';
 // Every script the shell loads (base.html plus the session-list controls and
 // /usage), not a hand-picked subset: tests/test_web.py asserts base.html's
 // script tags are all here, so an added script that is forgotten fails a test
@@ -31,7 +32,6 @@ const ASSETS = [
   '/static/cold_chat.js',
   '/static/work_list.js',
   '/static/front_filters.js',
-  '/static/front_board.js',
   '/static/work_stop_sound.js',
   '/static/action_timing.js',
   '/static/work_dock.js',
@@ -42,11 +42,14 @@ const ASSETS = [
   '/static/session_last_user_jump.js',
   '/static/tool_call_groups.js',
   '/static/chat_notes.js',
+  '/static/asked_once.js',
   '/static/message_collapse.js',
   '/static/side_chat.js',
   '/static/side_chat_panel.js',
   '/static/rollback.js',
   '/static/work_shots.js',
+  '/static/message_pictures.js',
+  '/static/message_words.js',
   '/static/work_presentations.js',
   '/static/session_navigation.js',
   '/static/chats_front.js',
@@ -54,6 +57,7 @@ const ASSETS = [
   '/static/inbox_rows.js',
   '/static/session_panels.js',
   '/static/activity_elapsed.js',
+  '/static/shown_lines.js',
   '/static/message_age.js',
   '/static/interaction_feedback.js',
   '/static/question_drafts.js',
@@ -61,6 +65,7 @@ const ASSETS = [
   '/static/starting_chat.js',
   '/static/new_chat_usage_mirror.js',
   '/static/new_work.js',
+  '/static/new_message.js',
   '/static/push.js',
   '/static/nav_feedback.js',
   '/static/session_babysit.js',
@@ -71,8 +76,8 @@ const ASSETS = [
   '/static/composer_autocomplete.js',
   '/static/composer_phrases.js',
   '/static/composer_speech.js',
-  '/static/voice_talk.js',
-  '/static/voice_mode.js',
+  '/static/voice.js',
+  '/static/voice/voice_mode.js',
   '/static/pocket_mode.js',
   '/static/chat_jump.js',
   '/static/deck_voice_hold.js',
@@ -94,6 +99,18 @@ const ASSETS = [
   '/manifest.webmanifest',
 ];
 
+function immutable(response) {
+  return response && response.status === 200 &&
+    /\bimmutable\b/.test(response.headers.get('Cache-Control') || '');
+}
+
+async function precache(cache, url) {
+  if (url !== '/static/app.css') return cache.add(url);
+  // A new server can take over between downloading this worker and installing it.
+  const sheet = await fetch(SHEET);
+  if (immutable(sheet)) await cache.put(SHEET, sheet);
+}
+
 self.addEventListener('install', (event) => {
   // Cache each shell asset independently. cache.addAll() rejects atomically if
   // any single URL 404s (e.g. a half-finished deploy), which would fail the
@@ -102,7 +119,7 @@ self.addEventListener('install', (event) => {
   // the network-first fetch handler re-fetches any that were missed.
   event.waitUntil(
     caches.open(CACHE)
-      .then((cache) => Promise.allSettled(ASSETS.map((url) => cache.add(url))))
+      .then((cache) => Promise.allSettled(ASSETS.map((url) => precache(cache, url))))
       .then(() => self.skipWaiting())
   );
 });
@@ -262,18 +279,21 @@ function fetchWithin(req, ms) {
 // aborted, so it does not linger on a dead connection. With no cached copy (a
 // file outside ASSETS, or the first load after a deploy before the precache has
 // it) there is nothing better to give, so it keeps waiting on the network as it
-// did before #4591. The cache holds one deploy's files, so a copy whose `?v=`
-// differs is still this deploy's.
+// did before #4591. For CSS only an exact version is a fallback.
 const LATE = Symbol('late');
 async function assetWithin(req, cache, ms) {
   // This very address, `?v=` included, that the server said never changes: no need to ask (#6046).
   const kept = await cache.match(req);
-  if (kept && /\bimmutable\b/.test(kept.headers.get('Cache-Control') || '')) return kept;
+  if (immutable(kept)) return kept;
+  const url = new URL(req.url);
+  const css = url.pathname === '/static/app.css';
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const cached = () => cache.match(req, { ignoreSearch: true });
+  const cached = () => css ? cache.match(req) : cache.match(req, { ignoreSearch: true });
   const network = (controller ? fetch(req, { signal: controller.signal }) : fetch(req))
     .then((res) => {
-      if (res && res.ok) cache.put(req, res.clone());
+      if (css ? url.pathname + url.search === SHEET && immutable(res) : res && res.ok) {
+        cache.put(req, res.clone());
+      }
       return res;
     });
   let timer = null;
@@ -318,6 +338,7 @@ self.addEventListener('fetch', (event) => {
   // network so the dashboard always shows live state.
   const managed = url.pathname.startsWith('/static/') || url.pathname === '/manifest.webmanifest';
   if (!managed) return;
+  if (url.pathname === '/static/app.css' && req.headers?.has('range')) return;
 
   // A file this deploy's server marked as unchanging comes from the cache. Any
   // other is network-first: fetch the live asset

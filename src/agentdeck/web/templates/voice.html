@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+
+{% block title %}Voice · agentdeck{% endblock %}
+{% block topbar_nav %}<a class="back" href="/" aria-label="back to sessions">←</a>{% endblock %}
+
+{#- A talk with the deck on a page of its own (#6440). #}
+{% block content %}
+<main class="voice-live" data-voice-live="/api/voice/live">
+  <header class="page-head"><h1>Voice</h1></header>
+  {% if speech %}
+  <p class="voice-live-status" role="status" data-voice-status data-voice-off="Tap 🎧 to talk">Tap 🎧 to talk</p>
+  <div class="voice-live-buttons">
+    <button type="button" data-voice-start aria-pressed="false" aria-label="Talk">🎧</button>
+    <button type="button" data-voice-mute aria-label="Microphone">🎤</button>
+  </div>
+  <button type="button" class="voice-live-over" role="switch" aria-checked="true" data-voice-over>Interrupt by talking</button>
+  <ol class="voice-live-said" data-voice-said aria-label="What was said"></ol>
+  {% else %}
+  <p role="alert">This deck has no speech service: set <code>[speech] socket</code>.</p>
+  {% endif %}
+  <p class="muted">It answers from what the deck knows, and passes what you ask for on to the deck chat.</p>
+</main>
+{% endblock %}

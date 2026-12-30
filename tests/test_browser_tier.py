@@ -41,7 +41,8 @@ from conftest import async_playwright
 from playwright.async_api import Browser
 
 _TESTS_DIR = Path(__file__).parent
-_PLAYWRIGHT_CALLS = ("async_playwright", "chromium.launch")
+# `.start_browser(` is the shared browser skill's own launch (test_browser_skill.py, #6551).
+_BROWSER_LAUNCHES = ("async_playwright", "chromium.launch", ".start_browser(")
 _MARKER = "browser"
 
 
@@ -192,7 +193,21 @@ def _reachable_source(
 
 
 def _drives_a_browser(body: str) -> bool:
-    return any(call in body for call in _PLAYWRIGHT_CALLS)
+    if any(call in body for call in _BROWSER_LAUNCHES):
+        return True
+    # The browser skill also runs in a subprocess (#6803). Its click needs a
+    # real page, but the lock-timeout test's goto never reaches the browser.
+    if "_run_with_limit" not in body:
+        return False
+    return any(
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "_run_with_limit"
+        and len(call.args) >= 3
+        and isinstance(call.args[2], ast.Constant)
+        and call.args[2].value == "click"
+        for call in ast.walk(ast.parse(body))
+    )
 
 
 @pytest.mark.parametrize(

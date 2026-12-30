@@ -69,11 +69,12 @@ class QuotaRetryService:
         """Persist newly observed retries; return how many rows were accepted."""
         added = 0
         for session in self._sessions():
-            if self._current_key(session.key) != session.key:
-                continue
+            # First: almost no chat has a retry, and finding a chat's current session is the
+            # slow part of this pass over every chat (#6753).
             message = message_for(session, now=now)
             if (
                 message is not None
+                and self._current_key(session.key) == session.key
                 and not self._exists(message.id)
                 and self._schedule(message) is not None
             ):

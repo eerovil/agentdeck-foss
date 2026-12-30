@@ -1040,7 +1040,7 @@ def _session_runtime(sessions, *, live=(), accepted=True):
     """A stand-in for CodexRuntime: accounts, live keys and a fenced write."""
     runtime = MagicMock()
     runtime.accounts = {"main": MagicMock()}
-    runtime.active_session_keys = MagicMock(return_value=set(live))
+    runtime.open_turn_keys = MagicMock(return_value=set(live))
     runtime.nudge_session = AsyncMock(
         return_value=DeliverResult(
             accepted,

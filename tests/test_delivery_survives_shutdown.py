@@ -282,3 +282,62 @@ async def test_a_request_the_stopping_server_cancels_is_told_so_not_500():
     # A stream already answering is left as it was: no second response start.
     sent = await cut_off("/stream")
     assert [m["status"] for m in sent if m["type"] == "http.response.start"] == [200]
+
+
+@pytest.mark.parametrize("kind", ["text/event-stream", "multipart/x-mixed-replace; boundary=b"])
+async def test_a_stopping_server_ends_event_streams_at_once_and_lets_requests_finish(kind):
+    """#6625: a page's stream never ends by itself, so all 194 web deploys of a week waited
+    out the whole graceful window. A plain request still gets that window."""
+    import socket
+
+    import httpx
+    import uvicorn
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    from agentdeck.web_worker import _ReadyServer
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def passing(request, call_next):
+        return await call_next(request)
+
+    @app.get("/stream")
+    async def stream():
+        async def body():
+            yield "data: first\n\n"
+            await asyncio.sleep(60)
+
+        return StreamingResponse(body(), media_type=kind)
+
+    @app.get("/slow")
+    async def slow():
+        await asyncio.sleep(0.2)
+        return "finished"
+
+    app.add_middleware(shutdown.CutOffAnswer)
+
+    class Server(_ReadyServer):
+        startup = uvicorn.Server.startup
+
+        def __init__(self, config):
+            uvicorn.Server.__init__(self, config)
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    server = Server(uvicorn.Config(app, timeout_graceful_shutdown=5, log_level="error"))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    async with httpx.AsyncClient(base_url=base) as client:
+        async with client.stream("GET", "/stream") as response:
+            lines = response.aiter_text()
+            assert await anext(lines) == "data: first\n\n"
+            slow_answer = asyncio.create_task(client.get("/slow"))
+            await asyncio.sleep(0.05)
+            server.should_exit = True
+            # The stream ends cleanly, not cut mid-chunk.
+            async with asyncio.timeout(2):
+                assert [text async for text in lines] == []
+        assert (await slow_answer).json() == "finished"
+    async with asyncio.timeout(2):
+        await serving

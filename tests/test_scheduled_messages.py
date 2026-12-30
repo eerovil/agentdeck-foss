@@ -777,10 +777,12 @@ def _gathering(store, injector, **kwargs):
     )
 
 
-async def test_the_deck_chats_messages_that_arrive_together_go_as_one(tmp_path):
-    """Deck messages wait for the newest to be 8 s old and for the chat's turn to end, then
+async def test_the_deck_chats_messages_that_arrive_together_go_as_one(tmp_path, monkeypatch):
+    """Deck messages wait until no more arrive and the chat's turn ends, then
     go as one message with the batch's voice line, each still delivered as itself (#5228).
     A row that is not a deck message goes at once, beside them."""
+    # Longer than the real second, so a slow host cannot run past it mid-test.
+    monkeypatch.setattr("agentdeck.scheduled_messages.GATHER_QUIET", timedelta(seconds=8))
     store = Db(tmp_path / "agentdeck.db")
     now = datetime.now(UTC)
     _deck_rows(store, now, 30, 2)
@@ -834,10 +836,12 @@ async def test_the_deck_chats_messages_that_arrive_together_go_as_one(tmp_path):
     assert service.next_due(datetime.now(UTC)) is None
 
 
-async def test_a_deck_message_stored_while_another_is_sent_is_waited_for(tmp_path):
+async def test_a_deck_message_stored_while_another_is_sent_is_waited_for(tmp_path, monkeypatch):
     """Two deck messages quiet long enough, and a third stored while a held send is handed
     over: the gathering waits for the third to go quiet too, never sending the two
     without it (#5228 review)."""
+    # Longer than the real second, so a slow host cannot run past it mid-test.
+    monkeypatch.setattr("agentdeck.scheduled_messages.GATHER_QUIET", timedelta(seconds=8))
     store = Db(tmp_path / "agentdeck.db")
     now = datetime.now(UTC)
     _deck_rows(store, now, 30, 20)

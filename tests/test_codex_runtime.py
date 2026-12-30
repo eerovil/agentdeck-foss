@@ -151,6 +151,7 @@ async def test_runtime_activity_reports_codex_and_claude_active_turns():
     codex.owned_threads.return_value = {"busy", "idle"}
     codex.active_turn.side_effect = lambda thread_id: "turn-1" if thread_id == "busy" else None
     codex.blocking_interaction.return_value = None
+    codex.turns_a_restart_would_cut.return_value = 1
     app.state.runtime.clients["local"] = codex
     claude = MagicMock()
     claude.snapshot.return_value = {
@@ -205,6 +206,7 @@ async def test_runtime_activity_excludes_a_codex_turn_parked_on_interaction(tmp_
     codex = MagicMock()
     codex.owned_threads.return_value = {"parked"}
     codex.active_turn.return_value = "turn-1"
+    codex.turns_a_restart_would_cut.return_value = 0
     codex.interaction.return_value = PendingInteraction(
         id="interaction-1",
         kind="mcp_form",
@@ -1137,9 +1139,8 @@ def test_unknown_account_404_names_the_labels_the_runtime_knows(tmp_path):
 
 
 async def test_runtime_defaults_to_stdio_codex_backend(tmp_path, monkeypatch):
-    # #992: the persistent `--listen`/proxy backend hangs on `initialize` and
-    # crash-loops the runtime, so it must be opt-in. By default the runtime spins
-    # up each CodexAppServer on the working `--stdio` path (persistent off).
+    # The service of its own is opt-in (#6670): the owner turns it on. By default the
+    # runtime spins up each CodexAppServer as its own `--stdio` child.
     config = AppConfig(
         accounts=[
             AccountConfig(provider="codex", label="local", config_dir=str(tmp_path))

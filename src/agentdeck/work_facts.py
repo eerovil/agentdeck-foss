@@ -38,6 +38,7 @@ from .issue_context import issue_number_from_branch
 from .merge_checks import armed, head_committed_at, merge_answer
 from .work import WorkRef
 from .work_date import WorkDate
+from .work_waits import Wait
 from .worktree_diff import KIND_SOURCE, classify_path
 
 # How an output was found (``OutputFact.found_by``), strongest first.
@@ -379,8 +380,8 @@ class WorkFacts:
     # The Work Controller's last decision (``work_controller.view``, #5826) for a Work of a
     # repository it runs; None for every other Work.
     controller: Any = None
-    # The wake-on its chat waits for (``web.work_view.work_waits``, #6076): the soonest.
-    wait: Any = None
+    # What its chats wait for, in one shape (``work_waits``, #6701).
+    waits: tuple[Wait, ...] = ()
 
 
 def _stamp(value: Any) -> datetime | None:

@@ -154,8 +154,8 @@ async def test_a_closed_work_waits_in_needs_you_until_a_person_finishes_it(tmp_p
     (row,) = before.front.needs_you
     assert row.card.work_id == WORK.work_id and _ids(before.front.finished) == []
     assert row.attention.category == ISSUE_CLOSED and FINISH in row.attention.actions
-    front = client.get("/", params={"chats": "0"}).text
-    assert "Issue closed — finish it?" in front and 'value="finish"' in front
+    inbox = client.get("/inbox").text
+    assert "Issue closed — finish it?" in inbox and 'value="finish"' in inbox
     page = client.get(work_href(WORK.work_id)).text
     assert 'value="finish"' in page and "This Work is finished" not in page
 
@@ -368,10 +368,8 @@ async def test_finish_all_finishes_the_named_works_that_only_wait_for_it(tmp_pat
     await app.state.work_overview.refresh()
     client = _client(app)
     front = client.get("/").text
-    head = re.search(r'data-front-group="issue_closed".*?</h3>', front, re.S).group(0)
-    button = re.search(r"<button[^>]*data-finish-all[^>]*>", head).group(0)
-    assert " hidden" not in button
-    assert set(re.findall(r'data-finish-id="([^"]+)"', front)) == {
+    # Each row that only waits for Finish names itself for the swipe and the button.
+    assert set(re.findall(r'data-ch-finish="([^"]+)"', front)) == {
         work.work_id for work in works if work is not opened
     }
 
@@ -404,7 +402,7 @@ async def test_finish_all_finishes_the_named_works_that_only_wait_for_it(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_finish_all_leaves_a_starred_work_and_hides_at_one_row(tmp_path, monkeypatch):
+async def test_a_row_finishes_a_starred_work_and_reads_it_that_far(tmp_path, monkeypatch):
     import re
 
     _releases(monkeypatch)
@@ -413,20 +411,12 @@ async def test_finish_all_leaves_a_starred_work_and_hides_at_one_row(tmp_path, m
     db.star_work(starred.work_id)
     await app.state.work_overview.refresh()
     client = _client(app)
-    front = client.get("/").text
-
-    # Listed under Starred and in Issue closed (#4745), where Finish all still leaves it.
-    assert front.count(f'data-work-id="{starred.work_id}"') == 2
-    assert re.findall(r'data-finish-id="([^"]+)"', front) == [one.work_id]
-    assert " hidden" in re.search(r"<button[^>]*data-finish-all[^>]*>", front).group(0)
-
-    response = client.post("/works/finish-all", data={"work": [one.work_id, starred.work_id]})
+    response = client.post("/works/finish-all", data={"work": [one.work_id]})
     assert response.status_code == 200, response.text
-    assert f"#{starred.number} no longer waits for Finish" in response.text
     assert {wid for wid, (_, at) in db.work_signoffs().items() if at} == {one.work_id}
 
-    # A swipe on the chats front page names its row (#5763): it may finish a starred Work, and
-    # reads it as far as the row went. A Work it leaves alone is not marked read either.
+    # A swipe or a press names its row (#5763): that reads it as far as the row
+    # went. A Work it leaves alone is not marked read either.
     read = db.works_opened()
     said = max(read.values(), default=NOW) + timedelta(milliseconds=1)
     response = client.post("/works/finish-all", data={
@@ -465,7 +455,8 @@ def test_finish_all_takes_only_issue_closed_rows_and_the_leading_child():
 
     def row(category, *, waits=True, lead=None, outputs=(), work="github_issue:o/r#1", held=""):
         card = SimpleNamespace(
-            work_id=work, awaiting_finish=waits, outputs=outputs, finish_held=held
+            work_id=work, awaiting_finish=waits, outputs=outputs, finish_held=held,
+            control_silent=False,
         )
         return FrontRow(card, None, "needs_you", "", attention=SimpleNamespace(category=category),
                         lead=lead)
@@ -483,133 +474,10 @@ def test_finish_all_takes_only_issue_closed_rows_and_the_leading_child():
 
 @pytest.mark.browser
 @pytest.mark.asyncio
-async def test_finish_all_asks_once_and_takes_only_what_is_shown(tmp_path, monkeypatch):
-    """#4623: the count asked, a declined ask, the fold, and a skipped row coming back."""
-    from urllib.parse import parse_qs
-
-    from conftest import async_playwright
-    from test_web import _live_server
-
-    _releases(monkeypatch)
-    app, records, works = _closed_works(tmp_path, monkeypatch, 3)
-    await app.state.work_overview.refresh()
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(viewport={"width": 320, "height": 640},
-                                      service_workers="block")
-        await page.goto(base + "/")
-        head = page.locator('#works-issue_closed [data-front-group="issue_closed"]')
-        button = head.locator("[data-finish-all]")
-        await button.wait_for()
-        await page.wait_for_load_state("load")
-        # Asked of the page, not of one node: the first push redraws the header.
-        await page.wait_for_function("""() => {
-          const box = document.querySelector(
-            '#works-issue_closed [data-front-group="issue_closed"]')
-            ?.getBoundingClientRect();
-          return box && box.height > 0 && box.height <= 37;
-        }""")
-        rows = page.locator("#works-issue_closed article[data-finish-id]")
-        assert await rows.count() == 3
-
-        await head.locator("[data-front-toggle]").click()
-        assert await button.is_hidden()  # folded away
-        await head.locator("[data-front-toggle]").click()
-        assert await button.is_visible()
-        # Columns fold nothing (#5131): a folded Issue closed offers Finish all there, and
-        # the list folds it away again.
-        await head.locator("[data-front-toggle]").click()
-        assert await button.is_hidden()
-        await page.set_viewport_size({"width": 1280, "height": 800})
-        await page.locator("main > .front-cols").wait_for(state="attached")
-        assert await button.is_visible()
-        await page.set_viewport_size({"width": 320, "height": 640})
-        await page.wait_for_function("!document.querySelector('.front-cols')")
-        assert await button.is_hidden()
-        await head.locator("[data-front-toggle]").click()
-        assert await button.is_visible()
-
-        # Finish all takes only what a search shows, and a search looks inside the fold (#4624).
-        numbers = [work.number for work in works]
-        await head.locator("[data-front-toggle]").click()
-        await page.locator("[data-find-open]").click()
-        await page.locator("#front-find-input").fill(f"#{numbers[0]}")
-        assert await button.is_hidden()
-        finishable = "() => AgentDeckFront.finishable().map(row => row.dataset.workId)"
-        assert await page.evaluate(finishable) == [works[0].work_id]
-        await page.locator("#front-find-input").fill("#")
-        assert await button.is_visible() and len(await page.evaluate(finishable)) == 3
-        await page.keyboard.press("Escape")
-        assert await button.is_hidden()  # folded away again
-        await head.locator("[data-front-toggle]").click()
-
-        # A row on a project the tabs hide is left out of the press.
-        await rows.nth(2).evaluate("row => row.setAttribute('data-work-project', 'elsewhere')")
-        await page.evaluate("""() => {
-          localStorage.setItem('agentdeck-front-hidden-projects', '{"elsewhere": true}');
-          AgentDeckFront.apply();
-        }""")
-        left = await rows.nth(2).get_attribute("data-work-id")
-
-        asked, sent = [], []
-        answer = {"accept": False}
-
-        async def on_dialog(dialog):
-            asked.append(dialog.message)
-            await (dialog.accept() if answer["accept"] else dialog.dismiss())
-
-        page.on("dialog", on_dialog)
-        held = asyncio.Event()
-
-        async def hold(route):
-            sent.append(parse_qs(route.request.post_data)["work"])
-            if answer.get("fail") == "refused":
-                return await route.fulfill(status=409, content_type="text/html", body="<p>No</p>")
-            if answer.get("fail") == "lost":
-                return await route.abort()
-            await held.wait()
-            await route.continue_()
-
-        await page.route("**/works/finish-all", hold)
-        await button.click()
-        assert asked == ["Finish 2 Works?"] and sent == []
-        assert await rows.nth(0).is_visible()  # nothing folded either
-
-        answer["accept"] = True
-        for fail in ("refused", "lost"):  # every row comes back, and a new press is taken
-            answer["fail"] = fail
-            async with page.expect_request("**/works/finish-all"):
-                await button.click()
-            await page.wait_for_function(
-                "() => !document.querySelector('#front-finish-all')._finishAllBusy"
-            )
-            assert await page.locator("[data-work-finishing]").count() == 0, fail
-            assert await rows.nth(0).is_visible() and await rows.nth(1).is_visible()
-            assert await button.is_visible()
-        assert [len(ids) for ids in sent] == [2, 2]
-        answer["fail"] = ""
-        sent.clear()
-        skipped = await rows.nth(0).get_attribute("data-work-id")
-        done = await rows.nth(1).get_attribute("data-work-id")
-        ref = next(w for w in works if w.work_id == skipped)
-        records[(ref.repository, ref.number)].update(state="open", closedAt="")
-        await button.click()
-        await page.locator(f'#works-issue_closed [data-work-id="{done}"]').wait_for(state="hidden")
-        assert await button.is_hidden()
-        held.set()
-        await page.locator("#work-action-result [data-finished-works]").wait_for()
-        assert len(sent) == 1 and set(sent[0]) == {skipped, done} and left not in sent[0]
-        await page.locator(f'[data-work-id="{done}"][data-front-section="finished"]').wait_for()
-        assert await page.locator(f'[data-work-id="{skipped}"][data-work-finishing]').count() == 0
-        await browser.close()
-
-
-@pytest.mark.browser
-@pytest.mark.asyncio
-async def test_finish_takes_the_row_away_on_the_press_and_a_refusal_puts_it_back(
+async def test_finish_greys_the_inbox_card_on_the_press_and_a_refusal_puts_it_back(
     tmp_path, monkeypatch
 ):
-    """#3287: the row leaves Needs you as Finish is pressed, before the deck answers."""
+    """#3287, #5349: the card greys as Finish is pressed, before the deck answers."""
     from conftest import async_playwright
     from test_web import _live_server
     from test_work_ui import WORK
@@ -624,11 +492,11 @@ async def test_finish_takes_the_row_away_on_the_press_and_a_refusal_puts_it_back
         page = await browser.new_page(viewport={"width": 320, "height": 640},
                                       service_workers="block")
         await page.clock.install()  # time flows; the hold's deadline is jumped to below
-        await page.goto(base + "/")
-        row = page.locator(f'#works-issue_closed [data-work-id="{WORK.work_id}"]')
-        count = page.locator(
-            '#works-issue_closed [data-front-group="issue_closed"] .fr-group-count'
-        )
+        await page.goto(base + "/inbox")
+        row = page.locator(f'#works-inbox [data-work-id="{WORK.work_id}"]')
+        greyed = page.locator(f'#works-inbox [data-work-id="{WORK.work_id}"][data-work-finishing]')
+        shown = page.locator(
+            f'#works-inbox [data-work-id="{WORK.work_id}"]:not([data-work-finishing])')
         await row.wait_for()
         await page.wait_for_load_state("load")  # htmx has wired the form
         held = asyncio.Event()
@@ -645,48 +513,42 @@ async def test_finish_takes_the_row_away_on_the_press_and_a_refusal_puts_it_back
 
         await page.route("**/visibility", hold)
         await row.locator('[data-front-action="finish"]').click()
-        await row.wait_for(state="hidden")  # still unanswered
-        assert await count.is_hidden()
+        await greyed.wait_for()  # still unanswered
         held.set()
-        await row.wait_for(state="visible")  # refused: nothing finished
-        assert await count.text_content() == "1"
+        await shown.wait_for()  # refused: nothing finished
 
         held.clear()
         answer["status"] = 200
-        stale = await page.evaluate("() => document.getElementById('works-issue_closed').innerHTML")
+        stale = await page.evaluate("() => document.getElementById('works-inbox').innerHTML")
         rev = await row.get_attribute("data-work-rev")
         await row.locator('[data-front-action="finish"]').click()
-        await row.wait_for(state="hidden")
+        await greyed.wait_for()
         # #3299: a push from before the rebuild still lists the Work, at a new revision, and
-        # brings a fresh row and header count; neither puts the Work back on the page.
+        # brings a fresh card; that does not make it look unfinished.
         await page.evaluate(
-            """([html, id]) => {
+            """([html]) => {
               const push = (list, markup) => htmx.swap(
                 document.getElementById(list), markup,
                 {swapStyle: 'keyed-works'}, {contextElement: document.getElementById(list)});
-              push('works-issue_closed',
+              push('works-inbox',
                 html.replace(/data-work-rev="[^"]*"/, 'data-work-rev="newer"'));
-              // Out of order: Recently finished shows it before Needs you's last stale push.
-              push('works-finished', `<article class="fr" data-work-id="${id}"
-                data-work-rev="done" data-front-section="finished"></article>`);
-              push('works-issue_closed',
+              push('works-inbox',
                 html.replace(/data-work-rev="[^"]*"/, 'data-work-rev="newest"'));
             }""",
-            [stale, WORK.work_id],
+            [stale],
         )
         assert await row.count() == 1  # the pushed row, not the pressed one
         assert await row.get_attribute("data-work-rev") == "newest"
-        assert await row.is_hidden() and await count.is_hidden()
+        assert await greyed.count() == 1
         # With no push at all, the hold still ends at its deadline and the deck's list stands.
-        # The row gets back the revision the stream sent, so the stream's next placeholder for
+        # The card gets back the revision the stream sent, so the stream's next placeholder for
         # it keeps it rather than reading it as lost.
         await row.evaluate("(el, rev) => el.setAttribute('data-work-rev', rev)", rev)
         await page.clock.fast_forward("02:01")
         # Read at once: a push the jump sets off would end the hold too, but takes a round trip.
-        assert await row.is_visible() and await count.text_content() == "1"
+        assert await shown.count() == 1
         held.set()
-        await row.wait_for(state="detached")  # the rebuild's push leaves it out
+        # The rebuild's push leaves it out; a card in sight stays, marked done (#6063).
         await page.locator(
-            f'#works-finished [data-work-id="{WORK.work_id}"]:not([data-work-rev="done"])'
-        ).wait_for()
+            f'#works-inbox [data-work-id="{WORK.work_id}"][data-fr-gone]').wait_for()
         await browser.close()

@@ -1,0 +1,333 @@
+/* The filters fit a 390 px phone with every number and the update button in sight (#6336). */
+.ch-bar { flex-wrap: wrap; }
+.ch-bar > .ch-chips { flex-basis: 0; gap: 4px; }
+#front-messages .ch-chips { flex-wrap: wrap; gap: 4px; }  /* none out of sight: a redraw would scroll back */
+:is(.ch-bar, #front-messages) .ch-chip { gap: 4px; min-height: 32px; padding: 0 7px; font-size: 12px; }
+.ch-bar > .front-find-open { min-width: 28px; padding: 0; text-align: left; }
+/* What a button has (#6336): a blue number asks for the person, green is working, and one with
+   nothing is faded. */
+.ch-chip[data-ch-some=""]:not([aria-pressed="true"]) { color: var(--muted); }
+.ch-chip [data-ch-count]:empty { display: none; }
+.ch-chip [data-ch-count], .ch-projects .front-tab[data-ch-look]::after { min-width: 16px; box-sizing: border-box;
+  padding: 0 4px; border-radius: 999px; background: #1f6feb; color: #fff; font-size: 10.5px; font-weight: 700; line-height: 16px;
+  text-align: center; }
+.ch-chip[data-ch-pick="run"] [data-ch-count] { background: #1a7f37; }
+.ch-chip:is([data-ch-pick="wait"], [data-ch-pick="park"], [data-ch-pick="done"])
+  [data-ch-count] { background: var(--panel2); color: var(--muted); }
+/* The projects on a second line (#6336), hidden while the search has the bar: a circle each with
+   two letters, the name under it. Seven share a phone's width; more scroll sideways. */
+.ch-projects { flex: 1 0 100%; min-width: 0; padding-bottom: 6px; }
+.front-find:not([hidden]) ~ .ch-projects { display: none; }
+.ch-projects .front-tabs-row { border: 0; }
+.ch-projects .front-tab { position: relative; display: block; flex: 1 0 48px; max-width: 64px; margin: 0; padding: 4px 1px 3px;
+  border: 0; overflow: hidden; text-overflow: ellipsis; text-align: center; font-size: 10px; font-weight: 400; line-height: 14px; }
+.ch-projects .front-tab::before { content: attr(data-ch-short); display: block; box-sizing: border-box; width: 34px; height: 34px;
+  margin: 0 auto 4px; border-radius: 50%; background: hsl(var(--ch-hue, 0) 45% 38%); color: #fff;
+  font-size: 13px; font-weight: 700; line-height: 34px; }
+.ch-projects .front-tab[data-project-tab=""] { order: -1; }
+.ch-projects .front-tab[data-project-tab=""]::before { background: #57606a; }
+.ch-projects .front-tab:not([data-ch-look], [data-ch-run], .on)::before { opacity: .4; }
+.ch-projects .front-tab[data-ch-run]::before { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--run); }
+.ch-projects .front-tab.on { color: var(--fg); font-weight: 700;
+  background: linear-gradient(var(--fg), var(--fg)) bottom / 24px 2px no-repeat; }
+.ch-projects .front-tab[data-ch-look]::after { content: attr(data-ch-look); position: absolute; top: 0; left: calc(50% + 8px); }
+.ch-strip { display: flex; gap: 12px; overflow-x: auto; padding: 10px 4px 6px; scrollbar-width: none; }
+.ch-strip::-webkit-scrollbar { display: none; }
+.ch-strip:not(:has(> .fr)) { display: none; }
+:scope .fr:is(.ch-row, .ch-star) { display: block; padding: 0; }
+:scope .fr.ch-row:has(> .op-form) { display: flex; align-items: center; }
+.ch-row:has(> .op-form) .ch-body { flex: 1; min-width: 0; }
+.ch-row > .op-form { flex: none; }
+@media (max-width: 999px) { .ch-row > .ch-finish { display: none; } }  /* the swipe does it there (#6700) */
+.ch-row[data-ch-mark="saving"] > .ch-finish { opacity: .5; }
+:scope .fr:is(.ch-row, .ch-star)::before { content: none; }
+:scope .fr.ch-star { flex: none; width: 68px; border: 0; }
+.ch-star-body { display: grid; justify-items: center; gap: 4px; text-align: center; }
+:scope .ch-star .fr-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  max-width: 100%; color: var(--muted); font-size: 11.5px; line-height: 1.25; }
+.ch-body { display: flex; align-items: center; gap: 12px; padding: 10px 4px; }
+.ch-badge { position: absolute; right: -4px; bottom: -3px; display: grid; place-items: center; width: 19px; height: 19px;
+  box-sizing: border-box; border: 2px solid var(--bg); border-radius: 50%; background: var(--ask); color: #fff;
+  font: 700 11px/1 sans-serif; }
+.ch-done .ch-badge { background: var(--run); }
+.ch-tidy .ch-badge { background: var(--muted); }
+/* The face with the issue number under it (#5913); the column keeps the row's height. */
+.ch-lead { flex: none; display: grid; justify-items: center; gap: 3px; }
+.ch-num { color: var(--muted); font-size: 11px; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ch-main { flex: 1; min-width: 0; display: block; }
+.ch-top, .ch-under { display: flex; align-items: baseline; gap: 8px; }
+:scope .ch-row .ch-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-weight: 550; }
+.ch-says { flex: 1; min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere; color: var(--muted); font-size: 13.5px; line-height: 1.35; }
+.ch-label { font-weight: 600; }
+:is([data-ch-state="ask"], [data-ch-state="stuck"]) .ch-label { color: var(--ask); }
+.ch-foot { display: block; margin-top: 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: var(--muted); font-size: 12px; }
+/* An epic is a folder (#6122): a stacked square face, a bar of its sub-issues, and a button at the
+   row's right that lists the open ones under it. */
+:scope .fr.ch-row.ch-epic { position: relative; }
+.ch-epic .ch-face { width: 42px; height: 42px; margin: 8px 8px 0 0; border-radius: 13px;
+  box-shadow: 4px -4px 0 -1px var(--bg), 4px -4px 0 0 var(--muted), 8px -8px 0 -2px var(--bg), 8px -8px 0 -1px var(--muted); }
+.ch-prog { display: inline-flex; gap: 2px; width: 70px; height: 7px; margin-right: 8px; vertical-align: 1px; }
+.ch-prog > i { flex: 1 1 0; min-width: 4px; border-radius: 3px; }
+.ch-prog > .is-done { background: color-mix(in oklab, var(--run) 65%, var(--panel2)); }
+.ch-prog > .is-working, .is-working > .ch-pdot { background: var(--run); }
+.ch-prog > .is-you, .is-you > .ch-pdot { background: var(--ask); }
+.ch-prog > .is-waiting, .is-waiting > .ch-pdot { background: color-mix(in oklab, var(--muted) 45%, transparent); }
+.ch-epic:has(> .ch-parts):not(:has(> .op-form:not(.ch-finish))) .ch-body, .ch-epic:has(> .ch-parts) > .op-form { margin-right: 58px; }
+:scope .fr.ch-epic:has(> .op-form) { flex-wrap: wrap; }
+@media (min-width: 1000px) {  /* the side column is too narrow for a name, Start and the button in a line */
+  .ch-epic:has(> .ch-parts) .ch-body { margin-right: 58px; }
+  .ch-epic:has(> .ch-parts) > .op-form { flex: 0 0 100%; box-sizing: border-box; margin: 0; padding: 0 0 8px 68px; }
+}
+.ch-epic > .ch-parts { flex: 0 0 100%; min-width: 0; }
+.ch-open { position: absolute; top: 20px; right: 2px; display: flex; align-items: center; justify-content: center; gap: 5px;
+  min-width: 50px; height: 44px; box-sizing: border-box; padding: 0 8px; border: 1px solid var(--line); border-radius: 22px;
+  background: var(--panel); color: var(--fg); font-size: 14px; list-style: none; cursor: pointer; }
+.ch-open::-webkit-details-marker { display: none; }
+.ch-chev { font-size: 18px; line-height: 1; }
+.ch-parts[open] .ch-chev { transform: rotate(90deg); }
+.ch-plist { margin: 0 4px 10px 26px; padding-left: 14px; border-left: 2px solid var(--line); }
+.ch-part { display: flex; align-items: center; gap: 10px; min-height: 44px; color: var(--fg); text-decoration: none; }
+.ch-pdot { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+.ch-ptext { flex: 1; min-width: 0; }
+.ch-ptitle, .ch-pline { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ch-ptitle { font-size: 13.5px; }
+.ch-pline, .ch-rest { color: var(--muted); font-size: 12px; }
+.ch-part.is-you .ch-pline { color: var(--ask); font-weight: 600; }
+.ch-rest { display: block; padding: 5px 0; }
+.ch-dot { align-self: center; flex: none; width: 11px; height: 11px; border-radius: 50%; background: var(--ask); }
+:scope .ch-unread:not(.is-open) .ch-name { font-weight: 750; }
+.ch-unread:not(.is-open) .ch-time { color: var(--ask); font-weight: 700; }
+.ch-unread:not(.is-open) .ch-says { color: var(--fg); }
+/* Swiped to "Mark read": faded until the server has drawn it, or it says that it was not saved. */
+.ch-row[data-ch-mark="saving"] .ch-main { opacity: .5; }
+.ch-row[data-ch-mark="failed"] .ch-says::before { content: "Not marked, try again. "; color: var(--ask); font-weight: 700; }
+.ch-row[data-ch-mark="failed"][data-ch-finish] .ch-says::before { content: "Not finished, try again. "; }
+/* The Work open beside the list is being read. */
+.ch-row.is-open .ch-dot { display: none; }
+/* The stand-in and the helpers (#6270, #6336): the ring says working, resting, off, trouble, or
+   (blue) that a helper has a question or something to say. */
+.hp-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.hp-row > div { display: contents; }
+.hp { position: relative; display: grid; place-items: center; width: 44px; height: 44px; box-sizing: border-box;
+  border: 2px solid var(--line); border-radius: 50%; background: var(--panel); font-size: 22px; text-decoration: none; }
+.hp.is-working { border-color: #3fb950; box-shadow: 0 0 0 3px color-mix(in srgb, #3fb950 30%, transparent); }
+.hp.is-off { border-style: dashed; filter: grayscale(1); opacity: .5; }
+.hp.is-trouble { border-color: #e5534b; }
+.hp.is-calling { border-color: #1f6feb; background: color-mix(in srgb, #1f6feb 35%, var(--panel));
+  box-shadow: 0 0 0 3px color-mix(in srgb, #1f6feb 40%, transparent); }
+.hp-count { position: absolute; top: -5px; right: -5px; min-width: 18px; box-sizing: border-box; padding: 0 5px;
+  border-radius: 999px; background: #1f6feb; color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+.ch-row.fr-opening .ch-face { opacity: .5; }
+/* What a chip leaves in the list (`chats_front.js`). */
+.ch-list[data-ch-show="ask"] .ch-row:not([data-ch-state="ask"], [data-ch-state="stuck"]),
+.ch-list[data-ch-show="unread"] .ch-row:not([data-ch-unread]),
+.ch-list[data-ch-show="run"] .ch-row:not([data-ch-state="run"]),
+.ch-list[data-ch-show="wait"] .ch-row:not([data-ch-group="wait"]),
+.ch-list[data-ch-show="park"] .ch-row:not([data-ch-group="park"]),
+.ch-list[data-ch-show="done"] .ch-row:not([data-ch-group="done"]),
+.ch-list:not([data-ch-show="all"]) .front-older-bar { display: none; }
+/* Quiet rows fold under All (#6047); the Work open beside the list stays. */
+.ch-list[data-ch-quiet-fold] #works-chats > .ch-row[data-ch-quiet]:not(.is-open) { display: none; }
+/* A list being looked at keeps its rows where they stand (`chats_order.js`, #6063). */
+:scope .fr.ch-row:is([data-order-held], [data-order-pin="hide"]) { display: none !important; }
+:scope #works-chats > .fr.ch-row[data-order-pin="show"]:not(:has(> .op-form)) { display: block; }
+:scope #works-chats > .fr.ch-row[data-order-pin="show"]:has(> .op-form) { display: flex; }
+.ch-row[data-order-gone],
+.ch-list[data-ch-show="unread"] .ch-row[data-order-pin="show"]:not([data-ch-unread], .is-open) { opacity: .45; }
+.ch-row[data-order-gone] .ch-dot { visibility: hidden; }
+.ch-row[data-order-tight] .ch-says { -webkit-line-clamp: 1; }
+.ch-newer { justify-content: center; min-width: 34px; margin-left: 4px; padding: 0 8px; border-color: var(--ask); background: var(--ask); color: #fff; font-weight: 600; }
+.ch-quiet { display: block; width: 100%; min-height: 44px; margin: 0; padding: 0 12px; border: 0; background: none;
+  color: var(--muted); font: inherit; font-size: 13.5px; text-align: center; cursor: pointer; }
+.ch-none { margin: 0; padding: 18px 12px; color: var(--muted); }
+.ch-read { margin: 0; padding: 4px 0 8px; text-align: right; }
+.ch-side { display: none; }
+@media (hover: hover) { .ch-row:hover { background: var(--panel); } .ch-row .fr-body:hover .fr-title { text-decoration: none; } }
+/* On a wide screen the list stands where the columns an opened Work brings keep it. */
+@media (min-width: 1000px) {
+  :scope:is(main) { box-sizing: border-box; width: 320px; max-width: none; margin: 0; }
+  :scope:is(main) > .ch-side { display: block; position: fixed; left: 320px; right: 0; top: 45%; margin: 0; text-align: center;
+    color: var(--muted); }
+}
+
+/* How Works are tested (#5922): one small muted line below the board, never two
+   on a phone (the issue's limit). */
+.front-tests { margin: .5rem 0; font-size: .72rem; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.front-tests a { color: inherit; }
+/* A row swiped to the right on a phone opens its Work page (#4625): it follows the finger and
+   uncovers the label. `pan-y` leaves the sideways movement to front_filters.js. */
+@media (max-width: 999px) {
+  :scope .fr { touch-action: pan-y pinch-zoom; }
+  .front-rows:has(> .fr-swiping) { overflow-x: clip; }
+  .fr.fr-swiping { position: relative; transform: translateX(var(--swipe-x, 0)); }
+  .fr.fr-swiping::after { content: "Work"; position: absolute; right: 100%; top: 0; bottom: 0; width: 90px;
+    display: flex; align-items: center; justify-content: center; background: var(--line); color: var(--fg);
+    font-size: .8rem; font-weight: 700; }
+  /* The chats front page's other way (#5763): an unread row uncovers "Mark read" at its right,
+     and one that waits only for Finish "Finish". */
+  :scope .fr.ch-row.fr-swiping:is([data-ch-unread], [data-ch-finish])::before { content: "Mark read"; position: absolute; left: 100%;
+    top: 0; bottom: 0; width: 90px; display: flex; align-items: center; justify-content: center;
+    background: var(--line); color: var(--fg); font-size: .8rem; font-weight: 700; }
+  :scope .fr.ch-row.fr-swiping[data-ch-finish]::before { content: "Finish"; }
+  .fr.fr-swipe-ready::after, :scope .fr.ch-row.fr-swipe-ready:is([data-ch-unread], [data-ch-finish])::before { background: #2470c8; color: #fff; }
+  /* The strip of faces scrolls sideways under a finger. */
+  :scope .fr.ch-star { touch-action: auto; }
+}
+/* Show older under Finished (#4289): one muted line. */
+.front-older-bar { display: flex; align-items: center; gap: .5rem; margin: .15rem 0 .35rem 1.1rem; }
+.front-older-more { background: none; border: 0; padding: 0; color: var(--muted); font: inherit; font-size: .8rem; text-decoration: underline; cursor: pointer; }
+/* What a search found among the current Works and did not draw (#5885). */
+.front-found-more { margin: .15rem 0 .35rem 1.1rem; color: var(--muted); font-size: .8rem; }
+.front-board { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .5rem; margin: .5rem 0;
+  font-size: .8rem; color: var(--muted); }
+.front-board a { color: var(--muted); }
+.front-board-open { margin-left: auto; }
+.work-other { margin: .3rem 0 .5rem; }
+/* The front page's containers with no owner (#4884): one line each, the hint shortened. */
+.front-containers { margin: .3rem 0 .5rem; }
+.front-container > .fc-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.front-container > .fc-hint { flex: 1 1 4rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .8em; }
+.front-container > button { flex: none; margin-left: auto; }
+.work-other-fold > summary { cursor: pointer; font-size: .8rem; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--muted); list-style: none; }
+.work-other-fold > summary::before { content: "▸"; display: inline-block; margin-right: .35rem; }
+.work-other-fold[open] > summary::before { transform: rotate(90deg); }
+.work-other-fold > summary::-webkit-details-marker { display: none; }
+.work-other-count { text-transform: none; letter-spacing: 0; }
+.work-other-decks .work-other-count { margin-left: .35rem; }
+.work-other-note { margin-left: .5rem; text-transform: none; letter-spacing: 0; }
+/* Another deck's Works (#3855): your own row's shape, the stripe in its status's hue. */
+.work-other-decks .work-other-rows { margin-top: .2rem; }
+:scope .fr-other-deck.fr-tone-active { --cat: var(--cat-working); }
+:scope .fr-other-deck.fr-tone-problem { --cat: var(--crit); }
+:scope .fr-other-deck.fr-tone-done { --cat: var(--cat-finished); }
+.work-other-need { margin-left: .25rem; text-transform: none; letter-spacing: 0; color: var(--warn); }
+.front-chats { margin: .3rem 0 1rem; font-size: .8rem; }
+.front-chats a { color: var(--muted); }
+/* One hue per category that needs a person (#2254), on a card's mark and side bar, never as a
+   background. Colour is a second cue only: the card says it in words too. */
+:scope {
+  --cat-ready_for_merge: oklch(.80 .14 158); --cat-merged_issue_open: oklch(.68 .05 158);
+  --cat-needs_answer: oklch(.80 .11 222);
+  --cat-release_blocked: oklch(.76 .15 55);
+  --cat-work_error: oklch(.70 .17 25); --cat-closed_unmerged: oklch(.60 .01 260);
+  --cat-working: oklch(.80 .11 222); --cat-finished: oklch(.80 .14 158);
+}
+@media (prefers-color-scheme: light) {
+  :scope {
+    --cat-ready_for_merge: oklch(.52 .13 158); --cat-merged_issue_open: oklch(.50 .05 158);
+    --cat-needs_answer: oklch(.52 .12 235);
+    --cat-release_blocked: oklch(.58 .16 50);
+    --cat-work_error: oklch(.55 .19 25); --cat-closed_unmerged: oklch(.55 .01 260);
+    --cat-working: oklch(.52 .12 235); --cat-finished: oklch(.52 .13 158);
+  }
+}
+/* One line of project tabs, pinned under the top bar while the list scrolls (#3226). It
+   costs a line of height by the owner's choice: switching project is the front page's most
+   used control. The side margins let its background cover the rows that scroll under it. */
+.front-bar { position: sticky; top: var(--front-tabs-top, 0px); z-index: 9; display: flex; align-items: center;
+  margin: 0 -.75rem .5rem; padding: 0 .75rem; background: var(--bg); }
+.front-tabs { flex: 1; min-width: 0; }
+/* The search (#4624): its icon leads the line, and its field, once open, takes it. */
+.front-find-open { flex: none; min-width: 36px; height: 36px; padding: 0 8px 0 0; border: 0; background: none;
+  color: var(--muted); font-size: 20px; line-height: 1; text-align: left; cursor: pointer; }
+.front-find { flex: 1; min-width: 0; position: relative; display: flex; }
+.front-find:not([hidden]) ~ .front-tabs, .front-bar:has(> .front-find:not([hidden])) > .front-find-open { display: none; }
+.front-find input[type="search"] { flex: 1; min-width: 0; box-sizing: border-box; height: 36px; padding: 0 40px 0 12px;
+  border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--fg); font: inherit; font-size: 16px; }
+.front-find input::-webkit-search-cancel-button { display: none; }
+.front-find-close { position: absolute; right: 0; top: 0; width: 40px; height: 36px; padding: 0; border: 0; background: none;
+  color: var(--muted); font-size: 20px; line-height: 1; cursor: pointer; }
+.front-find-note { margin: 0 0 .4rem; font-size: .8rem; color: var(--muted); }
+.front-find-note button { padding: 0; border: 0; background: none; color: var(--fg); font: inherit;
+  text-decoration: underline; cursor: pointer; }
+/* The Works a description may mean (#6179): one line while typing, its rows under it. */
+.smart-find { margin: 0 0 .5rem; }
+.smart-find-line { margin: 0; line-height: 36px; font-size: .9rem; color: var(--muted); }
+summary.smart-find-line { cursor: pointer; }
+.smart-find-row { display: block; padding: .55rem 0; border-bottom: 1px solid var(--line); color: var(--fg);
+  text-decoration: none; overflow-wrap: anywhere; }
+.smart-find-row small, .smart-find-said { color: var(--muted); font-size: .8rem; }
+.smart-find-row small { display: block; }
+.smart-find-said { margin: 0; }
+/* No tabs (one project): the search icon stands at the line's right end (#5324). */
+.front-bar:has(> .front-tabs[hidden]) > .front-find-open { margin-left: auto; padding: 0; text-align: right; }
+/* While it searches, only what it searches shows. */
+.front-bar.finding ~ .work-other,
+.front-bar.finding ~ .front-sec :is(.work-more, .front-rows:not(.front-older-rows) > .front-empty) { display: none; }
+/* What a search finds on the chats page is one list, newest first (#6079): its three places give
+   up their boxes, and `front_filters.js` orders the rows. What is said under them stays last. */
+.front-bar.finding ~ .ch-list { display: flex; flex-direction: column; }
+.front-bar.finding ~ .ch-list:has(.fr-swiping) { overflow-x: clip; }
+.front-bar.finding ~ .ch-list :is(.front-rows, .front-older) { display: contents; }
+.front-bar.finding ~ .ch-list :is(.front-found-more, .front-older-rows > .front-empty, .front-older-bar, .ch-none) { order: 99999; }
+.front-tabs-row { display: flex; overflow-x: auto; border-bottom: 1px solid var(--line);
+  scrollbar-width: none; }
+.front-tabs-row::-webkit-scrollbar { display: none; }
+.front-tab { flex: none; display: inline-flex; align-items: center; gap: 5px; margin-bottom: -1px;
+  padding: 8px 11px 9px; background: none; border: 0; border-bottom: 2px solid transparent;
+  font: inherit; font-size: 13px; font-weight: 600; color: var(--muted); white-space: nowrap;
+  cursor: pointer; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.front-tab.on { color: var(--fg); border-bottom-color: var(--live); }
+:scope .front-sec { margin: 0; }
+:scope .front-rows > .work-more { margin: .15rem 0 .35rem 1.1rem; }
+/* A row grows to fit its whole title and detail line (#3386); its age and repo# end the
+   detail line. */
+:scope .fr { --cat: var(--muted); grid-template-columns: 3px 1rem minmax(0, 1fr); column-gap: .5rem;
+  align-items: center; padding: .35rem 0; border-top: 0; border-bottom: 1px solid var(--line); }
+:scope .fr::before { content: ""; align-self: stretch; width: 3px; border-radius: 2px; background: var(--cat); }
+:scope .fr-mark { color: var(--cat); font-family: ui-monospace, monospace; font-weight: 600; }
+:scope .fr-title { display: block; overflow: visible; white-space: normal; text-overflow: clip;
+  overflow-wrap: anywhere; line-height: 1.3; font-weight: 500; }
+/* The detail line wraps; the age and repo# float to the right end of its last line, and take a line
+   of their own only when that line has no room for them. Reasons are capped at 200 characters. */
+:scope .fr-line { display: flow-root; margin: .1rem 0 0; line-height: 1.35; white-space: normal;
+  overflow-wrap: anywhere; }
+:scope .fr-line > .fr-what { display: inline; overflow: visible; }
+/* A parent issue's progress line (#3622): under the detail line, in the body's column; the row's
+   stripe runs down beside it. */
+:scope .fr-panel { grid-column: 3; }
+:scope .fr-tree { grid-column: 3; }
+:scope .fr:has(> .fr-tree)::before { grid-row: span 2; }
+:scope .fr:has(> .fr-tree) .fr-mark { grid-row: 1; }
+:scope .fr-line > .fr-when { display: inline-flex; float: right; margin-left: .5rem; line-height: inherit; }
+:scope .fr.fr-cat-ready_for_merge { --cat: var(--cat-ready_for_merge); }
+:scope .fr.fr-cat-needs_answer { --cat: var(--cat-needs_answer); }
+:scope .fr.fr-cat-release_blocked { --cat: var(--cat-release_blocked); }
+:scope .fr.fr-cat-work_error { --cat: var(--cat-work_error); }
+/* A Work whose issue closed and that waits for a person's Finish (#2510): the clean-up hue. */
+:scope .fr.fr-cat-issue_closed { --cat: var(--cat-merged_issue_open); }
+/* An issue no agent works on (#3558): the muted closed-unmerged grey, since nothing is wrong. */
+:scope .fr.fr-cat-unstarted { --cat: var(--cat-closed_unmerged); }
+:scope .fr-cat-needs_answer .fr-asks { color: var(--cat); }
+:scope .front-board { flex-direction: column; align-items: flex-start; gap: .35rem; margin: 1rem 0 1.5rem;
+  padding-top: .6rem; border-top: 1px solid var(--line); }
+:scope .front-board-open { margin-left: 0; }
+:scope .fr.fr-unseen { background: color-mix(in srgb, var(--fg) 6%, transparent); }
+:scope .fr-unseen .fr-title { font-weight: 600; color: var(--fg); }
+:scope .work-other-fold > summary {
+  display: flex; align-items: center; min-height: 36px; background: var(--bg); }
+.front-links { display: flex; flex-wrap: wrap; gap: .3rem 1rem; }
+.front-links a { color: var(--muted); }
+.front-links a:hover, .front-links a:focus-visible { color: var(--fg); }
+/* A new message (#6482): its opener goes with the Messages tab, and on a Work's page sits on the
+   line that is there already. */
+:is(.nm-open, .ms-find):has(~ #front-messages[hidden]) { display: none; }
+.ms-find { width: 100%; box-sizing: border-box; margin: 10px 0 4px; padding: .45rem .7rem; border: 1px solid var(--line); border-radius: 18px; background: var(--panel2); color: var(--fg); font: inherit; font-size: 16px; }
+.ms-face { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
+.ms-via { position: absolute; right: -5px; bottom: -4px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--panel2); font-size: 11px; }
+.ms-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--remote); }
+@media (max-width: 999px) {
+  /* The list keeps its 12px top padding, so its pinned tabs are pulled up by as much: a
+     sticky row parks below the padding, and rows showed through above it (#4629). */
+  :scope.session-sidebar .front-bar { top: -12px; }
+}
+@media (min-width: 1000px) {
+  .front-columns > :scope.session-sidebar .fr.is-open {
+    background: color-mix(in srgb, var(--fg) 7%, var(--panel)); border-radius: var(--radius); }
+}

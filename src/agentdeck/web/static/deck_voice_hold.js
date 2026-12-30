@@ -6,12 +6,11 @@
 // voice mode goes on there untouched: the owner's words still go to the deck chat, and its
 // replies are still read, Hey Jarvis included. The frame's head says the deck chat is
 // listening, with its voice status, and has two ways out: × (or Back) closes the frame,
-// and "Talk here" opens the framed page in the deck chat's place, which voice mode then
-// carries on into as into any chat opened (#3548). Its ← opens the front page in the frame
-// (#5008): a chat there shows as a bare pane, without the top bar that leads on. Inside
-// the frame, Back first walks back through pages the owner opened there, then closes it.
+// and "Open in full" opens the framed page in the deck chat's place, where the talk ends. Its ← opens
+// the front page in the frame (#5008): a chat there shows as a bare pane, without the top
+// bar that leads on. Inside the frame, Back first walks back through pages the owner opened there, then closes it.
 //
-// Inside the frame voice mode never starts (voice_mode.js asks `heldAbove`), and its 🎧
+// Inside the frame voice mode never starts (voice.js asks `heldAbove`), and its 🎧
 // and 🎤 are hidden, so two pages never fight over the microphone. A link to the deck chat
 // in the frame closes the frame instead.
 (function () {
@@ -111,8 +110,9 @@
     here.type = 'button';
     here.className = 'deck-voice-frame-here';
     here.setAttribute('data-deck-voice-here', '');
-    here.title = 'Open this page in the deck chat’s place; voice mode moves here';
-    here.textContent = 'Talk here';
+    // It talks in the deck chat alone (#6440).
+    here.title = 'Open this chat in the deck chat’s place; the talk ends';
+    here.textContent = 'Open in full';
     var close = document.createElement('button');
     close.type = 'button';
     close.className = 'deck-voice-frame-close';
@@ -213,9 +213,8 @@
     event.stopImmediatePropagation();
   }, true);
 
-  // "Talk here": the framed page takes the deck chat's place.
-  // "Talk here" moves voice mode into a chat; on the front page or a Work there is none to
-  // move into, and loading it in the deck chat's place would end voice mode (#5008).
+  // "Open in full": the framed chat takes the deck chat's place, and the talk ends. Hidden on
+  // the front page and a Work, which would end the talk for a page that is no chat (#5008).
   function chatPath(path) { return /^\/(sessions|chats)\/[^/?#]+/.test(path || ''); }
   function showHere() {
     var here = layer && layer.querySelector('[data-deck-voice-here]');

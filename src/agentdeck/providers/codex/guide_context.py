@@ -17,18 +17,12 @@ from ..instructions import (
     GUIDE_OPENING,
     OWN_GUIDE_NOTICE,
     SessionRole,
+    role_of_guide,
 )
 from ..session_guide_markers import SESSION_GUIDE_CLOSE, SESSION_GUIDE_OPEN
 
 #: The guide is among a thread's first lines, after Codex's own opening messages.
 HEAD_LINES = 12
-
-#: How each role but the primary one opens its part of the guide.
-ROLE_OPENINGS: tuple[tuple[str, SessionRole], ...] = (
-    ("Session role: delegated worker.", "delegated"),
-    ("Session role: Work agent.", "work"),
-    ("Session role: the deck chat,", "deck"),
-)
 
 #: Where a guide names the session token of the chat it was written for.
 TOKEN_FIELD = re.compile(r"AgentDeck session token\s+`([^`]+)`")
@@ -81,8 +75,19 @@ def _is_side_chat(line: str) -> bool:
     return kind == "session_meta" and bool(payload.get("forked_from_id"))
 
 
+def is_side_chat(rollout: Path | None) -> bool:
+    """Whether the thread is a copy of another; its first line says so."""
+    if rollout is None:
+        return False
+    try:
+        with rollout.open(encoding="utf-8", errors="replace") as handle:
+            return _is_side_chat(handle.readline())
+    except OSError:
+        return False
+
+
 def _guide_role(guide: str) -> SessionRole:
-    return next((role for opening, role in ROLE_OPENINGS if opening in guide), "primary")
+    return role_of_guide(guide) or "primary"
 
 
 def _guide_token(guide: str) -> str | None:

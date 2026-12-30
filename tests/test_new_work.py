@@ -383,205 +383,6 @@ def test_an_open_form_asks_for_no_work_spare_while_no_work_is_started(
     ).status_code == 403
 
 
-def test_an_issue_the_shim_filed_starts_only_on_its_labels_read_back_from_github(
-    tmp_path, monkeypatch
-):
-    """#3371 review: the caller names the issue; GitHub, not the caller, says its labels."""
-    from datetime import UTC, datetime, timedelta
-
-    app, _gh = _app(tmp_path, monkeypatch)
-    filed: list = []
-    app.state.work_router = SimpleNamespace(
-        switched=lambda repository: repository == "eerovil/agentdeck",
-        # As the real router: only the start label starts anything.
-        note_filed=lambda *args, assignee="": "agent" in args[2]
-        and (filed.append((*args, assignee)) or True),
-    )
-    now = datetime.now(UTC)
-    records = {
-        78: {
-            "state": "OPEN",
-            "is_pr": False,
-            "labels": ["agent"],
-            "updatedAt": now.isoformat(),
-            "assignee": "Me",
-        },
-        79: {"state": "OPEN", "is_pr": False, "labels": [], "updatedAt": now.isoformat()},
-        80: {
-            "state": "OPEN",
-            "is_pr": False,
-            "labels": ["agent"],
-            "updatedAt": (now - timedelta(days=3)).isoformat(),
-        },
-        81: {"state": "CLOSED", "is_pr": False, "labels": ["agent"], "updatedAt": now.isoformat()},
-    }
-    read: list = []
-
-    async def refresh(refs, *, limit):
-        read.extend(refs)
-        return 1
-
-    monkeypatch.setattr(app.state.issues, "refresh_issue_records", refresh)
-    monkeypatch.setattr(
-        app.state.issues,
-        "cached_issues",
-        lambda refs: {ref: records[ref[1]] for ref in refs if ref[1] in records},
-    )
-    client = _client(app)
-
-    def post(issue):
-        return client.post("/api/works/filed", json={"issue": issue, "labels": ["agent"]}).json()
-
-    assert post("eerovil/agentdeck#78") == {
-        "issue": "https://github.com/eerovil/agentdeck/issues/78",
-        "starting": True,
-    }
-    # With its assignee read back, so the router starts it only where it is this deck's (#4455).
-    assert filed == [("eerovil/agentdeck", 78, ["agent"], "me")]
-    # Unlabelled on GitHub, old, or closed: nothing starts, whatever the caller claimed.
-    for number in (79, 80, 81):
-        assert post(f"eerovil/agentdeck#{number}")["starting"] is False
-    assert len(filed) == 1
-    # A repository the Work router does not run costs no GitHub read.
-    assert post("eerovil/other#5")["starting"] is False
-    assert ("eerovil/other", 5) not in read
-
-
-def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
-    tmp_path, monkeypatch, caplog
-):
-    """#3903: the shim's `gh pr ready` re-reads the row from GitHub, which wakes the Work
-    router's backstop; only registered pull requests of a switched repository are read.
-    #4253 review: a checklist is pressed for, to print, only for the one pull request the
-    call names, registered by the calling chat; every other call only re-reads."""
-    from agentdeck.models import PullRequestRef
-
-    caplog.set_level("INFO")
-    app, _gh = _app(tmp_path, monkeypatch)
-    pressed: list = []
-    received: list = []
-
-    # The chat the router places each pull request with (``owner_of_pull``), by the durable
-    # chat id ``chat_identity_key`` gives, which is also what the route passes on.
-    placed: dict[int, str] = {}
-
-    async def ready_press(repository, number, *, caller):
-        pressed.append((repository, number))
-        if number == 12:
-            raise RuntimeError("services down")  # the router sends that checklist itself
-        if placed.get(number) != caller:
-            return {"checklist": "", "heads": []}
-        return {"checklist": f"AgentDeck: before {repository}#{number}", "heads": ["abc"]}
-
-    async def ready_received(repository, number, heads, *, caller):
-        received.append((repository, number, heads, caller))
-        return 1
-
-    app.state.work_router = SimpleNamespace(
-        switched=lambda repository: repository == "eerovil/agentdeck",
-        # #5315: one of a declared project's Work, in a repository no project declares.
-        runs_pull=lambda repository, number: (repository, number) == ("eerovil/other", 4),
-        ready_press=ready_press,
-        ready_received=ready_received,
-    )
-    state = app.state.app_state
-    state.session_pull_requests["chat-a"] = (
-        PullRequestRef("eerovil/agentdeck", 9),
-        PullRequestRef("EEROVIL/agentdeck", 12),
-        PullRequestRef("eerovil/agentdeck", 13),
-        PullRequestRef("eerovil/other", 3),
-        PullRequestRef("eerovil/other", 4),
-    )
-    # More registered open ones than one press reads: the branch picks the oldest (#3904).
-    state.session_pull_requests["chat-b"] = tuple(
-        PullRequestRef("eerovil/agentdeck", number) for number in (20, 21, 22, 23)
-    )
-    state.bind_session_token("token-a", "chat-a")
-    state.bind_session_token("token-b", "chat-b")
-    placed.update({9: state.chat_identity_key("chat-a"), 20: state.chat_identity_key("chat-b")})
-    rows = {("eerovil/agentdeck", 13): {"state": "MERGED", "mergedAt": "x"}}
-    rows[("eerovil/agentdeck", 9)] = {"state": "OPEN", "headRefName": "agent/issue-9"}
-    read: list = []
-
-    async def refresh(refs, *, limit):
-        read.append(list(refs))
-        return len(refs)
-
-    monkeypatch.setattr(app.state.issues, "refresh_pull_rows", refresh)
-    monkeypatch.setattr(
-        app.state.issues,
-        "cached_pulls",
-        lambda refs: {ref: rows[ref] for ref in refs if ref in rows},
-    )
-    client = _client(app)
-
-    def post(path="/api/works/pr-ready", **body):
-        return client.post(path, json=body).json()
-
-    answer = post(repository="EEROVIL/agentdeck", number=9, session_token="token-a")
-    # Even during a rolling upgrade the ready command receives no checklist.
-    assert answer["checklist"] == "" and "heads" not in answer
-    assert answer["refreshed"] == 1
-    assert read == [[("eerovil/agentdeck", 9)]]
-    assert pressed == [("eerovil/agentdeck", 9)]
-    assert post(repository="eerovil/agentdeck", number=12, session_token="token-a")[
-        "checklist"
-    ] == ""
-    # The current branch's (no number): the one whose cached row has that branch, though
-    # four newer ones are registered too.
-    answer = post(repository="eerovil/agentdeck", branch="agent/issue-9", session_token="token-a")
-    assert answer["refreshed"] == 1 and answer["checklist"] == ""
-    assert read[-1] == [("eerovil/agentdeck", 9)]
-    # Another chat's pull request, even one both chats registered: re-read, but the router
-    # hands its checklist only to the chat it places it with (#4253 review).
-    state.session_pull_requests["chat-b"] += (PullRequestRef("eerovil/agentdeck", 9),)
-    answer = post(repository="eerovil/agentdeck", number=9, session_token="token-b")
-    assert answer["refreshed"] == 1 and answer["checklist"] == "" and "heads" not in answer
-    answer = post(repository="eerovil/agentdeck", number=20, session_token="token-a")
-    assert answer["refreshed"] == 1 and answer["checklist"] == ""
-    # No token, or an unknown one: re-read, not pressed for.
-    pressed.clear()
-    assert post(repository="eerovil/agentdeck", number=9)["checklist"] == "" and pressed == []
-    assert post(repository="eerovil/agentdeck", number=9, session_token="nope")["checklist"] == ""
-    # No cached row names the branch, with two chats' pull requests open: the open registered
-    # ones are re-read, at most four, and none is pressed for, so no chat's checklist lands
-    # in another's reply.
-    answer = post(repository="eerovil/agentdeck", branch="unknown", session_token="token-b")
-    assert len(read[-1]) == 4 and ("eerovil/agentdeck", 13) not in read[-1]
-    assert answer["checklist"] == "" and pressed == []
-    # Not registered, or not a switched repository: no GitHub read.
-    assert post(repository="eerovil/agentdeck", number=99)["refreshed"] == 0
-    assert post(repository="eerovil/other", number=3)["refreshed"] == 0
-    assert len(read) == 8
-    assert ("eerovil/agentdeck", 99) not in pressed and ("eerovil/other", 3) not in pressed
-    placed[4] = placed[9]
-    answer = post(repository="eerovil/other", number=4, session_token="token-a")
-    assert answer["refreshed"] == 1 and answer["checklist"] == ""
-    # Both of that repository's at once: the one left out is named in the log (#5316 review).
-    caplog.clear()
-    assert post(repository="eerovil/other", session_token="token-a")["refreshed"] == 1
-    assert read[-1] == [("eerovil/other", 4)]
-    assert "eerovil/other#3 left alone" in caplog.text and "other#4 left" not in caplog.text
-
-    # The printed word names the heads, and the router matches them and the caller's chat
-    # against the pending message; no token, or no heads, asks it nothing.
-    received_path = "/api/works/pr-ready/received"
-    assert post(
-        received_path,
-        repository="EEROVIL/agentdeck",
-        number=9,
-        heads=["abc"],
-        session_token="token-a",
-    )["taken"] == 1
-    assert post(received_path, repository="eerovil/agentdeck", number=9, heads=["abc"])[
-        "taken"
-    ] == 0
-    assert post(received_path, repository="eerovil/agentdeck", number=9, session_token="token-a")[
-        "taken"
-    ] == 0
-    assert received == [("eerovil/agentdeck", 9, ["abc"], placed[9])]
-
-
 def test_unticking_spec_only_leaves_its_label_off(tmp_path, monkeypatch):
     app, gh = _app(tmp_path, monkeypatch)
 
@@ -930,16 +731,15 @@ def test_the_front_page_offers_a_closed_new_work_form(tmp_path, monkeypatch):
     page = _client(app).get("/")
 
     assert page.status_code == 200
-    # One form per page (#6069), opened from the top bar, from above everything on both front
-    # pages (#6041) and before the pinned project line, where it crowded the tabs (#5324),
+    # One form per page (#6069), opened from the top bar, from above everything on the
+    # page (#6041) and before the pinned project line, where it crowded the tabs (#5324),
     # and again after the list.
-    chats = _client(app).get("/?front=chats")
-    for text, first in ((page.text, 'class="front-top"'), (chats.text, 'id="chats-starred"')):
-        assert text.count('id="new-work"') == 1
-        bar, top, bottom = [m.start() for m in re.finditer("data-new-work-open", text)]
-        assert bar < text.index("</header>") < top < text.index(first)
-        assert text.index(first) < text.index('id="front-bar"') < bottom
-        assert bottom < text.index('id="front-board"')
+    text, first = page.text, 'id="chats-starred"'
+    assert text.count('id="new-work"') == 1
+    bar, top, bottom = [m.start() for m in re.finditer("data-new-work-open", text)]
+    assert bar < text.index("</header>") < top < text.index(first)
+    assert text.index(first) < text.index('id="front-bar"') < bottom
+    assert bottom < text.index('id="front-board"')
     assert 'data-agentdeck-action="new_work"' in page.text
     assert 'value="eerovil/agentdeck"' in page.text
     assert "the issue lists only their links and paths. Don't attach secrets." in page.text
@@ -1020,17 +820,20 @@ async def test_new_work_opens_over_a_chat_and_keeps_its_draft(tmp_path, monkeypa
 
     from conftest import async_playwright
     from test_web import _live_server
+    from test_work_ui import WORK, _add
 
     app, _gh = _app(tmp_path, monkeypatch)
+    _add(app, "claude_code:test:worker", WORK, title="Promote Work to the UI", thinking=True)
     chat = "/sessions/claude_code:test:sid1"
+    work = f"/works/{WORK.repository}/{WORK.number}#page"
     shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page(service_workers="block")
         page.set_default_timeout(8000)
-        for width in (320, 341, 360, 380, 390, 1100):
+        for width in (320, 341, 360, 380, 390, 430, 1100):
             await page.set_viewport_size({"width": width, "height": 800})
-            for path in ("/", chat, "/settings"):
+            for path in ("/", chat, work, "/settings"):
                 await page.goto(base + path)
                 bar = page.locator(".new-work-nav-link")
                 assert await bar.is_visible()
@@ -1870,7 +1673,7 @@ def test_the_early_agent_starts_on_its_own_branch_with_what_was_asked(tmp_path, 
     assert prepared == [(0, folder, f"agent/{folder}")]
     ((account, cwd, text, kwargs),) = sent
     assert account == "claude_code:test" and cwd.name == folder
-    assert "Its GitHub issue is being filed right now" in text and "\n\nFix it\n\n" in text
+    assert "Its GitHub issue is being filed\nright now" in text and "\n\nFix it\n\n" in text
     assert f"on branch agent/{folder}" in text and "<the issue the deck names>" in text
     assert kwargs["session_token"] == kwargs["client_action_id"] == "wc-new:press-0001"
     assert kwargs["role"] == "work"

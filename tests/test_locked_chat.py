@@ -529,8 +529,6 @@ async def test_a_locked_chat_spawns_with_its_limits_fresh_and_resumed(tmp_path, 
     assert _flag(args, "--allowedTools") == "WebSearch mcp__deckfetch__hae_sivu mcp__keep__*"
     assert _flag(args, "--system-prompt") == f"{LOCKED_SYSTEM_PROMPT}\n\nVastaa suomeksi."
     assert _flag(args, "--model") == "haiku"
-    # The 🔊 early read needs Claude's text pieces from a locked chat too (#4543).
-    assert "--include-partial-messages" in args
     assert not any("bypass" in item or "dangerously" in item for item in args)
     assert "--settings" not in args
     env = spawned[0]["kwargs"]["env"]

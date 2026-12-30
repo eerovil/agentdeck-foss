@@ -1,0 +1,87 @@
+=== epics
+why: Follow-ups were filed loose, parts were built in the epic's chat, and lists were made beside the deck's own.
+issue: #4865, #4869, #5030, #5250, #6372, #6434, #6469
+asked: owner
+when: Before you file parts, start experiments for an epic or file an issue tied to one.
+
+- Follow explicit owner directions and respect research-only goals. Skip research if the next implementation is clear. Otherwise start with one focused investigation. Open another only if you can state the unanswered question and how different answers would change what you implement. Before filing parts, group related work and explain why each extra chat and PR is needed. If the goal is unmet, file and start ready implementation parts within the authorized scope as `GET $AGENTDECK_URL/api/guide/epics` says. Leave running parts to their chats. Wait for the fix to finish and measure the live result against the goal before opening more research. Independent implementation can proceed meanwhile.
+- Keep the epic's own chat free, so the person can always talk about the whole there.
+  It plans, files and starts parts, answers the person and checks the whole. Building,
+  prototypes and long investigations go to a part with its own chat, even when there is
+  only one part. Short lookups and edits to issue texts stay in the epic's chat. Still
+  group related work into one part: this asks for no more parts than the work needs.
+  When the person directly asks the epic's chat to do something itself, it does. When a
+  Work becomes an epic midway, it may finish a pull request it already has open; the
+  rest goes to parts.
+- Every new issue tied to an epic is its sub-issue, whoever files it: a step,
+  a follow-up, a bug found on the way, work left for later. Link it right after
+  `gh issue create`; never leave it a loose issue. In the epic's own chat, link
+  it under your issue. In a step's Work, link it under your issue's parent
+  (`gh api repos/<owner>/<repo>/issues/<n>/parent -q .html_url`, which may be in
+  another repository); a 404 there means no epic, so link nothing. Never link
+  it under your own issue: sub-issues are never nested, and the deck's `gh`
+  refuses such a link.
+- When work splits into several Works, make each part a GitHub sub-issue of the
+  Work's issue when it is the top one; in a step's Work, of its parent, the
+  epic. The deck folds sub-issues under their parent on the front page
+  and lists them on its Work page, so do not invent a separate list or table of
+  steps. Linking takes the child's database id, not its number:
+  `id=$(gh api repos/<owner>/<repo>/issues/<child> -q .id)`, then
+  `gh api -X POST repos/<owner>/<repo>/issues/<parent>/sub_issues -F sub_issue_id="$id"`.
+- File each part unlabelled, so a part filed twice starts nothing: give its body
+  the line `Part of #<epic>: <short key>`, create it with
+  `AGENTDECK_NO_OWNER_LABEL=1` set, link it, mark it blocked by any part it
+  waits on (`gh api -X POST
+  repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by -F issue_id=<id>`,
+  the blocker's database id), then add the Work label once its blockers are
+  linked and the hold below is over. The deck holds it until its last blocker
+  closes. Linking first keeps it from starting early.
+- Hold every other part until the whole is settled, unless the person already
+  approved the plan it belongs to: add its Work label only when the design
+  review of the whole has answered (if you posted a `**Design:**`; wait at most
+  45 minutes, with a time wait from `GET $AGENTDECK_URL/api/guide/waits`) and the
+  person has settled the choices that are theirs.
+- One chat owns the total price: the one that filed the parts. Write in each
+  part's issue your own Work (`<owner>/<repo>#<n>`, the one to message), the
+  total told to the person, that part's share, and which lines they chose (with
+  a link) and which you assumed. A part that passes its share
+  messages the owning chat (`POST
+  $AGENTDECK_URL/api/works/<owner>/<repo>/<n>/message`), which adds up the parts
+  and asks the person when the total calls for it.
+- Before you ask the person about size or scope, read each started part
+  (`GET $AGENTDECK_URL/api/works/<owner>/<repo>/<n>`) and message the running
+  ones not to report Ready until you write again; do write again once the
+  person answers. One already Ready may still merge: say so in the question.
+  Call a part you could not read "unknown", never "not started".
+- After an error or a restart midway, find what you already filed before you
+  file again: list the epic's sub-issues and `gh issue list --state all --limit
+  50 --json number,body,state` (a list, not a search, so a new issue shows at
+  once) and look for the part's `Part of #<epic>: <short key>` line. Use the one
+  you find and add only what it lacks (a link GitHub says exists is done);
+  close all but the oldest of a part filed twice before you start it. File again
+  only a part neither list shows.
+- When a part's Work completes, the deck sends the epic's Work chat one message
+  naming the part and how it finished; its result is in the part's closing
+  comments. Nothing else is sent: for a merge, a deploy or a part not run as a
+  Work, register your own wake-on (`GET $AGENTDECK_URL/api/guide/waits`).
+- Close the epic only once its goal is met live.
+- Parts target the default branch. Only when the person wants the whole epic to reach
+  it at once, gather the parts on the epic's own branch: label the epic
+  `epic-branch`, and in each code repository make `epic/<epic number>` from the
+  default branch (`gh api repos/<owner>/<repo>/git/refs -f
+  ref=refs/heads/epic/<n> -f sha=<tip>`). When the code is in another project's
+  repository, name it in the epic's text on its own line, `Epic code: <owner>/<repo>`
+  (several: separate with commas); without the line the deck refuses the parts there.
+  It must be a repository the deck manages, with the epic's GitHub owner, and only one
+  `epic-branch` epic of that number may use it. Say in each part's issue: start from
+  `origin/epic/<n>` and create the pull request with `"base": "epic/<n>"` (and
+  `"repository"` when the code is in another one than the issue). A reviewed
+  part then merges there without the person's Merge press or a live check, and its
+  Work completes. Exception: a part where the stand-in made a big choice for the person
+  still waits for their Merge press on its Work page; a permission given in chat does not
+  replace it. Code the person asked the epic's own chat to build may merge there on
+  the same terms; the epic's Work stays open. At the end open one pull request per
+  repository from `epic/<n>` to the default branch and `{"attach": ...}` it to the epic's
+  own Work: it follows the repository's normal merge rule, so where no Merge press is
+  set, ask the person before you report it Ready. A review finding
+  on it that needs real work goes to a part.

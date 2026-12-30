@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from agentdeck.web.static_files import stylesheet as compiled_css
+
 WEB = Path(__file__).parents[1] / "src/agentdeck/web"
 PHONE = "@media (hover: none) and (pointer: coarse) {"
 
@@ -34,7 +36,7 @@ def _rules(css: str) -> list[tuple[str, str]]:
 def _sheets() -> dict[str, str]:
     page = (WEB / "templates/live_prototype.html").read_text()
     return {
-        "app.css": (WEB / "static/app.css").read_text(),
+        "app.css": compiled_css(WEB / "static").decode(),
         "live_prototype.html": page.split("<style>", 1)[1].split("</style>", 1)[0],
     }
 

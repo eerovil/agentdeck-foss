@@ -22,6 +22,8 @@ from ..images import shrink_would_ruin, sniff_suffix, suffix_for_media_type
 GENERIC_UPLOAD_ROOT = Path(tempfile.gettempdir()) / f"agentdeck-file-uploads-{os.getuid()}"
 GENERIC_UPLOAD_TTL_S = 24 * 60 * 60
 GENERIC_UPLOAD_SWEEP_INTERVAL_S = 60 * 60
+#: Where the shared agent browser (``skills/browser/browser.py``) leaves its pictures.
+BROWSER_SHOT_DIR = Path(os.environ.get("AGENTDECK_BROWSER_SHOTS", "/var/tmp/agentdeck-browser"))
 MAX_MULTIPART_OVERHEAD_BYTES = 1024 * 1024
 _COPY_CHUNK_BYTES = 1024 * 1024
 
@@ -90,11 +92,25 @@ def sweep_abandoned_uploads(now: float | None = None) -> None:
             continue
 
 
+def sweep_browser_pictures(now: float | None = None) -> None:
+    """Remove the agent browser's pictures a day after they were taken: they show the
+    owner's logged-in pages (#6745)."""
+    cutoff = (time.time() if now is None else now) - GENERIC_UPLOAD_TTL_S
+    for shot in BROWSER_SHOT_DIR.glob("*.png"):
+        try:
+            if shot.lstat().st_mtime < cutoff:
+                shot.unlink()
+        except OSError:
+            continue
+
+
 async def sweep_abandoned_uploads_periodically() -> None:
     """Apply the hard upload TTL even when no later upload or restart occurs."""
     from ..new_work import sweep_old_files  # new_work imports this module
 
     while True:
+        # Before the wait: a deck that deploys more often than hourly must still get here.
+        await asyncio.to_thread(sweep_browser_pictures)
         await asyncio.sleep(GENERIC_UPLOAD_SWEEP_INTERVAL_S)
         await asyncio.to_thread(sweep_abandoned_uploads)
         await asyncio.to_thread(sweep_old_files)

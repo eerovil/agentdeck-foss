@@ -501,6 +501,7 @@
   document.addEventListener('DOMContentLoaded', function () { restore(document); });
   if (document.readyState !== 'loading') restore(document);
   document.addEventListener('htmx:afterSwap', function (e) { restore(e.target); });
+  document.addEventListener('agentdeck:work-shown', function (e) { restore(e.target); });
 
   // The words a send delivers: the server trims a message's ends (`_typed_text`), so a field
   // that differs from the words sent only there, or in line endings, is the same message.
@@ -638,10 +639,10 @@
     box.checked = !box.checked;
   });
 
-  // Finish on a front-page row (#3287) takes the row away on the press: the deck records it
-  // at once, but the push that moves it to Recently finished waits for a whole rebuild. A
-  // refusal or no answer puts it back, since the Work may not have finished. A push that lands
-  // before that rebuild still lists the Work where it was, so each swap hides it again (#3299).
+  // Finish on an Inbox card (#3287, #5349) greys it on the press: the deck records it at once,
+  // but the push that takes the card away waits for a whole rebuild. A refusal or no answer
+  // puts it back, since the Work may not have finished. A push that lands before that rebuild
+  // still lists the Work where it was, so each swap greys it again (#3299).
   // The hold is per list: it ends for a list once a push of that list leaves the Work out, so a
   // late push of one list is still held after another showed it finished. FINISHING_MS ends it
   // everywhere; past that the deck's lists stand.
@@ -654,36 +655,15 @@
     return form.closest('article.fr[data-work-id]');
   }
 
-  function groupCount(row, by) {
-    var group = row.getAttribute('data-front-in');
-    var part = row.parentElement;
-    var head = group && part && part.querySelector('[data-front-group="' + group + '"]');
-    var count = head && head.querySelector('.fr-group-count');
-    var value = count ? parseInt(count.textContent, 10) : NaN;
-    if (isNaN(value)) return;
-    value = Math.max(0, value + by);
-    count.textContent = String(value);
-    // The unfiltered count front_filters.js puts back when no project is hidden.
-    var all = parseInt(count.getAttribute('data-count-all'), 10);
-    if (!isNaN(all)) count.setAttribute('data-count-all', String(Math.max(0, all + by)));
-    head.hidden = value === 0;
-    if (window.AgentDeckFront) window.AgentDeckFront.showFinishAll();
-  }
-
   // The keyed list a row sits in: the swap target, whose children are the rows.
   function listOf(row) { return row.parentElement; }
 
   function hideFinishing(row) {
-    // A list that keeps its place (the Inbox, #5349) greys the row instead of taking it out.
-    var list = listOf(row);
-    if (!(list && list.hasAttribute('data-keep-place'))) row.hidden = true;
     row.setAttribute('data-work-finishing', '');
-    groupCount(row, -1);
   }
 
-  // After a keyed swap of `target`: its group headers are the push's own, counting the Work
-  // again, so every row still held back is taken off its fresh count once more. One held past
-  // FINISHING_MS is shown again as the push has it, already in its fresh count.
+  // After a keyed swap of `target`: every row still held is greyed again. One held past
+  // FINISHING_MS is shown as the push has it.
   function keepFinishing(target) {
     var now = Date.now();
     Object.keys(finishing).forEach(function (id) {
@@ -700,26 +680,20 @@
         hideFinishing(row);
       } else if (row.hasAttribute('data-work-finishing')) {
         row.removeAttribute('data-work-finishing');
-        row.hidden = false;
       }
     });
   }
 
-  // Every row of the Work on the page but a finished one: a Recently stopped row lists it too.
+  // Every row of the Work on the page.
   function rowsOf(scope, id) {
     return Array.prototype.filter.call(scope.querySelectorAll('article.fr[data-work-id]'), function (row) {
-      return row.getAttribute('data-work-id') === id &&
-        row.getAttribute('data-front-section') !== 'finished';
+      return row.getAttribute('data-work-id') === id;
     });
   }
 
   document.addEventListener('htmx:beforeRequest', function (e) {
     var form = e.detail && e.detail.elt;
     if (!form || !form.matches || !form.matches('form[data-work-action]')) return;
-    if (form.matches('[data-finish-all-form]')) {
-      Object.keys(finishAll(form)).forEach(holdFinishing);
-      return;
-    }
     var row = finishingRow(form);
     if (row && !row.hidden) holdFinishing(row.getAttribute('data-work-id'));
   });
@@ -734,58 +708,11 @@
     window.setTimeout(function () { if (finishing[id] === hold) release(id); }, FINISHING_MS);
   }
 
-  // Finish all (#4623): asks once, with the count, and names only the Works that are on the
-  // page as it is pressed. `_finishAll` is those, each row's Work to the one its Finish acts on.
-  function finishAll(form) { return form._finishAll || {}; }
-
-  document.addEventListener('htmx:confirm', function (e) {
-    var form = e.detail && e.detail.elt;
-    if (!form || !form.matches || !form.matches('[data-finish-all-form]')) return;
-    e.preventDefault();
-    if (form._finishAllBusy) return;
-    var rows = window.AgentDeckFront ? window.AgentDeckFront.finishable() : [];
-    if (!rows.length || !window.confirm(
-      rows.length === 1 ? 'Finish 1 Work?' : 'Finish ' + rows.length + ' Works?')) return;
-    form._finishAll = {};
-    rows.forEach(function (row) {
-      form._finishAll[row.getAttribute('data-work-id')] = row.getAttribute('data-finish-id');
-    });
-    form._finishAllBusy = true;
-    e.detail.issueRequest(true);
-  });
-
-  document.addEventListener('htmx:configRequest', function (e) {
-    var form = e.detail && e.detail.elt;
-    if (!form || !form.matches || !form.matches('[data-finish-all-form]')) return;
-    var named = finishAll(form);
-    e.detail.parameters.work = Object.keys(named).map(function (id) { return named[id]; });
-  });
-
-  document.addEventListener('htmx:afterRequest', function (e) {
-    var form = e.detail && e.detail.elt;
-    if (!form || !form.matches || !form.matches('[data-finish-all-form]')) return;
-    form._finishAllBusy = false;
-    var done = [];
-    if (e.detail.successful) {
-      var holder = document.createElement('template');
-      holder.innerHTML = e.detail.xhr.responseText;
-      var note = holder.content.querySelector('[data-finished-works]');
-      try { done = note ? JSON.parse(note.getAttribute('data-finished-works')) : []; } catch (_) { done = []; }
-    }
-    var named = finishAll(form);
-    Object.keys(named).forEach(function (id) {
-      if (done.indexOf(named[id]) === -1 && finishing[id]) release(id);
-    });
-  });
-
-  // Shows every row of the Work held back again, back on its group's count.
+  // Shows every held row of the Work as it was.
   function release(id) {
     delete finishing[id];
     rowsOf(document, id).forEach(function (each) {
-      if (!each.hasAttribute('data-work-finishing')) return;
       each.removeAttribute('data-work-finishing');
-      each.hidden = false;
-      groupCount(each, 1);
     });
   }
 

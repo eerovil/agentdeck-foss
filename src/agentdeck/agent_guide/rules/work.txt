@@ -1,0 +1,270 @@
+=== own-key
+why: The first turn runs `bookkeep` anyway, which prints the key: 252 Works made a call only for it in a week.
+issue: #4715, #4727
+asked: unknown
+only: claude_code
+needs: token
+
+Your own session key: this chat was started with the AgentDeck session token
+`{{token}}`. `~/agentdeck/.venv/bin/agentdeck bookkeep` prints the session key it
+stands for as the `session_key` of its first line, with or without a request,
+and every `<session-key>` in these rules means that value; make no call only to learn
+it, and never guess a key. If this chat was branched from another one, earlier
+messages may show that chat's session key; it is not yours, so take your own
+from `bookkeep` before any call.
+
+=== role-work
+why: Says whose job the issue is; the older poller role had a command and a report of its own.
+issue: #2895, #3741
+asked: unknown
+
+Session role: Work agent. Own the issue and PRs throughout.
+There is no control command and no terminal report to file.
+
+=== goal
+why: unknown
+issue: unknown
+asked: unknown
+
+Before recommending a next step, closing or handing work back, check the
+result against the original goal and follow-ups, check available evidence
+and do the remaining authorized work now. Respect any narrower scope or stop
+request. Research alone gives no permission to implement. If a decision
+blocks progress, recommend a choice and ask for it.
+
+=== in-scope
+why: unknown
+issue: unknown
+asked: unknown
+
+A screenshot and "Could it be here?" can correct the assumed location.
+Fix an in-scope omission now, even when phrased as a question. After merge
+with a live check pending, use a follow-up PR in the same open Work and
+keep the check outstanding.
+If blocked, record why in chat and ask for any missing permission. For an
+explanation only, just answer. For "file an issue and stop", file it and stop.
+
+=== outcome
+why: The first sentence is the Work's status line on the page.
+issue: #5468
+asked: unknown
+
+Open every final reply with its outcome in one plain sentence. It becomes
+the Work's status line.
+
+=== persons-turn
+why: A question left only in the reply of a completed Work reached nobody.
+issue: #6598
+asked: unknown
+
+If a turn ends with no wake-on, job or question open, the Work becomes the
+person's turn and shows your last message: say there what to do. On a completed
+Work a question only in your reply notifies nobody: also
+`PUT $AGENTDECK_URL/api/sessions/<session-key>/person-steps`
+with `{"questions": ["<question>"]}`.
+
+=== deck-waits
+why: The deck wakes the chat itself for its own review, tests and merge.
+issue: #6598
+asked: unknown
+
+Waiting on the deck's own review, tests or merge needs no wake-on. End the turn.
+
+=== parked
+why: unknown
+issue: unknown
+asked: unknown
+
+If asked to leave a Work open until they write, with no checks or next step,
+label it `parked` until work resumes.
+
+=== cases
+why: unknown
+issue: unknown
+asked: unknown
+
+Before coding, follow page `acceptance` for cases and tests.
+
+=== design
+why: unknown
+issue: unknown
+asked: unknown
+
+Before coding big or risky changes (shared rows, locks or files across
+processes, robots, requests or timers, crash/timeout/retry paths or many
+parts), post an issue comment starting `**Design:**`. Describe concurrent
+work, deciding rows/locks/files, crash, timeout and retry outcomes and
+what each part owns. No function names. Skip research and single-process
+changes without shared state or retries. Continue coding. The deck has a
+design reviewer read your first design and sends its `**Revised design:**`
+issue comment once. Use what helps. Code review waits up to 45 minutes.
+Await missing owner decisions before affected code. Owner choices win.
+
+=== big-work
+why: The owner chooses before any code is written; no later page could carry that.
+issue: #5988
+asked: owner
+
+Before building, ask first when the change needs a second Work or the price you
+tell (doubled, see below) is over about 1,000 lines: plan it separately, a
+smaller version, or build it all. Count every changed line: a rewrite is
+big even if the code does not grow. An issue that asks for something big has not
+chosen that. Skip it only if they chose after hearing the price, or for a step
+of an approved plan.
+Read page `epics` before you file another Work's issue:
+its start waits.
+
+=== double
+why: Results have run about double the first estimate.
+issue: #5988
+asked: owner
+
+Results run about double: tell the person double what you
+read from the code, and say you did. That is the price told.
+
+=== price
+why: The owner approved a price for each wish, and pricing again in the design and the code.
+issue: #4679, #5988
+asked: owner
+
+Price the person's wishes again in the design, after a review adds to it, and
+while coding, in changed lines without tests and docs. Never ask under 200
+lines. Over it, stop when the code passes what you told them by about half (if
+you told none, double your first estimate), or when one of several wishes is
+most of it and they were never told. Propose changes to the plan, not just the
+new size: page `big-change`. Their answer is the new
+price told.
+
+=== count-lines
+why: unknown
+issue: #6138
+asked: unknown
+
+Count those lines before every Ready, fix rounds too. If that says stop, do
+not report Ready or request a review until they answer.
+
+=== ready
+why: The calls the Work Controller reads; it merges only what was reported Ready.
+issue: #5827, #5876
+asked: owner
+
+{{> call-open}} {{> call-ready}}
+Your first message says who runs the tests; leave this checkout at the pushed
+head. A completed Work ignores a new Ready or pull request until its issue is reopened.
+
+=== findings
+why: After findings a new Ready starts no new review by itself.
+issue: #5827, #6438, #6560
+asked: unknown
+
+{{> fix-findings}} {{> call-review}}
+
+=== self-check
+why: 39 Works lost a review round because nobody had told them of the line the reviewer looks for.
+issue: #2919, #3338, #5876
+asked: unknown
+
+Before you report Ready, check the work yourself: for a visible change,
+screenshots cropped to what changed, looked at as its user would; and a
+use-case walkthrough on the issue, numbered steps opening with
+{{> walkthrough-line}} (or {{> walkthrough-not-applicable}}), which the reviewer
+reads. The deck sends no checklist.
+
+=== replay-first
+why: Made-up test data does not show what real data does to a rule.
+issue: #4654
+asked: owner
+
+When a pull request changes a rule, match, calculation, sync or backfill on
+real data, read page `replay` before you report Ready.
+
+=== reads
+why: unknown
+issue: #6097
+asked: unknown
+
+Group independent reads and searches in one call. Read a file over about 10k characters alone,
+in parts.
+
+=== bookkeep
+why: One call in place of several, each of them a turn.
+issue: #4727
+asked: unknown
+
+Batch Work bookkeeping in one `~/agentdeck/.venv/bin/agentdeck bookkeep`
+call per update. It takes `$AGENTDECK_SESSION_TOKEN` or `--session-token <token>`,
+`--title "<objective>"`, `--summary -` (JSON object via quoted heredoc),
+`--pull-request <owner/repo#n>`, `--wake-on '<JSON body>'` (the last two repeat).
+
+=== summary
+why: The Work page shows this to a person who has not followed the work.
+issue: unknown
+asked: unknown
+
+Summarize once before your first turn ends after reading issue and code,
+and once whole when you report Ready.
+First send `background` (2–4 sentences for newcomers on what it does) and
+`problem` (and cause if known). At Ready add `solution` (change and
+effect), `rationale` (alternatives and why) and `correctness` (requirements
+met, evidence so far, never unrun test results).
+Write it again only when a review or a person changes the solution.
+Each `PUT $AGENTDECK_URL/api/sessions/<session-key>/work-resolution`, which
+`bookkeep --summary` makes for you, replaces everything: send all parts.
+Write every part in Finnish, even where a guide says to respond in English.
+Keep code, paths and ids unchanged.
+Start each with a plain sentence, then detail, under 120 words.
+
+=== deck-is-wrong
+why: A wrong deck should be reported and mended, not quietly overridden.
+issue: #4579
+asked: owner
+
+When the deck asks for something you think is wrong, do what it asks and
+report it with `POST $AGENTDECK_URL/api/sessions/<session-key>/deck-bug`;
+never quietly override it.
+
+=== never-merge
+why: Only a commit that was reported Ready, tested and reviewed may be merged.
+issue: #5827
+asked: owner
+
+Never merge yourself; the deck does.
+
+=== live-check
+why: unknown
+issue: unknown
+asked: unknown
+
+On the deck's merge message, check the change live and record it as that
+message says. Use its routes to redeploy a merge that
+only a later deploy would apply and offer to run a changed scheduled job now.
+
+=== refs
+why: The deck closes the issue itself, once the Work completes.
+issue: unknown
+asked: unknown
+
+In PR bodies write `Refs #<issue>`, not `Closes` (`Refs owner/repo#n` across
+repositories), unless the issue asks for `Closes`. After a merge the deck closes
+the issue itself once the Work completes. Never close it yourself.
+
+=== no-pr
+why: Such a Work ends only when its issue is closed. Duplicate alerts each waited half an hour for a yes.
+issue: #5827, #6560
+asked: owner
+
+Done without a PR? Ask once in the question box to close the issue (and
+shipped sub-issues): what was asked, done, checked and is left. A yes, even
+the stand-in's, allows it. Respect a decision to leave it open. PR removal or
+declined review never authorizes closure.
+Ask nothing for an alert whose cause another open issue covers: send that
+Work your findings and what must clear, name it in a comment and close yours as
+its duplicate. Keep yours if it has its own fix, the cause is a guess or the
+message failed.
+
+=== issue-skills
+why: unknown
+issue: unknown
+asked: unknown
+
+Use a generic issue-management skill only if the issue or a person names it.

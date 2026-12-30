@@ -1,7 +1,7 @@
 """A Run proves its work with an explicit verification job (#2154).
 
 The retired verify phase used to bind a job to a card through a checkpoint. What replaces it
-is smaller: the job says it is verification, the deck names the Run of the chat that submitted
+is smaller: the job says it is verification, the deck names the Work of the chat that submitted
 it, and the queue records what the job tested. The engine's side of that — which job credits
 which commit — is covered in ``test_poller_engine_cycle``; this file covers the submission.
 """
@@ -16,7 +16,6 @@ from dataclasses import replace
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
-from review_rows import add_review_event
 
 from agentdeck import __main__ as cli
 from agentdeck.app import create_app
@@ -28,7 +27,7 @@ from agentdeck.poller_engine.verification import credited_head, unfinished_jobs
 WORK = "github_issue:eerovil/agentdeck#2154"
 
 
-# --- the deck names the calling chat's Run ------------------------------------
+# --- the deck names the calling chat's Work -----------------------------------
 
 
 def _deck(tmp_path):
@@ -45,56 +44,21 @@ async def _by_token(app, token: str) -> dict:
     return response.json()
 
 
-async def test_the_token_lookup_names_the_run_the_chat_most_recently_joined(tmp_path):
+async def test_the_token_lookup_never_names_an_old_run(tmp_path):
+    """#6734: a test job proves its chat's Work, never a Run the chat was once bound to."""
+    from agentdeck.models import IssueRef
+
     app = _deck(tmp_path)
     state = app.state.app_state
     state.bind_session_token("tok-1", "claude_code:main:s1")
-    state.bind_session_run("claude_code:main:s1", WORK, "gen-1")
-    time.sleep(0.001)
-    state.bind_session_run("claude_code:main:s1", WORK, "gen-2")
+    state.budget_db.bind_session_run("claude_code:main:s1", "github_issue:o/old#1", "gen-1")
 
     body = await _by_token(app, "tok-1")
+    assert (body["work_id"], body["works"], body.get("run_id", "")) == ("", [], "")
 
-    assert body["session_key"] == "claude_code:main:s1"
-    assert (body["work_id"], body["run_id"]) == (WORK, "gen-2")
-
-
-async def test_a_continued_leg_names_the_run_of_the_leg_it_continues(tmp_path):
-    """#2881: a Continue's new leg is the same chat, so `--verification` from it lands."""
-    app = _deck(tmp_path)
-    state = app.state.app_state
-    old, new = "claude_code:alt:old", "claude_code:main:new"
-    state.bind_session_token("tok-old", old)
-    state.budget_db.bind_session_run(old, WORK, "gen-1", delivery_id="poller:d1")
-    assert state.budget_db.reserve_chat_successor("tok-new", old) == "new"
-
-    state.bind_session_token("tok-new", new)
-    body = await _by_token(app, "tok-new")
-
-    assert body["session_key"] == new
-    assert (body["work_id"], body["run_id"]) == (WORK, "gen-1")
-    # A person's answer in the new leg still reaches a parked card (#2348).
-    assert state.budget_db.latest_session_run(new).first_delivery_id == "poller:d1"
-
-
-async def test_a_new_chat_that_continues_nothing_joins_no_run(tmp_path):
-    app = _deck(tmp_path)
-    state = app.state.app_state
-    state.bind_session_token("tok-old", "claude_code:alt:old")
-    state.bind_session_run("claude_code:alt:old", WORK, "gen-1")
-
-    state.bind_session_token("tok-new", "claude_code:main:new")
-
-    assert (await _by_token(app, "tok-new"))["run_id"] == ""
-
-
-async def test_a_chat_in_no_run_names_none(tmp_path):
-    app = _deck(tmp_path)
-    app.state.app_state.bind_session_token("tok-1", "claude_code:main:s1")
-
+    state.add_issue("claude_code:main:s1", IssueRef.parse("eerovil/agentdeck#2154"))
     body = await _by_token(app, "tok-1")
-
-    assert (body["work_id"], body["run_id"]) == ("", "")
+    assert (body["work_id"], body["works"], body.get("run_id", "")) == (WORK, [WORK], "")
 
 
 # --- `agentdeck job submit --verification` ------------------------------------
@@ -808,7 +772,6 @@ def test_a_green_run_wakes_its_chat_until_its_work_reports_ready_at_that_commit(
 def test_a_jobs_notice_follows_its_chat_to_a_leg_added_after_it(tmp_path):
     """#4556 review: a chat continued on a new session after the job was queued hears of it
     there; a leg that was already there when the job was queued is history (#1501)."""
-    import time
 
     from agentdeck.db import Db
     from agentdeck.jobs import Job
@@ -942,7 +905,7 @@ def test_continuing_a_leg_linked_before_2881_copies_the_chats_run(tmp_path):
     continue_to(1)
     forget_copies()
     continue_to(2)
-    copied = db.latest_session_run("codex:main:leg2")
+    (copied,) = db.session_run_bindings(session_key="codex:main:leg2")
     assert (copied.work_id, copied.run_id, copied.first_delivery_id) == (
         WORK, "gen-1", "poller:d1"
     )
@@ -951,157 +914,5 @@ def test_continuing_a_leg_linked_before_2881_copies_the_chats_run(tmp_path):
         continue_to(index)
     forget_copies()
     continue_to(MAX_CONTINUATIONS + 1)  # its source is MAX_CONTINUATIONS legs from leg0
-    assert db.latest_session_run(f"codex:main:leg{MAX_CONTINUATIONS + 1}") is None
+    assert db.session_run_bindings(session_key=f"codex:main:leg{MAX_CONTINUATIONS + 1}") == []
     db.close()
-
-
-async def test_a_chat_in_no_run_names_the_one_work_it_joined(tmp_path):
-    """#2895: a Work the deck releases has no Run, so its chat's verification proves the Work."""
-    from agentdeck.models import IssueRef
-
-    app = _deck(tmp_path)
-    state = app.state.app_state
-    state.bind_session_token("tok-1", "claude_code:main:s1")
-    state.add_issue("claude_code:main:s1", IssueRef.parse("eerovil/agentdeck#2154"))
-
-    body = await _by_token(app, "tok-1")
-
-    assert (body["work_id"], body["run_id"]) == (WORK, "")
-
-
-def test_failed_job_points_only_to_its_current_direct_review(tmp_path, monkeypatch):
-    from agentdeck.db import Db
-    from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
-    from agentdeck.jobs import FAILED, Job, job_message
-    from agentdeck.models import PullRequestRef
-    from agentdeck.runtime import job_review_pointer
-
-    db = Db(tmp_path / "control.db")
-    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
-    old, key = "claude_code:main:old", "claude_code:main:new"
-    db.append_chat_leg(old, key)
-    repo, head = "o/r", "a" * 40
-    workspace = dict(_clean(head), repository=repo, branch="topic")
-    job = Job(
-        id="red",
-        command=["pytest"],
-        cwd=str(tmp_path),
-        log_path=str(tmp_path / "log"),
-        submitted_at=0,
-        state=FAILED,
-        purpose=VERIFICATION,
-        session_key=key,
-        work_id=WORK,
-        tested_workspace=workspace,
-        verified_workspace=workspace,
-        failures=("test_example.py::test_red",),
-        exit_code=1,
-    )
-    original = job_message(job)
-    pull = "o/r#7"
-    ref = PullRequestRef(repo, 7, WORK)
-    db.record_session_pull_request(old, ref)
-    db.record_session_pull_request(key, PullRequestRef("o/other", 7, WORK))
-
-    def offer(number=7, sha=head, branch="topic", state="OPEN"):
-        row = dict(state=state, headRefName=branch, headRefOid=sha)
-        cache.offer(f"pr-ref:v1:{repo}:{number}", GitHubMetadata(row))
-
-    def notice(run=job):
-        return job_review_pointer(db, cache, run, original)
-
-    def event(kind, at, **data):
-        return add_review_event(db, pull, head, kind, str(at), at, data)
-
-    offer()
-    event("chat", 1, chat="o/reviews#1")
-    event("asked", 2, chat="o/reviews#1")
-    assert notice() == original  # failure first
-    link = "https://github.com/eerovil/agentdeck/issues/2154#issuecomment-1"
-    assert event("findings", 3, text="old detail", url=link)
-    assert not event("findings", 3, text="old detail", url=link)
-    pointed = notice()
-    assert pointed.startswith(original) and pointed.count(link) == 1
-    assert "o/r#7 at aaaaaaaaaaaa" in pointed and "old detail" not in pointed
-    event("changes", 4)
-    assert notice() == pointed  # review first, duplicate preparation
-    assert notice(replace(job, failures=())) == original
-    assert notice(replace(job, tested_workspace=None)) == original
-    dirty = dict(workspace, tracked_diff_sha256="changed")
-    assert notice(replace(job, tested_workspace=dirty)) == original
-    for after in (
-        None,
-        dirty,
-        dict(workspace, head="b" * 40),
-        dict(workspace, repository="o/other"),
-        dict(workspace, unprovable=["unreadable"]),
-    ):
-        assert notice(replace(job, verified_workspace=after)) == original
-    event("no_code", 4.5)
-    assert notice() == pointed
-    offer(sha="b" * 40)
-    assert notice() == original
-    offer(state="MERGED")
-    assert notice() == original
-    offer()
-    monkeypatch.setattr(cache, "OPEN_TTL_S", 0)
-    assert notice() == original
-    monkeypatch.setattr(cache, "OPEN_TTL_S", 300)
-    db.record_session_pull_request(key, PullRequestRef(repo, 8, WORK))
-    assert notice() == original  # unknown competitor
-    offer(8, branch="elsewhere")
-    assert notice() == pointed
-
-    event("accepted", 5)
-    assert notice() == original
-    event("asked", 6)
-    event("changes", 7)
-    assert notice() == original
-    event("no_code", 7.5)
-    assert notice() == original
-    event("findings", 8, text="new detail")
-    assert notice().endswith(link.split("#")[0])  # no previous round's URL
-    event("pass", 9)
-    assert notice() == original
-    event("waits", 10, on="b" * 40)
-    event("findings", 11, carried_from="b" * 40, text="borrowed")
-    assert notice() == original
-    event("asked", 12)
-    event("findings", 13, text="direct", url=link)
-    event("changes", 14, carried_from="b" * 40)
-    assert notice() == original
-    # A Work page press writes its ask before the chat, unlike the router above.
-    event("asked", 15, chat="o/reviews#2")
-    event("chat", 15.5, chat="o/reviews#2")
-    event("findings", 16, text="direct", url=link)
-    event("changes", 17)
-    assert notice() == pointed
-    event("chat", 18, chat="o/reviews#3")
-    assert notice() == original
-    event("asked", 19)
-    event("chat", 20, chat="o/reviews#4")
-    event("findings", 21, text="uncertain", url=link)
-    assert notice() == original
-    event("asked", 22, chat="o/reviews#5")
-    event("findings", 23, text="direct", url=link)
-    assert notice() == pointed
-
-    read = db.review_events
-
-    def change_during_read(name):
-        rows = read(name)
-        offer(8)
-        return rows
-
-    monkeypatch.setattr(db, "review_events", change_during_read)
-    assert notice() == original
-    offer(8, branch="elsewhere")
-
-    def move_during_read(name):
-        rows = read(name)
-        db.delete_session_pull_request(old, ref)
-        db.record_session_pull_request(old, replace(ref, work_id=WORK + "0"))
-        return rows
-
-    monkeypatch.setattr(db, "review_events", move_during_read)
-    assert notice() == original

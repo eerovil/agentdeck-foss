@@ -30,6 +30,7 @@ from ..jobs import FINAL_STATES
 from ..models import BACKGROUND_TASK_ACTIVITY, Session
 from ..poller_engine import verification, workspace
 from ..providers import PROVIDERS
+from ..providers.base import BackgroundCommand
 from ..wake_on import (
     ENDED_KEEP_S,
     ENDINGS,
@@ -120,6 +121,11 @@ def program_name(command: object) -> str:
         name = PurePath(str(part)).name
         return name if _PROGRAM_RE.fullmatch(name) else ""
     return ""
+
+
+def command_title(command: BackgroundCommand) -> str:
+    program = program_name(command.command)
+    return safe_words(command.description, f"A {program} command" if program else "A shell command")
 
 
 def every_words(seconds: float) -> str:
@@ -364,11 +370,8 @@ async def _read(app: Any, chats: Sequence[_Chat], *, work_id: str = "") -> Backg
             unread.append("the commands its agent left running")
             continue
         for command in commands:
-            program = program_name(command.command)
             fields = dict(
-                title=safe_words(
-                    command.description, f"A {program} command" if program else "A shell command"
-                ),
+                title=command_title(command),
                 kind="Shell command",
                 state="Running",
                 tone="running",

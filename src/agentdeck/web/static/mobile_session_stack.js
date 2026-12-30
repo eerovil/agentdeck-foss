@@ -122,7 +122,11 @@
       history.replaceState(stamp(null, (noted() || 0) + 1, null, notedTrail()), '', location.href);
     }
     note(depth());
-    if (bounced && front === 'hold') event.stopImmediatePropagation();
+    if (bounced && front === 'hold') {
+      event.stopImmediatePropagation();
+      // The chip it cleared was noted in this entry (#6545).
+      if (window.AgentDeckChats) window.AgentDeckChats.notePlace();
+    }
   }, true);
   window.addEventListener('pageshow', function (event) { if (event.persisted) note(depth()); });
 
@@ -141,8 +145,7 @@
 
   // A phone shows a Work and its chat as one page (#6187): the Work's address goes on to that
   // page, in place of its own entry, with the chat over the whole screen (#6337). `#work` asks
-  // for the Work in view above it, as the link from a chat that came without its Work does, and
-  // `#page` for the Work on its own, as that link does the second time (#6242).
+  // for the Work in view above it, and `#page` for the Work on its own; both only by address.
   function goToChat() {
     var work = document.querySelector('body.work-page .work-main[data-open-chat]');
     if (!work || location.hash === '#page') return false;

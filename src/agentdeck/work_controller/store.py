@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..db import ensure_deck_schema
-from ..sqlite_open import OPEN_LOCK_WAIT_S, use_wal
+from ..sqlite_open import OPEN_LOCK_WAIT_S, sync_by_journal_mode, use_wal
 from . import policy as p
 
 
@@ -83,15 +83,29 @@ class WorkStore:
             self._conn.close()
 
     @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
+    def _tx(self, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+        """One write transaction. A power cut may lose the last ones (#6614), except a
+        ``durable`` one: its commit waits for the disk, and saves every commit before it too.
+
+        Only the writes that stop a second agent from starting are durable. Two agents would
+        work in one checkout, and nothing outside the deck stops the second. The rest is safe
+        to lose: the next pass works it out again, GitHub refuses a repeated merge, branch
+        update or pull request, and a repeated message is what the owner accepted on #4894.
+        """
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            if durable:
+                self._conn.execute("PRAGMA synchronous = FULL")
             try:
-                yield self._conn
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield self._conn
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
+                self._conn.execute("COMMIT")
+            finally:
+                if durable:
+                    sync_by_journal_mode(self._conn)
 
     def _rows(self, sql: str, params: tuple = ()) -> list[tuple]:
         with self._lock:
@@ -149,6 +163,17 @@ class WorkStore:
         rows = self._rows("SELECT work_id, decision FROM work_shown")
         return {str(w): _load(text) for w, text in rows if w in acted}
 
+    def held_by(self, issue: str) -> list[str]:
+        """Every Work whose last kept decision waits for ``issue`` to close (#6578). Read from
+        the rows: after a restart memory holds no Work the Controller has not acted for yet."""
+        rows = self._rows(
+            "SELECT DISTINCT work_id FROM work_shown, json_each(decision, '$.blockers') AS b"
+            " WHERE json_extract(b.value, '$.cause') = ?"
+            " AND json_extract(b.value, '$.subject') = ? ORDER BY work_id",
+            (p.BLOCKED_BY, issue.lower()),
+        )
+        return [str(r[0]) for r in rows]
+
     def lifecycle(self, work_id: str) -> tuple[p.LifecycleEvent, ...]:
         return tuple(
             p.LifecycleEvent(int(seq), str(event), _load(detail))
@@ -159,7 +184,11 @@ class WorkStore:
         )
 
     def work_of_session(self, session_key: str, chat_id: str = "") -> str | None:
-        """The Work whose main chat ``session_key`` is, or whose main chat continued as
+        """The newest of ``works_of_session``, for what only looks; a report asks for all."""
+        return next(iter(self.works_of_session(session_key, chat_id)), None)
+
+    def works_of_session(self, session_key: str, chat_id: str = "") -> tuple[str, ...]:
+        """The Works, newest first, whose main chat ``session_key`` is or continued as
         ``chat_id`` (a restart continues a chat under a new session key). A leg of the same
         chat counts too, its alias followed: a usage move continues the chat on another
         account before ``note_chat`` may have named it, and it must keep the Work (#5827)."""
@@ -173,13 +202,14 @@ class WorkStore:
                 (session_key,),
             )
         }
+        found = []
         for work_id, detail in self._rows(
             "SELECT work_id, detail FROM work_lifecycle WHERE event = 'started' ORDER BY seq DESC"
         ):
             data = _load(detail)
             if data.get("session_key") in legs or (chat_id and data.get("chat_id") == chat_id):
-                return str(work_id)
-        return None
+                found.append(str(work_id))
+        return tuple(dict.fromkeys(found))
 
     def record_started(self, work_id: str, attempt: str, session_key: str, chat: str = "") -> bool:
         with self._tx() as c:
@@ -462,6 +492,12 @@ class WorkStore:
             return True
         return not rows or rows[0][0] is None
 
+    def unsent(self, token: str) -> bool:
+        """Whether the attempt of ``token`` is still ``new``: nothing was sent for it. An
+        unreadable database raises."""
+        found = self.attempt(p.attempt_of_token(token))
+        return found is not None and found[1].outcome is None and found[1].phase == "new"
+
     # --- claims ----------------------------------------------------------------------------
 
     def claim(self, name: str, holder: str, ttl: float, now: float) -> bool:
@@ -643,7 +679,7 @@ class WorkStore:
     # what the early start gave, until the issue is linked.
 
     def note_new_work(self, press: str, repository: str, detail: Mapping) -> bool:
-        with self._tx() as c:
+        with self._tx(durable=True) as c:
             return _insert(c, f"nw:{press}", f"new-work:{repository}", "wc_new_work", detail)
 
     def new_work(self, press: str) -> p.Attempt | None:
@@ -657,7 +693,7 @@ class WorkStore:
         Empty when linked; else why not."""
         work_id = p.work_id_of(issue)
         intent = p.start_intent(work_id)
-        with self._tx() as c:
+        with self._tx(durable=True) as c:
             row = c.execute(
                 "SELECT result FROM work_actions WHERE action_id = ? AND outcome IS NULL",
                 (f"nw:{press}",),
@@ -755,11 +791,13 @@ class WorkStore:
         attempt: str,
         detail: Mapping | None = None,
         check: Callable[[], bool] | None = None,
+        durable: bool = False,
     ) -> bool:
         """Flip ``new`` to ``sent`` right before the send. False: someone else sent it, it is
         settled, or ``check`` (the caller's comparison of the facts it decided on, read on this
-        same connection inside the write transaction) failed; the caller must not send."""
-        with self._tx() as c:
+        same connection inside the write transaction) failed; the caller must not send.
+        ``durable``: the flip survives a power cut (``_tx``)."""
+        with self._tx(durable=durable) as c:
             if check is not None and not check():
                 return False
             row = c.execute(
@@ -891,6 +929,15 @@ class WorkStore:
         )
         return (str(rows[0][0]), str(rows[0][1] or "")) if rows else None
 
+    def conversations(self, work_id: str) -> tuple[str, ...]:
+        """The conversations connected to the Work, the oldest first (``work_threads``, #6515)."""
+        rows = self._rows(
+            "SELECT place FROM work_threads WHERE work_id = ? AND removed_at IS NULL"
+            " ORDER BY linked_at, place",
+            (work_id,),
+        )
+        return tuple(str(row[0]) for row in rows)
+
     def settled_before(self, request: str, at: str) -> bool:
         """Whether ``request`` was delivered before ``at``, a time GitHub gave."""
         rows = self._rows(
@@ -925,6 +972,16 @@ class WorkStore:
                 return False
             if not offered:
                 raise Refused("Merge is not offered for this Ready; look again")
+            # One press settles every bigger choice that was in the work it was pressed on
+            # (#6595). One made after that Ready keeps its mark, and so do the marks of the
+            # stand-in that is not a helper.
+            c.execute(
+                "UPDATE work_actions SET result=json_set(result,'$.big',json('false'))"
+                " WHERE work_id=? AND action_id GLOB 'wc-standin:auto:helper:*'"
+                " AND outcome='done' AND json_extract(result,'$.big')"
+                " AND json_extract(result,'$.ready_floor')<?",
+                (work_id, ready_seq),
+            )
             return _settle(c, intent, "done", {})
 
     def starts_bound_since(self, since: str) -> list[tuple[str, str]]:

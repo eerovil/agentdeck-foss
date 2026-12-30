@@ -1,0 +1,77 @@
+/* --- Poller Instances (#182) ------------------------------------------------
+   State and freshness are separate signals, so they are separate pills: a stale
+   row must never be able to look current because one badge happened to be green.
+   Controls live inside a collapsed <details> so a row's height on mobile does not
+   grow with the number of actions it offers. */
+.poller-list { display: flex; flex-direction: column; gap: .6rem; }
+.poller.card { padding: .7rem .8rem; border: 1px solid var(--line, #2a2e35); border-radius: 10px; }
+.poller-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.poller-name { min-width: 0; font-weight: 600; }
+.poller-summary { margin: .4rem 0 .2rem; }
+.poller-reasons { margin: .2rem 0; padding-left: 1.1rem; }
+.poller-reasons .reason { font-size: .85rem; opacity: .85; }
+.poller-buttons { display: flex; flex-wrap: wrap; gap: .35rem; margin: .4rem 0; }
+.poller-buttons button { font-size: .85rem; padding: .3rem .55rem; }
+.poller-board { margin: .35rem 0 .2rem; }
+.poller-board summary .pill { margin-left: .25rem; }
+.poller-board-filters { display: flex; flex-wrap: wrap; gap: .35rem; margin: .45rem 0 .2rem; }
+.poller-board-filters button { border: 1px solid transparent; cursor: pointer; }
+.poller-board-filters button[aria-pressed="true"] { border-color: currentColor; }
+.poller-board-filters button span { opacity: .72; }
+.poller-board-result { margin: .2rem 0; }
+.poller-board-issues { margin: .35rem 0 .1rem; padding: 0; list-style: none; }
+.poller-board-issues li { display: flex; align-items: baseline; justify-content: space-between;
+  gap: .6rem; padding: .32rem 0; border-top: 1px solid var(--line, #2a2e35); }
+.poller-board-issue { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.poller-board-issue-link { display: flex; flex: 1; min-width: 0; align-items: baseline;
+  justify-content: space-between; gap: .6rem; color: inherit; text-decoration: none; }
+.poller-board-issue-link .poller-board-issue { display: flex; align-items: baseline; gap: .35rem;
+  text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
+.poller-board-issue code { flex: none; }
+.poller-board-issue-link:hover .poller-board-issue { text-decoration-color: currentColor; }
+.poller-board-issue-link:focus-visible { outline: 2px solid var(--remote); outline-offset: 2px; }
+.poller-board-issues .pill { flex: none; }
+@media (max-width: 420px) {
+  .poller-board-issue-link .poller-board-issue { display: block; }
+  .poller-board-issue-link .poller-board-issue span { display: block; margin-top: .12rem; }
+  .poller-board-issues .pill { flex: 0 1 48%; min-width: 0; max-width: 48%; white-space: normal;
+    overflow-wrap: anywhere; text-align: right; }
+}
+
+/* --- Poller Builder launch (#181) ------------------------------------------
+   Collapsed by default, and the account chips wrap rather than scroll, so the
+   form costs no height until it is opened and none of it is off-screen on a
+   phone once it is. */
+.poller-build { margin: .4rem 0 .8rem; }
+.poller-build-form { display: flex; flex-direction: column; gap: .5rem; margin: .5rem 0; }
+.poller-build-form label { display: flex; flex-direction: column; gap: .2rem; font-size: .9rem; }
+.poller-build-form input[type="text"] { padding: .4rem .5rem; }
+.poller-accounts { border: 1px solid var(--line, #2a2e35); border-radius: 8px; padding: .4rem .6rem; }
+.poller-accounts legend { font-size: .82rem; opacity: .8; }
+.poller-accounts .chip { display: inline-flex; align-items: center; gap: .3rem; margin: .15rem .35rem .15rem 0; }
+
+/* --- Worker accounts (#901) ------------------------------------------------
+   Lives inside the Controls block, so it costs no height at rest. The table is
+   three narrow columns and wraps nothing: on a phone the account key takes the
+   width and the two inputs stay on the row. */
+.poller-worker-accounts { margin: .3rem 0 .2rem; }
+.poller-worker-accounts table { width: 100%; border-collapse: collapse; }
+.poller-worker-accounts th { text-align: left; font-weight: 600; opacity: .7; padding: .15rem .3rem; }
+.poller-worker-accounts th:not(:first-child) { text-align: center; width: 4.5rem; }
+.poller-worker-accounts td { padding: .2rem .3rem; border-top: 1px solid var(--line, #2a2e35); }
+.poller-worker-accounts td:not(:first-child) { text-align: center; }
+.poller-worker-accounts td code { overflow-wrap: anywhere; }
+.poller-worker-accounts button { margin-top: .4rem; font-size: .85rem; padding: .3rem .55rem; }
+
+/* --- Builder runs in flight (#268) -----------------------------------------
+   Also collapsed, and rendered at all only while a run exists, so a host with
+   no Builder running pays nothing for it. The summary wraps instead of
+   truncating: which account holds a run is the one thing worth reading from
+   the closed state on a phone. */
+.poller-last-failure { overflow-wrap: anywhere; }
+.poller-runs { margin: .4rem 0 .8rem; }
+.poller-runs > summary { overflow-wrap: anywhere; }
+.poller-run { border-top: 1px solid var(--line, #2a2e35); margin-top: .5rem; padding-top: .5rem; }
+.poller-run:first-of-type { border-top: 0; }
+.poller-run p { margin: .25rem 0; overflow-wrap: anywhere; }
+.poller-run .warn { color: var(--warn); }

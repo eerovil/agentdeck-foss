@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .work_waits import RESUMES
+
 # A Work that left Needs you keeps its row this long, then the row is dropped.
 FORGET_AFTER = timedelta(days=30)
 
@@ -73,7 +75,7 @@ def facts_mark(card: Any) -> str:
     # and a restart that reads them late must not make an old list new.
     if getattr(card, "parked_label", False):
         parts = (*parts, "parked")
-    if getattr(card, "resumes_until", None) is not None:
+    if any(wait.kind in RESUMES for wait in getattr(card, "waits", ())):
         parts = (*parts, "resumes")
     return hashlib.sha1("|".join(parts).encode(), usedforsecurity=False).hexdigest()[:16]
 

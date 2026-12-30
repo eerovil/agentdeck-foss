@@ -91,6 +91,12 @@ class HistoryConfig(BaseModel):  # used from v0.2
     db_path: str = Field(default_factory=lambda: default_db.DEFAULT_DB_PATH)
     usage_retention_days: int = 30
 
+    @property
+    def rules_path(self) -> Path:
+        """The shelf of finished start texts (#6674), beside the database, so that a test
+        copy of the deck has its own."""
+        return Path(self.db_path).expanduser().with_suffix(".rules")
+
     @model_validator(mode="before")
     @classmethod
     def _refuse_history_off(cls, data: object) -> object:
@@ -461,11 +467,9 @@ class KeyedWorkersConfig(BaseModel):
     """Provider-neutral durable state for keyed worker adapters."""
 
     state_dir: str = "~/.local/share/agentdeck/keyed-workers"
-    # Opt-in: run each Codex app-server as a persistent `--listen` backend reached
-    # through a `codex app-server proxy`, so in-flight interactions survive a runtime
-    # restart. Off by default because that proxy/--listen path currently hangs on
-    # `initialize` (codex-cli 0.144.3 & 0.147.0), crash-looping the runtime; the
-    # default `--stdio` path is the one that works. See issue #992.
+    # Opt-in: run each Codex app-server as a user service of its own and talk to it
+    # over its socket, so working chats and waiting questions go on through a runtime
+    # restart (#6670). Off, it is a child of the runtime and ends with it.
     persistent_backend: bool = False
 
     @property
@@ -772,14 +776,12 @@ class ReviewConfig(BaseModel):
 
     The Work Controller starts a deck-owned review chat in a throwaway checkout of the head
     (``agent_review``): a Claude one, or a Codex one on a deck with no Claude account.
-    ``account`` is the account it prefers. ``reviewer`` is still accepted, so that old configs
-    load, but nothing reads it: neither ``off`` nor ``chatgpt`` stops a review.
+    ``account`` is the account it prefers.
     ``max_reviewers`` caps how many run at once host-wide; unset,
     none is capped (the owner's decision on #5500: a cap of two left older queued reviews
     unstarted for hours).
     """
 
-    reviewer: Literal["chatgpt", "claude", "codex", "off"] = "chatgpt"
     account: str = ""
     astra_design: bool = False
     pool_account: str = ""  # the review pool's account key, "<provider>:<label>"
@@ -864,11 +866,11 @@ class HelpersConfig(BaseModel):
 
 
 class SpeechConfig(BaseModel):
-    """Voice mode's speech service on this host (#3409).
+    """The speech service of 🎤 dictation and of talks (#6440) on this host (#3409).
 
     ``socket`` is the Unix socket ``agentdeck-speech.socket`` listens on
     (``scripts/speech_setup.sh`` prints it). Empty, the default, leaves 🎤 dictation
-    on the browser's own recognizer and shows no voice mode, which uses only this
+    on the browser's own recognizer and shows no 🎧, which uses only this
     service (#3470).
 
     ``language`` is what the host listens for: ``"auto"``, the default since the
@@ -879,50 +881,20 @@ class SpeechConfig(BaseModel):
     every phrase as English and never asks for a Finnish answer, for Whisper
     ``small``, which took English speech for Finnish (#3417).
 
-    ``idle_listen_seconds`` is how long voice mode listens with no words heard
-    before it waits for "Hey Jarvis" (#3424, #3425, #3476). Where After replies listens
-    by itself after a reply it is 8 s, or this when shorter (#5628).
-
-    ``skip_helper_when_clear`` sends a voice-mode phrase as heard, without waiting
-    for the fast agent's cleanup, when speech recognition doubted none of its words
-    (#4924, the owner's choice): the fast agent took 2.1 s a phrase (median), most of
-    the wait before a message reached the chat. The fast agent is still asked, but
-    such a phrase is not fixed, held for the rest of a thought, or dropped as noise.
-    Only with ``engine = "whisper"``: Parakeet scores no words, so none are known
-    to be clear.
-
-    ``wake_socket`` is the wake word detector's socket (``agentdeck-wake.socket``,
-    #3476): openWakeWord's "hey jarvis" on the CPU. ``wake`` says who decides a
-    waiting phrase woke voice mode: ``"detector"`` asks it first and runs Whisper
-    only on a phrase it woke on; ``"shadow"``, the default while the two are
-    compared, lets Whisper decide as before and logs the detector's answer beside
-    it in ``wake_log_dir`` (``scripts/wake_report.py`` reads it); ``"whisper"`` never
-    asks the detector. With no ``wake_socket`` it is always ``"whisper"``.
-    ``wake_threshold`` is the detector score that wakes; ``wake_thresholds`` sets
-    another for one wake word, such as ``{alexa = 0.9}`` where "Alexa" woke on speech
-    that scored about 0.7 (#4343). ``wake_confirm`` names the wake words a detector
-    wake counts for only once speech recognition hears the word in the clip too
-    (#4372): "Alexa" woke on kitchen noise at 0.94, where Whisper heard no words.
-    Whisper is told to expect "Alexa", as it wrote quiet real calls as other words.
-    "Hey Jarvis" is left out:
-    Whisper writes it "Hey Charvis" or "Hey Tarvis" in about a third of real wakes
-    (#4368), so the check would turn those away. ``wake_sure`` is the detector score
-    at which such a word beeps at once, before speech recognition has answered
-    (#4614): that answer takes 0.6 s, and up to 7 s while the speech
-    service is busy. Listening still waits for it. It is empty by default, so a
-    confirmed word beeps only once its wake is accepted (the owner's ask, #4779): in
-    the wake log 26 of 76 early beeps at ``{alexa = 0.99}`` were for wakes speech
-    recognition then refused. At 0.99 "Alexa" beeps early on 90 of 97 kept real wakes
-    and on 27 of 139 refused ones; every detection would beep falsely about 15 times
-    a day. A word left out beeps only once confirmed.
-    The wake log's ``sure`` says it was told to the page, which at night or when
-    hushed does not beep; a score at or under the wake threshold beeps on every one.
-    ``wake_speech`` names the wake words a detector wake counts for only when the
-    speech service's Silero hears speech in the clip (#5001): "Hey Jarvis" woke on
-    sound with no words at 0.80 and sent "[unsure: Bye.]", while real wakes scored
-    as low as 0.55, so no threshold told them apart; Silero heard no speech in 2 of
-    244 kept Jarvis wakes, both false. A check that fails or takes over 1 s lets the
-    wake count, logged ``speech: null``.
+    ``wake_socket`` is the wake word detector's socket (``agentdeck-wake.socket``, #3476):
+    openWakeWord on the CPU. Without it a resting talk finds its name with speech recognition
+    alone. ``wake_threshold`` is the detector score that wakes; ``wake_thresholds`` sets
+    another for one wake word, such as ``{alexa = 0.9}`` where "Alexa" woke on speech that
+    scored about 0.7 (#4343). ``wake_confirm`` names the wake words a detector wake counts for
+    only once speech recognition hears the word in the clip too (#4372): "Alexa" woke on
+    kitchen noise at 0.94, where Whisper heard no words. "Hey Jarvis" is left out: Whisper
+    writes it "Hey Charvis" or "Hey Tarvis" in about a third of real wakes (#4368), so the
+    check would turn those away. ``wake_speech`` names the wake words a detector wake counts
+    for only when the speech service's Silero hears speech in the clip (#5001): "Hey Jarvis"
+    woke on sound with no words at 0.80, while real wakes scored as low as 0.55. A check that
+    fails or takes over 1 s lets the wake count. ``wake_log_dir`` is where the old voice mode
+    kept sounds it woke on; nothing new is kept, and what is there goes 30 days after it was
+    written.
 
     ``voice_en`` and ``voice_fi`` are the Piper voices the host reads replies with
     (#3455); ``scripts/speech_setup.sh`` downloads the ones named here, so a new
@@ -955,18 +927,12 @@ class SpeechConfig(BaseModel):
 
     socket: str = ""
     language: Literal["en", "fi", "auto"] = "auto"
-    idle_listen_seconds: int = Field(default=15, ge=3, le=600)
-    skip_helper_when_clear: bool = True
     wake_socket: str = ""
-    wake: Literal["shadow", "detector", "whisper"] = "shadow"
     wake_threshold: float = Field(default=0.5, gt=0, lt=1)
     wake_thresholds: dict[
         Annotated[str, Field(pattern=r"^[a-z]+$")], Annotated[float, Field(gt=0, lt=1)]
     ] = Field(default_factory=dict)
     wake_confirm: list[Literal["jarvis", "alexa"]] = Field(default_factory=lambda: ["alexa"])
-    wake_sure: dict[Literal["jarvis", "alexa"], Annotated[float, Field(gt=0, lt=1)]] = Field(
-        default_factory=dict
-    )
     wake_speech: list[Literal["jarvis", "alexa"]] = Field(default_factory=lambda: ["jarvis"])
     wake_log_dir: str = "~/.local/share/agentdeck/speech/wake"
     voice_en: str = Field(default="en_US-ryan-high", pattern=r"^[A-Za-z0-9_-]+$")
@@ -988,11 +954,16 @@ class SpeechConfig(BaseModel):
         max_length=1000,
     )
 
+
+class VoiceConfig(BaseModel):
+    """The voice conversation (#6440). ``state_dir`` keeps whose talk it is, its last lines
+    and its log; a test deck has its own, or it would take the live deck's talk."""
+
+    state_dir: str = "~/.local/share/agentdeck/voice"
+
     @property
-    def sends_clear_words(self) -> bool:
-        """Whether voice mode sends clear words without the fast agent (#4924): only
-        Whisper scores its words, so only with it are any known to be clear."""
-        return self.skip_helper_when_clear and self.engine == "whisper"
+    def state_path(self) -> Path:
+        return Path(self.state_dir).expanduser()
 
 
 class MetaChatConfig(BaseModel):
@@ -1000,7 +971,7 @@ class MetaChatConfig(BaseModel):
 
     ``account`` is an account label; unset means the first Claude account. After
     ``idle_reset_minutes`` without a message the next one starts the chat's next leg
-    with a clean context.
+    with a clean context. A helper's next look follows the same number (#6594).
     """
 
     account: str | None = None
@@ -1056,6 +1027,28 @@ class EpicPreviewConfig(BaseModel):
     sweep_s: float = Field(default=900.0, ge=60)
 
 
+class MessagesConfig(BaseModel):
+    """The program on this host that keeps the owner's messages.
+
+    ``socket`` is its private socket file (#6471, ``work_threads``); empty shows no conversations
+    on a Work's page. The page trusts the login the private network's proxy adds, so it shows
+    them only while ``server.bind`` is this computer itself.
+
+    ``clients``: which clients' messages each project's agents may read (#6473, ``messages``).
+    It is keyed ``owner/repo``, or ``owner`` for every repository of theirs that has
+    no key of its own. ``["*"]`` is every client, and messages that belong to none. A project
+    not listed reads nothing. The names are the ones the messages tool gives its conversations.
+    """
+
+    socket: str = ""
+    clients: dict[str, list[str]] = {}
+
+    def clients_of(self, repository: str) -> list[str]:
+        known = {name.casefold(): clients for name, clients in self.clients.items()}
+        full = repository.casefold()
+        return known.get(full, known.get(full.partition("/")[0], []))
+
+
 class AppConfig(BaseModel):
     server: ServerConfig = ServerConfig()
     polling: PollingConfig = PollingConfig()
@@ -1079,7 +1072,9 @@ class AppConfig(BaseModel):
     helpers: HelpersConfig = HelpersConfig()
     meta_chat: MetaChatConfig = MetaChatConfig()
     speech: SpeechConfig = SpeechConfig()
+    voice: VoiceConfig = VoiceConfig()
     containers: ContainersConfig = Field(default_factory=ContainersConfig)
+    messages: MessagesConfig = MessagesConfig()
     accounts: list[AccountConfig] = []
 
     @field_validator("accounts", mode="before")

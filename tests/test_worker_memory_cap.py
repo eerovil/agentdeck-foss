@@ -16,6 +16,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -78,7 +79,7 @@ async def test_worker_spawns_inside_its_own_capped_scope(monkeypatch, tmp_path):
     unit = next(a for a in argv if a.startswith("--unit="))
     assert unit.endswith(".scope")
     # The worker command still follows, unaltered.
-    assert argv[argv.index("--") + 1] == "claude"
+    assert Path(argv[argv.index("--") + 1]).name == "claude"
     await host.stop()
 
 
@@ -87,7 +88,7 @@ async def test_healthy_path_is_unchanged_without_a_cap(tmp_path):
     host, spawned = _host(tmp_path)
     argv = list((await _spawn(host, spawned, tmp_path))["args"])
 
-    assert argv[0] == "claude"
+    assert Path(argv[0]).name == "claude"
     await host.stop()
 
 
@@ -101,7 +102,7 @@ async def test_uncappable_host_still_starts_the_chat(monkeypatch, tmp_path):
     host, spawned = _capped(monkeypatch, tmp_path, available=False)
     argv = list((await _spawn(host, spawned, tmp_path))["args"])
 
-    assert argv[0] == "claude"
+    assert Path(argv[0]).name == "claude"
     await host.stop()
 
 

@@ -139,6 +139,44 @@ _CONTAINER_VALUE_FLAGS = frozenset(
     }
 )
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
+# A direct pytest that names this many test files or fewer is a short run (#6603).
+MAX_NAMED_FILES = 3
+_PYTEST = re.compile(r"(?:[\w./-]*/)?pytest(?:\.sh)?")
+# A plain path to one Python file, or one test in it. No wildcard, variable or folder.
+_TEST_FILE = re.compile(r"([\w./@+-]+\.py)(?:::[^$*`]+)?")
+_PYTEST_VALUE_FLAGS = frozenset(
+    {
+        "-k",
+        "-m",
+        "-n",
+        "-p",
+        "-o",
+        "-c",
+        "-W",
+        "--maxfail",
+        "--tb",
+        "--durations",
+        "--timeout",
+        "--numprocesses",
+        "--dist",
+        "--rootdir",
+        "--junitxml",
+        "--color",
+        "--ignore",
+        "--deselect",
+    }
+)
+# These add the tests a normal run leaves out for being slow: 11 % of such one-to-three
+# file runs took two minutes or more, against 3.5 % of the others (#6603).
+_SLOW_TESTS = re.compile(
+    r"--gate-skipped$|--whole-suite$|--browser\b"
+    r"|(?:-m[ =]?|--markexpr=).*(?<!not )\bbrowser\b"
+)
+# The switch may stand before a wrapper, in a container option or in an earlier export.
+_SLOW_SWITCH = re.compile(r"AGENTDECK_RUN_TOO_SLOW=(?!0?(?:[\s;&|]|$))")
+# What the shell may write in front of a command: `(`, `$(`, `` ` `` or `out=$(`.
+_SHELL_OPENING = re.compile(r"^(?:\w+=)?[$`({]+")
+
 # How deep a `bash -c` inside a container inside a `bash -c` is followed.
 _MAX_UNWRAP_DEPTH = 3
 
@@ -155,11 +193,16 @@ def command_string(program: str, arguments: list[str] | tuple[str, ...]) -> str:
 
 def is_heavy(command: str) -> bool:
     """Whether ``command`` is a whole suite that belongs on the queue."""
-    return _is_heavy(command, 0)
+    return _is_heavy(command, 0) and not _is_short_run(command)
 
 
 def _is_heavy(command: str, depth: int) -> bool:
-    for tokens_in_segment in _segments(command):
+    held = False
+    for lines in _segment_lines(command):
+        tokens_in_segment = [token for line in lines for token in line]
+        if held:
+            continue
+        held = _exports_bypass(lines)
         segment = shlex.join(tokens_in_segment)
         if _EXEMPT_SEGMENT.search(segment):
             continue
@@ -174,25 +217,128 @@ def _is_heavy(command: str, depth: int) -> bool:
     return False
 
 
+def _exports_bypass(lines: list[list[str]]) -> bool:
+    """Whether a line sets the escape hatch for the commands after it (#6603).
+
+    A Codex worker's guard reads the real environment, so it always honoured this.
+    """
+    for line in lines:
+        if line[:1] == ["export"] and any(
+            re.fullmatch(r"AGENTDECK_HEAVY_SLOT_HELD=(?!0$)\S+", word) for word in line[1:]
+        ):
+            return True
+    return False
+
+
+def _is_short_run(command: str) -> bool:
+    """Whether every suite in ``command`` is a pytest naming a few test files (#6603).
+
+    Asked only about a command already found heavy, so an unclear one stays refused.
+    """
+    if "\\\n" in command:
+        # The lexer cannot tell a continued line from a finished one.
+        return False
+    # A Codex worker's guard sees the switch only in its environment.
+    if _SLOW_SWITCH.search(command) or os.environ.get("AGENTDECK_RUN_TOO_SLOW", "") not in (
+        "",
+        "0",
+    ):
+        return False
+    files = _short_run_files(command, 0)
+    return files is not None and 0 < len(files) <= MAX_NAMED_FILES
+
+
+def _short_run_files(command: str, depth: int) -> set[str] | None:
+    """The test files ``command`` runs, or ``None`` when it may run anything else."""
+    files: set[str] = set()
+    for lines in _segment_lines(command):
+        for line in lines:
+            if _EXEMPT_SEGMENT.search(shlex.join(line)):
+                continue
+            if _HEAVY_SEGMENT.search(shlex.join(line)):
+                found = _named_files(line)
+            elif inner := _unwrap(line):
+                if depth >= _MAX_UNWRAP_DEPTH:
+                    return None
+                script = inner if isinstance(inner, str) else shlex.join(inner)
+                found = _short_run_files(script, depth + 1)
+            else:
+                # A suite may also stand in a loop, a subshell or `$(…)`.
+                found = None if _mentions_suite(line) else set()
+            if found is None:
+                return None
+            files |= found
+            if _exports_bypass([line]):
+                return files
+    return files
+
+
+def _mentions_suite(line: list[str]) -> bool:
+    """Whether a suite may start anywhere in ``line``; prose that only names one counts too."""
+    words = [_SHELL_OPENING.sub("", word).rstrip(")`") for word in line]
+    for index, word in enumerate(words):
+        # The longest start of a suite is `uv run python -m pytest`; a whole line would be slow.
+        if _HEAVY_SEGMENT.search(shlex.join(words[index : index + 6])):
+            return True
+        if word.rsplit("/", 1)[-1] in _SHELLS:
+            script = _unwrap(words[index:])
+            if isinstance(script, str) and _is_heavy(script, 0):
+                return True
+    return False
+
+
+def _named_files(line: list[str]) -> set[str] | None:
+    """The test files one pytest command names, or ``None`` when it is not only files."""
+    start = next((i for i, word in enumerate(line) if _PYTEST.fullmatch(word)), None)
+    if start is None:
+        return None
+    files = set()
+    words = iter(line[start + 1 :])
+    for word in words:
+        if re.fullmatch(r"\d*>>?|<", word):
+            next(words, None)
+        elif re.match(r"\d*[<>]", word):
+            continue
+        elif word in _PYTEST_VALUE_FLAGS:
+            if _SLOW_TESTS.match(f"{word} {next(words, '')}"):
+                return None
+        elif word.startswith("-"):
+            if _SLOW_TESTS.match(word):
+                return None
+        elif named := _TEST_FILE.fullmatch(word):
+            files.add(named[1])
+        else:
+            return None
+    return files or None
+
+
 def _segments(command: str) -> list[list[str]]:
     """``command``'s words, split into the segments `;`, `&` and `|` separate."""
+    return [[word for line in lines for word in line] for lines in _segment_lines(command)]
+
+
+def _segment_lines(command: str) -> list[list[list[str]]]:
+    """The segments of ``command``, each as the lines it was written on."""
     if not command:
         return []
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+        lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
         tokens = [command]
-    segments: list[list[str]] = [[]]
+    segments: list[list[list[str]]] = [[[]]]
     for token in tokens:
-        if token and not token.strip(";&|"):
-            if segments[-1]:
-                segments.append([])
+        if token and not token.strip(";&|\n"):
+            if not token.strip("\n"):
+                segments[-1].append([])
+            elif any(segments[-1]):
+                segments.append([[]])
             continue
-        segments[-1].append(token)
-    return segments
+        segments[-1][-1].append(token)
+    return [[line for line in lines if line] for lines in segments]
 
 
 def runs_in_container(command: str, depth: int = 0) -> bool:
@@ -385,7 +531,9 @@ def queue_advice(command: str, cwd: str | None = None) -> str:
     else:
         advice += "Only one local job runs at a time, so yours waits its turn.\n\n"
     return advice + (
-        "If you truly need it inline (a single quick test, a debugger), prefix the "
+        f"A pytest that names one to {MAX_NAMED_FILES} test files, without browser or "
+        "other slow-test flags, runs directly as it is. "
+        "If you truly need another run inline (a single quick test, a debugger), prefix the "
         "command with AGENTDECK_HEAVY_SLOT_HELD=1 to bypass this."
     )
 

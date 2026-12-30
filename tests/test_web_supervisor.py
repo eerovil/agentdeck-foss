@@ -13,6 +13,7 @@ import time
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import httpx
 import pytest
@@ -25,6 +26,7 @@ from uvicorn.logging import AccessFormatter
 
 from agentdeck import shutdown, web_idle, web_supervisor, web_worker
 from agentdeck.app import hold_templates
+from agentdeck.error_reporting import redact
 
 # What the code allows an old worker: its graceful window, which the test's open SSE stream
 # always uses up, then a delivery drain in app teardown, then some room. Ten seconds left five
@@ -130,6 +132,34 @@ def test_redaction_preserves_uvicorns_structured_access_record() -> None:
         )
         assert "[redacted]" in stream.getvalue()
         assert "secret" not in stream.getvalue()
+        # A new email's address, as the page's two reads send it (#6525).
+        place = "gmail-me@shop.example/to:sari@tents.example"
+        for read in (
+            "/partials/works/matter:1/threads/read?" + urlencode({"place": place}),
+            "/partials/works/matter:1/threads?" + urlencode({"open": place, "x": "kept"}),
+            "/partials/works/matter:1/threads?open=" + place,
+        ):
+            logger.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:1", "GET", read, "1.1", 200)
+        other = logging.getLogger("other").makeRecord("other", 30, "", 1, "%s", (place,), None)
+        logged = stream.getvalue() + other.getMessage()
+        assert "tents" not in logged and "shop.example" not in logged
+        assert logged.count("/partials/works/matter:1/threads") == 3 and "x=kept" in logged
+        # A chat's session token, in each shape a token has (#6728).
+        for path in (
+            "/api/sessions/by-token/tok3n?x=kept",
+            "/api/sessions/by-token/wc-start%3Agithub_issue%3Ao/r%23tok3n",
+            "/api/sessions/by-token/wc-review:github_issue:o/r:1:tok3n",
+            "/sessions/starting/tok3n",
+            "/partials/starting-chat/tok3n?x=kept",
+        ):
+            for line in (path, f"see http://deck{path} there"):
+                assert "tok3n" not in redact(line) and "[redacted]" in redact(line)
+            logger.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:1", "GET", path, "1.1", 404)
+        logged = stream.getvalue()
+        assert "tok3n" not in logged and "wc-" not in logged
+        assert logged.count("/api/sessions/by-token/[redacted]") == 3
+        assert logged.count('/sessions/starting/[redacted] HTTP/1.1" 404') == 1
+        assert logged.count("[redacted]?x=kept") == 2
     finally:
         web_worker.logging.setLogRecordFactory(previous_factory)
         logger.handlers[:] = before_handlers
@@ -374,22 +404,25 @@ def test_replacement_does_not_wait_for_the_old_worker_to_finish_draining(
 
 
 @pytest.mark.parametrize(
-    ("answers", "limit", "asked"),
+    ("answers", "limits", "said"),
     [
-        ([b"t", b"t", b"T"], 5.0, 3),  # they talk, then it rests
-        ([b"t"] * 99, 0.0, 1),  # the talk outlasts the limit
-        ([RuntimeError("no answer")], 5.0, 1),
+        ([b"t", b"t", b"T"], (5.0, 5.0), ""),  # they talk, then it rests
+        # The talk outlasts the limit, and then the phrase comes to its end (#6536).
+        ([b"t", b"p", b"p", b"P"], (0.0, 5.0), "between phrases"),
+        ([b"t", b"p"], (0.0, 0.0), "handing over anyway"),  # and that limit too
+        ([RuntimeError("no answer")], (5.0, 5.0), "did not say"),
+        ([b"t", RuntimeError("no answer")], (0.0, 5.0), "did not say"),
     ],
 )
 def test_a_hand_over_waits_for_a_voice_conversation_to_pause(
-    tmp_path: Path, monkeypatch, answers: list, limit: float, asked: int
+    tmp_path: Path, monkeypatch, caplog, answers: list, limits: tuple, said: str
 ) -> None:
     """An update cut a conversation off two seconds after it began (#6103)."""
     commands: list[bytes] = []
 
     def send(_worker, command: bytes) -> bytes:
         commands.append(command)
-        answer = answers[len(commands) - 1] if command == b"T" else command
+        answer = answers[len(commands) - 1] if command in (b"T", b"P") else command
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -397,16 +430,22 @@ def test_a_hand_over_waits_for_a_voice_conversation_to_pause(
     monkeypatch.setattr(web_supervisor, "_LOOP_POLL_S", 0.001)
     with socket.socket() as listener:
         supervisor = web_supervisor.WebSupervisor(
-            listener, pid_file=tmp_path / "worker.pid", talk_timeout_s=limit
+            listener,
+            pid_file=tmp_path / "worker.pid",
+            talk_timeout_s=limits[0],
+            phrase_timeout_s=limits[1],
         )
         old, new = SimpleNamespace(pid=501), SimpleNamespace(pid=502)
         supervisor.worker = old  # type: ignore[assignment]
         monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda: new)
         monkeypatch.setattr(supervisor, "_send_worker_command", send)
         monkeypatch.setattr(supervisor, "_drain_worker", lambda _worker: None)
-        supervisor._replace_worker()
+        with caplog.at_level("INFO"):
+            supervisor._replace_worker()
 
-    assert commands == [b"T"] * asked + [b"Q", b"A"]
+    asked = [a.upper() if isinstance(a, bytes) else b"TP"[n : n + 1] for n, a in enumerate(answers)]
+    assert commands == [*asked, b"Q", b"A"]
+    assert said in caplog.text and ("voice" in caplog.text) == (said not in ("", "did not say"))
     assert supervisor.worker is new
 
 
@@ -538,6 +577,9 @@ def in_process_workers(tmp_path: Path, monkeypatch):
     record_factory = logging.getLogRecordFactory()
     yield app
     logging.setLogRecordFactory(record_factory)
+    # A worker that stops marks its whole process as stopping, and here that process is the
+    # test run's: every event stream a later test opened ended at once, empty (#6680).
+    shutdown.reset()
 
 
 def _supervise(listener: socket.socket, pid_file: Path, drive, *, give_up_s: float = 30.0):
@@ -599,6 +641,25 @@ def test_a_worker_keeps_the_templates_it_started_with(
         for _ in range(2):
             response = httpx.get(f"http://127.0.0.1:{port}/page", timeout=5)
             assert (response.status_code, response.text) == (200, "page 1, part 1")
+        supervisor.request_stop(signal.SIGTERM, None)
+
+    with listener:
+        _supervise(listener, pid_file, drive)
+
+
+def test_a_real_worker_says_when_a_phrase_is_over(
+    tmp_path: Path, in_process_workers, monkeypatch
+) -> None:
+    """Over its real pipes: what the supervisor asks when a talk does not rest (#6536)."""
+    listener, pid_file, speaking = _listener(), tmp_path / "worker.pid", [True, False]
+    monkeypatch.setattr(web_worker.routes_voice, "awake", lambda: True)
+    monkeypatch.setattr(web_worker.routes_voice, "mid_phrase", lambda: speaking.pop(0))
+
+    def drive(supervisor) -> None:
+        _wait_for(pid_file.exists)
+        ask = supervisor._send_worker_command
+        answers = [ask(supervisor.worker, command) for command in (b"T", b"P", b"P")]
+        assert answers == [b"t", b"p", b"P"]
         supervisor.request_stop(signal.SIGTERM, None)
 
     with listener:

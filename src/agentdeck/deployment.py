@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 
@@ -57,6 +60,18 @@ def deploy_state_dir() -> Path:
     if data_home:
         return Path(data_home).expanduser() / "agentdeck" / "deploy"
     return Path.home() / ".local" / "share" / "agentdeck" / "deploy"
+
+
+def request_deploy() -> None:
+    """Ask for a release now, after the deck merged into its own ``master`` (#6409).
+
+    ``agentdeck-deploy.path`` starts the deploy while this file exists, and the deploy
+    removes it before it fetches, so a request made during a release starts another. Never
+    raises: without it the deploy timer finds the merge within two minutes."""
+    try:
+        (deploy_state_dir() / "requested").touch()
+    except OSError as exc:
+        log.warning("deploy not requested, the timer will find the merge: %s", exc)
 
 
 def skills_sha(state_dir: Path | None = None) -> str | None:

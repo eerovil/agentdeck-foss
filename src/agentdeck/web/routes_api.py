@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import shutil
+import sqlite3
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from .. import error_reporting, gh_cli, issue_context, shutdown
+from ..chat_jobs import named_job
 from ..context_delivery import (
     RE_DECIDED_REFUSALS,
     ContextDelivery,
@@ -54,7 +56,7 @@ from ..providers.instructions import SessionRole, stored_session_role
 from ..public_origin import public_origin
 from ..restart_nudge import NUDGE_MESSAGE, RestartNudgeRegistry
 from ..state import OPERATOR_PRESENCE_IDLE_AFTER_S
-from ..titles import normalize_agent_title, title_evidence_signature
+from ..titles import MAX_TITLE_CHARS, normalize_agent_title, title_evidence_signature
 from ..wake_on import (
     KIND_COMMIT,
     KIND_DEPLOYMENT,
@@ -64,9 +66,10 @@ from ..wake_on import (
     parse_request,
 )
 from ..work import work_id_for
-from ..work_claims import assignee_of
+from ..worker_cuts import repository_of
 from .chat_successor import reserve_chat_successor
 from .deps import (
+    chat_jobs,
     delegation_account,
     get_accounts,
     get_config,
@@ -74,6 +77,7 @@ from .deps import (
     get_db,
     get_injector,
     get_state,
+    report_job,
     require_access,
     resolve_chat_key,
     resolve_current_leg,
@@ -460,41 +464,45 @@ async def list_context_deliveries(request: Request, session_key: str) -> dict:
 # an id. This is a loopback-only identity lookup, not an authorization secret.
 
 
-def _joined_works(request: Request, session_key: str) -> tuple[str, ...]:
-    """The Works this chat joined itself, as ``work_id``s.
+async def _message_clients(request: Request, session_key: str) -> list[str]:
+    """The clients whose messages this chat may read (#6473).
 
-    The Work projection first; a chat not scanned in yet has no projection entry, so the
-    issues it registered itself answer then.
+    Its project is the repository of the Work the deck started in it, else of the folder it
+    runs in. Empty shows it nothing. Issues a chat registered itself do not count: they would
+    open another client.
     """
     from ..work import WorkRef
-
-    state = get_state(request)
-    try:
-        chat_id = state.chat_identity_key(session_key)
-        works = state.work_projection().works_chat_joined(chat_id)
-        if not works:
-            works = tuple(WorkRef.from_issue(ref) for ref in state.issues_for(session_key))
-    except Exception:  # noqa: BLE001 - a lookup that fails names no Work
-        works, chat_id = (), ""
-    started = _controller_works(request, session_key, chat_id)
-    return tuple(dict.fromkeys([*started, *(work.work_id for work in works)]))
-
-
-def _controller_works(request: Request, session_key: str, chat_id: str) -> tuple[str, ...]:
-    """The Work the Work Controller started in this chat, on any leg of it (#5823)."""
     from .routes_controller import controller_store
 
+    state = get_state(request)
+    messages = request.app.state.config.messages
+    if not messages.clients:
+        return []
     try:
-        started = controller_store(request).work_of_session(session_key, chat_id)
-    except Exception:  # noqa: BLE001 - a lookup that fails names no Work
-        return ()
-    return (started,) if started else ()
+        work = controller_store(request).work_of_session(
+            session_key, state.chat_identity_key(session_key)
+        )
+    except sqlite3.Error:
+        return []  # unread, its folder could be another client's
+    ref = WorkRef.from_work_id(work) if work else None
+    if ref is not None:
+        return messages.clients_of(ref.repository)
+    session = state.sessions.get(session_key)
+    if session is None or session.cwd is None:
+        return []
+    repository = await asyncio.to_thread(repository_of, str(session.cwd))
+    return messages.clients_of(repository) if repository else []
 
 
 @router.get("/sessions/by-token/{token:path}")
 async def session_for_token(request: Request, token: str) -> dict:
     # A path: a Work Controller start's token is ``wc-start:github_issue:owner/repo#n`` (#5868).
-    session_key = get_state(request).session_key_for_token(token)
+    try:
+        session_key = get_state(request).session_key_for_token(token, strict=True)
+    except sqlite3.Error as error:
+        raise HTTPException(
+            status_code=503, detail="the deck could not look up this token right now; ask again"
+        ) from error
     if session_key is None:
         raise HTTPException(status_code=404, detail="unknown session token")
     session = get_state(request).sessions.get(session_key)
@@ -503,31 +511,20 @@ async def session_for_token(request: Request, token: str) -> dict:
     # deck's public address, so it can link a file or register its own session
     # URL without guessing a domain (#1838). Empty when no address is known.
     origin = public_origin()
-    # The Run this chat most recently joined (#2142), so `agentdeck job submit --verification`
-    # attaches its evidence to the deck's own answer rather than to anything the caller types
-    # (#2154). Empty for a chat no poller delivery ever reached.
-    latest_run = getattr(getattr(get_state(request), "db", None), "latest_session_run", None)
-    binding = latest_run(session_key) if latest_run is not None else None
-    # A chat in no Run names the one Work it joined (#2895): a Work the deck releases has no
-    # Poller card, so its `--verification` job proves that Work's head alone. A chat in
+    # `agentdeck job submit --verification` proves this chat's one Work (#2154); a chat in
     # several gets them all as ``works``, and `--work` picks one (#3392).
-    # A Run-bound chat lists its Run's Work first, then the others it joined itself, which
-    # `--work` may name outside the Run (#3392).
-    joined = _joined_works(request, session_key)
-    work_id = binding.work_id if binding is not None else ""
-    if binding is None and len(joined) == 1:
-        work_id = joined[0]
+    works = chat_jobs(request, session_key)
     return {
         "session_key": session_key,
-        "work_id": work_id,
-        "works": list(dict.fromkeys(work for work in (work_id, *joined) if work)),
-        "run_id": binding.run_id if binding is not None else "",
+        "work_id": works[0] if len(works) == 1 else "",
+        "works": list(works),
         "session_url": chat_path,
+        "message_clients": await _message_clients(request, session_key),
         "public_origin": origin,
         "public_session_url": f"{origin}{chat_path}" if origin and chat_path else "",
         # Absent while a just-started session has not been scanned in yet. Until
         # then only the routes that store rows under the key accept it — title,
-        # issues, pull-requests, restart-nudge and work-title (#2627); the rest
+        # issues, pull-requests, restart-nudge and a Work's reports (#2627, #6734); the rest
         # answer "unknown session" until the first scan.
         "display_title": session.display_title if session is not None else None,
     }
@@ -539,13 +536,30 @@ async def session_for_token(request: Request, token: str) -> dict:
 # transcript text or from whichever branch a shared checkout sits on.
 
 
-class PullRequestsRequest(BaseModel):
-    pull_requests: list[str] = Field(default_factory=list)
+class AgentBody(BaseModel):
+    """What an agent sends about its own chat. A field this address does not take is refused
+    by name (#6732): ignored, a misspelt one read as saved, or emptied the list it meant."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known_fields_only(cls, data: Any) -> Any:
+        unknown = sorted(set(data) - set(cls.model_fields)) if isinstance(data, dict) else []
+        if unknown:
+            log.info("%s refused unknown fields: %s", cls.__name__, ", ".join(unknown)[:200])
+            raise ValueError(
+                f"unknown field {', '.join(unknown)}; this address takes"
+                f" {', '.join(cls.model_fields)}. Nothing was saved."
+            )
+        return data
+
+
+class PullRequestsRequest(AgentBody):
+    pull_requests: list[str]  # required: a body without it must not empty the list
     # The Work the newly listed pull requests are for (#3392); see ``PullRequestRequest``.
     work_id: str = ""
 
 
-class PullRequestRequest(BaseModel):
+class PullRequestRequest(AgentBody):
     pull_request: str
     # The Work this pull request is for (#3392): a ``work_id`` or ``owner/repo#n`` of an
     # issue this chat registered. Needed only by a chat in several Works.
@@ -555,11 +569,11 @@ class PullRequestRequest(BaseModel):
     fixes: str = ""
 
 
-class IssuesRequest(BaseModel):
-    issues: list[str] = Field(default_factory=list)
+class IssuesRequest(AgentBody):
+    issues: list[str]
 
 
-class IssueRequest(BaseModel):
+class IssueRequest(AgentBody):
     issue: str
 
 
@@ -642,7 +656,8 @@ async def put_session_issues(
 ) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
     refs = [_issue_ref(value) for value in body.issues]
-    return _issues_payload(session_key, get_state(request).set_issues(session_key, refs))
+    saved = get_state(request).set_issues(session_key, refs, must_save=True)
+    return _issues_payload(session_key, saved)
 
 
 @router.post("/sessions/{session_key}/issues")
@@ -651,66 +666,16 @@ async def add_session_issue(
 ) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
     ref = _issue_ref(body.issue)
-    return _issues_payload(session_key, get_state(request).add_issue(session_key, ref))
+    saved = get_state(request).add_issue(session_key, ref, must_save=True)
+    return _issues_payload(session_key, saved)
 
 
 @router.delete("/sessions/{session_key}/issues")
 async def delete_session_issue(request: Request, session_key: str, issue: str) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
     ref = _issue_ref(issue)
-    return _issues_payload(session_key, get_state(request).remove_issue(session_key, ref))
-
-
-class FiledIssueRequest(BaseModel):
-    issue: str
-
-
-#: How recently an issue must have changed on GitHub for ``/api/works/filed`` to start it.
-FILED_RECENT_S = 3600.0
-
-
-@router.post("/works/filed")
-async def note_filed_issue(request: Request, body: FiledIssueRequest) -> dict:
-    """An issue the deck's ``gh`` shim just filed starts its Work now, not on the webhook
-    (#3371).
-
-    Nothing the caller says is trusted but the issue's address: its state and labels are read
-    back from GitHub, and only an open issue changed in the last hour that carries its
-    project's start label is started. That is no more than GitHub's own delivery, or the
-    missed-start backstop, would start, and ``start_work`` still spends a Work's start once.
-    """
-    ref = _issue_ref(body.issue)
-    router_service = getattr(request.app.state, "work_router", None)
-    issues = getattr(request.app.state, "issues", None)
-    answer = {"issue": ref.url, "starting": False}
-    if router_service is None or issues is None or not router_service.switched(ref.repository):
-        return answer
-    key = (ref.repository, ref.number)
-    try:
-        read = await issues.refresh_issue_records([key], limit=1)
-    except Exception:  # noqa: BLE001 - the webhook and the backstop still start it
-        log.warning("filed issue %s could not be read back", ref.url, exc_info=True)
-        return answer
-    try:
-        record = issues.cached_issues([key]).get(key) if read else None
-    except Exception:  # noqa: BLE001 - the webhook and the backstop still start it
-        log.warning("filed issue %s could not be read from the cache", ref.url, exc_info=True)
-        return answer
-    labels = (record or {}).get("labels")
-    if (
-        not record
-        or str(record.get("state") or "").lower() != "open"
-        or record.get("is_pr")
-        or not isinstance(labels, list)
-        or not _changed_lately(record.get("updatedAt"))
-    ):
-        return answer
-    # Its assignee too: where another deck takes unassigned issues, one filed to nobody is
-    # that deck's, and ``starting`` must not say this one starts it (#4455).
-    answer["starting"] = router_service.note_filed(
-        ref.repository, ref.number, labels, assignee=assignee_of(record)
-    )
-    return answer
+    saved = get_state(request).remove_issue(session_key, ref, must_save=True)
+    return _issues_payload(session_key, saved)
 
 
 class CloseCheckRequest(BaseModel):
@@ -741,142 +706,6 @@ async def close_check(request: Request, body: CloseCheckRequest) -> dict:
     if not body.session_id or len(matches) != 1:
         return {"current": None}
     return {"current": matches[0] == current.key}
-
-
-class ReadyPressRequest(BaseModel):
-    repository: str
-    number: int | None = None
-    branch: str = ""
-    #: Identify the pressing chat for the ready notification.
-    session_token: str = ""
-
-
-class ReadyReceivedRequest(BaseModel):
-    repository: str
-    number: int
-    #: The heads the press's answer named: only their checklists are taken back.
-    heads: list[str] = []
-    session_token: str = ""
-
-
-#: How many of a repository's registered pull requests one ``gh pr ready`` re-reads at most.
-READY_PRESS_MAX = 4
-#: How long the answer waits for that re-read once the checklist is in (#4253); past it the
-#: read goes on, so the shim's own wait is never spent on it.
-READY_REFRESH_WAIT_S = 2.0
-#: The re-reads left running past ``READY_REFRESH_WAIT_S``, held so they are not collected.
-_READY_REFRESHES: set[asyncio.Task] = set()
-
-
-@router.post("/works/pr-ready")
-async def note_ready_press(request: Request, body: ReadyPressRequest) -> dict:
-    """A Work agent's ``gh pr ready`` on this host, told by the deck's ``gh`` shim (#3903).
-
-    GitHub's ready event can be dropped, and then the cached row still says draft, so the
-    Work router's backstop never looks at it. This re-reads the pull request's row from
-    GitHub at once, which wakes that backstop (``IssueResolver.on_pull_rows``). Only a pull
-    request a chat registered in a switched repository is read: the named one, or with no
-    number (``gh pr ready`` on a branch) the open registered one whose cached row has that
-    head branch. Only when no cached row names the branch is each open registered one read,
-    at most ``READY_PRESS_MAX``. Nothing the caller says is trusted but which pull request
-    to read.
-
-    A single named pull also triggers the router. Its checklist always goes
-    through the owning chat's queue. Older shims get an empty checklist field.
-    """
-    repository = body.repository.strip().lower()
-    answer: dict[str, Any] = {"repository": repository, "refreshed": 0, "checklist": ""}
-    router_service = getattr(request.app.state, "work_router", None)
-    issues = getattr(request.app.state, "issues", None)
-    if router_service is None or issues is None:
-        return answer
-    state = request.app.state.app_state
-    registered = sorted(
-        {
-            ref.identity
-            for refs in tuple(state.session_pull_requests.values())
-            for ref in refs
-            if ref.identity[0] == repository and body.number in (None, ref.number)
-        }
-    )
-    named = registered if body.number is not None else []
-    if body.number is None and registered:
-        try:
-            rows = issues.cached_pulls(registered)
-        except Exception:  # noqa: BLE001 - unreadable: every registered one is a candidate
-            rows = {}
-        registered = [
-            ref
-            for ref in registered
-            if str((rows.get(ref) or {}).get("state") or "open").lower() == "open"
-            and not (rows.get(ref) or {}).get("mergedAt")
-        ]
-        named = [
-            ref
-            for ref in registered
-            if body.branch and (rows.get(ref) or {}).get("headRefName") == body.branch
-        ]
-        # No cached row names the branch: every open one is re-read, none pressed for.
-        registered = named or registered
-    if not router_service.switched(repository):
-        # No project declares it: only a pull request of a Work in one that does (#5315).
-        run = [ref for ref in registered if router_service.runs_pull(*ref)]
-        for ref in registered:
-            if ref not in run:
-                log.info(
-                    "ready press on %s#%s left alone: no poller project declares its"
-                    " repository or its Work's",
-                    *ref,
-                )
-        registered, named = run, [ref for ref in named if ref in run]
-    if not registered:
-        return answer
-    pulls = registered[-READY_PRESS_MAX:]
-    refresh = asyncio.create_task(issues.refresh_pull_rows(pulls, limit=READY_PRESS_MAX))
-    _READY_REFRESHES.add(refresh)
-    refresh.add_done_callback(_READY_REFRESHES.discard)
-    caller = state.session_key_for_token(body.session_token) if body.session_token else None
-    if len(named) == 1 and caller is not None:
-        number = named[0][1]
-        try:
-            await router_service.ready_press(
-                repository, number, caller=state.chat_identity_key(caller)
-            )
-        except Exception:  # noqa: BLE001 - unknown: the router sends any checklist itself
-            log.warning("ready press on %s#%s not looked at", repository, number, exc_info=True)
-    await asyncio.wait({refresh}, timeout=READY_REFRESH_WAIT_S)
-    if refresh.done():
-        try:
-            answer["refreshed"] = refresh.result()
-        except Exception:  # noqa: BLE001 - the webhook and the backstop's other wakes remain
-            log.warning("ready press on %s could not be read back", repository, exc_info=True)
-    return answer
-
-
-@router.post("/works/pr-ready/received")
-async def note_ready_received(request: Request, body: ReadyReceivedRequest) -> dict:
-    """Compatibility endpoint for acknowledgments from an older shim."""
-    repository = body.repository.strip().lower()
-    router_service = getattr(request.app.state, "work_router", None)
-    state = request.app.state.app_state
-    caller = state.session_key_for_token(body.session_token) if body.session_token else None
-    if router_service is None or caller is None or not body.heads:
-        return {"taken": 0}
-    taken = await router_service.ready_received(
-        repository, body.number, body.heads, caller=state.chat_identity_key(caller)
-    )
-    return {"taken": int(taken or 0)}
-
-
-def _changed_lately(stamp: object) -> bool:
-    try:
-        when = datetime.fromisoformat(str(stamp or "").replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if when.tzinfo is None:
-        return False
-    # Either way round, so a clock a little ahead of GitHub's still counts it.
-    return abs(datetime.now(UTC).timestamp() - when.timestamp()) <= FILED_RECENT_S
 
 
 def _pull_request_ref(value: str) -> PullRequestRef:
@@ -922,7 +751,7 @@ async def put_session_pull_requests(
     # gets the chat's own Work and one already registered keeps its Work, or none if it was
     # registered before Works were recorded.
     if body.work_id or any(ref.identity not in before for ref in refs):
-        work = _pull_work(request, session_key, named, body.work_id)
+        work = _pull_work(request, named, body.work_id)
         refs = [
             ref
             if ref.identity in before and not body.work_id
@@ -931,14 +760,6 @@ async def put_session_pull_requests(
         ]
     session_key = named
     saved = state.set_pull_requests(session_key, refs, infer=not body.work_id)
-    _note_registered(
-        request,
-        [
-            ref
-            for ref in saved
-            if ref.identity not in before or before[ref.identity].work_id != ref.work_id
-        ],
-    )
     return _pull_requests_payload(session_key, saved)
 
 
@@ -951,14 +772,11 @@ async def add_session_pull_request(
     ref = _pull_request_ref(body.pull_request)
     known = {item.identity: item for item in get_state(request).pull_requests_for(named)}
     if body.work_id or not known.get(ref.identity, ref).work_id:
-        ref = dataclasses.replace(
-            ref, work_id=_pull_work(request, session_key, named, body.work_id)
-        )
+        ref = dataclasses.replace(ref, work_id=_pull_work(request, named, body.work_id))
     if body.fixes:
         await _note_shipped_fix(request, ref, known.get(ref.identity, ref), body.fixes)
     session_key = named
     saved = get_state(request).add_pull_request(session_key, ref, infer=not body.work_id)
-    _note_registered(request, [ref])
     return _pull_requests_payload(session_key, saved)
 
 
@@ -1009,33 +827,18 @@ async def _pull_state(ref: str) -> str:
     return str(raw.get("state") or "").upper() if isinstance(raw, dict) else ""
 
 
-def _pull_work(request: Request, session_key: str, chat_key: str, named: str) -> str:
+def _pull_work(request: Request, chat_key: str, named: str) -> str:
     """The Work a pull request this chat registers is for (#3392), or 409 saying why not.
 
-    The same answer the Work summary takes: the chat's Run, else the one Work it joined, else
-    the one it names among its own. A chat in no Work registers it for none; a chat in
+    The same rule as every report. A chat in no Work registers it for none; a chat in
     several is refused here, at registration, rather than later when it asks for a review.
     """
-    from ..work import WorkRef
-
-    wanted = named.strip()
-    if wanted and WorkRef.from_work_id(wanted) is None and IssueRef.parse(wanted) is None:
+    if named.strip() and not named_job(named):
         raise HTTPException(
             status_code=422,
             detail=f"work_id must be a Work id or owner/repo#number; got {named!r}",
         )
-    binding = _session_run(request, session_key, chat_key, work_id=wanted, required=False)
-    return binding.work_id if binding is not None else ""
-
-
-def _note_registered(request: Request, refs: list[PullRequestRef]) -> None:
-    """A registered pull request that already sits ready is reviewed now (#2895): its own
-    ready event may have come before this registration, when no Work owned it."""
-    router = getattr(request.app.state, "work_router", None)
-    if router is None:
-        return
-    for ref in refs:
-        router.note_registered(ref.repository, ref.number)
+    return report_job(request, chat_key, named, required=False)
 
 
 @router.delete("/sessions/{session_key}/pull-requests")
@@ -1054,7 +857,15 @@ async def delete_session_pull_request(
 # while new writes are session-authored and persist until explicitly deleted.
 
 
-class SessionTitleRequest(BaseModel):
+def _refuse_long_title(title: str, limit: int) -> None:
+    if len(title) > limit:
+        raise HTTPException(
+            status_code=422,
+            detail=f"title is longer than {limit} characters (it has {len(title)}); not saved",
+        )
+
+
+class SessionTitleRequest(AgentBody):
     title: str
 
 
@@ -1082,12 +893,15 @@ async def put_session_title(
     request: Request, session_key: str, body: SessionTitleRequest
 ) -> dict:
     session_key, session = resolve_chat_key(request, session_key)
-    title = normalize_agent_title(session, body.title)
+    title = normalize_agent_title(session, body.title, cut=False)
     if title is None:
         raise HTTPException(status_code=422, detail="title must not be empty")
+    _refuse_long_title(title, MAX_TITLE_CHARS)
     # Nothing reads the signature back; a chat not scanned yet has no prompts to sign.
     signature = title_evidence_signature(session) if session is not None else ""
-    get_state(request).set_generated_title(session_key, title, signature, source="agent")
+    get_state(request).set_generated_title(
+        session_key, title, signature, source="agent", must_save=True
+    )
     return _title_payload(request, session_key)
 
 
@@ -1099,26 +913,25 @@ async def delete_session_title(request: Request, session_key: str) -> dict:
     one, exactly as the PUT above refuses to overwrite it.
     """
     session_key, _session = resolve_chat_key(request, session_key)
-    get_state(request).clear_generated_title(session_key)
+    get_state(request).clear_generated_title(session_key, must_save=True)
     return _title_payload(request, session_key)
 
 
 # --- Work resolution --------------------------------------------------------
 # The Work's agent writes its Work's summary (#2328): the background and the problem after its
-# first look at the issue (#3928), the whole record before review. The
-# Work and Run are the deck's own answer for this chat (its latest Run binding, as by-token
-# reports them), never something the caller types, and every write replaces the Work's one
+# first look at the issue (#3928), the whole record before review. The Work is one of the
+# chat's own (``report_job``), never just what the caller types, and every write replaces its one
 # record, so a retried or later write never leaves a duplicate or stale summary behind.
 
 
-class WorkResolutionRequest(BaseModel):
+class WorkResolutionRequest(AgentBody):
     problem: str
     # Written early, the parts not known yet are left empty (#3928); only the problem is required.
     background: str = ""
     solution: str = ""
     rationale: str = ""
     correctness: str = ""
-    # Which Work, for a chat with no Run that joined several (#2552).
+    # Which Work, for a chat in several (#2552).
     work_id: str = ""
 
 
@@ -1142,79 +955,12 @@ def _resolution_payload(work_id: str, resolution: Any) -> dict:
     }
 
 
-def _session_run(
-    request: Request, *keys: str, work_id: str = "", required: bool = True
-) -> Any:
-    """The Run this chat most recently joined, else the one Work it joined itself, else 409.
-
-    ``keys`` are the leg the caller named and the chat's working leg, in that order: the
-    binding was made on whichever leg the delivery reached. Not ``required``, a chat in no
-    Work at all answers ``None`` rather than 409.
-    """
-    from ..work import WorkRef
-
-    # Named in a write's body, or as ``?work_id=`` where a route has no body (GET, DELETE).
-    wanted = (work_id or request.query_params.get("work_id") or "").strip()
-    named = WorkRef.from_work_id(wanted)
-    if named is None and (issue := IssueRef.parse(wanted)) is not None:
-        named = WorkRef.from_issue(issue)  # ``owner/repo#n`` names its Work too (#3392)
-    wanted = named.work_id if named is not None else wanted  # one spelling per issue
-    latest_run = getattr(getattr(get_state(request), "db", None), "latest_session_run", None)
-    binding = None
-    for key in dict.fromkeys(keys):
-        binding = latest_run(key) if latest_run is not None else None
-        if binding is not None:
-            break
-
-    # The same Works by-token lists, so the three asks agree (#3392).
-    joined = list(_joined_works(request, keys[-1]))
-    if binding is not None and binding.work_id:
-        # A Run binding never ends, so a chat that finished its Run and took on another Work
-        # by its own act may name that one, outside the Run (#3392); and once it is in
-        # several, it must name one rather than fall back on the Run's.
-        joined = list(dict.fromkeys([binding.work_id, *joined]))
-        if wanted == binding.work_id or (not wanted and len(joined) == 1):
-            return binding
-        if wanted and wanted not in joined:
-            raise HTTPException(
-                status_code=409, detail=f"this chat's Run is for {binding.work_id}, not {wanted}"
-            )
-    # A chat no Run reached, such as a person's rescue chat, may still write for a Work it
-    # joined by its own saved act (#2552). Only one: a chat in several names which, and may
-    # only name one of its own — never a Work it merely typed.
-    if wanted and wanted not in joined:
-        raise HTTPException(status_code=409, detail=f"this chat is not part of {wanted}")
-    if wanted or len(joined) == 1:
-        return _OwnWork(wanted or joined[0])
-    if joined:
-        raise HTTPException(
-            status_code=409,
-            detail="this chat is part of several Works; name one as work_id: "
-            + ", ".join(sorted(joined)),
-        )
-    if not required:
-        return None
-    raise HTTPException(
-        status_code=409,
-        detail="this chat is not part of any Work's Run; register the Work's issue with "
-        "POST /api/sessions/<key>/issues first",
-    )
-
-
-@dataclasses.dataclass(frozen=True)
-class _OwnWork:
-    """A Work a chat joined without a Run: it writes under no Run id."""
-
-    work_id: str
-    run_id: str = ""
-
-
 @router.get("/sessions/{session_key}/work-resolution")
 async def get_work_resolution(request: Request, session_key: str) -> dict:
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    binding = _session_run(request, session_key, session.key)
-    resolution = get_control_db(request).work_resolution(binding.work_id)
-    return _resolution_payload(binding.work_id, resolution)
+    chat_key, _session = resolve_chat_key(request, session_key)
+    work_id = report_job(request, chat_key)
+    resolution = get_control_db(request).work_resolution(work_id)
+    return _resolution_payload(work_id, resolution)
 
 
 @router.put("/sessions/{session_key}/work-resolution")
@@ -1229,8 +975,8 @@ async def put_work_resolution(
         normalize_part,
     )
 
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    binding = _session_run(request, session_key, session.key, work_id=body.work_id)
+    chat_key, _session = resolve_chat_key(request, session_key)
+    work_id = report_job(request, chat_key, body.work_id)
     try:
         parts = {
             name: normalize_part(name, getattr(body, name), required=name == "problem")
@@ -1240,9 +986,7 @@ async def put_work_resolution(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         stored = get_control_db(request).set_work_resolution(
-            WorkResolution(
-                binding.work_id, run_id=binding.run_id, session_key=session.key, **parts
-            ),
+            WorkResolution(work_id, session_key=chat_key, **parts),
             limit=AGENT_WRITES,
         )
     except ResolutionRefused as exc:
@@ -1253,7 +997,7 @@ async def put_work_resolution(
     from .work_view import WORK_INPUTS_TOPIC
 
     get_state(request).bus.publish(WORK_INPUTS_TOPIC)
-    payload = _resolution_payload(binding.work_id, stored)
+    payload = _resolution_payload(work_id, stored)
     if stored.writes >= AGENT_WRITES:
         # Said on the write that uses the last one up, so the next is not tried and wasted.
         payload["note"] = (
@@ -1274,19 +1018,24 @@ PERSON_STEPS_MAX = 10
 PERSON_STEP_CHARS = 300
 
 
-class PersonStepsRequest(BaseModel):
+class PersonStepsRequest(AgentBody):
     steps: list[str] = []
     questions: list[str] = []
-    work_id: str = ""  # as on the resolution: which Work, for a Run-less chat in several
+    work_id: str = ""  # as on the resolution: which Work, for a chat in several
 
 
 def _person_items(items: list[str], name: str) -> list[str]:
     kept = [" ".join(item.split()) for item in items if item.strip()]
     if len(kept) > PERSON_STEPS_MAX:
-        raise HTTPException(status_code=422, detail=f"at most {PERSON_STEPS_MAX} {name}")
-    if any(len(item) > PERSON_STEP_CHARS for item in kept):
         raise HTTPException(
-            status_code=422, detail=f"each of {name} at most {PERSON_STEP_CHARS} characters"
+            status_code=422, detail=f"at most {PERSON_STEPS_MAX} {name} (got {len(kept)})"
+        )
+    longest = max(map(len, kept), default=0)
+    if longest > PERSON_STEP_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"each of {name} at most {PERSON_STEP_CHARS} characters"
+            f" (the longest has {longest})",
         )
     return kept
 
@@ -1294,12 +1043,12 @@ def _person_items(items: list[str], name: str) -> list[str]:
 async def _store_person_steps(
     request: Request, session_key: str, body: PersonStepsRequest
 ) -> dict:
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    binding = _session_run(request, session_key, session.key, work_id=body.work_id)
+    chat_key, _session = resolve_chat_key(request, session_key)
+    work_id = report_job(request, chat_key, body.work_id)
     steps = _person_items(body.steps, "steps")
     questions = _person_items(body.questions, "questions")
-    chat_id = get_state(request).chat_identity_key(session.key)
-    if not get_control_db(request).set_person_steps(binding.work_id, chat_id, steps, questions):
+    chat_id = get_state(request).chat_identity_key(chat_key)
+    if not get_control_db(request).set_person_steps(work_id, chat_id, steps, questions):
         raise HTTPException(status_code=503, detail="the steps could not be stored")
     service = getattr(request.app.state, "work_overview", None)
     if service is not None:
@@ -1307,21 +1056,26 @@ async def _store_person_steps(
             await service.refresh()
         except Exception:  # noqa: BLE001 -- stored; the next pass shows it
             log.exception("work overview refresh after person steps failed")
-    return {"work_id": binding.work_id, "steps": steps, "questions": questions}
+    return {"work_id": work_id, "steps": steps, "questions": questions}
 
 
 @router.get("/sessions/{session_key}/person-steps")
 async def get_person_steps(request: Request, session_key: str) -> dict:
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    binding = _session_run(request, session_key, session.key)
-    steps, questions = get_control_db(request).person_steps().get(binding.work_id, ((), ()))
-    return {"work_id": binding.work_id, "steps": list(steps), "questions": list(questions)}
+    chat_key, _session = resolve_chat_key(request, session_key)
+    work_id = report_job(request, chat_key)
+    steps, questions = get_control_db(request).person_steps().get(work_id, ((), ()))
+    return {"work_id": work_id, "steps": list(steps), "questions": list(questions)}
 
 
 @router.put("/sessions/{session_key}/person-steps")
 async def put_person_steps(
     request: Request, session_key: str, body: PersonStepsRequest
 ) -> dict:
+    if not body.model_fields_set & {"steps", "questions"}:
+        raise HTTPException(
+            status_code=422,
+            detail="give steps or questions; an empty list clears them. Nothing was saved.",
+        )
     return await _store_person_steps(request, session_key, body)
 
 
@@ -1339,10 +1093,10 @@ async def delete_person_steps(request: Request, session_key: str, work_id: str =
 # check found.
 
 
-class LiveCheckRequest(BaseModel):
+class LiveCheckRequest(AgentBody):
     result: str
     note: str = ""
-    work_id: str = ""  # as on the resolution: which Work, for a Run-less chat in several
+    work_id: str = ""  # as on the resolution: which Work, for a chat in several
 
 
 def _live_check_payload(work_id: str, check: Any) -> dict:
@@ -1361,33 +1115,29 @@ def _live_check_payload(work_id: str, check: Any) -> dict:
 
 @router.get("/sessions/{session_key}/live-check")
 async def get_live_check(request: Request, session_key: str) -> dict:
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    binding = _session_run(request, session_key, session.key)
-    return _live_check_payload(
-        binding.work_id, get_control_db(request).work_live_check(binding.work_id)
-    )
+    chat_key, _session = resolve_chat_key(request, session_key)
+    work_id = report_job(request, chat_key)
+    return _live_check_payload(work_id, get_control_db(request).work_live_check(work_id))
 
 
 @router.put("/sessions/{session_key}/live-check")
 async def put_live_check(request: Request, session_key: str, body: LiveCheckRequest) -> dict:
     from ..work_resolution import ResolutionError, normalize_live_check
 
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    binding = _session_run(request, session_key, session.key, work_id=body.work_id)
+    chat_key, _session = resolve_chat_key(request, session_key)
+    work_id = report_job(request, chat_key, body.work_id)
     try:
         result, note = normalize_live_check(body.result, body.note)
     except ResolutionError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    stored = get_control_db(request).set_work_live_check(
-        binding.work_id, result, note, session.key
-    )
+    stored = get_control_db(request).set_work_live_check(work_id, result, note, chat_key)
     if stored is None:
         raise HTTPException(status_code=503, detail="the live check could not be stored")
     from .routes_controller import wake_controller
 
-    await wake_controller(request, binding.work_id)
+    await wake_controller(request, work_id)
     await _refresh_works(request)
-    return _live_check_payload(binding.work_id, stored)
+    return _live_check_payload(work_id, stored)
 
 
 # --- Work title -----------------------------------------------------------
@@ -1397,9 +1147,9 @@ async def put_live_check(request: Request, session_key: str, body: LiveCheckRequ
 # which one shows. The GitHub issue is never renamed.
 
 
-class WorkTitleRequest(BaseModel):
+class WorkTitleRequest(AgentBody):
     title: str
-    work_id: str = ""  # as on the resolution: which Work, for a Run-less chat in several
+    work_id: str = ""  # as on the resolution: which Work, for a chat in several
 
 
 def _work_title_payload(request: Request, work_id: str) -> dict:
@@ -1428,33 +1178,34 @@ async def _refresh_works(request: Request) -> None:
 @router.get("/sessions/{session_key}/work-title")
 async def get_work_title(request: Request, session_key: str) -> dict:
     chat_key, _session = resolve_chat_key(request, session_key)
-    binding = _session_run(request, session_key, chat_key)
-    return _work_title_payload(request, binding.work_id)
+    work_id = report_job(request, chat_key)
+    return _work_title_payload(request, work_id)
 
 
 @router.put("/sessions/{session_key}/work-title")
 async def put_work_title(request: Request, session_key: str, body: WorkTitleRequest) -> dict:
-    from ..work_resolution import normalize_title
+    from ..work_resolution import MAX_TITLE, normalize_title
 
     chat_key, _session = resolve_chat_key(request, session_key)
-    binding = _session_run(request, session_key, chat_key, work_id=body.work_id)
+    work_id = report_job(request, chat_key, body.work_id)
+    _refuse_long_title(" ".join(body.title.split()), MAX_TITLE)
     title = normalize_title(body.title)
     if not title:
         raise HTTPException(status_code=422, detail="title must not be empty")
-    if not get_control_db(request).set_work_agent_title(binding.work_id, title, chat_key):
+    if not get_control_db(request).set_work_agent_title(work_id, title, chat_key):
         raise HTTPException(status_code=503, detail="the Work title could not be stored")
     await _refresh_works(request)
-    return _work_title_payload(request, binding.work_id)
+    return _work_title_payload(request, work_id)
 
 
 @router.delete("/sessions/{session_key}/work-title")
 async def delete_work_title(request: Request, session_key: str) -> dict:
     chat_key, _session = resolve_chat_key(request, session_key)
-    binding = _session_run(request, session_key, chat_key)
-    if not get_control_db(request).set_work_agent_title(binding.work_id, "", chat_key):
+    work_id = report_job(request, chat_key)
+    if not get_control_db(request).set_work_agent_title(work_id, "", chat_key):
         raise HTTPException(status_code=503, detail="the Work title could not be stored")
     await _refresh_works(request)
-    return _work_title_payload(request, binding.work_id)
+    return _work_title_payload(request, work_id)
 
 
 # --- session attention ----------------------------------------------------
@@ -1463,7 +1214,7 @@ async def delete_work_title(request: Request, session_key: str) -> dict:
 # current user turn.
 
 
-class SessionAttentionRequest(BaseModel):
+class SessionAttentionRequest(AgentBody):
     state: Literal["waiting", "finished"]
 
 
@@ -1490,7 +1241,7 @@ async def put_session_attention(
 ) -> dict:
     _account, _session, _provider = resolve_current_leg(request, session_key)
     session_key = _session.key
-    get_state(request).set_attention_report(session_key, body.state)
+    get_state(request).set_attention_report(session_key, body.state, must_save=True)
     return _attention_payload(request, session_key)
 
 
@@ -1498,7 +1249,7 @@ async def put_session_attention(
 async def delete_session_attention(request: Request, session_key: str) -> dict:
     _account, _session, _provider = resolve_current_leg(request, session_key)
     session_key = _session.key
-    get_state(request).clear_attention_report(session_key)
+    get_state(request).clear_attention_report(session_key, must_save=True)
     return _attention_payload(request, session_key)
 
 
@@ -1638,7 +1389,7 @@ async def delete_session_restart_nudge(request: Request, session_key: str) -> di
 # told of that no longer needs the owner leaves the chat a pending note, waking nothing (#4358).
 
 
-class WakeOnRequest(BaseModel):
+class WakeOnRequest(AgentBody):
     pull_request: str | None = None
     review: str | None = None
     commit: str | None = None
@@ -1757,6 +1508,7 @@ async def post_session_wake_on(
         )
     except WakeRequestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    service.look_now(registered)
     return {
         **_wake_on_payload(request, session_key, service),
         **seen,
@@ -1764,17 +1516,22 @@ async def post_session_wake_on(
     }
 
 
+@router.delete("/sessions/{session_key}/wake-on/{id}")
 @router.delete("/sessions/{session_key}/wake-on")
 async def delete_session_wake_on(
     request: Request, session_key: str, id: str | None = None
 ) -> dict:
-    """Cancel one wait by ``id``, or every wait this chat holds when none is given."""
+    """Cancel one wait by ``id``, as ``?id=`` or at the end of the address, or every
+    wait this chat holds when none is given."""
     session_key, _session = resolve_chat_key(request, session_key)
     service = _wake_on_service(request)
     chat_id = get_state(request).chat_identity_key(session_key)
     held = [item.id for item in service.registry.for_chat(chat_id)]
     if id is not None and id not in held:
-        raise HTTPException(status_code=404, detail="no such wait on this chat")
+        raise HTTPException(
+            status_code=404,
+            detail=f"no such wait on this chat, which holds: {', '.join(held) or 'none'}",
+        )
     service.registry.remove([id] if id is not None else held, outcome="cancelled")
     return _wake_on_payload(request, session_key, service)
 
@@ -1820,6 +1577,7 @@ class DeckBugBody(BaseModel):
     observed: str = ""
     pull_request: str = ""
     head: str = ""
+    work_id: str = ""  # as on the resolution: which Work, for a chat in several
 
 
 async def _deck_bug_body(request: Request) -> DeckBugBody:
@@ -1855,14 +1613,12 @@ async def post_session_deck_bug(request: Request, session_key: str) -> dict:
     label. Only the report itself runs in a thread: its lock is held across a small file write.
     A chat with a pull request names it or its head, the evidence a report needs.
     """
-    from .. import deck_bug, issue_post
+    from .. import deck_bug
 
     session_key, _session = resolve_chat_key(request, session_key)
     body = await _deck_bug_body(request)
     state = get_state(request)
-    work = issue_post.issue_post_target(state, session_key)
-    if work is None:
-        raise HTTPException(status_code=409, detail="this chat is in no Work, or in several")
+    work_id = report_job(request, session_key, body.work_id)
     registered = state.pull_requests_for(session_key)
     if registered and not (body.pull_request or body.head):
         raise HTTPException(
@@ -1889,7 +1645,7 @@ async def post_session_deck_bug(request: Request, session_key: str) -> dict:
     try:
         answer = await asyncio.to_thread(
             deck_bug.report,
-            limiter, _deck_bug_board(request), session_key=session_key, work_id=work.work_id,
+            limiter, _deck_bug_board(request), session_key=session_key, work_id=work_id,
             topic=body.topic, expected=body.expected, observed=body.observed,
             pull_request=pull, head=body.head,
             revision=str(getattr(request.app.state, "revision", None) or ""),

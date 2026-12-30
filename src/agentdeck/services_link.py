@@ -37,16 +37,14 @@ ERRORS: dict[str, type[Exception]] = {"ValueError": ValueError}
 WORK_INPUTS = "work_inputs"  # the release store, a re-read issue: the Work cards rebuild
 REVIEWS = "reviews"  # a review history event: the review chips
 SCHEDULED = "scheduled"  # a message stored for a chat: the delivery loop wakes
-WAKE_ON = "wake_on"  # a wake-on wait added or answered: the web's deadlines re-plan
-KINDS = frozenset({WORK_INPUTS, REVIEWS, SCHEDULED, WAKE_ON})
+MESSAGES = "messages"  # the owner's messages were read on: an open Messages tab looks again
+KINDS = frozenset({WORK_INPUTS, REVIEWS, SCHEDULED, MESSAGES})
 
 #: How long a call waits for the socket to come back before it says the service is restarting.
 CONNECT_WAIT_S = 10.0
 #: How long a call waits for its answer. A verdict's GitHub reads and merge took 7 to 30 s
 #: (#2963), and the services process records it even when the web stops waiting.
 CALL_TIMEOUT_S = 60.0
-#: How long the web holds a New work filing's starts at most, should it never let go (#3590).
-FILING_HOLD_S = 300.0
 
 RESTARTING_TEXT = "The merge service is restarting; try again in a moment."
 UNCERTAIN_TEXT = (
@@ -110,7 +108,14 @@ class SocketTransport:
     def _http(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
-                transport=self._transport or httpx.AsyncHTTPTransport(uds=str(self._path())),
+                transport=self._transport
+                or httpx.AsyncHTTPTransport(
+                    uds=str(self._path()),
+                    # Dropped well before the services process drops it, at 5 seconds as httpx
+                    # does: a call sent at that moment was lost with "Server disconnected
+                    # without sending a response" (#6699), as on the runtime's socket (#2662).
+                    limits=httpx.Limits(keepalive_expiry=2.0),
+                ),
                 base_url="http://agentdeck-services",
                 timeout=httpx.Timeout(CALL_TIMEOUT_S, connect=2.0),
             )
@@ -153,59 +158,6 @@ class SocketTransport:
             await client.aclose()
 
 
-class InProcessTransport:
-    """Calls the services built inside this process, through the same ``call`` the socket runs."""
-
-    def __init__(self, services) -> None:
-        self.services = services
-
-    async def call(self, target: str, method: str, args: Iterable, kwargs: dict) -> Any:
-        return await self.services.call(target, method, list(args), dict(kwargs))
-
-    async def aclose(self) -> None:
-        return None
-
-
-class Later:
-    """The calls a synchronous caller cannot wait on, sent in order in the background.
-
-    A star, a registration, a filing hold: each is best effort, and something else catches up
-    when one is lost (the next join honours a star, the backstop finds a ready head).
-    """
-
-    def __init__(self, transport) -> None:
-        self._transport = transport
-        self._queue: asyncio.Queue | None = None
-        self._task: asyncio.Task | None = None
-
-    def send(self, target: str, method: str, *args: Any, **kwargs: Any) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            log.warning("services call %s.%s dropped: no event loop", target, method)
-            return
-        if self._queue is None:
-            self._queue = asyncio.Queue()
-        self._queue.put_nowait((target, method, args, kwargs))
-        if self._task is None or self._task.done():
-            self._task = loop.create_task(self._drain(), name="services-later")
-
-    async def _drain(self) -> None:
-        assert self._queue is not None
-        while not self._queue.empty():
-            target, method, args, kwargs = self._queue.get_nowait()
-            try:
-                await self._transport.call(target, method, args, kwargs)
-            except Exception as exc:  # noqa: BLE001 -- best effort; logged
-                log.warning("services call %s.%s not made: %s", target, method, exc)
-
-    async def flush(self) -> None:
-        task = self._task
-        if task is not None:
-            with contextlib.suppress(Exception):
-                await task
-
-
 # --- the changes the services process announces ---
 
 
@@ -228,13 +180,11 @@ class ServicesFollower:
         *,
         state,
         scheduled_messages,
-        wake_on,
         enabled: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._state = state
         self._scheduled = scheduled_messages
-        self._wake_on = wake_on
         self._socket_path = socket_path
         # ``[services] enabled = false``: nothing is expected on the socket, so nothing is said.
         self.enabled = enabled
@@ -317,12 +267,11 @@ class ServicesFollower:
         from .state import REVIEWS_TOPIC
         from .web.work_view import WORK_INPUTS_TOPIC
 
-        if WAKE_ON in kinds and self._wake_on is not None:
-            # A stale registry re-reads, which re-plans the web's deadlines.
-            self._wake_on.registry.all()
         if SCHEDULED in kinds and self._scheduled is not None:
             self._scheduled.note_stored()
+        if MESSAGES in kinds:
+            self._state.bus.publish(MESSAGES)
         if REVIEWS in kinds:
             self._state.bus.publish(REVIEWS_TOPIC)
-        if kinds & {WORK_INPUTS, WAKE_ON, REVIEWS}:
+        if kinds & {WORK_INPUTS, REVIEWS}:
             self._state.bus.publish(WORK_INPUTS_TOPIC)

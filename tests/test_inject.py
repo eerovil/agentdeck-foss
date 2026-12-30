@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import contextlib
-import html
 import json
 import logging
 import os
@@ -17,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import uvicorn
 from conftest import async_playwright, resized, wait_until
+from deck_chat_guide import guide_holds
 from httpx import ASGITransport, AsyncClient
 from playwright.async_api import expect
 from starlette.datastructures import FormData, Headers, UploadFile
@@ -39,6 +39,7 @@ from agentdeck.models import (
     InjectResult,
     InteractionOption,
     InteractionQuestion,
+    IssueRef,
     PendingInteraction,
     Session,
     SessionStatus,
@@ -63,6 +64,7 @@ from agentdeck.providers.codex.transcripts import last_turn_complete
 from agentdeck.quota_retry import message_for
 from agentdeck.session_secrets import IssuedSecret
 from agentdeck.web.render import SESSION_FRAGMENTS_BY_NAME, SessionView, chat_time
+from agentdeck.web.static_files import stylesheet as compiled_css
 from agentdeck.web.uploads import (
     UploadError,
     cleanup_uploaded_files,
@@ -1651,14 +1653,10 @@ async def test_session_sse_observes_before_rendering_transcript_event(tmp_path, 
     async def fake_last_event(account, session):
         return None
 
-    # The 🔊 reply being written (#4543) follows the lines, as JSON in an attribute.
-    draft = {"message_id": "msg_1", "text": '🔊 Say "hi" & <go>.', "voice": "first"}
-
     provider = PROVIDERS["codex"]
     monkeypatch.setattr(provider, "transcript_cursor", fake_cursor)
     monkeypatch.setattr(provider, "read_transcript", fake_read)
     monkeypatch.setattr(provider, "last_event", fake_last_event)
-    monkeypatch.setattr(provider, "draft", lambda account, session_id: draft)
 
     class FakeRequest:
         def __init__(self, application):
@@ -1674,19 +1672,9 @@ async def test_session_sse_observes_before_rendering_transcript_event(tmp_path, 
         # usage and the chat's Deckhand section, then the transcript: no stream sends
         # the old Deckhand panel (#2256), a chat list (#2603) or the done bar (#2599).
         chunks = [await asyncio.wait_for(stream.__anext__(), timeout=2) for _ in range(3)]
-        sent_draft = ""
-        for _ in range(10):
-            sent_draft = await asyncio.wait_for(stream.__anext__(), timeout=2)
-            if sent_draft.startswith("event: draft\n"):
-                break
     finally:
         await stream.aclose()
 
-    assert sent_draft.startswith("event: draft\n")
-    payload = sent_draft.split("data: ", 1)[1].strip()
-    assert "<go>" not in payload and '"hi"' not in payload
-    attribute = payload.split('data-draft="', 1)[1].split('"', 1)[0]
-    assert json.loads(html.unescape(attribute)) == draft
     transcript = chunks[2]
     assert "event: transcript" in transcript
     assert "id: 10" in transcript
@@ -1936,9 +1924,6 @@ def _web_app(
         accounts=[AccountConfig(provider="codex", label="test", config_dir=str(tmp_path))],
     )
     app = create_app(config)
-    # Voice mode's words wait for the fast agent, as the tests of its answers need
-    # (#4924); `test_voice_mode_sends_clear_words_without_the_fast_agent` turns it on.
-    app.state.templates.env.globals["voice_skip_clear"] = False
     session = Session(
         "codex:test:sid",
         "codex:test",
@@ -2530,6 +2515,7 @@ async def test_session_transcript_json_exposes_complete_normalized_history(
     assert response.headers["cache-control"] == "no-cache"
     chat_id = app.state.app_state.sessions["codex:test:sid"].chat_id
     assert chat_id is not None
+    guide_holds("GET /sessions/<key>/transcript.json", response.json())
     assert response.json() == {
         "session_key": "codex:test:sid",
         "account_key": "codex:test",
@@ -3609,7 +3595,7 @@ async def test_continue_chat_control_fits_desktop_and_mobile(tmp_path, monkeypat
         detail = await client.get("/sessions/codex:test:sid")
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
     stack_script = (static_dir / "mobile_session_stack.js").read_text()
     layouts = []
     async with async_playwright() as playwright:
@@ -4047,6 +4033,8 @@ async def test_the_same_answer_sent_twice_is_held_once(tmp_path, monkeypatch):
 
     assert repeat.status_code == 200
     assert len(_held_rows(app)) == 1
+    _restarting_box(app, monkeypatch, replace(_box(secret=True, questions=("key",)), id="new"))
+    assert (await _answer(app, data)).status_code == 200
 
 
 async def test_a_different_answer_to_a_held_question_is_refused_not_acknowledged(
@@ -4067,37 +4055,6 @@ async def test_a_different_answer_to_a_held_question_is_refused_not_acknowledged
     other_tab = await _answer(app, {"interaction_id": "tok-1", "other__q1": "no"})
 
     assert other_tab.status_code == 409
-
-
-async def test_a_voice_answer_sent_twice_is_held_once(tmp_path, monkeypatch):
-    app = _web_app(tmp_path, max_message_chars=1000)
-    _restarting_box(app, monkeypatch, _box())
-    data = {"interaction_id": "tok-1", "other__q1": "yes", "voice_answer": "en"}
-
-    await _answer(app, data)
-    repeat = await _answer(app, data)
-
-    assert repeat.status_code == 200
-    (row,) = _held_rows(app)
-    assert row.interaction_answer.answers["q1"][0].startswith("yes\n\n")
-
-
-async def test_spoken_words_that_picked_nothing_sent_twice_are_held_once(tmp_path, monkeypatch):
-    """#4927: the held copy is wrapped as no choice; the repeat still matches it."""
-    from agentdeck.voice_mode import free_answer
-
-    app = _web_app(tmp_path, max_message_chars=1000)
-    box = _box()
-    question = replace(box.questions[0], options=(InteractionOption("Yes"),))
-    _restarting_box(app, monkeypatch, replace(box, questions=(question,)))
-    data = {"interaction_id": "tok-1", "other__q1": "what do you think", "voice_free": "q1"}
-
-    await _answer(app, data)
-    repeat = await _answer(app, data)
-
-    assert repeat.status_code == 200
-    (row,) = _held_rows(app)
-    assert row.interaction_answer.answers["q1"] == [free_answer("what do you think")]
 
 
 async def test_an_answer_to_a_closed_question_during_a_restart_is_still_refused(
@@ -4133,10 +4090,58 @@ async def test_a_secret_answer_is_never_held(tmp_path, monkeypatch):
 
     refused = await _answer(app, {"interaction_id": "tok-1", "other__q1": "hunter2"})
 
-    assert refused.status_code == 503
-    assert "send it again in a minute" in refused.text
+    assert refused.status_code == 422
+    assert "Stop the chat first" in refused.text
     assert _held_rows(app) == ()
     assert forgotten == []
+
+
+@pytest.mark.parametrize("route", ["api", "epic"])
+async def test_mixed_secret_box_refuses_even_partial_answers(tmp_path, monkeypatch, route):
+    from agentdeck.providers import PROVIDERS
+
+    app = _web_app(tmp_path, max_message_chars=1000)
+    box = _box(questions=("public", "private"))
+    box = replace(box, questions=(box.questions[0], replace(box.questions[1], secret=True)))
+    provider = PROVIDERS["codex"]
+    monkeypatch.setattr(provider, "pending_interaction", lambda *_: box)
+    state = app.state.app_state
+    session = state.sessions["codex:test:sid"]
+    state.update_session(
+        replace(session, capabilities=session.capabilities | {Capability.INTERACT})
+    )
+    if route == "epic":
+        response = await _answer(
+            app,
+            {
+                "interaction_id": box.id,
+                "epic_target": ["parent", "step", "chat", "leg", session.key],
+                "other__private": "pw-test",
+            },
+        )
+    else:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                f"/api/sessions/{session.key}/interaction",
+                json={
+                    "interaction_id": box.id,
+                    "answers": {"public": "yes"},
+                    "decision": "decline",
+                },
+            )
+            malformed = await client.post(
+                f"/api/sessions/{session.key}/interaction",
+                json={"interaction_id": box.id, "answers": {"private": {"value": "pw-test"}}},
+            )
+        assert malformed.status_code == 422
+        assert "pw-test" not in malformed.text
+    if route == "epic":
+        assert response.status_code == 409
+    else:
+        assert response.status_code == 422
+        assert "Stop the chat first, then send it with /secret NAME VALUE" in response.text
+    assert not app.state.db._query("SELECT * FROM question_answer_claims")
+    assert _held_rows(app) == ()
 
 
 async def test_a_permission_prompt_and_a_dismissal_name_what_was_decided(tmp_path, monkeypatch):
@@ -4393,11 +4398,23 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     monkeypatch.setattr(provider, "answer_interaction", slow)
     assert (await _answer(app, {**form, "other__q1": "other"})).status_code == 409
 
-    # A secret is never written down, so it makes no claim.
+    # Codex logs even a secret answer. A repeated refusal never reaches it.
     box["now"] = replace(_box(secret=True), id="tok-4")
-    for value in ("pw-one", "pw-two"):
-        answer = await _answer(app, {"interaction_id": "tok-4", "other__q1": value})
-        assert answer.status_code == 200
+    before_secret = list(sent)
+    values = ("pw-one", "pw-two")
+    attempts = await asyncio.gather(
+        *(_answer(app, {"interaction_id": "tok-4", "other__q1": value}) for value in values)
+    )
+    for value, answer in zip(values, attempts, strict=True):
+        assert answer.status_code == 422
+        assert "Codex would write this into its log" in answer.text
+        assert value not in answer.text
+    assert sent == before_secret
+    box["now"] = replace(box["now"], kind="mcp_form", decisions=("accept", "decline"))
+    declined = await _answer(
+        app, {"interaction_id": "tok-4", "decision": "decline", "other__q1": "pw-unused"}
+    )
+    assert declined.status_code == 200 and sent == [*before_secret, {}]
     stored = app.state.db._conn.execute("SELECT answer FROM question_answer_claims").fetchall()
     assert not any("pw-" in row[0] for row in stored)
 
@@ -5869,7 +5886,7 @@ async def test_chats_page_controls_stay_visible_on_every_width(tmp_path):
         chats = await client.get("/chats")
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -7566,7 +7583,7 @@ async def test_question_while_mobile_list_open_keeps_the_list_usable_e2e(
     fragment = render_pending_interaction(app.state.templates, "codex:test:sid", question)
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    stylesheet = (static_dir / "app.css").read_text()
+    stylesheet = compiled_css(static_dir).decode()
     scripts = {
         "/static/" + name: (static_dir / name).read_text()
         for name in (
@@ -8138,7 +8155,7 @@ async def test_composer_buttons_keep_textarea_focus(tmp_path):
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     assets = {
-        "/static/app.css": ("text/css", (static_dir / "app.css").read_text()),
+        "/static/app.css": ("text/css", compiled_css(static_dir).decode()),
         "/static/htmx.min.js": (
             "text/javascript",
             (static_dir / "htmx.min.js").read_text(),
@@ -8240,7 +8257,7 @@ async def test_a_held_send_shows_its_waiting_bubble_at_mobile_width(
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     assets = {
-        "/static/app.css": ("text/css", (static_dir / "app.css").read_text()),
+        "/static/app.css": ("text/css", compiled_css(static_dir).decode()),
         "/static/htmx.min.js": (
             "text/javascript",
             (static_dir / "htmx.min.js").read_text(),
@@ -8383,7 +8400,7 @@ async def test_mobile_composer_hides_without_a_jump_while_another_box_is_typed_i
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     assets = {
-        "/static/app.css": ("text/css", (static_dir / "app.css").read_text()),
+        "/static/app.css": ("text/css", compiled_css(static_dir).decode()),
         "/static/mobile_session_stack.js": (
             "text/javascript",
             (static_dir / "mobile_session_stack.js").read_text(),
@@ -9255,7 +9272,7 @@ async def test_composer_controls_survive_repeated_sse_updates_on_desktop_and_mob
     scripts = {
         "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
         "/static/sse.js": (static_dir / "sse.js").read_text(),
-        "/static/app.css": (static_dir / "app.css").read_text(),
+        "/static/app.css": compiled_css(static_dir).decode(),
     }
     requests = []
 
@@ -10280,7 +10297,7 @@ async def test_a_delegated_child_never_starts_before_the_cutover_is_durable(
     state = second.state.app_state
     assert state.budget_db.work_backfill("delegated_work_cutover")
     work_id = "github_issue:eerovil/agentdeck#2207"
-    state.bind_session_run("codex:test:sid", work_id, "run-1")
+    state.add_issue("codex:test:sid", IssueRef("eerovil/agentdeck", 2207))
 
     result, delegation_id = await second.state.injector.start_delegation(
         account, provider, tmp_path, "review this", parent_session_id="codex:test:sid"
@@ -10294,9 +10311,10 @@ async def test_a_delegated_child_never_starts_before_the_cutover_is_durable(
     assert calls == ["review this"]
 
     child = "codex:test:child-thread"
-    runs = state.budget_db.session_run_bindings(session_key=child)
-    assert [(r.work_id, r.run_id) for r in runs] == [(work_id, "run-1")]
-    assert [r.evidence for r in state.budget_db.session_work_bindings()] == ["run"]
+    bound = state.budget_db.session_work_bindings()
+    assert [(r.session_key, r.work_id, r.evidence) for r in bound] == [
+        (child, work_id, "delegated")
+    ]
     # The legacy backfill does not take it: it was recorded after the cutover.
     assert state.backfill_delegated_work()["considered"] == 0
     await second.state.injector.stop()
@@ -10355,7 +10373,8 @@ async def test_rendered_composer_empties_on_send_and_refills_on_failure(tmp_path
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     requests = []
     release = [asyncio.Event(), asyncio.Event()]
-    statuses = [200, 500]
+    # Only a refusal gives the text back; after a 5xx it may have arrived (#6688).
+    statuses = [200, 409]
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -10385,9 +10404,9 @@ async def test_rendered_composer_empties_on_send_and_refills_on_failure(tmp_path
                 await release[index].wait()
                 await route.fulfill(
                     status=statuses[index],
-                    content_type="text/html",
+                    content_type="application/json" if index else "text/html",
                     headers={"X-AgentDeck-Action-State": "accepted"},
-                    body='<div id="inject-result"></div>',
+                    body='{"detail": "busy"}' if index else '<div id="inject-result"></div>',
                 )
             else:
                 await route.fulfill(status=204)

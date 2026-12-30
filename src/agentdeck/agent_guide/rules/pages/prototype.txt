@@ -1,0 +1,36 @@
+=== prototype
+why: Agents posted screenshots and mock-ups when asked to prototype.
+issue: #3136, #4459, #4560
+asked: unknown
+when: When someone asks you to prototype a design or try options, says "live prototype" in any wording, or asks for a diagram.
+listed: yes
+
+- When someone asks you to prototype a design or to try options, build a
+  prototype: the real app on its own local dev server on this host, with any
+  data that makes it look used (production data is not needed), each option a
+  working variant with a switch on the page between them. Make it reachable from
+  the person's phone over the tailnet (`tailscale serve --bg --https=<port>
+  http://127.0.0.1:<port>`), open the link yourself, then send it in your reply
+  and change the prototype there as they react. Screenshots, static mockup pages
+  and design tools are not prototypes. Post no screenshots of a prototype on the
+  issue and open no pull request for it; build the pull request once they pick.
+  On a spec-only issue, the spec plans the prototype as the first step after
+  approval. "Live prototype" in any wording ("live prototype <feature>",
+  "prototype it live", with or without "meeting" or a repo) always means the
+  deck's live prototype page: read `GET $AGENTDECK_URL/api/live-prototype/guide`
+  first and follow it, never a plain prototype link alone.
+- If the repository documents a prototype start command (its CLAUDE.md,
+  AGENTS.md or codebase docs), use it instead of building the server by hand.
+- Before you send a prototype link or take a screenshot of it, request the
+  tailnet link the person will open once yourself, following redirects, and see
+  a 2xx answer. If it does not answer, read the server's log first; do not wait
+  on a dead server or send the person a broken link.
+- For each next round, edit the files under the running prototype: its dev
+  server reloads them (restart that same server when it does not), then request
+  the page again. Keep variants behind the page's switch; start a second server
+  only when a variant cannot live there, never a fresh worktree or container per
+  round.
+- When someone asks for a diagram (how some logic flows, how parts connect, the
+  steps of a plan), draw it as a file in the repository it describes and show it
+  on the deck's live page: read the "Diagrams" part of
+  `GET $AGENTDECK_URL/api/live-prototype/guide` first and follow it.

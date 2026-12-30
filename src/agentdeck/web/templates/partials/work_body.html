@@ -9,6 +9,22 @@
   {#- The fresh build's choice of chat, sent once to a page drawn from the last pass (#5785). #}
   <div id="work-chat-choice" sse-swap="work-chat" hx-swap="innerHTML" hidden></div>
   {%- for name, html in sections if name != "more" %}
+  {%- if name == "people" %}
+  {%- if detail.threads_mark is not none %}
+  {#- Conversations with people (#6471). The stream only says that they moved; the page then
+      reads them itself, because only their owner may. `open` names what is unfolded. #}
+  <div id="work-people-list" hx-get="{{ threads_url }}" hx-trigger="load, sse:work-people" hx-include="#work-people-list input[name=open]" hx-swap="innerHTML"></div>
+  <div id="work-people-note" class="wt-away"></div>
+  <div class="nm-beside"><button type="button" class="chip" data-new-message-open="{{ detail.card.work_id }}">＋ New message</button>
+  <details class="wd-fold wt-connect">
+    <summary>Connect a conversation</summary>
+    <form hx-post="{{ threads_press_url }}/find" hx-include="unset" hx-trigger="submit, toggle from:closest details" hx-target="next .wt-results" hx-swap="innerHTML">
+      <input name="words" type="search" autocomplete="off" placeholder="Words, a name or a title" aria-label="Find a conversation">
+      <button type="submit">Find</button></form>
+    <div class="wt-results" aria-live="polite"></div>
+  </details></div>
+  {%- endif %}
+  {%- else %}
   <div class="work-sec" id="work-sec-{{ name }}" sse-swap="work-{{ name }}" hx-swap="innerHTML" data-hold-in-use>{{ html | safe }}</div>
   {%- if name == "status" %}
   {#- What a Work action press did (#2237): outside the swapped section, so it stays put. #}
@@ -50,6 +66,7 @@
         <span class="diff-spinner" aria-hidden="true"></span>Reading this Work's checkouts…</p>
     </div>
   </details>
+  {%- endif %}
   {%- endif %}
   {%- endfor %}
 </main>

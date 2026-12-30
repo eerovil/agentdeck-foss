@@ -1,0 +1,18 @@
+/* The voice page (#6440). */
+:scope { max-width: 34rem; margin: 0 auto; padding: 0 12px 24px; }
+.voice-live-status { min-height: 1.4em; text-align: center; color: var(--muted); }
+.voice-live-buttons { display: flex; justify-content: center; gap: 20px; margin: 16px 0; }
+.voice-live-buttons button { width: 84px; height: 84px; border-radius: 50%; font-size: 34px;
+  background: var(--panel); border: 2px solid var(--line); }
+:scope[data-voice-state] [data-voice-start] { border-color: var(--remote); }
+:scope[data-voice-state="listening"] [data-voice-mute] { border-color: var(--live); }
+:scope[data-voice-state="resting"] [data-voice-mute] { border-color: var(--warn); }
+:scope[data-voice-state] [data-voice-mute]:not([data-voice-hears]) { border-color: var(--crit); opacity: .6; }
+.voice-live-over { display: block; margin: 0 auto; padding: 8px 12px; border: 0; color: var(--fg);
+  background: transparent; }
+.voice-live-over::before { content: "☐ "; }
+.voice-live-over[aria-checked="true"]::before { content: "☑ "; }
+.voice-live-said { list-style: none; margin: 16px 0; padding: 0; display: grid; gap: 8px; }
+.voice-live-said li { max-width: 85%; padding: 8px 12px; border-radius: var(--radius);
+  background: var(--panel); justify-self: start; overflow-wrap: anywhere; }
+.voice-live-said li.you { background: var(--mine, var(--panel2)); justify-self: end; }

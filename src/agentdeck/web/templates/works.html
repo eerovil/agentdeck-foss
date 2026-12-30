@@ -3,7 +3,7 @@
 {% block title %}Works · agentdeck{% endblock %}
 {% block body_class %}works-page{% endblock %}
 {# The Works index (#2147, #2201). The Active and Recent Works; the older ones are paged and
-   searched under the front page's Recently finished (#4289). Plain rows with no Run reads; each row opens the Work's own page. #}
+   searched under the front page's Finished (#4289). Plain rows with no Run reads; each row opens the Work's own page. #}
 {#- Both lists stream their rows (#3228). #}
 {% block body_sse %}sse-connect="/events?{{ {'view': 'works-index', 'repo': repo} | urlencode }}{% if project %}&amp;{{ {'project': project} | urlencode }}{% endif %}"{% endblock %}
 {% block topbar_nav %}<a class="back" href="/" aria-label="back to the dashboard">←</a>{% endblock %}
@@ -38,7 +38,7 @@
     </ul>
   </section>
   {%- endfor %}
-  {#- Older Works are paged and searched under the front page's Recently finished (#4289). #}
-  <p class="work-more"><a href="/#front-finished" data-older-link>Older Works: Show older under Recently finished &rarr;</a></p>
+  {#- Older Works are paged and searched under the front page's Finished (#4289). #}
+  <p class="work-more"><a href="/#front-older-more" data-older-link>Older Works: Show older under the list &rarr;</a></p>
 </main>
 {% endblock %}

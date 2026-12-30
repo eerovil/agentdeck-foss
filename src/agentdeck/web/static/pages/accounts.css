@@ -1,0 +1,22 @@
+:scope { width: min(720px, 100%); margin: 0 auto; }
+.accounts-heading { margin: 4px 2px 14px; }
+.accounts-heading h1 { margin: 0; font-size: 1.5rem; }
+.accounts-heading > p:last-child { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.account-card-grid { display: grid; gap: 10px; }
+.account-card { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px 14px; padding: 13px 42px 13px 14px; border: 1px solid var(--line);
+  border-radius: var(--radius); color: var(--fg); background: var(--panel);
+  text-decoration: none; }
+.account-card:hover, .account-card:focus-visible { border-color: var(--remote); }
+.account-card-heading { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.account-card-heading strong { font-size: 1rem; }
+.account-card-heading span { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+.account-card-defaults { color: var(--muted); font-size: 12px; text-align: right; }
+.account-card-usage { font-size: 12px; word-spacing: 5px; }
+.account-card-warning { color: var(--crit); font-size: 12px; text-align: right; }
+.account-card-arrow { position: absolute; right: 15px; top: 50%; translate: 0 -50%;
+  color: var(--remote); font-size: 18px; }
+@media (max-width: 480px) {
+  .account-card { grid-template-columns: 1fr; gap: 3px; }
+  .account-card-defaults, .account-card-warning { text-align: left; }
+}

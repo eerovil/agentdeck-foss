@@ -7,7 +7,9 @@ to yesterday's account key has to reach the session the chat is on now, and a
 chat must not gain a fresh lifetime allowance by moving account.
 """
 
+import subprocess
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -25,6 +27,7 @@ from agentdeck.models import (
     Capability,
     InjectResult,
     InteractionQuestion,
+    IssueRef,
     PendingInteraction,
     Session,
     SessionStatus,
@@ -34,6 +37,7 @@ from agentdeck.poller_engine.github import public_session_url
 from agentdeck.providers import PROVIDERS
 from agentdeck.restart_nudge import RestartNudgeRegistry
 from agentdeck.state import AppState
+from agentdeck.web import routes_controller
 
 pytestmark = pytest.mark.anyio
 
@@ -409,6 +413,46 @@ def test_a_later_boss_turn_on_the_new_leg_expires_the_old_legs_report(tmp_path):
     db.close()
 
 
+async def test_a_chat_is_told_only_its_own_projects_clients(tmp_path, monkeypatch):
+    """#6473: the messages command shows a chat what this answer names, and nothing else."""
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", clone], check=True)
+    remote = ["git", "-C", clone, "remote"]
+    subprocess.run([*remote, "add", "origin", "https://github.com/Example/shop.git"], check=True)
+    app, _chat = _chat_app(tmp_path, cwd=clone)
+    state = app.state.app_state
+    state.bind_session_token("tok", CURRENT_KEY)
+    works: tuple[str, ...] = ()
+    store = SimpleNamespace(
+        work_of_session=lambda *_: next(iter(works), None), works_of_session=lambda *_: works
+    )
+    monkeypatch.setattr(routes_controller, "controller_store", lambda _request: store)
+    told = app.state.config.messages.clients
+
+    async with _client(app) as client:
+
+        async def clients():
+            return (await client.get("/api/sessions/by-token/tok")).json()["message_clients"]
+
+        assert await clients() == []  # nothing is set
+        told["example"] = ["a"]
+        assert await clients() == ["a"]  # the owner's, whatever the letter case
+        told["example/SHOP"] = ["b"]
+        assert await clients() == ["b"]  # its own beats the owner's
+        # An issue the chat registers itself opens nothing.
+        told["other"] = ["c"]
+        await client.post(f"/api/sessions/{CURRENT_KEY}/issues", json={"issue": "other/thing#1"})
+        assert await clients() == ["b"]
+        # The Work the deck started here decides, also in another repository's checkout.
+        works = ("github_issue:other/thing#1",)
+        assert await clients() == ["c"]
+        works = ("github_issue:unlisted/thing#1",)
+        assert await clients() == []
+        works = ()
+        subprocess.run([*remote, "remove", "origin"], check=True)
+        assert await clients() == []  # no known project
+
+
 # --- a key the deck has not scanned yet (#2627) ----------------------------
 
 UNSCANNED_KEY = "claude_code:main:not-scanned-yet"
@@ -419,7 +463,7 @@ async def test_a_token_bound_key_stores_its_rows_before_the_first_scan(tmp_path)
     app, _chat = _chat_app(tmp_path)
     state = app.state.app_state
     state.bind_session_token("tok-2627", UNSCANNED_KEY)
-    state.bind_session_run(UNSCANNED_KEY, "github_issue:eerovil/agentdeck#2627", "run-1")
+    state.add_issue(UNSCANNED_KEY, IssueRef("eerovil/agentdeck", 2627))
     base = f"/api/sessions/{UNSCANNED_KEY}"
 
     async with _client(app) as client:
@@ -435,7 +479,6 @@ async def test_a_token_bound_key_stores_its_rows_before_the_first_scan(tmp_path)
         pull = await client.post(
             f"{base}/pull-requests", json={"pull_request": "eerovil/agentdeck#2700"}
         )
-        # Its Run never ends; a later Work the chat took on itself may still be named (#3392).
         stranger = await client.post(
             f"{base}/pull-requests",
             json={"pull_request": "eerovil/agentdeck#2701", "work_id": "eerovil/agentdeck#9"},
@@ -463,12 +506,12 @@ async def test_a_token_bound_key_stores_its_rows_before_the_first_scan(tmp_path)
     assert [ref.number for ref in state.issues_for(UNSCANNED_KEY)] == [2627, 2628]
     assert pull.status_code == 200
     assert [ref.number for ref in state.pull_requests_for(UNSCANNED_KEY)] == [2700, 2701]
-    # Registered for the Run's Work (#3392), the one the review router then places it in.
+    # Registered for its Work (#3392), the one the pull request is then placed in.
     assert state.pull_requests_for(UNSCANNED_KEY)[0].work_id == (
         "github_issue:eerovil/agentdeck#2627"
     )
     assert stranger.status_code == 409
-    assert unnamed.status_code == 409, "in two Works, the Run's is no longer a default"
+    assert unnamed.status_code == 409, "in two Works, neither is a default"
     assert "several Works" in unnamed.json()["detail"]
     assert later.status_code == 200
     assert state.pull_requests_for(UNSCANNED_KEY)[1].work_id == (

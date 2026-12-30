@@ -1,0 +1,25 @@
+=== big-change
+why: A change that is too big needs another plan, not a yes to its size.
+issue: #5988
+asked: owner
+when: When a change turns out bigger than the price told.
+
+A change that turns out big rarely wants a yes to its size. It wants a different
+plan. So stop: write no more code, report no Ready, and bring the person changes
+to the plan.
+
+1. Find out why it is big, from the code: which part of the existing system it
+   fits badly, or which wish, rare case or review finding brings most of the lines.
+2. Work out the three paths, each with its own size:
+   - Reshape the existing system first, so the change then fits it easily. Say
+     which part changes and into what, and price the rework and the change after
+     it together. The rework is a pull request of its own that changes nothing
+     users see. Recommend it when the total is smaller, or when other known work
+     needs it too; say which.
+   - Cut the requirements: which wish or rare case goes, and what the person loses.
+   - Go on as it is. Recommend it only with the reason the other two fail.
+   If one of the first two does not exist here, say so in a line; do not invent it.
+3. Ask in the question box: your pick first, **None of these** last. Offer "plan
+   it separately" too when the choices are too many for one question.
+4. Their answer is the new plan and the new price told. Write both on the issue,
+   and take out code the new plan no longer needs.

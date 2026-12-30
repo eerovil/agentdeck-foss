@@ -819,7 +819,6 @@ class JobQueue:
         *,
         state_dir: Path,
         notify: Notifier | None = None,
-        prepare_failure: Callable[[Job, str], str] | None = None,
         slot_paths: list[Path] | None = None,
         kube_slot_paths: list[Path] | None = None,
         mac_slot_paths: list[Path] | None = None,
@@ -874,7 +873,6 @@ class JobQueue:
         self._path = self._dir / "jobs.json"
         self._log_dir = self._dir / "logs"
         self._notify = notify
-        self._prepare_failure = prepare_failure
         # Private to jobs.json, never include the log tail in the public job record.
         self._pending_messages: dict[str, str] = {}
         self._slot_paths = slot_paths
@@ -2661,15 +2659,9 @@ class JobQueue:
             if message is None:
                 followed_up = any(other.follows == current.id for other in self._jobs.values())
                 message = job_message(current, followed_up=followed_up)
-                if (
-                    self._prepare_failure is not None
-                    and current.state == FAILED
-                    and _is_verification(current)
-                    and current.failures
-                ):
-                    # The delivery receipt fingerprints the entire text. Freeze even a
-                    # notice without findings: one may arrive before a crash replay.
-                    message = self._prepare_failure(current, message)
+                if current.state == FAILED and _is_verification(current) and current.failures:
+                    # The delivery receipt fingerprints the entire text, and a crash replay
+                    # may word it anew: a follow-up can arrive in between.
                     self._pending_messages[job.id] = message
                     saved = False
                     try:

@@ -14,6 +14,7 @@ rows are grouped. A Work folds into its top-most ancestor the front page has a r
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -22,7 +23,22 @@ from typing import Any
 from . import wayfinder_map, work_timeline
 from .models import IssueRef
 from .work import WorkRef
-from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, QUIET, YOUR_TURN, FrontRow
+from .work_story import (
+    FINISHED,
+    IN_PROGRESS,
+    NEEDS_YOU,
+    PART_DONE,
+    PART_WAITING,
+    PART_WORKING,
+    PART_YOU,
+    QUIET,
+    YOUR_TURN,
+    FrontRow,
+    asking,
+    finish_only,
+    part_kind,
+    working_now,
+)
 
 # GitHub nests sub-issues at most eight levels deep; a walk stops there, and at a cycle.
 MAX_DEPTH = 8
@@ -104,42 +120,11 @@ def root_of(
     return root
 
 
-def working_now(row: FrontRow) -> bool:
-    """A row whose Work is working now (#5247): in progress and waiting on nothing, neither a
-    job, a park, a live check nor a person's test."""
-    return (
-        row.section == IN_PROGRESS and _place(row) == "active" and not row.testing
-    )
-
-
-def finish_only(row: FrontRow) -> bool:
-    """A row that only asks to be finished: its issue closed, nothing else to do (#5247)."""
-    from .work_attention import ISSUE_CLOSED
-
-    return (
-        row.section == NEEDS_YOU
-        and row.attention is not None
-        and row.attention.category == ISSUE_CLOSED
-    )
-
-
 def waiting_parts(needs_you: Sequence[FrontRow], work_id: str) -> tuple[FrontRow, ...]:
     """The Works that wait for the person on ``work_id``'s Needs you row (#6113), which are what
-    its Later puts off: a plain row's own Work, a parent's own ask and each sub-issue its
-    progress line counts as waiting. A folded sub-issue has no row, so it answers none."""
+    its Later puts off (``work_story.asking``). A folded sub-issue has no row: it answers none."""
     row = next((item for item in needs_you if item.card.work_id == work_id), None)
-    if row is None:
-        return ()
-    if row.own is None:
-        return (row,)
-    asking = [
-        child
-        for child in row.children
-        if child.section == NEEDS_YOU
-        and child.card.work_id not in row.held
-        and not finish_only(child)
-    ]
-    return (*((row.own,) if row.own.section == NEEDS_YOU else ()), *asking)
+    return asking(row) if row is not None else ()
 
 
 def _issues_closed(counts: tuple[int, int] | None) -> str:
@@ -149,7 +134,11 @@ def _issues_closed(counts: tuple[int, int] | None) -> str:
     return f"{closed}/{total} {'issue' if total == 1 else 'issues'} closed"
 
 
-def progress(counts: tuple[int, int] | None, children: Sequence[FrontRow]) -> str:
+def progress(
+    counts: tuple[int, int] | None,
+    children: Sequence[FrontRow],
+    held: Collection[str] = frozenset(),
+) -> str:
     """The parent row's progress line: "3/7 issues closed · 1 waits for you · 2 working".
 
     How many are done is GitHub's own count of the direct sub-issues, so a child the deck no
@@ -157,10 +146,8 @@ def progress(counts: tuple[int, int] | None, children: Sequence[FrontRow]) -> st
     parts = []
     if counts is not None:
         parts.append(_issues_closed(counts))
-    waits = sum(1 for child in children if child.section == NEEDS_YOU)
-    working = sum(1 for child in children if working_now(child))
-    # In progress but waiting on something, a job or a person's test (#5247): not working.
-    waiting = sum(1 for child in children if child.section == IN_PROGRESS) - working
+    kinds = Counter(part_kind(child, held) for child in children)
+    waits, working, waiting = kinds[PART_YOU], kinds[PART_WORKING], kinds[PART_WAITING]
     if waits:
         parts.append(f"{waits} {'waits' if waits == 1 else 'wait'} for you")
     if working:
@@ -225,14 +212,12 @@ def _needs_order(row: FrontRow) -> tuple[int, int, float]:
 
 
 # D5: where a parent row stands, by the most urgent of itself and its children after Needs you.
-_PLACE = {"active": 0, "waiting": 1, "live": 2, "parked": 3, FINISHED: 4}
+_PLACE = {"active": 0, "waiting": 1, "parked": 2, FINISHED: 3}
 
 
 def _place(row: FrontRow) -> str:
     """The front-page list a row would be in on its own (``front_sections``)."""
     if row.section == IN_PROGRESS:
-        if row.live:
-            return "live"
         # Parked first: a parked row also ``waits``, but is listed under Parked (#4305).
         return "parked" if row.parked else "waiting" if row.waits else "active"
     return row.section
@@ -308,7 +293,8 @@ def _folded(
     # A closed part still folded here has work under it still to do (``fold``): it asks for
     # Finish only once that is done, so it neither leads nor counts as waiting for you.
     standing = [
-        _quiet(row) if row.card.work_id in held or finish_only(row) else row for row in children
+        _quiet(row) if row.section == NEEDS_YOU and part_kind(row, held) != PART_YOU else row
+        for row in children
     ]
     waiting = [row for row in (own, *standing) if row.section == NEEDS_YOU]
     if waiting:
@@ -364,7 +350,7 @@ def _folded(
         children=tuple(children),
         own=own,
         lead=None if lead is own else lead,
-        progress=found.line if found is not None else progress(counts, standing),
+        progress=found.line if found is not None else progress(counts, children, held),
         counts=counts,
         map=found,
         held=held,
@@ -479,6 +465,8 @@ class TreeLine:
     pulls: int = 0
     # Its Work's chat, as its front-page row names it, for opening both in place (#6187).
     chat_href: str = ""
+    # When its state was read, while the Work Controller does not answer (#6699).
+    old_since: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -587,19 +575,24 @@ def tree_line(
     state: str,
     row: FrontRow | None,
     href: str,
+    held: Collection[str] = frozenset(),
 ) -> TreeLine:
     """One line of the tree: the Work's own front-page state when the front page has a row
-    for it, else whether its issue is open or closed."""
+    for it, else whether its issue is open or closed. ``held`` are the tickets that wait on
+    another one (``FrontRow.held``)."""
     closed = state.lower() == "closed"
     button = None
     last = None
     if row is not None:
         status = row.line or row.status.headline
-        needs = row.section == NEEDS_YOU
-        controls = row.buttons if needs else ()
+        if row.old_since:
+            status = f"Last known: {status}"  # the Work Controller does not answer (#6699)
+        kind = part_kind(row, held)
+        # One that only asks Finish needs nobody, and keeps its button.
+        asks = row.section == NEEDS_YOU and ref.work_id not in held
+        controls = row.buttons if asks else ()
         button = controls[0] if controls else None
         finished = row.section == FINISHED
-        working = working_now(row)
         last = row.card.last_activity
         outputs = tuple(row.card.outputs) + tuple(getattr(row.card, "earlier_outputs", ()))
         sizes = [(o.additions, o.deletions, o.files) for o in outputs]
@@ -611,18 +604,16 @@ def tree_line(
         )
     else:
         status = "Closed" if closed else "Open"
-        needs = False
         finished = closed
-        working = False
+        kind = PART_DONE if closed else PART_WAITING
         pulls, size = 0, None
-    kind = "you" if needs else "done" if finished else "working" if working else "waiting"
     return TreeLine(
         work_id=ref.work_id,
         href=href,
         label=label_in(ref, home),
         title=title or label_in(ref, home),
         status=status,
-        needs_you=needs,
+        needs_you=kind == PART_YOU,
         closed=closed,
         finished=finished,
         card=row.card if button is not None else None,
@@ -632,6 +623,7 @@ def tree_line(
         size=size,
         pulls=pulls,
         chat_href=row.card.chat_href if row is not None else "",
+        old_since=row.old_since if row is not None else None,
     )
 
 

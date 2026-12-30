@@ -16,6 +16,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import subprocess
 from collections.abc import Iterator
@@ -25,6 +26,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .rule_shelf import HOOK_PARTS
 from .worker_cuts import Cut
 
 CONTEXT_DIR_ENV = "AGENTDECK_COMMAND_ARTIFACT_ROOT"
@@ -159,12 +161,22 @@ SKILL_DESCRIPTION_CHARS = 200
 BASH_OUTPUT_CHARS = 16_000
 
 
+_START_RULES_HOOK = Path(__file__).resolve().parents[2] / "scripts" / "start_rules_hook.py"
+
+
+def _start_rules_command(part: int) -> str:
+    """Quiet when the file is gone: an older deploy put back must not trouble its chats."""
+    script = shlex.quote(str(_START_RULES_HOOK))
+    return f"[ ! -x {script} ] || {script} {part}"
+
+
 def ensure_claude_settings(
     root: Path,
     allow_rules: list[str] | None = None,
     *,
     capture: bool = True,
     cut: Cut | None = None,
+    start_rules: bool = False,
 ) -> Path:
     """Write one of the settings files an owned Claude worker runs with.
 
@@ -174,6 +186,7 @@ def ensure_claude_settings(
     mode exists to stop (#2271). ``cut`` names the tools, plugins, connectors,
     skills and guide files this chat starts without (#4252, #4727). Each combination
     is its own file, so a spawn only ever points at one that already says what it needs.
+    ``start_rules`` adds the hook that gives a chat the rules it lacks (#6674).
     """
     name = "claude-command-artifact-hooks" if capture else "claude-worker-settings"
     cut_settings = cut.settings() if cut is not None else {}
@@ -181,6 +194,8 @@ def ensure_claude_settings(
     if cut_settings:
         digest = hashlib.sha256(json.dumps(cut_settings, sort_keys=True).encode()).hexdigest()
         suffix = f"-cut-{digest[:12]}"
+    if start_rules:
+        name += "-rules"
     target = root / f"{name}{'' if allow_rules else '-no-skip'}{suffix}.json"
     settings = claude_permission_settings(allow_rules or [])
     settings["skillListingMaxDescChars"] = SKILL_DESCRIPTION_CHARS
@@ -195,6 +210,16 @@ def ensure_claude_settings(
         for event, groups in settings["hooks"].items():
             hooks.setdefault(event, []).extend(groups)
         settings["hooks"] = hooks
+    if start_rules:
+        settings["hooks"]["SessionStart"] = [
+            {
+                "matcher": "compact|resume|fork",
+                "hooks": [
+                    {"type": "command", "command": _start_rules_command(part), "timeout": 10}
+                    for part in range(HOOK_PARTS)
+                ],
+            }
+        ]
     _atomic_json(target, settings)
     return target
 

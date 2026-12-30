@@ -9,7 +9,6 @@ Poller's half (its durable dispatch and worker dispatcher) went with its cards (
 from __future__ import annotations
 
 import json
-import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -769,25 +768,6 @@ def test_bindings_are_many_to_many(tmp_path):
         "s:a:1",
         "s:b:2",
     }
-
-
-# --- delegation: the child gets the exact current execution ----------------
-
-
-def test_a_delegated_child_joins_the_run_its_parent_is_in_and_only_that(tmp_path):
-    db = _db(tmp_path)
-    state = AppState(db=db, budget_db=db)
-    parent = "claude_code:main:parent-1"
-    db.bind_session_run(parent, "github_issue:eerovil/agentdeck#1", "old-run")
-    time.sleep(0.001)
-    db.bind_session_run(parent, WORK, "gen-1")
-
-    # A child names its parent by raw provider id as often as by key.
-    state.mark_delegated_session("codex:alt:child-1", "parent-1")
-
-    assert [(b.work_id, b.run_id) for b in db.session_run_bindings(
-        session_key="codex:alt:child-1"
-    )] == [(WORK, "gen-1")]
 
 
 def test_a_child_of_a_parent_in_no_run_joins_none(tmp_path):

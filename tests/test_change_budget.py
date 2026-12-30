@@ -390,7 +390,7 @@ async def test_one_work_change_renders_its_row_once_for_every_tab(tmp_path):
     _add(app, "claude_code:test:mine", WORK, thinking=True)
     _add(app, "claude_code:test:theirs", OTHER, thinking=True)
     await app.state.work_overview.refresh()
-    tabs = [sse._stream(_EventsRequest(app, view="works")) for _ in range(2)]
+    tabs = [sse._stream(_EventsRequest(app, view="works-chats")) for _ in range(2)]
     # A page that shows no Works neither receives them nor keeps the overview rebuilding.
     settings = sse._stream(_EventsRequest(app))
     for tab in tabs:
@@ -408,18 +408,16 @@ async def test_one_work_change_renders_its_row_once_for_every_tab(tmp_path):
     assert spent[work_counter.WORK_ROW] == 1
     for chunk in pushed:
         # The changed row in full, the other as its placeholder.
-        assert '<article class="fr fr-' in chunk and f'data-work-id="{WORK.work_id}"' in chunk
+        assert '<article class="fr ch-row' in chunk and f'data-work-id="{WORK.work_id}"' in chunk
         assert f'data-work-same data-work-id="{WORK.work_id}"' not in chunk
         assert f'data-work-same data-work-id="{OTHER.work_id}"' in chunk
     # A tab that reconnects names the rows it shows (``?sig=``): only what moved comes whole.
-    from agentdeck.web.work_view import row_sig
+    from agentdeck.web.work_view import chats_front, row_sig
 
     overview = app.state.work_overview.overview
-    held = {row.card.work_id: row.revision for row in overview.front.active}
-    held.update({row.card.work_id: row.revision for group in overview.front.groups
-                 for row in group.rows})
+    held = {row.work_id: row.revision for row in chats_front(app, overview)}
     sig = row_sig(OTHER.work_id, held[OTHER.work_id])
-    back = sse._stream(_EventsRequest(app, view="works", sig=sig))
+    back = sse._stream(_EventsRequest(app, view="works-chats", sig=sig))
     primed = await _until(back, "event: works-")
     assert f'data-work-same data-work-id="{OTHER.work_id}"' in primed
     assert f'data-work-same data-work-id="{WORK.work_id}"' not in primed

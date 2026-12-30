@@ -154,7 +154,7 @@ def pytest_configure(config: pytest.Config) -> None:
     The underlying product bug is #720; this only stops it from being every
     browser test's problem.
     """
-    _whole_suite_file_limit(config)
+    _file_limit()
 
     from playwright.async_api import Browser
 
@@ -775,17 +775,11 @@ def _no_live_guesses(request, monkeypatch, tmp_path_factory):
         return None
 
     monkeypatch.setattr(guess_cli, "run_claude", no_guess)
-    # Voice mode's fast agent (#3444) is a Haiku process too: none starts here.
-    from agentdeck import voice_helper
+    # Which chats a talk is on in, and the old voice mode's saved words.
+    from agentdeck import voice_lines, voice_log
 
-    async def no_agent(account, *args, **kwargs):
-        return None
-
-    monkeypatch.setattr(voice_helper, "start_process", no_agent)
-    monkeypatch.setattr(voice_helper, "_agents", {})
-    monkeypatch.setattr(voice_helper, "_voice_on", {})
-    voice_log = _own(request, tmp_path_factory.mktemp("voice-log"))
-    monkeypatch.setattr(voice_helper, "LOG_DIR", voice_log)
+    monkeypatch.setattr(voice_lines, "voice_on", {})
+    monkeypatch.setattr(voice_log, "LOG_DIR", _own(request, tmp_path_factory.mktemp("voice-log")))
     # Live prototyping's records (#3569) are files under the home directory too.
     from agentdeck import live_prototype
 
@@ -804,19 +798,6 @@ def _no_live_epic_parent(monkeypatch):
         return 1, b"", b"gh: Not Found (HTTP 404)"
 
     monkeypatch.setattr(epic_branch, "_gh", no_parent)
-
-
-@pytest.fixture(autouse=True)
-def _older_front_page(request, monkeypatch):
-    """`/` is the status page in every test written against it (#5763).
-
-    A browser that chose nothing gets the chats page; a test of that marks itself
-    ``chats_front``.
-    """
-    from agentdeck.web import front_choice
-
-    if request.node.get_closest_marker("chats_front") is None:
-        monkeypatch.setattr(front_choice, "DEFAULT", front_choice.CLASSIC)
 
 
 @pytest.fixture(autouse=True)
@@ -1047,23 +1028,6 @@ def _isolate_deck_database(request, tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_chatgpt_rate_limit(tmp_path, monkeypatch):
-    """Keep this host's real ChatGPT cooldown out of the suite, both ways (#1945).
-
-    The 429 breaker lives in a file beside the browser profile, and the nudge view, the worker
-    check and the auto-nudge tick all read it by default. Without this, a host that is genuinely
-    being rate limited would fail every test that renders a nudge row — and worse in the other
-    direction, a test that records a 429 would stop the real deck's whole ChatGPT fleet for an
-    hour. Autouse so a new caller of the breaker cannot forget it.
-    """
-    try:
-        from agentdeck.chatgpt_breaker import ENV_PATH
-    except ImportError:  # the public copy leaves ChatGPT out (#3623)
-        return
-    monkeypatch.setenv(ENV_PATH, str(tmp_path / "chatgpt-rate-limit.json"))
-
-
-@pytest.fixture(autouse=True)
 def _cap_concurrent_browser_tests(request):
     """Serialize browser-marked tests down to `browser_slot_count()` at a time.
 
@@ -1122,10 +1086,11 @@ _GATE_SKIPPED = "--gate-skipped"
 _WHOLE_SUITE = "--whole-suite"
 
 
-def _whole_suite_file_limit(config: pytest.Config) -> None:
+def _file_limit() -> None:
     # Even with LeftoverFiles, a nightly worker exhausted the inherited 1024
-    # descriptors (#6220). Leave room between collections in each worker.
-    if sys.platform != "linux" or not config.getoption(_WHOLE_SUITE):
+    # descriptors (#6220), and so did an ordinary run of every test (#6815): some
+    # tests' files are held for seconds after they end, where no collection helps.
+    if sys.platform != "linux":
         return
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     target = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)

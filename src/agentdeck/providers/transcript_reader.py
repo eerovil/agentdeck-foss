@@ -199,7 +199,7 @@ def objects_backwards(
     try:
         end = path.stat().st_size
         with path.open("rb") as handle:
-            first = True
+            unterminated = True  # no newline met yet: what is read so far is half-written
             pending = b""  # tail bytes of a line that starts before this chunk
             while end > 0 and consumed < limit:
                 start = max(0, end - chunk)
@@ -207,10 +207,13 @@ def objects_backwards(
                 blob = handle.read(end - start) + pending
                 consumed += end - start
                 end = start
+                if unterminated:
+                    # A half-written final line is not ours yet, however many chunks it fills.
+                    blob = blob[: blob.rfind(b"\n") + 1]
+                    if not blob:
+                        continue
+                    unterminated = False
                 lines = blob.split(b"\n")
-                if first and blob and not blob.endswith(b"\n"):
-                    lines = lines[:-1]  # a half-written final line is not ours yet
-                first = False
                 # A mid-file seek lands inside a line; carry it to the next chunk.
                 pending, lines = (lines[0], lines[1:]) if start > 0 else (b"", lines)
                 for raw in reversed(lines):

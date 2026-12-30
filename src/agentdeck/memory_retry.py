@@ -4,7 +4,7 @@ Every owned Claude worker runs in a systemd scope with its own memory cap (#1546
 cap kills it, the scope ends with ``Result=oom-kill`` and the runtime records the worker's
 exit reason as ``memory_cap``; a plain ``kill -9`` leaves no failed scope, so nothing else
 reads as memory. Until now that reason only changed the chat's wording, and the Work waited
-in Needs retry for a person.
+for a person.
 
 This planner runs in the web process, beside the quota retry (``quota_retry.py``), and works
 the same way: on every chat change it looks at the chats that own a Work (not an older leg of

@@ -113,17 +113,22 @@ async def watch(
     pages: bool = False,
 ) -> None:
     loop_thread = threading.get_ident()
+    kernel_id = threading.get_native_id()
     beat = [time.monotonic()]
+    notes: list[str] = []
     stop = threading.Event()
     threading.Thread(
         target=_watch_beat,
-        args=(loop_thread, beat, stop, blocked_s, tick_s, report_s),
+        args=(loop_thread, kernel_id, beat, notes, stop, blocked_s, tick_s, report_s),
         name="loop-watchdog",
         daemon=True,
     ).start()
     if pages:
         threading.Thread(
-            target=_note_steps, args=(loop_thread, stop), name="loop-steps", daemon=True
+            target=_note_steps,
+            args=(loop_thread, kernel_id, stop),
+            name="loop-steps",
+            daemon=True,
         ).start()
     logger.info("loop watchdog: the loop's stack is logged after a %.0f s block", blocked_s)
     try:
@@ -131,7 +136,9 @@ async def watch(
             await asyncio.sleep(tick_s)
             now = time.monotonic()
             if now - beat[0] >= blocked_s:
-                logger.warning("event loop was blocked for %.1f s", now - beat[0] - tick_s)
+                # With the notes: a block just short of the limit got no stack (#6753).
+                ended = f"event loop was blocked for {now - beat[0] - tick_s:.1f} s"
+                logger.warning("%s", "\n".join([ended, *notes]))
             beat[0] = now
     finally:
         stop.set()
@@ -139,7 +146,9 @@ async def watch(
 
 def _watch_beat(
     loop_thread: int,
+    kernel_id: int,
     beat: list[float],
+    notes: list[str],
     stop: threading.Event,
     blocked_s: float,
     tick_s: float,
@@ -148,15 +157,17 @@ def _watch_beat(
     # The block (its beat) each message was last written for: each once per block, as the
     # beat stays put until the loop runs again.
     warned = reported = noted = None
-    notes: list[str] = []
     while not stop.wait(tick_s):
         last = beat[0]
         held = time.monotonic() - last
         if last != noted:
-            noted, notes = last, []
+            noted = last
+            notes.clear()
         # A beat on time is at most a tick old, and this look can land just after it is due.
         if held >= 2 * tick_s and (frame := sys._current_frames().get(loop_thread)) is not None:
-            notes = [*notes, f"{held:.1f} s: {_where(frame)}"][-LOOP_NOTES_MAX:]
+            waits_in = _waits_in(kernel_id) or "unknown"
+            notes.append(f"{held:.1f} s: {_where(frame)}, kernel wait: {waits_in}")
+            del notes[:-LOOP_NOTES_MAX]
         if held < blocked_s:
             continue
         # The error is written while the block lasts, never after it: a person who
@@ -184,11 +195,30 @@ def _watch_beat(
             logger.warning("could not list the other threads", exc_info=True)
 
 
-def _note_steps(loop_thread: int, stop: threading.Event) -> None:
+def _waits_in(kernel_id: int) -> str:
+    """What the kernel says a thread of ours waits in; "0" while it runs, "" when unreadable.
+
+    It tells the two reasons a save stands still apart (#6753): ``hrtimer_nanosleep`` is SQLite
+    waiting for another process's lock, a btrfs or page name is the disk.
+    """
+    try:
+        with open(f"/proc/self/task/{kernel_id}/wchan") as file:
+            return file.read().strip()
+    except OSError:
+        return ""
+
+
+def _note_steps(loop_thread: int, kernel_id: int, stop: threading.Event) -> None:
     while not stop.wait(STEP_S):
         frame = sys._current_frames().get(loop_thread)
         if frame is not None:
-            _steps.append((perf_counter(), _step(frame)))
+            step = _step(frame)
+            if step not in (IDLE, BETWEEN):
+                waits_in = _waits_in(kernel_id)
+                # A futex is mostly the Python lock, which any step waits for now and then.
+                if waits_in not in ("", "0") and not waits_in.startswith("futex"):
+                    step = f"{step} [{waits_in}]"
+            _steps.append((perf_counter(), step))
 
 
 def _step(frame: FrameType) -> str:

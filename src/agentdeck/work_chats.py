@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from functools import cached_property
@@ -21,8 +21,7 @@ from .work_actions import ActionButton
 from .work_attention import ISSUE_CLOSED, NEEDS_ANSWER, START, UNSTARTED
 from .work_facts import MERGED
 from .work_overview import WorkCard
-from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, FrontRow, FrontSections
-from .work_tree import finish_only, working_now
+from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, FrontRow, FrontSections, part_kind
 
 # What a row is, which draws its face, its line and the chip that lists it.
 ASK = "ask"  # asks a question
@@ -30,13 +29,11 @@ STUCK = "stuck"  # waits on the person for anything else: a review, a merge, a r
 TIDY = "tidy"  # a quick clean-up: its issue closed, or no agent works on it
 RUN = "run"
 WAIT = "wait"  # waits on something automatic, or has nothing current
-TEST = "test"  # a person tests it before the merge
-LIVE = "live"  # merged, its live check still to come
 DONE = "done"
 PARK = "park"
 # The states that fold once nothing has moved for ``work_story.IDLE_AFTER`` (#6047): the ones
 # that neither work nor wait for the person.
-FOLDS = frozenset({WAIT, LIVE, DONE, PARK})
+FOLDS = frozenset({WAIT, DONE, PARK})
 
 _FLOOR = datetime.min.replace(tzinfo=UTC)
 # ``<kind> until 14:20`` or ``until Dec 18 09:00`` (``clock``): the next look.
@@ -91,7 +88,7 @@ class ChatRow:
     category: str = ""
     stopped_at: datetime | None = None
     unseen: bool = False
-    # The old page's group it is in, when a link can ask for that group alone (``_groups``).
+    # The group it is in, when a link can ask for that group alone (``_groups``).
     group: str = ""
     # Quiet for two days with nothing new to read and no step left for the person: under
     # "Show quiet chats" (#6047).
@@ -105,6 +102,8 @@ class ChatRow:
     # for every other Work, and the open ones its folder lists.
     tally: tuple[tuple[str, int], ...] = ()
     parts: tuple[ChatPart, ...] = ()
+    # When its state was read, while the Work Controller does not answer (#6699).
+    old_since: datetime | None = None
 
     @property
     def open_parts(self) -> int:
@@ -144,10 +143,6 @@ def state_of(row: FrontRow) -> str:
     if row.section == IN_PROGRESS:
         if row.parked:
             return PARK
-        if row.testing:
-            return TEST
-        if row.live:
-            return LIVE
         return WAIT if row.waits else RUN
     return WAIT
 
@@ -192,7 +187,7 @@ def _says(row: FrontRow, state: str) -> tuple[str, str]:
         # The deck lets a finished Work's chat go from memory (#2841), its words with it.
         merged = [f"#{output.number}" for output in row.card.outputs if output.state == MERGED]
         said = f"Merged {', '.join(merged)}" if merged else ""
-    if state in {WAIT, TEST, LIVE, PARK}:
+    if state in {WAIT, PARK}:
         # No ring or badge says which of these it is, so the words do; a date (#5766) says when.
         label = line if line.startswith("Waiting until ") else row.status.headline
         return label, said or ("" if line == label else line)
@@ -210,14 +205,6 @@ def _foot(row: FrontRow, state: str) -> str:
     return " · ".join(part for part in found if part)
 
 
-def _part_kind(part: FrontRow, held: Collection[str]) -> str:
-    if part.section == FINISHED or finish_only(part):
-        return "done"
-    if part.section == NEEDS_YOU and part.card.work_id not in held:
-        return "you"
-    return "working" if working_now(part) else "waiting"
-
-
 def _folder(row: FrontRow) -> tuple[tuple[tuple[str, int], ...], list[ChatPart]]:
     """An epic's tally and the open sub-issues it lists (#6122).
 
@@ -225,7 +212,7 @@ def _folder(row: FrontRow) -> tuple[tuple[tuple[str, int], ...], list[ChatPart]]
     nested ones: whichever says more are open is right, and what no Work tells of waits."""
     if row.counts is None and not row.children:
         return (), []
-    kinds = [(_part_kind(part, row.held), part) for part in row.children]
+    kinds = [(part_kind(part, row.held), part) for part in row.children]
     count = Counter(kind for kind, _ in kinds)
     listed = sum(count[kind] for kind in OPEN_KINDS)
     done, total = row.counts or (count["done"], len(kinds))
@@ -311,6 +298,7 @@ def chat_row(
     return ChatRow(
         tally=tally,
         parts=tuple(parts[:MAX_PARTS]),
+        old_since=row.old_since,
         start=start,
         start_href=row.actor.href if start else "",
         work_id=card.work_id,
@@ -337,15 +325,13 @@ def chat_row(
 
 
 def _groups(front: FrontSections) -> dict[str, str]:
-    """The old page's groups a link can land on that have no chip of their own (#5349), by
+    """The groups a link can land on that have no chip of their own (#5349), by
     Work. ``state`` is not enough: a quiet starred Work also says it waits, and one finished
-    long ago, listed for its star, is not in Recently finished."""
+    long ago, listed for its star, is not in Finished."""
     return {
         row.card.work_id: group
         for group, rows in (
             (WAIT, front.waiting),
-            (TEST, front.testing),
-            (LIVE, front.live),
             (PARK, front.parked),
             (DONE, front.recent),
         )

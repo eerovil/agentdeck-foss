@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import base64
 import io
 import socket
 import subprocess
+from pathlib import Path
 
 import httpx
 import pytest
@@ -43,13 +45,85 @@ def test_job_help_reaches_job_parser(monkeypatch, capsys):
     assert "submit" in capsys.readouterr().out
 
 
+def test_no_command_loads_the_web_program_at_the_top():
+    """Every command waited over half a second for it, 1,250 times a day (#6728)."""
+    for node in ast.parse(Path(cli.__file__).read_text()).body:
+        if isinstance(node, ast.ImportFrom):
+            names = {node.module or "", *(alias.name for alias in node.names)}
+            assert not names & {"app", "web", "web_worker", "runtime"}, ast.unparse(node)
+
+
+class _Deck:
+    """A deck giving each answer in turn, on a clock that only its waits move."""
+
+    def __init__(self, monkeypatch, *answers):
+        self.answers, self.sent, self.now = list(answers), [], 0.0
+        monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+        monkeypatch.setattr(cli.httpx, "get", self.ask)
+        monkeypatch.setattr(cli.httpx, "post", self.ask)
+        monkeypatch.setattr(cli.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(cli.time, "sleep", self.sleep)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def ask(self, url, json=None, timeout=None):
+        self.sent.append(json)
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer[0], json=answer[1], request=httpx.Request("GET", url))
+
+
+_KNOWN = (200, {"session_key": "c:a:1"})
+
+
+def test_a_token_lookup_waits_out_a_short_restart(monkeypatch):
+    away = httpx.ConnectError("refused")
+    deck = _Deck(
+        monkeypatch, away, httpx.ReadTimeout("slow"), (502, {}), (503, {}), (504, {}), _KNOWN
+    )
+    assert cli._resolve_session_token("tok3n")["session_key"] == "c:a:1"
+    assert len(deck.sent) == 6
+
+
+def test_a_token_lookup_gives_up_at_its_limit_and_at_once_on_a_refusal(monkeypatch):
+    deck = _Deck(monkeypatch, httpx.ConnectError("refused"))
+    with pytest.raises(cli.JobClientError, match="refused"):
+        cli._resolve_session_token("tok3n")
+    # Tries at 0, 2, ... 58 s: one at the limit itself is not started.
+    assert (len(deck.sent), deck.now) == (30, 58.0)
+
+    deck = _Deck(monkeypatch, (404, {"detail": "unknown session token"}))
+    with pytest.raises(cli.JobClientError, match="404") as refused:
+        cli._resolve_session_token("tok3n")
+    assert len(deck.sent) == 1 and "tok3n" not in str(refused.value)
+
+
+@pytest.mark.parametrize("status", [503, 504])
+def test_a_verdict_the_deck_is_unsure_of_is_sent_again_under_its_id(monkeypatch, status):
+    deck = _Deck(
+        monkeypatch, (status, {"detail": "it may have run"}), (200, {"received": "verdict"})
+    )
+    assert cli._deck_request(["o/r#5", "/reviewed", "pass"]) == 0
+    first, second = deck.sent
+    assert first == second and first["id"]
+
+
+def test_job_show_is_job_status(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "get_job", lambda _socket, job_id: {"id": job_id})
+    monkeypatch.setattr(cli, "_job_line", lambda job: f"job {job['id']}")
+    assert cli._job(["show", "j1"]) == cli._job(["status", "j1"]) == 0
+    assert capsys.readouterr().out == "job j1\njob j1\n"
+
+
 @pytest.mark.parametrize("outcome", ["occupied", "app fails", "startup fails", "served"])
 def test_standalone_web_owns_listener_before_app(tmp_path, monkeypatch, capsys, outcome):
     path = tmp_path / "config.toml"
     monkeypatch.setattr(cli.sys, "argv", ["agentdeck"])
     monkeypatch.setattr(cli, "config_path", lambda: path)
     monkeypatch.setattr(cli, "initialize_error_reporting", lambda _: None)
-    monkeypatch.setattr(cli, "_install_redaction_filter", lambda: None)
+    monkeypatch.setattr("agentdeck.web_worker._install_redaction_filter", lambda: None)
     served = []
 
     def build(config):
@@ -70,7 +144,7 @@ def test_standalone_web_owns_listener_before_app(tmp_path, monkeypatch, capsys, 
             pass
         server.started = outcome == "served"
 
-    monkeypatch.setattr(cli, "create_app", build)
+    monkeypatch.setattr("agentdeck.app.create_app", build)
     monkeypatch.setattr(cli._WebServer, "run", run)
     with socket.create_server(("127.0.0.1", 0)) as existing:
         address = existing.getsockname()

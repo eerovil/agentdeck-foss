@@ -1,5 +1,4 @@
-"""What the deck's reviewer is told: the review strictness levels and their notes, and the
-minor-fix, test-file and rare-case rules."""
+"""What the deck's reviewer is told: the minor-fix, test-file and rare-case rules."""
 
 from __future__ import annotations
 
@@ -79,53 +78,6 @@ EDGE_CASE_NOTE = (
     " to make. When unsure, report it; when unsure only whether a harmless case is rare, it"
     " counts as minor."
 )
-
-
-#: How strict a review is (#5344, the owner's pick: a project's level, overridden for one Work by
-#: a label on its issue). ``strict`` is the review as it was before; the default, so a project
-#: that names no level reviews as it always did. In a sample of 60 findings from 5-12 Dec, 30
-#: were low harm and 5 were about money, data, security or a live outage.
-REVIEW_STRICTNESS = ("strict", "normal", "light")
-
-
-DEFAULT_REVIEW_STRICTNESS = "strict"
-
-
-#: What every level still reports, whatever else it leaves out; the rare-case rule
-#: comes first at every level (#5732).
-ALWAYS_REPORTED = (
-    "(unless the rare-case rule above leaves it out) a finding about security, personal data or"
-    " money,"
-    " or one that loses or corrupts data, takes a live"
-    " service down, sends or posts something wrong to a person, or is the owner's call"
-)
-
-
-#: Added to ``EDGE_CASE_NOTE`` at each level above ``strict``.
-_STRICTNESS_NOTES = {
-    "normal": (
-        "This Work's review strictness is normal (#5344): also leave out a finding that"
-        " changes nothing a person or program relies on (wording, a comment or docstring, a"
-        " doc file, the pull request body, a missing or narrower test, style), a small"
-        " annoyance that gives no wrong result, and a case that needs input nothing in this"
-        " project produces. Always report " + ALWAYS_REPORTED + "."
-    ),
-    "light": (
-        "This Work's review strictness is light (#5344): report only what breaks in normal"
-        " use (a wrong result, a broken feature, a stopped service) and "
-        + ALWAYS_REPORTED
-        + ". Leave out the rest: wording, docs, tests, style, small annoyances, and a case"
-        " that needs a rare event (a crash between two steps, a race, an odd input) unless it"
-        " is one of those always reported."
-    ),
-}
-
-
-def review_note(strictness: str) -> str:
-    """What a reviewer is told to leave out at ``strictness`` (#5344): ``EDGE_CASE_NOTE``,
-    and more above ``strict``. An unknown level reads as ``strict``."""
-    extra = _STRICTNESS_NOTES.get(strictness, "")
-    return f"{EDGE_CASE_NOTE} {extra}" if extra else EDGE_CASE_NOTE
 
 
 #: How a review treats a design comment marked as not for the pull request it reviews (#5181).

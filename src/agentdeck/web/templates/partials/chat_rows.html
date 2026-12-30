@@ -3,6 +3,7 @@
    `row` is a chat in the list, `star` a face in the strip above it. Start agent sits beside the link on an unstarted issue.
    An epic (#6122) is a folder: a stacked face, a bar, and its open sub-issues behind a button. #}
 {%- from "partials/work_actions.html" import control -%}
+{%- from "partials/work_macros.html" import last_known -%}
 {%- macro face(item) -%}
 {%- set badge = {"ask": "?", "stuck": "?", "done": "✓", "tidy": "✓"}.get(item.state, "") -%}
 <span class="ch-face ch-{{ item.state }}" aria-hidden="true">{{ item.emoji or "▫️" }}{% if badge %}<span class="ch-badge">{{ badge }}</span>{% endif %}</span>
@@ -46,7 +47,7 @@
     <span class="ch-main">
       <span class="ch-top"><span class="fr-title ch-name">{{ item.title }}</span>
         {%- if item.at %} <time class="ch-time" datetime="{{ item.at.isoformat() }}" data-list-time>{{ item.at | list_time }}</time>{% endif %}</span>
-      <span class="ch-under"><span class="ch-says">
+      <span class="ch-under"><span class="ch-says">{{ last_known(item.old_since) }}
         {%- if item.state == "run" %}<b class="ch-typing">working<i></i><i></i><i></i></b>{% endif %}
         {%- if item.label %}<b class="ch-label">{{ item.label }}</b>{% endif %}
         {%- if item.line %} {{ item.line }}{% endif %}</span>
@@ -57,11 +58,13 @@
     </span>
   </a>
   {%- if item.start and not older %}{{ control({"href": item.start_href}, item.start) }}{% endif %}
+  {#- The swipe's Finish as a button, for a wide screen, which has no swipe (#6700). #}
+  {%- if item.finish and not older %}<div class="op-form ch-finish"><button type="button" class="fr-action" data-ch-finish-press>Finish</button></div>{% endif %}
   {%- if epic and item.parts %}{{ folder(item) }}{% endif %}
 </article>
 {%- endmacro -%}
 {%- macro more(front) -%}
-{#- What the list leaves out, as the old page says it: Works past its limit. -#}
+{#- What the list leaves out: Works past its limit. -#}
 {%- if front.active_more %}
 <p class="work-more"><a href="/works" data-active-more>{{ front.active_more }} more active &rarr;</a></p>
 {%- endif %}

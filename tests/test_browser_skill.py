@@ -1,13 +1,22 @@
 """The shared logged-in browser skill (`skills/browser/browser.py`, #5942).
 
 These test the parts that decide who may drive the browser, which refs are still good,
-what is logged and how Chromium is started. Driving a real Chromium was checked by hand
-(see the pull request); it needs a desktop and the network.
+what is logged and how Chromium is started, and that a real Chromium started by the skill
+refuses passkeys. The rest of driving one was checked by hand (see the pull request).
 """
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -138,3 +147,278 @@ def test_a_command_without_an_owner_is_refused(b, monkeypatch, capsys):
     assert "--owner" in capsys.readouterr().err
     assert b.main(["status"]) == 0
     assert "not running" in capsys.readouterr().out
+
+
+def _run_with_limit(b, limit_s, *argv):
+    """The script as an agent runs it, with its 90 seconds shortened to ``limit_s``."""
+    code = (
+        "import runpy, signal, sys\n"
+        "limit, script, *argv = sys.argv[1:]\n"
+        "signal.alarm = lambda s: signal.setitimer(signal.ITIMER_REAL, s / 90 * float(limit))\n"
+        "sys.argv = [script, *argv]\n"
+        "runpy.run_path(script, run_name='__main__')\n"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", code, str(limit_s), str(SCRIPT), "--owner", "chat-a", *argv],
+        env={
+            **os.environ,
+            "AGENTDECK_BROWSER_DIR": str(b.STATE_DIR),
+            "AGENTDECK_BROWSER_SHOTS": str(b.SHOT_DIR),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def test_a_command_ends_at_the_limit_whatever_it_waits_for(b):
+    with b.command_lock():
+        run = _run_with_limit(b, 0.2, "goto", "https://x.example/")
+        out, err = run.communicate(timeout=20)
+    assert run.returncode == b.EXIT_ERROR
+    assert "cut off" in err and "the goto was not started" in err
+
+
+def test_a_failure_says_what_became_of_the_action(b):
+    doing = b.Doing("chat-a", "click")
+    assert doing.told() == ["the click was not started"]
+    doing.began = True
+    doing.writes.on_request(_Req("POST", "https://a/save?token=secret"))
+    sent, told = doing.told()
+    assert sent == "the page sent (may change data): POST https://a/save"
+    assert "may have gone through" in told
+    doing.acted = True
+    assert ["was done" in line for line in doing.told()] == [True]
+    assert b.Doing("chat-a", "snapshot").told() == []
+
+
+def test_stop_waits_for_no_command_but_respects_another_chats_lease(b, monkeypatch):
+    b.take_lease("chat-a")
+    # A command that does not end with its browser.
+    code = "import fcntl, os, sys, time\nf = open(sys.argv[1], 'w')\nfcntl.flock(f, 2)\n"
+    code += "f.write(str(os.getpid()))\nf.flush()\nprint(1, flush=True)\ntime.sleep(60)"
+    argv = [sys.executable, "-c", code, str(b.STATE_DIR / "lock")]
+    with subprocess.Popen(argv, stdout=subprocess.PIPE) as stuck:
+        stuck.stdout.readline()
+        monkeypatch.setattr(b.end_command, "__defaults__", (0,))
+        assert b.main(["--owner", "chat-b", "stop"]) == b.EXIT_BUSY
+        assert stuck.poll() is None
+        assert b.main(["--owner", "chat-a", "stop"]) == 0
+        assert stuck.wait(5) == -signal.SIGALRM
+    assert b.lock_holder() is None and b.read_json("lease") is None
+
+
+def test_a_sign_in_opens_only_after_its_page_did(b, monkeypatch):
+    b.write_json("login.json", {"id": "old", "owner": "chat-a", "until": time.time() + 60})
+    monkeypatch.setattr(b, "ensure_browser", dict)
+    result = {}
+
+    def run_command(args, token, st):
+        assert b.read_json("login.json") is None  # nor an earlier sign-in meanwhile
+        return result["does"]()
+
+    monkeypatch.setattr(b, "run_command", run_command)
+    login = ["--owner", "chat-a", "login", "https://x.example/in?token=secret"]
+
+    def fails():
+        raise TimeoutError
+
+    for does in (fails, lambda: b.release_lease("chat-a") and []):  # no page, or a `stop`
+        result["does"] = does
+        assert b.main(login) != 0
+        assert b.read_json("login.json") is None
+    result["does"] = list
+    assert b.main(login) == 0
+    opened = b.read_json("login.json")
+    assert opened["url"] == "https://x.example/in" and opened["id"] != "old"
+    assert b.read_json("lease")["expires"] == opened["until"] > time.time() + b.LOGIN_S - 5
+
+
+@pytest.fixture
+def slow_browser(b, monkeypatch):
+    """A live process on record as the browser, whose port answers when told to."""
+    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    b.write_json("browser.json", {"pid": proc.pid, "port": 1})
+    monkeypatch.setattr(b.time, "sleep", lambda s: None)
+    yield proc
+    proc.kill()
+    proc.wait()
+
+
+def test_a_browser_that_answers_late_is_kept(b, monkeypatch, slow_browser):
+    answers = iter([False, False, False, True])
+    monkeypatch.setattr(b, "port_answers", lambda port: next(answers))
+    assert b.live_browser()["pid"] == slow_browser.pid
+    assert slow_browser.poll() is None
+
+
+def test_a_browser_that_never_answers_is_replaced_but_not_by_status(b, monkeypatch, slow_browser):
+    monkeypatch.setattr(b, "port_answers", lambda port: False)
+    monkeypatch.setattr(b, "ANSWER_S", 0)
+    assert "not answering" in b.status()
+    assert slow_browser.poll() is None
+    assert b.live_browser() is None
+    assert slow_browser.wait(5) and b.read_json("browser.json") is None
+
+
+def test_stop_keeps_the_browser_on_record_until_it_is_dead(b, monkeypatch, slow_browser):
+    seen = []
+
+    def close(port):
+        seen.append(b.read_json("browser.json")["pid"])
+        slow_browser.kill()
+
+    monkeypatch.setattr(b, "close_gracefully", close)
+    assert b.stop_browser()
+    assert seen == [slow_browser.pid] and b.read_json("browser.json") is None
+    # A browser started since is not forgotten with the old one.
+    b.write_json("browser.json", {"pid": 7, "port": 1})
+    b.forget_browser(slow_browser.pid)
+    assert b.read_json("browser.json")["pid"] == 7
+
+
+FREEZES = b"""<title>calm</title>
+<button onclick="setTimeout(() => { while (true) {} }, 50)">Freeze</button>"""
+
+
+@pytest.mark.browser
+def test_a_page_that_freezes_costs_one_command_and_stop_frees_the_browser(b, monkeypatch):
+    """#6745: the click never came back, every later command failed, and `stop` was refused."""
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(FREEZES)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    here = f"http://127.0.0.1:{server.server_port}/"
+
+    def click():
+        out, err = _run_with_limit(b, 60, "goto", here).communicate(timeout=70)
+        assert "calm" in out, err
+        assert "screenshot" not in out
+        return re.search(r"\[(s\w+\.1)\]", out).group(1)
+
+    try:
+        frozen = _run_with_limit(b, 8, "click", click())
+        _out, err = frozen.communicate(timeout=30)
+        assert frozen.returncode == b.EXIT_ERROR
+        assert "cut off" in err and "do not" in err and "`stop`" in err
+        with b.command_lock(wait_s=0):  # the lock went with it
+            pass
+        assert not b.SHOT_DIR.exists()
+
+        assert b.main(["--owner", "chat-a", "stop"]) == 0
+        stuck = _run_with_limit(b, 60, "click", click())
+        time.sleep(3)
+        assert b.lock_holder() == stuck.pid
+        assert stuck.poll() is None
+        assert b.main(["--owner", "chat-a", "stop"]) == 0
+        assert stuck.wait(15) == b.EXIT_ERROR
+        assert b.read_json("browser.json") is None
+    finally:
+        b.stop_browser()
+        server.shutdown()
+        server.server_close()
+
+
+ASKS_FOR_A_PASSKEY = b"""<title>asks</title><script>
+window.asked = {get: 'waiting', create: 'waiting'};
+const publicKey = {
+  challenge: new Uint8Array(32), rp: {name: 'x'}, timeout: 300000,
+  user: {id: new Uint8Array(8), name: 'x', displayName: 'x'},
+  pubKeyCredParams: [{type: 'public-key', alg: -7}],
+};
+for (const kind of ['get', 'create']) {
+  navigator.credentials[kind]({publicKey}).catch(e => {
+    asked[kind] = e.name;
+    parent.postMessage(asked, '*');
+  });
+}
+</script>"""
+
+
+@pytest.mark.browser
+def test_a_passkey_request_fails_at_once_in_every_tab_with_nobody_watching(
+    b, monkeypatch, tmp_path
+):
+    """#6485: the page asked before the owner watched it, or after, and froze for good. The
+    profile also holds a password manager that takes over passkeys, as the 1Password that
+    Google sync installed did; this one never answers."""
+    rival = tmp_path / "rival"
+    rival.mkdir()
+    script = {"matches": ["<all_urls>"], "js": ["r.js"], "run_at": "document_start"}
+    manifest = {"manifest_version": 3, "name": "Rival", "version": "1"}
+    manifest["content_scripts"] = [{**script, "world": "MAIN", "all_frames": True}]
+    (rival / "manifest.json").write_text(json.dumps(manifest))
+    (rival / "r.js").write_text(
+        "navigator.credentials.get = navigator.credentials.create = () => new Promise(() => {});"
+    )
+    argv = b.chrome_argv
+    monkeypatch.setattr(
+        b,
+        "chrome_argv",
+        lambda *args: [
+            f"{a},{rival}" if a.startswith("--load-extension=") else a for a in argv(*args)
+        ],
+    )
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(ASKS_FOR_A_PASSKEY)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    here = f"http://localhost:{server.server_port}/"
+    elsewhere = f"http://other.localhost:{server.server_port}/"
+    monkeypatch.setattr(b, "spawn_watcher", lambda pid: None)
+    refused = {"get": "NotAllowedError", "create": "NotAllowedError"}
+    try:
+        st = b.start_browser(here)
+
+        def run(*argv):
+            return b.run_command(b.parse_args(["--owner", "k", *argv]), "t", st)
+
+        def read(js):
+            return json.loads(run("eval", js)[-1])
+
+        assert read("asked") == refused  # the first page, before any command connected
+        run("reload")
+        assert read("asked") == refused
+        run("goto", elsewhere)
+        assert read("asked") == refused
+        in_frame = f"""new Promise(done => {{
+          addEventListener('message', e => e.data.create !== 'waiting' && done(e.data));
+          const frame = document.createElement('iframe');
+          frame.allow = 'publickey-credentials-get *; publickey-credentials-create *';
+          frame.src = '{here}';
+          document.body.append(frame);
+          setTimeout(() => done('waiting'), 5000);
+        }})"""
+        assert read(in_frame) == refused
+        assert read("typeof PublicKeyCredential") == "undefined"
+        # Only passkeys are refused: a saved-password request still gets the browser's answer.
+        assert read("navigator.credentials.get({password: true, mediation: 'silent'})") is None
+        run("eval", f"void window.open('{here}?popup')")
+        tabs = {}
+        for index in ("0", "1"):
+            run("tab", index)
+            search, asked = read("[location.search, asked]")
+            tabs[search] = asked
+        assert tabs == {"": refused, "?popup": refused}
+    finally:
+        b.stop_browser()
+        server.shutdown()
+        server.server_close()

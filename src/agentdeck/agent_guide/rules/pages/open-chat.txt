@@ -1,0 +1,15 @@
+=== open-chat
+why: Any chat can move its own pages to another chat, often asked by voice.
+issue: #3857
+asked: unknown
+when: Asked to go to another chat.
+listed: yes
+
+- When the person asks, often by voice, to go to another chat, find it (a
+  Work's `owner/repo#n`, or `GET $AGENTDECK_URL/api/view/chats` for every
+  chat's key and title) and `POST $AGENTDECK_URL/api/view/open-chat` with
+  `{"work": "<owner/repo#n>"}` or `{"chat": "<key>"}`, plus
+  `"from": "<session-key>"`. The pages showing this chat move there once your
+  reply is read, and a talk ends there unless "Stay on deck chat" is on; say
+  where you are taking them.
+  `"pages": 0` means none moved, and its `why` says why.

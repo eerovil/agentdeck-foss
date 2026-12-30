@@ -4,16 +4,10 @@
     chat's own stream, into a log that is deliberately not `.transcript`, so nothing on the
     page mistakes it for the main chat's. #}
 <div class="side-view-body" data-side-view-body data-side-state="{{ side_state }}"
-     {%- if side_key %} data-side-session-key="{{ side_key }}"{% endif %}
      {%- if side_url %} data-side-url="{{ side_url }}"{% endif %}>
   {%- if side_state == "live" %}
   <div class="side-view-stream" sse-connect="/events/sessions/{{ side_key }}?after_seq={{ after_seq }}">
     <div class="side-view-log" data-side-view-log sse-swap="transcript" hx-swap="beforeend">{{ rendered | safe }}</div>
-    {#- The side chat's own status, unseen: voice mode reads from it whether the side chat
-        is working (#4349). The stream's first status replaces this first guess. #}
-    <div data-side-status sse-swap="status" hidden><span class="status-tag {{ side_display_state }}"></span></div>
-    {#- The 🔊 reply the side chat is writing now, for voice mode's early read (#4543). #}
-    <span data-side-draft sse-swap="draft" hidden></span>
   </div>
   {%- elif side_state == "starting" %}
   <div class="side-view-log" data-side-view-log>

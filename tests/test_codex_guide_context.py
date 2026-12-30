@@ -21,6 +21,7 @@ from agentdeck.providers.instructions import (
     relocation_notice,
     wrap_session_guide,
 )
+from agentdeck.rule_shelf import Shelf
 
 TOKEN = "0123456789abcdef0123456789abcdef"
 THREAD = "thread-1"
@@ -209,11 +210,11 @@ async def test_recovery_at_start_resumes_a_running_thread_with_its_guide(tmp_pat
     rollout.write_text(json.dumps(meta) + "\n")
     server, _calls = _server(tmp_path)
     thread = {"id": THREAD, "path": str(rollout), "status": {"type": "active"}}
-    server._request = AsyncMock(side_effect=[{"data": [thread]}, {"thread": thread}])
+    server._request = AsyncMock(side_effect=[{"data": [thread]}, {"thread": thread}, {"data": []}])
 
     await server._recover_owned()
 
-    method, params = server._request.await_args.args
+    method, params = server._request.await_args_list[1].args
     assert (method, params["developerInstructions"]) == ("thread/resume", _own(_guide()))
 
 
@@ -437,11 +438,13 @@ async def test_an_epic_moved_to_codex_is_resumed_with_the_new_chats_token(tmp_pa
     runtime._budget_db = db
     runtime._base_url = runtime._backend_scope = ""
     runtime._persistent_backend = False
+    runtime._shelf = Shelf(tmp_path / "deck.rules")
     runtime._artifact_root = runtime._open_questions_root = tmp_path
     runtime._unload_task = object()
     await runtime.start()
 
     assert made["identity"](THREAD) == (TOKEN, "work")
+    assert made["shelf"] is runtime._shelf, "its chats are told the rules they lack (#6675)"
     assert made["identity"]("unknown") == (None, None)
     # A role that cannot be read is not "no role", which would read as a primary chat.
     with db._lock, db._conn:

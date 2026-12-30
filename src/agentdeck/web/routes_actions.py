@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from starlette.datastructures import FormData
 
 from .. import issue_post as issue_posts
@@ -60,7 +60,6 @@ from ..session_secrets import (
     secret_notice,
 )
 from ..titles import MAX_TITLE_CHARS, normalize_agent_title, title_evidence_signature
-from ..voice_mode import answer_line, free_answer
 from . import start_spares
 from .account_settings import (
     account_settings_context,
@@ -302,10 +301,6 @@ _START_RESULT_IDS = {
     "new-session-result": "new-session-result",
     "continue-session-result": "continue-session-result",
     "poller-build-result": "poller-build-result",
-    # A side chat started from a Work's page (#2388, ``routes_works.NEW_CHAT_RESULT_ID``).
-    "work-new-chat-result": "work-new-chat-result",
-    # The side chat of a working Work (#4199, ``routes_works.SIDE_CHAT_RESULT_ID``).
-    "work-side-chat-result": "work-side-chat-result",
     # The deck chat's fresh start, watched in its composer's own slot (#3403).
     "inject-result": "inject-result",
 }
@@ -353,6 +348,32 @@ def _person_words_accepted(request: Request, session_key: str, text: str) -> Non
         get_state(request).person_message_accepted(
             session_key, supplied_action_id(request), text
         )
+
+
+def claim_page_send(request: Request, session_key: str, uploads: SavedUploads) -> None:
+    """Keep one press's message with the part of the chat it was first handed to (#6688).
+
+    That part's queue and runtime know the page's id, so a resend there is delivered once. A
+    part the chat moved to since knows nothing of it and would take it a second time, so the
+    resend is refused, with a 504, which every page reads as "may have arrived".
+    """
+    send_id = supplied_action_id(request)
+    if send_id is None:
+        return
+    first = get_db(request).claim_page_send(send_id, session_key)
+    if first == session_key:
+        return
+    cleanup_uploaded_files(uploads.paths)
+    raise HTTPException(
+        status_code=504 if first else 409,
+        detail=(
+            "The chat has moved to another account since, and this message may already have "
+            "arrived before that. It was not sent again: look for it in the chat, and write "
+            "it anew if it is not there."
+            if first
+            else "The deck could not record this message, so it was not sent. Retry in a minute."
+        ),
+    )
 
 
 def _note_person_message(request: Request, session_key: str) -> None:
@@ -1070,6 +1091,8 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     secret_command = _secret_command_or_422(message, uploads.paths)
     post_target = _issue_post_target(request, session, form, message, secret_command, uploads)
     issued = None
+    if not correction:
+        claim_page_send(request, session.key, uploads)
     if hold:
         return await _hold_for_runtime(
             request,
@@ -1433,6 +1456,7 @@ async def steer_turn(request: Request, session_key: str) -> HTMLResponse:
     if not active_turn:
         cleanup_uploaded_files(uploads.paths)
         raise HTTPException(status_code=403, detail="active-turn steering unavailable")
+    claim_page_send(request, session.key, uploads)
     injector = get_injector(request)
     with timing_span(request, "runtime"):
         receipt = await injector.deliver_now(
@@ -1446,7 +1470,11 @@ async def steer_turn(request: Request, session_key: str) -> HTMLResponse:
             allow_over_budget=True,
         )
     if not receipt.result.accepted:
-        raise HTTPException(status_code=409, detail=receipt.result.reason)
+        # One that may have been written is no refusal: the page keeps it as unknown (#6688).
+        raise HTTPException(
+            status_code=504 if receipt.result.write_uncertain else 409,
+            detail=receipt.result.reason,
+        )
     _note_boss_turn(request, session.key, form, message)
     _person_words_accepted(request, session.key, message)
     return HTMLResponse(
@@ -1517,7 +1545,6 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
     if form.get("box_scope") == "epic" or epic:
         if len(epic) != 5 or not all(isinstance(v, str) for v in epic) or epic[-1] != session_key:
             raise HTTPException(409, "Step changed. Check the child chat.")
-    free = {value for value in form.getlist("voice_free") if isinstance(value, str)}
     session, remaining, held = await _answer_interaction(
         request,
         session_key,
@@ -1527,8 +1554,6 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
             *form.getlist(f"answer__{question_id}"),
             form.get(f"other__{question_id}"),
         ],
-        voice_line=answer_line(form.get("voice_answer")),
-        spoken_free=free,
         owner_form=True,
         epic=epic,
         box_content=form.get("box_content"),
@@ -1583,6 +1608,15 @@ class InteractionAnswer(BaseModel):
     # The epic's or map's own chat answering a sub-issue's box for the owner, at the owner's
     # word (#5050): its session key. The deck checks it and marks the answer as given by it.
     for_owner_by: str | None = None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def validate_without_echo(cls, data, handler):
+        # FastAPI otherwise includes the rejected input in the response.
+        try:
+            return handler(data)
+        except ValidationError:
+            raise HTTPException(422, "Invalid interaction answer") from None
 
 
 @router.post("/api/sessions/{session_key}/interaction")
@@ -1703,8 +1737,7 @@ def _repeats_held_answer(
     interaction_id: object,
     decision: object,
     values: Callable[[str], Iterable[object]],
-    voice_line: str | None,
-    spoken_free: set[str] | frozenset[str] = frozenset(),
+    added_line: str | None,
 ) -> bool:
     """Whether this request repeats an answer already held, now out of the box (#4106).
 
@@ -1732,7 +1765,7 @@ def _repeats_held_answer(
     if not held:
         return False
     if any(
-        _is_same_answer(answer, decision, values, voice_line, spoken_free) for answer in held
+        _is_same_answer(answer, decision, values, added_line) for answer in held
     ):
         return True
     raise HTTPException(
@@ -1744,34 +1777,22 @@ def _is_same_answer(
     held: HeldAnswer,
     decision: object,
     values: Callable[[str], Iterable[object]],
-    voice_line: str | None,
-    spoken_free: set[str] | frozenset[str] = frozenset(),
+    added_line: str | None,
 ) -> bool:
-    """Whether a request gives what ``held`` keeps, leaving out the voice line and the
-    for-owner note added to it.
-
-    Words said aloud that picked no option are held wrapped (#4927), so a repeat of
-    them matches either way.
-    """
+    """Whether a request gives what ``held`` keeps, leaving out the added line and the
+    for-owner note."""
     if held.decision != (decision if isinstance(decision, str) else None):
         return False
-    tail = f"\n\n{voice_line}" if voice_line else ""
+    tail = f"\n\n{added_line}" if added_line else ""
 
-    def same(question: str, said: list[str], given: list[str]) -> bool:
-        # An answer given for the owner is held with its note (#5050), after any voice line.
+    def same(said: list[str], given: list[str]) -> bool:
+        # An answer given for the owner is held with its note (#5050), after any added line.
         note = step_questions.FOR_OWNER_NOTE
         kept = [value.partition(note)[0].removesuffix(tail) for value in given]
-        if len(said) != len(kept):
-            return False
-        return all(
-            value == held_value
-            or (question in spoken_free and free_answer(value) == held_value)
-            for value, held_value in zip(said, kept, strict=True)
-        )
+        return said == kept
 
     return all(
         same(
-            question,
             [v.strip() for v in values(question) if isinstance(v, str) and v.strip()],
             given,
         )
@@ -1858,8 +1879,7 @@ async def _answer_interaction(
     interaction_id: object,
     decision: object,
     values: Callable[[str], Iterable[object]],
-    voice_line: str | None = None,
-    spoken_free: set[str] | frozenset[str] = frozenset(),
+    added_line: str | None = None,
     for_owner_by: str | None = None,
     epic: tuple = (),
     box_content=None,
@@ -1872,10 +1892,9 @@ async def _answer_interaction(
     """Answer the chat's pending interaction; (its session, the questions still open,
     whether the answer is held for a runtime that is restarting).
 
-    ``voice_line`` goes on the end of the last answer to a question box (#3876).
-    ``spoken_free`` names the questions answered by words said aloud that picked no
-    option: the agent gets them as no choice (#4927). ``for_owner_by`` is an epic's chat
-    answering for the owner (#5050): its answer ends with a note saying so."""
+    ``added_line`` goes on the end of the last answer to a question box: the stand-in's note.
+    ``for_owner_by`` is an epic's chat answering for the owner (#5050): its answer ends with
+    a note saying so."""
     account, session, provider = resolve_current_leg(request, session_key)
     session_key = session.key
     bind_action(request, session_key=session.key, provider=account.provider_id)
@@ -1922,7 +1941,7 @@ async def _answer_interaction(
     if exact_box is not None and (restarting or interaction != exact_box):
         raise HTTPException(409, "Question changed")
     if restarting and not epic and _repeats_held_answer(
-        request, session, interaction, interaction_id, decision, values, voice_line, spoken_free
+        request, session, interaction, interaction_id, decision, values, added_line
     ):
         return session, interaction, True
     if interaction is None:
@@ -1936,6 +1955,25 @@ async def _answer_interaction(
         and interaction_id.startswith(OPEN_QUESTIONS_PREFIX)
     ):
         raise HTTPException(status_code=409, detail="interaction changed")
+    # Codex logs raw answers. Only the new core (#6695) can substitute a one-use
+    # ticket. Refuse the whole box before claims, held answers or delivery.
+    if (
+        account.provider_id == "codex"
+        and any(q.secret for q in interaction.questions)
+        and not getattr(request.app.state.injector, "door", None)
+    ):
+        if decision in ("decline", "cancel") and decision in interaction.decisions:
+            # A form can submit typed fields even when the person declines.
+
+            def values(question_id):
+                return ()
+        else:
+            raise HTTPException(
+                422,
+                "Codex would write this into its log. Stop the chat first, "
+                "then send it with /secret NAME VALUE",
+            )
+
     given_for = (
         await _answering_for_owner(request, session, interaction, for_owner_by)
         if for_owner_by is not None
@@ -1987,30 +2025,15 @@ async def _answer_interaction(
     ):
         raise HTTPException(status_code=422, detail="answers are too long")
     answer_text = _interaction_answer_text(interaction, answers)
-    # Words said aloud that picked no option are no choice (#4927); an option the box
-    # offers stays a pick, and a secret is never changed.
-    # An MCP form's answer is data for a server, never words for the agent.
-    for question in interaction.questions if interaction.kind == "question" else ():
-        if (
-            question.id in spoken_free
-            and question.id in answers
-            and question.options
-            and not question.secret
-        ):
-            offered = {(o.value or o.label).strip() for o in question.options}
-            answers[question.id] = [
-                value if value in offered else free_answer(value)
-                for value in answers[question.id]
-            ]
     # Never on a secret: the agent would get a wrong password.
     if (
-        voice_line
+        added_line
         and answers
         and interaction.kind == "question"
         and not any(q.secret for q in interaction.questions)
     ):
         last = answers[next(reversed(answers))]
-        last[-1] = f"{last[-1]}\n\n{voice_line}"
+        last[-1] = f"{last[-1]}\n\n{added_line}"
     if given_for is not None:
         # Every answer carries the mark, and so does the deck's own record of the turn:
         # none of them may read as the owner's own click.
@@ -2840,7 +2863,7 @@ async def _continue_chat(
             # deck chat its own shorter guide (#4831); a keeper leg of the old keeper chat mode
             # goes on as a plain Work chat (#5092).
             role=continued_role(get_state(request).budget_db, get_state(request), source_session)
-            if source_session.owned_role in ("work", "deck", "keeper")
+            if source_session.owned_role in ("work", "deck", "keeper", "reviewer")
             else None,
         )
     if not result.accepted:
@@ -3137,6 +3160,7 @@ async def poller_resume(instance: str, request: Request) -> HTMLResponse:
 
 async def _poller_set_paused(instance: str, request: Request, *, paused: bool) -> HTMLResponse:
     """Write the pause straight into the instance's state; the next wake honours it (#2596)."""
+    _require_same_origin(request)
     from .. import poller_ops
     from .render import poller_context
 

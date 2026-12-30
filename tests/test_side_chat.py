@@ -622,9 +622,8 @@ async def test_send_back_targets_the_originals_newest_leg_at_send_time(tmp_path,
         )
         state.budget_db.append_chat_leg("codex:test:sid", "codex:test:sid2")
         after = await client.get("/sessions/codex:test:sid/composer-target")
-    assert after.json()["draft_key"] == (
-        "agentdeck:message-draft:/sessions/codex:test:sid2/inject"
-    )
+    # Unsent text stays with the chat's first part (#6688).
+    assert after.json()["draft_key"] == before.json()["draft_key"]
     assert after.json()["url"] == state.chat_path_for_session("codex:test:sid2")
     await app.state.injector.stop()
 

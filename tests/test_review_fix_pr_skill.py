@@ -15,7 +15,7 @@ def test_the_full_review_runs_once_and_the_fixes_get_one_cheap_lane():
 
     assert "The full review runs once per turn" in procedure
     assert "## 2.5. Re-check the fixes — one lane" in procedure
-    assert "the `cheap` re-check" in procedure
+    assert "the fix re-check" in procedure
     # The re-check is bounded in both directions: one lane, and no fix-of-the-fix round.
     # It runs in the same chat at every effort (#5510).
     assert "run **exactly one**\nre-check yourself, in this chat" in procedure
@@ -31,7 +31,7 @@ def test_a_fix_that_adds_a_new_entry_point_gets_the_strong_lane():
     procedure = PROCEDURE.read_text()
 
     assert "### When a fix adds a new entry point" in procedure
-    assert "its re-check is the `strong`\none instead" in procedure
+    assert "its re-check is the new-code\none instead" in procedure
     # The escalation is scoped by what the fix added, not by how large it is.
     assert "Editing the body of one that already exists is not a new entry point" in procedure
     # It widens the lane, never the count — the #1002 cap and the dispatch briefs still hold.

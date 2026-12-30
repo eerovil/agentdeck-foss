@@ -64,16 +64,7 @@ from ..usage_week_chart import (
     summed_week_chart,
     week_starts,
 )
-from ..voice_mode import (
-    DECK_VOICE_LINE,
-    DECK_VOICE_LINE_FI,
-    SHORT_ANSWER_LINE,
-    UNHEARD_LINE,
-    VOICE_LINE,
-    VOICE_LINE_FI,
-    hide_voice_line,
-)
-from ..work_attention import PLACE_GROUPS, SUMMARY_GROUPS
+from ..voice_lines import hide_voice_line
 from ..worker_limits import EXIT_MEMORY_CAP
 
 if TYPE_CHECKING:
@@ -255,22 +246,6 @@ def register_filters(templates: Jinja2Templates) -> None:
     templates.env.filters["auth_failure"] = looks_like_auth_failure
     templates.env.filters["card_preview"] = card_preview
     templates.env.filters["display_message"] = display_chat_message
-    templates.env.globals["voice_line"] = VOICE_LINE
-    templates.env.globals["place_groups"] = PLACE_GROUPS
-    # Where each count in the front page's top line jumps (#5324): "new" to the first new row,
-    # "running" to Working now, the rest to the groups they count, in the page's order.
-    templates.env.globals["front_jumps"] = {
-        "new": "new", "running": "working",
-        **{key: " ".join(groups) for key, groups in SUMMARY_GROUPS.items()},
-    }
-    templates.env.globals["front_group_parts"] = frozenset(
-        category for groups in PLACE_GROUPS.values() for category in groups
-    )
-    templates.env.globals["voice_line_fi"] = VOICE_LINE_FI
-    templates.env.globals["deck_voice_line"] = DECK_VOICE_LINE
-    templates.env.globals["deck_voice_line_fi"] = DECK_VOICE_LINE_FI
-    templates.env.globals["voice_unheard_line"] = UNHEARD_LINE
-    templates.env.globals["voice_short_answer_line"] = SHORT_ANSWER_LINE
     templates.env.filters["refusal"] = humanize_refusal
     templates.env.filters["resendable"] = is_resendable
     templates.env.filters["is_deploy_checkout"] = is_deploy_checkout

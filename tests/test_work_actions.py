@@ -36,7 +36,6 @@ from agentdeck.work_attention import WORK_ERROR, OperatorAttention, operator_att
 from agentdeck.work_controller.view import (
     COLD,
     NOT_RUN,
-    UNREACHABLE,
     Blocker,
     ControllerView,
     unknown,
@@ -464,7 +463,7 @@ def test_close_is_confirmed_unless_the_works_merges_are_done():
         view = ControllerView(True, "blocked", (Blocker(cause, WORK.work_id, party, "next"),))
         assert confirm(replace(_merged_open(), controller=view)) == expected, cause
     assert confirm(replace(_merged_open(), controller=ControllerView(True, "working"))) == ""
-    for why, expected in ((UNREACHABLE, asks), (COLD, asks), (NOT_RUN, "")):
+    for why, expected in ((COLD, asks), (NOT_RUN, "")):
         assert confirm(replace(_merged_open(), controller=unknown(why))) == expected, why
     closed = tuple(replace(output, state="closed") for output in _merged_open().outputs)
     assert confirm(replace(_no_pulls_open(), outputs=closed)) == asks
@@ -642,10 +641,7 @@ def _chats_come_without_their_work(monkeypatch):
     """A phone's chat shows its own Work buttons only when no Work sits above it (#6187)."""
     from agentdeck.web import routes_pages
 
-    async def nothing(request, work_id, page):
-        return None
-
-    monkeypatch.setattr(routes_pages, "chat_page_work", nothing)
+    monkeypatch.setattr(routes_pages, "chat_page_work_path", lambda app, work_id: "")
 
 
 async def _no_overflow(page, width: int, scope: str = "main") -> None:
@@ -794,13 +790,11 @@ async def test_a_needs_you_row_carries_no_action_and_swaps_in_place(
             "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
         )
         await page.goto(base + "/")
-        row = page.locator(f'#works-release_blocked [data-work-id="{UI_WORK.work_id}"]')
+        row = page.locator(f'#works-chats [data-work-id="{UI_WORK.work_id}"]')
         await row.wait_for()
         await page.wait_for_function("() => window.__sseOpen === true")
         assert await row.locator("[data-front-action], form").count() == 0
         assert await row.get_attribute("data-op-category") == "release_blocked"
-        group = page.locator('#works-release_blocked [data-front-group="release_blocked"]')
-        assert "Release blocked" in await group.text_content()
         assert await row.locator(".fr-body").get_attribute("href") == work_href(UI_WORK.work_id)
         await _no_overflow(page, width)
         assert await page.evaluate("() => document.documentElement.scrollWidth") <= width
@@ -813,12 +807,10 @@ async def test_a_needs_you_row_carries_no_action_and_swaps_in_place(
         await app.state.work_overview.refresh()
         await page.wait_for_function(
             "([id, rev]) => { const el = document.querySelector("
-            "`#works-release_blocked [data-work-id=\"${id}\"]`);"
+            "`#works-chats [data-work-id=\"${id}\"]`);"
             " return el && !el.__before && el.dataset.workRev !== rev; }",
             arg=[UI_WORK.work_id, before],
         )
-        group = page.locator('#works-release_blocked [data-front-group="release_blocked"]')
-        assert await group.count() == 1
         assert gh.calls == []
         await browser.close()
 

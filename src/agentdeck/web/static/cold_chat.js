@@ -156,7 +156,7 @@
     delete form._coldChatSent;
     if (input && input.value === sent) input.value = '';
     try {
-      var key = DRAFT_PREFIX + form.getAttribute('hx-post');
+      var key = DRAFT_PREFIX + (form.dataset.draftPath || form.getAttribute('hx-post'));
       if (sessionStorage.getItem(key) === sent) sessionStorage.removeItem(key);
     } catch (_) {}
     done(form);

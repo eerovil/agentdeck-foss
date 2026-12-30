@@ -114,8 +114,7 @@ for source, target in zip(sys.argv[1::2], sys.argv[2::2]):
     print("took", time.monotonic() - started, flush=True)
 """
 
-# Voice mode's own tests of which language words are in (``voice_mode.js``), copied
-# so the next phrase's hint is chosen as the page chooses it; a test keeps them equal.
+# Which language words are in, so the next phrase's hint is the language heard last.
 FI_WORDS = re.compile(
     r"^(ja|ei|se|ne|että|kun|mitä|mikä|miten|missä|onko|olen|olet|ole|tämä|tuo|nyt|myös|mutta|vain|jo|vielä|kyllä|joo|en|et|hän|minä|sinä|voi|voit|sitten|jos|niin|tai|siitä|sen|kaikki|tee|katso|kerro|valmis|selvä)$"
 )
@@ -131,8 +130,7 @@ EN_SHAPE = re.compile(
 
 
 def words_language(text: str) -> str:
-    """``fi`` or ``en`` for what ``text`` is written in, '' when its words do not tell,
-    as ``wordsLanguage`` in ``voice_mode.js``."""
+    """``fi`` or ``en`` for what ``text`` is written in, '' when its words do not tell."""
     fi = en = 0
     for word in re.split(r"[^a-zåäö']+", text.lower()):
         if not word:
@@ -368,7 +366,7 @@ def speech_server():
 def live_runner(socket_path: str, only: str, post=None):
     """The live speech service, asked as voice mode asks it: pinned to ``only`` when
     the deck pins a language, else with the language it heard last as the hint for a
-    phrase too short to tell (``voice_mode.js``), so it is compared under the same
+    phrase too short to tell, so it is compared under the same
     rule as ``large-v3`` (#3934 review). ``post`` stands in for the socket in tests."""
     import http.client
     import socket

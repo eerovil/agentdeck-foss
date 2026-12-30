@@ -1591,7 +1591,7 @@ def test_a_time_wait_wakes_the_chat_at_its_time_naming_what_it_waits_on(
     assert request.target == "the render on the GTX 970"
     # Its Work stays current until the wait fires, however long it sits quiet; the owner's
     # needs-you wait keeps no Work current.
-    from agentdeck.web.work_view import wait_works, waiting_work_ids, work_waits
+    from agentdeck.web.work_view import wait_works, waiting_work_ids, wake_ons_by_work
     from agentdeck.work import WorkEvidence, WorkMembership, WorkProvenance, WorkRef
 
     def work(number, chat, evidence=WorkEvidence.REGISTERED_ISSUE):
@@ -1624,7 +1624,7 @@ def test_a_time_wait_wakes_the_chat_at_its_time_naming_what_it_waits_on(
     assert waiting_work_ids(restarted, projection) == both
     # Each says which wait it is (#6076), the soonest of several.
     later = register(service, "claude_code:alt:two", after_minutes=180, waiting_for="the copy")
-    waits = work_waits(app, projection)
+    waits = wake_ons_by_work(app, projection)
     assert {w.rsplit("#")[1]: wait.target for w, wait in waits.items()} == {
         "1": "the render on the GTX 970",
         "4": "the backup",
@@ -1755,6 +1755,20 @@ def needs_you_stop(work=1, *, category="needs_answer", at=0.0, repo="eerovil/age
         stopped_at=at,
         **kw,
     )
+
+
+def test_the_retry_of_a_failed_save_leaves_out_a_held_work(service, scheduled, clock, here):
+    """#6417: the retry runs without the pass's list of questions the stand-in may answer."""
+    register(service, needs_you="all")
+    stops = [needs_you_stop(1, at=clock.now + 5), needs_you_stop(2, at=clock.now + 5)]
+    schedule, service._schedule = service._schedule, lambda message: None
+    assert service.needs_you(stops, quiet={stops[0].work_id}) == 0
+    service._schedule = schedule
+    clock.now += wake_on.PENDING_RETRY_S + 1
+    service.expire_due()
+    assert ["Work 2" in message.text for message in scheduled] == [True]
+    # Held, not told: the pass after the hold sends it.
+    assert service.needs_you(stops) == 1 and "Work 1" in scheduled[1].text
 
 
 def test_a_needs_you_wait_tells_each_new_stop_once_and_stays_registered(

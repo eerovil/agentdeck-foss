@@ -1,0 +1,20 @@
+=== show-change
+why: unknown
+issue: unknown
+asked: unknown
+when: Only when asked to visualize or present a change ("näytä muutos kuvina", "show me this change"), for real app screenshots.
+listed: yes
+
+Only on request, show the change through screenshots of the actual app.
+Explicit diagram and prototype requests still follow /api/guide/prototype.
+- Pick a concrete user task. Reuse matching screenshots from verification or
+  run the app with fictional data. Keep customer details and secrets out of
+  every capture. Never recreate the screen in HTML or draw a substitute.
+- Show the same task before and after when possible. Crop to what changed.
+  If only the new screen is available, show it and say what is missing.
+  If there is no screen or no safe capture, explain why and give the closest
+  verified result in words. Never imply a local example was tested live.
+- In the chat reply, stack the images with brief captions explaining what
+  changed and why for someone new to the task. Label what is unverified.
+  Follow GET $AGENTDECK_URL/api/guide/html-live for inline images. Open the
+  presentation at phone width, check readability and privacy, then send it.

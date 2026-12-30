@@ -150,6 +150,6 @@ async def test_an_unmatched_api_path_is_not_reported_as_a_missing_file(tmp_path)
         missing_file = await client.get("/no/such/file/anywhere")
 
     assert missing_route.status_code == 404
-    assert missing_route.json()["detail"] == "no such API route"
+    assert missing_route.json()["detail"].startswith("no such API route")
     assert missing_file.status_code == 404
     assert missing_file.json()["detail"] == "local file not found"

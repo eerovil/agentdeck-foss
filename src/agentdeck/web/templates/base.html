@@ -299,11 +299,14 @@
   {#- Before chat_notes.js, which draws a diagram comment with it (#3927). #}
   <script src="/static/live_html.js?v={{ asset_ver }}" defer></script>
   <script src="/static/chat_notes.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/asked_once.js?v={{ asset_ver }}" defer></script>
   <script src="/static/message_collapse.js?v={{ asset_ver }}" defer></script>
   <script src="/static/side_chat.js?v={{ asset_ver }}" defer></script>
   <script src="/static/side_chat_panel.js?v={{ asset_ver }}" defer></script>
   <script src="/static/rollback.js?v={{ asset_ver }}" defer></script>
   <script src="/static/work_shots.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/message_pictures.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/message_words.js?v={{ asset_ver }}" defer></script>
   <script src="/static/work_presentations.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_navigation.js?v={{ asset_ver }}" defer></script>
   <script src="/static/chats_front.js?v={{ asset_ver }}" defer></script>
@@ -311,6 +314,7 @@
   <script src="/static/inbox_rows.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_panels.js?v={{ asset_ver }}" defer></script>
   <script src="/static/activity_elapsed.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/shown_lines.js?v={{ asset_ver }}" defer></script>
   <script src="/static/message_age.js?v={{ asset_ver }}" defer></script>
   <script src="/static/interaction_feedback.js?v={{ asset_ver }}" defer></script>
   <script src="/static/question_drafts.js?v={{ asset_ver }}" defer></script>
@@ -318,6 +322,7 @@
   <script src="/static/starting_chat.js?v={{ asset_ver }}" defer></script>
   <script src="/static/new_chat_usage_mirror.js?v={{ asset_ver }}" defer></script>
   <script src="/static/new_work.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/new_message.js?v={{ asset_ver }}" defer></script>
   <script src="/static/push.js?v={{ asset_ver }}" defer></script>
   <script src="/static/nav_feedback.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_babysit.js?v={{ asset_ver }}" defer></script>
@@ -327,8 +332,8 @@
   <script src="/static/composer_autocomplete.js?v={{ asset_ver }}" defer></script>
   <script src="/static/composer_phrases.js?v={{ asset_ver }}" defer></script>
   <script src="/static/composer_speech.js?v={{ asset_ver }}" defer></script>
-  <script src="/static/voice_talk.js?v={{ asset_ver }}" defer></script>
-  <script src="/static/voice_mode.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/voice.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/voice/voice_mode.js?v={{ asset_ver }}" defer></script>
   <script src="/static/pocket_mode.js?v={{ asset_ver }}" defer></script>
   <script src="/static/chat_jump.js?v={{ asset_ver }}" defer></script>
   <script src="/static/deck_voice_hold.js?v={{ asset_ver }}" defer></script>
@@ -884,7 +889,7 @@
       } catch (_) {}
     }
     applyBgPause();
-    // Voice mode (voice_mode.js, #3408) goes on reading replies with the page hidden,
+    // Voice mode (voice.js, #3408) goes on reading replies with the page hidden,
     // so the stream stays open while it is on and closes once it turns off. Turned on
     // with the page already hidden, it needs the stream back.
     function voiceOn() { return document.documentElement.classList.contains('voice-on'); }
@@ -985,6 +990,7 @@
     }
     window.addEventListener('load', function () { enhance(); });
     document.body.addEventListener('htmx:afterSwap', function (e) { enhance(e.target); });
+    document.addEventListener('agentdeck:work-shown', function (e) { enhance(e.target); });
     // Opening a chat from the list mounts the detail pane with a plain
     // appendChild, so no swap event ever reaches this listener. Without the
     // navigation event the transcript stays raw markdown until a reload.
@@ -1212,8 +1218,9 @@
   })();
 
   // Keep unsent prompts through PWA update reloads (and ordinary navigation
-  // back to the same chat). The form action includes the session key, so each
-  // chat gets an independent draft.
+  // back to the same chat). Each chat has a draft of its own: `data-draft-path` names
+  // the chat's first part, so the text is still there once the chat has moved to another
+  // account (#6688). Any other form's draft goes by where the form posts.
   (function () {
     var DRAFT_PREFIX = 'agentdeck:message-draft:';
     function messageInput(form) {
@@ -1222,8 +1229,8 @@
     function draftKey(input) {
       // A box that sends somewhere else for now names its own draft (the side chat, #4313).
       if (input.dataset.draftKey) return DRAFT_PREFIX + input.dataset.draftKey;
-      var action = input.form && input.form.getAttribute('hx-post');
-      return DRAFT_PREFIX + (action || location.pathname);
+      var form = input.form;
+      return DRAFT_PREFIX + ((form && (form.dataset.draftPath || form.getAttribute('hx-post'))) || location.pathname);
     }
     function persist(input) {
       try {
@@ -1367,9 +1374,8 @@
         // Focus belongs to the turn the person is in. Only their own send moves
         // it; a background status poll landing seconds later must not pull the
         // caret (and the mobile keyboard) back to a composer they left.
-        // Voice mode sends by pressing Send for the person: moving the caret
-        // into the box then would open the phone keyboard over the page
-        // (#4354). A caret the person put there themselves stays, since
+        // While a talk is on, moving the caret into the box would open the
+        // phone keyboard over the page (#4354). A caret the person put there themselves stays, since
         // emptying the box does not blur it.
         if (keepFocus && !document.documentElement.classList.contains('voice-on')) input.focus();
       }

@@ -17,8 +17,7 @@ Evidence, strongest first:
 1. its project's declared repository roles;
 2. existing ``GitContext`` facts and any ``WorkspaceSnapshot`` a caller holds;
 3. the Work's own source repository;
-4. the cwd of a session bound to a Run of this Work (``session_run_bindings``);
-5. the cwd of any other leg of a member chat, which is weak and says so.
+4. the cwd of any leg of a member chat, which is weak and says so.
 
 Rules this model keeps, and which the tests pin:
 
@@ -67,7 +66,6 @@ class WorkspaceEvidence(StrEnum):
     GIT_CONTEXT = "git_context"
     WORKSPACE_SNAPSHOT = "workspace_snapshot"
     WORK_SOURCE = "work_source"
-    RUN_SESSION = "run_session"
     CHAT_SESSION = "chat_session"
 
 
@@ -76,11 +74,7 @@ EVIDENCE_RANK = {evidence: rank for rank, evidence in enumerate(WorkspaceEvidenc
 
 def _ranked(items: Iterable[WorkspaceProvenance]) -> tuple[WorkspaceProvenance, ...]:
     """Strongest evidence first, then a stable order within one kind."""
-    return tuple(
-        sorted(
-            set(items), key=lambda item: (EVIDENCE_RANK[item.evidence], item.source, item.run_id)
-        )
-    )
+    return tuple(sorted(set(items), key=lambda item: (EVIDENCE_RANK[item.evidence], item.source)))
 
 
 class RepositoryRole(StrEnum):
@@ -123,14 +117,13 @@ _INFO_KINDS = frozenset(
 
 @dataclass(frozen=True)
 class WorkspaceProvenance:
-    """One piece of evidence: its kind, what carried it, and the Run when one is known."""
+    """One piece of evidence: its kind and what carried it."""
 
     evidence: WorkspaceEvidence
     source: str = ""  # poller instance, session key, or the Work id
-    run_id: str = ""
 
     def as_json(self) -> dict:
-        return {"evidence": str(self.evidence), "source": self.source, "run_id": self.run_id}
+        return {"evidence": str(self.evidence), "source": self.source}
 
 
 @dataclass(frozen=True)
@@ -549,7 +542,6 @@ class SessionWorkspaceFacts:
     session_key: str
     chat_id: str
     cwd: str | None
-    run_ids: tuple[str, ...] = ()  # Runs of this Work the leg is bound to
     git: GitContext | None = None
     # The leg's chat belongs to this Work alone. A chat's registered pull requests
     # are per chat, so they only count for a Work when the chat has no other one.
@@ -559,6 +551,56 @@ class SessionWorkspaceFacts:
 _PULL_FIELDS = ("status", "head", "base")
 
 _WORK_ID_RE = re.compile(r"github_issue:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
+
+
+def local_repository_checkout(
+    work: WorkRef | str, candidates: Iterable[str], probe: WorkspaceProbe | None = None
+) -> str:
+    """A main checkout of the Work's repository (or the ``owner/repo`` given) on this host,
+    or "" when there is none.
+
+    Only a directory holding a ``.git`` directory (not a linked worktree) whose ``origin``
+    is that repository and which is its own top level counts. This runs git, so a caller
+    keeps it off the event loop.
+
+    The probe inspects only so many folders (``DEFAULT_PATH_LIMIT``), and every project's
+    overlay checkouts come before the one asked for, so a folder whose ``.git/config`` names
+    the repository is tried first (#4443): with 40 overlay folders, one project's own came 33rd
+    and was never inspected, so none of its Works could start. Git still confirms each match.
+    """
+    repository = (work if isinstance(work, str) else work.repository).lower()
+    probe = probe or WorkspaceProbe()
+    seen: set[str] = set()
+    named: list[Path] = []
+    rest: list[Path] = []
+    for raw in candidates:
+        if not raw or raw in seen:
+            continue
+        seen.add(raw)
+        try:
+            path = Path(raw).expanduser().resolve()
+            if not (path / ".git").is_dir():
+                continue
+        except (OSError, RuntimeError):
+            continue
+        (named if _config_names(path, repository) else rest).append(path)
+    for path in (*named, *rest):
+        found = probe.observe(str(path))
+        if found.readable and found.repository == repository and (found.toplevel == str(path)):
+            return str(path)
+    return ""
+
+
+def _config_names(path: Path, repository: str) -> bool:
+    """Whether ``path``'s ``.git/config`` mentions ``owner/repo``: a hint for the order only."""
+    try:
+        text = (path / ".git" / "config").read_text(errors="replace").lower()
+    except OSError:
+        return False
+    # The whole name, so ``owner/repo-fork`` never counts as ``owner/repo``.
+    return (
+        re.search(rf"[/:]{re.escape(repository)}(?:\.git)?/?\s*$", text, re.MULTILINE) is not None
+    )
 
 
 def parse_work_id(work_id: str) -> WorkRef | None:
@@ -744,29 +786,20 @@ def build_work_workspace(
             borrowed.add(project.borrowed_repository.lower())
             repo(project.borrowed_repository).provenance.add(declared)
 
-    # 2-5. Session legs: Run-bound first, then the weaker chat members.
-    # Per pull request, the strength that set each of (status, head, base); None = unknown.
-    pull_strength: dict[tuple[str, int], list[int | None]] = {}
-    for facts in sorted(sessions, key=lambda item: (not item.run_ids, item.session_key)):
-        if facts.run_ids:
-            provenance = WorkspaceProvenance(
-                WorkspaceEvidence.RUN_SESSION, facts.session_key, facts.run_ids[-1]
-            )
-        else:
-            provenance = WorkspaceProvenance(WorkspaceEvidence.CHAT_SESSION, facts.session_key)
+    # 2-4. Session legs.
+    for facts in sorted(sessions, key=lambda item: item.session_key):
+        provenance = WorkspaceProvenance(WorkspaceEvidence.CHAT_SESSION, facts.session_key)
         git = facts.git
-        if git is not None and (facts.run_ids or facts.exclusive):
+        if git is not None and facts.exclusive:
             git_prov = WorkspaceProvenance(WorkspaceEvidence.GIT_CONTEXT, facts.session_key)
-            strength = 0 if facts.run_ids else 1  # lower is stronger
             for pull in git.pull_requests:
                 name = pull.repository.lower()
                 target = repo(name)
                 existing = target.pulls.get(pull.number)
                 offered = (pull.display_status, pull.head_branch or "", pull.base_branch or "")
                 # Each field merges on its own: an empty field is unknown, not a claim, so
-                # weaker evidence may fill it; a known field is never overwritten by weaker
-                # evidence, and two equals that disagree are shown, not settled by sort order.
-                strengths = pull_strength.setdefault((name, pull.number), [None, None, None])
+                # another chat may fill it, and two that disagree are shown, not settled by
+                # sort order.
                 current = (
                     [existing.status, existing.head_branch, existing.base_branch]
                     if existing
@@ -775,13 +808,11 @@ def build_work_workspace(
                 values = list(current)
                 disagreements: list[str] = []
                 for index, value in enumerate(offered):
-                    prior = strengths[index]
                     if not value:
                         continue
-                    if prior is None or strength < prior:
+                    if not current[index]:
                         values[index] = value
-                        strengths[index] = strength
-                    elif strength == prior and value != current[index]:
+                    elif value != current[index]:
                         disagreements.append(f"{_PULL_FIELDS[index]} {current[index]} vs {value}")
                 if disagreements:
                     target.issues.append(
@@ -1078,41 +1109,26 @@ def gather_work_workspace(
 ) -> WorkWorkspaceFacts:
     """Read this Work's facts out of the deck; no git and no network.
 
-    Legs come from two places: every leg of a chat that is a member of this Work,
-    and every leg bound to a Run of it. A leg bound only to *other* Works' Runs is
-    left out, so a chat shared by two Works does not lend one Work's checkout to
-    the other. The git reads happen later, in ``WorkWorkspaceFacts.build``, so a
-    caller can move them off the event loop.
+    Legs are those of every chat that is a member of this Work. The git reads happen
+    later, in ``WorkWorkspaceFacts.build``, so a caller can move them off the event loop.
     """
     git_contexts = git_contexts or {}
     projection = state.work_projection()
     found = projection.get(work)
     members = set(found.chat_ids) if found is not None else set()
-    bindings = getattr(state.db, "session_run_bindings", None)
-    runs: dict[str, list[str]] = {}
-    for row in bindings(work_id=work.work_id) if bindings is not None else ():
-        runs.setdefault(row.session_key, []).append(row.run_id)
-
-    def bound_elsewhere(key: str) -> bool:
-        rows = bindings(session_key=key) if bindings is not None else ()
-        return any(row.work_id != work.work_id for row in rows)
-
     sessions = dict(state.sessions)
     chats = state.chat_snapshot()
     legs: dict[str, str] = {}
     for key in sessions:
         chat_id = state.chat_identity_key(key, chats)
-        if chat_id in members and (key in runs or not bound_elsewhere(key)):
+        if chat_id in members:
             legs[key] = chat_id
-    for key in runs:
-        legs.setdefault(key, state.chat_identity_key(key, chats))
 
     facts = tuple(
         SessionWorkspaceFacts(
             session_key=key,
             chat_id=chat_id,
             cwd=str(sessions[key].cwd) if key in sessions and sessions[key].cwd else None,
-            run_ids=tuple(runs.get(key, ())),
             git=git_contexts.get(key),
             exclusive=projection.works_for_chat(chat_id) == (work,),
         )

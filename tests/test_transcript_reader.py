@@ -16,6 +16,7 @@ from agentdeck.providers.transcript_reader import (
     LineParser,
     TranscriptReader,
     newest_messages_backwards,
+    objects_backwards,
     parse_ts,
     read_line,
     transcript_cursor,
@@ -341,6 +342,27 @@ def test_newest_messages_ignores_a_half_written_final_line(tmp_path):
     with path.open("ab") as handle:
         handle.write(b'{"kind": "agent_text", "text": "half')  # still being appended
     assert newest_messages_backwards(path, _classify).text == "complete"
+
+
+def test_a_half_written_final_line_of_any_length_is_skipped(tmp_path):
+    # Over one chunk the half line holds no newline, which used to raise (#6715). The
+    # lengths cover a short one, one ending on a chunk's edge, and several chunks.
+    path = tmp_path / "t.jsonl"
+    whole = [{"n": n} for n in range(40)]
+    for length in (0, 1, 63, 64, 65, 127, 128, 129, 200):
+        # Valid JSON at every length from 2 up: its missing newline alone keeps it out.
+        half = b"{" + b" " * (length - 2) + b"}" if length > 1 else b"{" * length
+        _write(path, whole)
+        with path.open("ab") as handle:
+            handle.write(half)
+        assert list(objects_backwards(path, chunk=64)) == whole[::-1], length
+        path.write_bytes(half)
+        assert list(objects_backwards(path, chunk=64)) == [], length
+    # A half line longer than the budget ends the walk without an answer.
+    _write(path, whole)
+    with path.open("ab") as handle:
+        handle.write(b"x" * 300)
+    assert list(objects_backwards(path, chunk=64, limit=256)) == []
 
 
 def test_newest_messages_contains_bad_lines_and_a_raising_classifier(tmp_path):

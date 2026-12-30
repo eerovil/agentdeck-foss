@@ -1,0 +1,19 @@
+=== work-date
+why: Two Works hidden until a day still asked for the owner.
+issue: #5766
+asked: owner
+when: To hold a Work till a day.
+listed: yes
+
+- A Work can have a date: before it the Work does not wait for the person, and the deck
+  lists it under Parked. Any open issue can have one, started or not. Set it only when the
+  person asks for it, with the day they said and 08:00 in their time zone unless they say
+  another time:
+  `PUT $AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/date` with
+  `{"until": "2027-01-04T08:00+02:00", "from": "<session-key>"}`. Sending it again with
+  another time moves it, and the answer's `replaced` is the date it had. `GET` on the same
+  path reads it and `DELETE` takes it off.
+- On the day the Work asks the person again; no agent starts by itself. Do not start a Work
+  before its date unless the person asks. A new question from an agent brings the Work back
+  early; a comment on the issue does not.
+- Never add the `parked` label for this, and arm no wake-on for the day.

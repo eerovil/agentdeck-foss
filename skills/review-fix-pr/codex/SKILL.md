@@ -12,13 +12,7 @@ phases (scope → review → fix → PR), and what the final report contains.
 
 The review phase runs the installed sibling `rate-my-pr` procedure
 (`../rate-my-pr/REVIEW.md`; in the tracked source, `../../rate-my-pr/REVIEW.md`).
-Realize its `SPAWN_SUBREVIEWER(prompt, tier)` exactly as the sibling
-`../rate-my-pr/SKILL.md` (Codex flavour) defines it — AgentDeck-owned child Codex
-chats over the delegation bridge, with the `/healthz` preflight and the
-tier-to-model env overrides. The model pins and the bridge mechanics live in that
-adapter, not here; if they drift, fix them there once. If the bridge preflight
-fails, run the review lanes inline yourself under the same evidence rules rather
-than forking unowned `codex exec` turns.
+Run it yourself, in this chat, and start no other agent or chat (#5510).
 
 Unlike `rate-my-pr`, this skill **does** edit: the fix phase applies changes in
 this chat. The review lanes themselves stay read-only. Commit-trailer and

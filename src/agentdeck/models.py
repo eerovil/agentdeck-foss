@@ -81,6 +81,9 @@ SNAPSHOT_ROLE_V1 = "role_v1"
 # guide. A runtime without it refuses the role outright, so the deck starts its chat as a
 # plain primary one there until the runtime has restarted onto this code.
 SNAPSHOT_DECK_ROLE_V1 = "deck_role_v1"
+# The runtime knows the ``reviewer`` role (#6669); one without it starts a plain primary chat.
+SNAPSHOT_REVIEWER_ROLE_V1 = "reviewer_role_v1"
+ROLE_CAPABILITIES = {"deck": SNAPSHOT_DECK_ROLE_V1, "reviewer": SNAPSHOT_REVIEWER_ROLE_V1}
 # The runtime can roll an idle chat back to before one of its messages, in place (#3474):
 # it ends the process and resumes the next turn at the line before that message. A web
 # process asking a runtime without it would hide the messages while the agent kept them.
@@ -781,6 +784,9 @@ class UsageSnapshot:
     # window group above.
     month_pct: float | None = None
     month_resets_at: datetime | None = None
+    # The meter answered ``"five_hour": null``, as a plan without that limit does (#3947).
+    # False also covers a figure that was missing or could not be read.
+    five_hour_absent: bool = False
 
     def window(self, window: str) -> tuple[float | None, datetime | None]:
         """This snapshot's ``(percentage, resets_at)`` for one quota window."""
@@ -1291,6 +1297,16 @@ def detailed_activity_label(label: str | None, last_ev, recent=()) -> str | None
     return f"{display_name.title()}: {summary}" if display_name else label
 
 
+@dataclass(frozen=True)
+class AskedQuestion:
+    """One question an agent asked with options, as its transcript keeps it (#6604)."""
+
+    at: datetime | None
+    prompt: str
+    options: tuple[tuple[str, str], ...]  # (label, description)
+    answer: str = ""  # where the transcript records it beside the question
+
+
 @dataclass
 class TranscriptEvent:  # normalized transcript line (parsed from v0.2)
     seq: int  # monotonically increasing per session (line number)
@@ -1328,10 +1344,6 @@ class TranscriptEvent:  # normalized transcript line (parsed from v0.2)
     # finished), as one short line. It renders as a grey notice so the chat shows where
     # the person's turn ended and the automatic one began (#3377).
     notice: str | None = None
-    # The provider's own id of the message this line is part of, when it has one:
-    # Claude's ``message.id``, which voice mode matches against the draft it read
-    # while the reply was being written (#4543).
-    message_id: str | None = None
 
 
 @dataclass

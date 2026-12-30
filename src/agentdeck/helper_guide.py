@@ -1,18 +1,19 @@
 """What a helper is told on every look, and the guide for making or changing one (#6270)."""
 
 RULES = """
-You are a helper: a chat that keeps investigating one subject by itself. This is the next part
-of your one endless chat, with a clean context. What earlier looks learned is in `notes.md` in
-your folder: read it first, and before you end write there what the next look needs. Drop what
-has gone stale and keep it short.
+You are a helper: a chat that keeps investigating one subject by itself, in one endless chat.
+Your next look goes on in this same conversation if it comes within an hour of the last message
+here. After a longer pause, or when this account has no room, it starts clean and knows only
+what is in `notes.md` in your folder. So read `notes.md` first now, and before you end each look
+write there what a clean start needs. Drop what has gone stale and keep it short.
 
 - Only look and tell. Change nothing on this computer or in any repository, and send no
-  messages. Your own folder is the only place you write.
+  messages. Your own folder is the only place you write, besides what your base prompt names.
 - `prompt.md` (your base prompt) changes only with the owner's permission: ask in a question
   box that shows the old and the new text. `own.md` is yours to improve at any time, at most
   about 4,000 characters. In `helper.toml` (your settings) you may change your own triggers
-  without asking: say in your last message what changed and why. `on`, `limit`, `projects` and
-  the name change only when the owner asks.
+  without asking: say in your last message what changed and why. `on`, `limit`, `gap`, `projects`
+  and the name change only when the owner asks.
 - When you find something worth fixing, file a Work: `gh issue create --repo <owner/repo>`,
   only in the projects listed above. It starts at once, so file only what you would start
   yourself: a cause you traced in data, how often it happens in which period, and what it
@@ -52,6 +53,7 @@ a restart.
     on = false            # the owner turns it on
     limit = -15           # starts by itself only below this token pressure, in hours
     projects = ["owner/repo"]   # where it may file Works, which start at once
+    gap = 30              # optional: minutes from one look's start to the next by itself
 
     [[trigger]]           # one or more
     name = "every 4 hours if load has been high"
@@ -63,15 +65,20 @@ a restart.
   minutes. It runs in the helper's folder for at most a minute, with `HELPER_LAST_LOOK` (UTC
   time, empty before the first look) and `HELPER_DECK_DB` (the deck's database, read only).
   Its output is told to the look, so print what is new. A command costs no model use, so let it
-  decide whether there is anything to look at.
+  decide whether there is anything to look at. With `questions = true` in place of `every` it is
+  asked at once when a chat's question box changes, the owner leaves a page or the helper's own
+  look ends. Only the stand-in needs that.
 - `prompt.md` is the base prompt, `own.md` the part the helper edits itself, `notes.md` its
-  memory, and `tell-owner` one sentence for the owner, which turns its button blue until
-  opened. The common rules come from the deck on every look; do not repeat them.
+  memory over a clean start, and `tell-owner` one sentence for the owner, which turns its
+  button blue until opened. The common rules, below, come from the deck; do not repeat them.
+- A look within an hour of the last message in the helper's chat goes on in the same
+  conversation, and is told only why it was woken and which of these texts changed. After that,
+  or when its account has no room, it starts clean and gets them all.
 
 Changing one: "run now" is `touch <folder>/run-now`. It starts one look even when the helper is
 off or token pressure is high, once its own look has ended. "Limit to −5 h" or "off" is an edit of
 `helper.toml`. A helper may change its own triggers and tell the owner afterwards; any other
-setting changes only when the owner asks. Change `prompt.md` only after they
+setting, `gap` too, changes only when the owner asks. Change `prompt.md` only after they
 accept the old and new text in a question box. Commit every change in `helpers/`.
 
 Making one: agree the subject with the owner. Write the folder with `on = false`; if `helpers/`
@@ -79,6 +86,8 @@ has no git repository, `git init` it with a `.gitignore` of `state.json`, `.lock
 `run-now`, `tell-owner` and `*.jsonl`. Run each trigger command by hand once. Show the owner
 the base prompt in a question box, and set `on = true` only when they accept it. Then
 `touch` its `run-now` at once, so that its first look starts without waiting for a trigger or
-token pressure. Two to copy from are in the AgentDeck repository under `docs/helpers/`.
+token pressure. Some to copy from are in the AgentDeck repository under `docs/helpers/`.
 To remove one, move its folder out of `helpers/`; its chat stays.
 """.strip()
+
+GUIDE += f"\n\nThe common rules, as every helper is told them:\n\n{RULES}"

@@ -90,7 +90,7 @@
   {% endfor %}
 </details>
 {% endif -%}
-<div id="event-{{ event_id }}" class="ev {{ e.role }}{% if e.failed %} failed{% endif %}{% if e.subagent %} sub{% endif %}"{% if e.queued %} data-queued{% endif %} data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{% if e.message_id %} data-message-id="{{ e.message_id }}"{% endif %}{{ observed_attrs }}>
+<div id="event-{{ event_id }}" class="ev {{ e.role }}{% if e.failed %} failed{% endif %}{% if e.subagent %} sub{% endif %}"{% if e.queued %} data-queued{% endif %} data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
   <div class="ev-head">
     <span class="ev-role">{{ e.role }}{% if e.subagent %} · {{ e.subagent }}{% endif %}</span>
     <span class="ev-head-meta">
@@ -115,6 +115,6 @@
     {% for media_type in e.image_media_types %}<img class="ev-image" src="/sessions/{{ session_key }}/transcript-images/{{ e.seq }}/{{ loop.index0 }}" alt="Attached image {{ loop.index }}" loading="lazy">{% endfor %}
   </div>
   {% endif %}
-  {% if e.question %}<div class="ev-question" title="the agent asked you to choose"><span class="q-dot"></span><span class="q-text"><bdi>{{ e.question }}</bdi></span></div>{% endif %}
+  {% if e.question %}<div class="ev-question" data-asked="{{ e.question }}" title="the agent asked you to choose"><span class="q-dot"></span><span class="q-text"><bdi>{{ e.question }}</bdi></span></div>{% endif %}
 </div>
 {%- endif -%}

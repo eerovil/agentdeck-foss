@@ -23,6 +23,18 @@ def approval_url() -> str:
     return ""
 
 
+def base_url() -> str:
+    return ""
+
+
+def wrapper_installed(path: str = "") -> bool:
+    return False
+
+
+def switched_on(session_token: str | None) -> bool:
+    return False
+
+
 def approval_link(text: str) -> str:
     return text
 

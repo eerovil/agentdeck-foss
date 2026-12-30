@@ -7,7 +7,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,7 @@ from ...models import (
     SNAPSHOT_FORK_V1,
     SNAPSHOT_MODEL_SWITCH_V1,
     SNAPSHOT_RELOCATE_V1,
+    SNAPSHOT_REVIEWER_ROLE_V1,
     SNAPSHOT_ROLE_V1,
     WORKER_SNAPSHOT_CAPABILITIES,
     Account,
@@ -108,6 +109,7 @@ class CodexWorkerHost:
         state_dir: Path,
         usage_cache_dir: Path | None = None,
         bind_session_token: Callable[[str, str], None] | None = None,
+        settled_session_tokens: Callable[[], Mapping[str, str]] | None = None,
         artifact_root: Path | None = None,
     ) -> None:
         del usage_cache_dir
@@ -133,11 +135,13 @@ class CodexWorkerHost:
         self._activity_saved = {
             key: record.last_activity_at for key, record in self._records.items()
         }
+        # Only what the database lacks, as the Claude host does (#6753).
+        settled = settled_session_tokens() if settled_session_tokens is not None else {}
         for record in self._records.values():
             if record.session_token and record.session_id:
-                self._bind_session_token(
-                    record.session_token, f"{self.account.key}:{record.session_id}"
-                )
+                session_key = f"{self.account.key}:{record.session_id}"
+                if settled.get(record.session_token) != session_key:
+                    self._bind_session_token(record.session_token, session_key)
                 self._publish_artifact_context(record)
         self.client.adopt_owned(
             {record.session_id for record in self._records.values() if record.session_id}
@@ -216,6 +220,13 @@ class CodexWorkerHost:
             # `last_result_at` and must never outlive it onto the next one.
             record.last_result_refusal = refusal
             self._save_state()
+
+    async def recall_results(self) -> None:
+        """Take in results of turns that ended while no core was connected (#6670)."""
+        for record in tuple(self._records.values()):
+            if record.session_id and record.last_delivery_at > record.last_result_at:
+                await self.client.recall_result(record.session_id, record.last_delivery_at)
+                self._sync_result(record)
 
     def _note_activity(self, record: CodexWorkerRecord) -> None:
         """Move this worker's activity clock, persisting it at most every ``_ACTIVITY_SAVE_S``.
@@ -618,8 +629,10 @@ class CodexWorkerHost:
                 # `create_thread` composed the guide from the same record fields,
                 # so the thread now holds exactly this text as its developer
                 # instructions and owes no refresh until the text itself changes.
-                record.guide_fingerprint = session_guide_fingerprint(
-                    self._current_guide(record)
+                record.guide_fingerprint = (
+                    None  # the client tells it what changes (#6675)
+                    if self.client.tells_rules
+                    else session_guide_fingerprint(self._current_guide(record))
                 )
                 if record.session_token:
                     self._bind_session_token(
@@ -989,6 +1002,7 @@ class CodexWorkerHost:
                 SNAPSHOT_ROLE_V1,
                 # ... the deck chat's ``deck`` role among them (#4831).
                 SNAPSHOT_DECK_ROLE_V1,
+                SNAPSHOT_REVIEWER_ROLE_V1,
                 # The app-server resumes a thread whose directory is gone in its
                 # repository when it starts the next turn (#2524).
                 SNAPSHOT_RELOCATE_V1,
@@ -1021,6 +1035,11 @@ class CodexWorkerHost:
         once per guide version rather than on a turn counter — the text is ~13k
         characters and stays in the thread's history forever.
         """
+        if self.client.tells_rules:
+            # The client does, before every turn (#6675). Forgotten here, so that a deck put
+            # back to the older way gives the chat its whole guide again.
+            record.guide_fingerprint = None
+            return None
         guide = self._current_guide(record)
         if session_guide_fingerprint(guide) == record.guide_fingerprint:
             return None

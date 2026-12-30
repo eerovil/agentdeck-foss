@@ -37,7 +37,8 @@
 {%- if not on %}Off. Every question waits for you.
 {%- elif si.reading %}<b class="ch-typing">Reading a question<i></i><i></i><i></i></b> #{{ si.reading.work.number }} {{ si.reading.title }}
 {%- else %}On.{% if not si.waiting %} No question to read right now.{% endif %}{% endif %}
-{%- if si.waiting %} {{ si.waiting | length }} more to read.{% endif %}</p></div></header>
+{%- if si.waiting %} {{ si.waiting | length }} more to read.{% endif %}</p>
+<p><a href="/helpers#stand-in">Token use and limit</a></p></div></header>
 <details class="si-set"{% if not on %} open{% endif %}><summary>Settings and what it may answer</summary>
 <form method="post"><input type="hidden" name="generation" value="{{ si.switch.generation }}">
 <strong>Stand-in</strong><button role="switch" aria-label="Stand-in" aria-checked="{{ 'true' if on else 'false' }}">{{ 'On' if on else 'Off' }}</button></form>
@@ -46,9 +47,9 @@
 <p><b>Small choices</b> and plans up to 200 lines: it answers, and the Work merges as its project normally does.</p>
 <p><b>Finished drafts</b> can go to review after 5 minutes without activity anywhere in the deck when automatic answers are on. Normally you still press Merge.</p>
 <p><b>Bigger choices</b> and plans over 200 lines normally wait for your Merge. One other option may be built for you to compare.</p>
-<p><b>Over 1,000 lines</b> for a choice or plan? It waits for spare Claude quota, then answers automatically if the question is still open.</p>
+<p><b>Over 1,000 lines</b> for a choice or plan? It waits until token pressure is below <a href="/helpers#stand-in">its limit</a>, then answers automatically if the question is still open.</p>
 {% if exceptions %}<p><b>Exception for {{ exceptions | join(', ') }}</b> — for issues here, stand-in replies never delay a merge. Even a finished draft you haven’t seen can merge under the project’s usual rules.</p>{% endif %}
-<p><b>Left to you:</b> money, deleting data, publishing, live settings, access, and messages to people.</p>
+<p><b>Left to you:</b> how something looks, money, deleting data, publishing, live settings, access, and messages to people.</p>
 <p class="muted">Suggestions use Claude quota. A box with several questions is answered only when none of them is left to you.</p></details>
 {% if si.left or si.merge %}<h2>Needs you</h2>
 {% for row in si.rows if row.kind in ('open', 'merge') %}

@@ -1,0 +1,16 @@
+=== web
+why: Claude's web search refuses Reddit, and Codex's reads it.
+issue: #4290
+asked: unknown
+when: When your own web search or fetch cannot reach what you need (Reddit refuses them outright; other forums often block them).
+only: claude_code
+listed: yes
+also: reviewer
+
+- When your own web search or fetch cannot reach what you need (Reddit refuses
+  them outright; other forums often block them) and you are not yourself a
+  delegated chat, run `~/agentdeck/.venv/bin/agentdeck research` with the
+  question on stdin. A Codex chat with live web search answers it with links and
+  verbatim quotes; it spends Codex quota (roughly 50k tokens), so use it for
+  research, not a lookup your own search answers.
+{{> web-read}}

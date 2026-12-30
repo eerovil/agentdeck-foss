@@ -38,3 +38,11 @@
 <div class="wd-output-title" data-wd-output-title>{{ output.title }}</div>
 {%- endif %}
 {%- endmacro -%}
+{%- macro last_known(since) -%}
+{#- Before a Work's state while Work control does not answer (#6699): it is old. -#}
+{%- if since %}<span class="fr-old" data-last-known title="Work control does not answer right now">last known, <time datetime="{{ since.isoformat() }}" data-activity-age>{{ since | reltime_ago }}</time> · </span>{% endif -%}
+{%- endmacro -%}
+{%- macro read_ago(since) -%}
+{#- After a sub-issue's "Last known: …" on the Work page (#6699). -#}
+{%- if since %} (read <time datetime="{{ since.isoformat() }}" data-activity-age>{{ since | reltime_ago }}</time>){% endif -%}
+{%- endmacro -%}

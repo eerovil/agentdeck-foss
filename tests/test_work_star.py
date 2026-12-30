@@ -58,13 +58,11 @@ async def test_star_on_the_work_page_marks_the_work_everywhere(agent_deck):
     front = (await app.state.work_overview.current()).front
     (card,) = [row.card for row in (*front.needs_you, *front.active, *front.waiting)]
     assert card.starred
-    home = client.get("/", params={"chats": "0"}).text
-    assert 'class="fr-star"' in home
-    # In Starred above every other group (#4121), and in its own group too (#4745).
-    assert home.index('id="works-starred"') < home.index(f'data-work-id="{WORK.work_id}"')
-    assert home.index(f'data-work-id="{WORK.work_id}"') < home.index('id="works-needs_answer"')
-    # Its page was opened above, so Recently opened lists it as well (#4962).
-    assert home.count(f'data-work-id="{WORK.work_id}"') == 3
+    home = client.get("/").text
+    # A face above the list (#4121) and a row in it (#4745).
+    faces, rows = home.split('id="front-chats"', 1)
+    assert faces.count(f'data-work-id="{WORK.work_id}"') == 1
+    assert rows.count(f'data-work-id="{WORK.work_id}"') == 1
     # In the headline too, not only in the ⋯ panel (#6070).
     page = client.get(work_href(WORK.work_id)).text
     status = page.split('id="work-status"', 1)[1].split("</section>", 1)[0]
@@ -76,9 +74,9 @@ async def test_star_on_the_work_page_marks_the_work_everywhere(agent_deck):
 
 
 @pytest.mark.asyncio
-async def test_steps_left_for_a_person_show_as_a_count_on_the_front_page_row(agent_deck):
-    """#5039, the owner's pick B: steps its agent left for a person show as a ✋ count before
-    the row's title, the row keeps its place, and the Work page is unchanged. Apart from the
+async def test_steps_left_for_a_person_show_on_the_front_page_row(agent_deck):
+    """#5039, the owner's pick B: steps its agent left for a person show on its row, and
+    the Work page is unchanged. Apart from the
     star test above, which together with it came too close to the 1 s per-test cap (#5515);
     the Work is starred here as it was there."""
     app, record, _gh = agent_deck
@@ -91,18 +89,17 @@ async def test_steps_left_for_a_person_show_as_a_count_on_the_front_page_row(age
     front = (await app.state.work_overview.current()).front
     (card,) = [row.card for row in (*front.needs_you, *front.active, *front.waiting)]
     assert (card.for_person, card.for_person_count) == ("2 steps, 1 question", 3)
-    home = client.get("/", params={"chats": "0"}).text
-    assert 'class="fr-person"' in home and "✋3<" in home
-    assert 'aria-label="2 steps, 1 question for you"' in home
+    home = client.get("/").text
+    assert "2 steps, 1 question" in home
     assert "fr-person" not in client.get(work_href(WORK.work_id)).text
     assert app.state.control_db.set_person_steps(WORK.work_id, "chat-1", [], [])
     await app.state.work_overview.refresh()
-    assert 'class="fr-person"' not in client.get("/", params={"chats": "0"}).text
+    assert "2 steps, 1 question" not in client.get("/").text
     # A finished Work keeps what its agent left, until it is answered or removed (#6393).
     assert app.state.control_db.set_person_steps(WORK.work_id, "chat-1", ["login"], [])
     record.update(state="closed", closedAt="2026-12-03T05:00:00Z")
     await app.state.work_overview.refresh()
-    assert 'class="fr-person"' in client.get("/", params={"chats": "0"}).text
+    assert "1 step" in client.get("/").text
 
 
 @pytest.mark.asyncio
@@ -162,10 +159,10 @@ async def test_a_work_cannot_be_paused_and_a_paused_label_changes_nothing(agent_
     assert [row.card.work_id for row in overview.front.active] == [WORK.work_id]
 
     page = client.get(work_href(WORK.work_id)).text
-    home = client.get("/", params={"chats": "0"}).text
+    home = client.get("/").text
     for html in (page, home):
         assert 'value="pause"' not in html and 'value="resume"' not in html
-    assert 'id="works-parked"' in home and "works-paused" not in home
+    assert "works-paused" not in home
     for action in ("pause", "resume"):
         refused = client.post(
             work_href(WORK.work_id) + "/action",
@@ -175,48 +172,9 @@ async def test_a_work_cannot_be_paused_and_a_paused_label_changes_nothing(agent_
     assert gh.calls == []
 
 
-@pytest.mark.asyncio
-async def test_a_star_moves_the_row_whole_between_parts_on_a_live_stream(tmp_path, monkeypatch):
-    """#4121: a stream holds rows per part, so a row a star moves comes whole in its new part,
-    both ways: a placeholder there would find no row to keep."""
-    from agentdeck.web.work_view import RowRenders, render_work_front
-
-    app, _record, _gh = _deck(tmp_path, monkeypatch, labels=["agent"])
-    service, stars = app.state.work_overview, app.state.control_db
-    sent: dict = {}
-    renders = RowRenders()
-
-    async def pushed():
-        await service.refresh()
-        overview = await service.current()
-        return {
-            part: render_work_front(app.state.templates, overview, part, renders=renders, sent=sent)
-            for part in ("starred", "active")
-        }
-
-    def whole(html):
-        return f'data-work-id="{WORK.work_id}"' in html and "data-work-same" not in html
-
-    def absent(html):
-        return f'data-work-id="{WORK.work_id}"' not in html
-
-    first = await pushed()
-    assert whole(first["active"]) and absent(first["starred"])
-
-    stars.star_work(WORK.work_id)
-    moved = await pushed()
-    # Now in both (#4745): Starred gets the row whole, Working now already holds it.
-    assert whole(moved["starred"]) and not absent(moved["active"])
-    assert "data-work-same" in (await pushed())["starred"]
-
-    stars.star_work(WORK.work_id, starred=False)
-    back = await pushed()
-    assert whole(back["active"]) and absent(back["starred"])
-
-
 @pytest.mark.browser
 @pytest.mark.asyncio
-async def test_a_star_lists_the_row_in_starred_too_live_on_a_phone(tmp_path, monkeypatch):
+async def test_a_star_puts_a_face_above_the_list_live_on_a_phone(tmp_path, monkeypatch):
     """#4121: an open page follows a star with no reload, at a phone's width."""
     from conftest import async_playwright
     from test_web import _live_server
@@ -225,36 +183,27 @@ async def test_a_star_lists_the_row_in_starred_too_live_on_a_phone(tmp_path, mon
     service, stars = app.state.work_overview, app.state.control_db
     await service.refresh()
     row = f'article[data-work-id="{WORK.work_id}"]'
-    rows_outside_created = (
-        "sel => [...document.querySelectorAll(sel)]"
-        ".filter(el => !el.closest('[data-front-created]')).length"
-    )
-
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page(
             viewport={"width": 390, "height": 844}, service_workers="block"
         )
-        await page.goto(base + "/?chats=0")
-        await page.locator(f"#works {row}").wait_for(timeout=15000)
-        assert await page.locator('[data-front-group="starred"]').count() == 0
+        await page.goto(base + "/")
+        await page.locator(f"#works-chats {row}").wait_for(timeout=15000)
+        assert await page.locator(f"#works-chats-starred {row}").count() == 0
 
         stars.star_work(WORK.work_id)
         await service.refresh()
-        await page.locator(f"#works-starred {row}").wait_for(timeout=15000)
-        # In Starred and still in its own group (#4745). Recently created (#5064) loads its own
-        # copies when it scrolls into view, which a short phone page does at once; not counted.
-        await page.wait_for_function(rows_outside_created + " === 2", arg=row)
-        assert await page.locator(f"#works {row}").count() == 1
-        assert await page.locator("#works-starred .fr-group-count").inner_text() == "1"
+        await page.locator(f"#works-chats-starred {row}").wait_for(timeout=15000)
+        # A face above the list, and still its row in it (#4745).
+        assert await page.locator(f"#works-chats {row}").count() == 1
         width = "document.documentElement.scrollWidth"
         assert await page.evaluate(width) <= 390
 
         stars.star_work(WORK.work_id, starred=False)
         await service.refresh()
-        await page.locator(f"#works {row}").wait_for(timeout=15000)
-        await page.wait_for_function(rows_outside_created + " === 1", arg=row)
-        assert await page.locator('[data-front-group="starred"]').count() == 0
+        await page.locator(f"#works-chats-starred {row}").wait_for(state="detached", timeout=15000)
+        assert await page.locator(f"#works-chats {row}").count() == 1
         await browser.close()
 
 

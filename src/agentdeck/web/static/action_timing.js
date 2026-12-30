@@ -265,6 +265,7 @@
   document.addEventListener('wheel', reportPresence, {capture: true, passive: true});
   document.addEventListener('input', reportPresence, true);
   document.addEventListener('agentdeck:session-navigation', showPage);
+  document.addEventListener('agentdeck:work-shown', showPage);  // beside a chat already open (#6688)
   document.addEventListener('visibilitychange', showPage);
   window.addEventListener('pagehide', showPage);
   window.addEventListener('pageshow', showPage);

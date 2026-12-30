@@ -377,7 +377,7 @@ async def test_back_from_a_chat_opened_directly_on_a_phone_is_the_front_page(tmp
         )
         await phone.locator("a.back").click()
         await phone.wait_for_function(
-            "location.pathname === '/' && !!document.querySelector('#front-needs')"
+            "location.pathname === '/' && !!document.querySelector('#front-chats')"
         )
         assert await phone.locator(".session-detail").count() == 0
 
@@ -412,14 +412,12 @@ async def test_a_desktop_chat_page_mounts_the_works_beside_it_and_back_is_the_wo
         browser = await playwright.chromium.launch()
         desk = await browser.new_page(viewport={"width": 1280, "height": 900})
         await desk.goto(f"{base}/sessions/{SID1}")
-        await desk.locator(".front-columns > .session-sidebar #front-needs").wait_for()
+        await desk.locator(".front-columns > .session-sidebar #front-chats").wait_for()
         sidebar = desk.locator(".session-layout > .session-sidebar")
         assert await sidebar.get_attribute("data-list-empty") is None
         assert await desk.locator("#sessions").count() == 0
         await desk.go_back()
         await desk.wait_for_function("!document.body.classList.contains('session-page')")
         assert urlparse(desk.url).path == "/"
-        # A wide front page is columns (#5131): Needs you's groups are lanes of the board.
-        await desk.locator("main > .front-cols #works-needs_answer").wait_for(state="attached")
-        assert await desk.locator("main > .front-cols").count() == 1
+        await desk.locator("main > #front-chats").wait_for(state="attached")
         await browser.close()

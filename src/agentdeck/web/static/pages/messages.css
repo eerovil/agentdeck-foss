@@ -1,0 +1,13 @@
+/* A matter with no ticket (#6480): people on one side, the agent on the other where both fit. */
+:scope { container-type: inline-size; }
+.ms-agent { margin-top: .8rem; }
+@container (min-width: 44rem) {
+  .ms-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 1.2rem; }
+  .ms-agent { margin-top: 0; }
+}
+:scope .wt-connect { margin-top: .8rem; }
+:scope .chip { border: 1px solid var(--line); font-family: inherit; cursor: pointer; padding: 6px 10px; text-decoration: none; }
+:scope .wt-foot { flex-wrap: wrap; align-items: center; }
+:scope:has(.wt-private) :is(.wt-connect, .ms-agent) { display: none; }
+/* Its Work has it, so its agent is the one to ask (#6642). Words already typed stay in sight. */
+:scope:has(.ms-held) :is(.wt-connect, .ms-agent .wd-fold, .ms-agent form.wt-draft:has(textarea:placeholder-shown)) { display: none; }

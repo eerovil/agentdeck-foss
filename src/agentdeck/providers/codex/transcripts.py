@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ...images import SUPPORTED_IMAGE_MEDIA_TYPES
-from ...models import TokenTotals, TranscriptEvent, question_parts
+from ...models import AskedQuestion, TokenTotals, TranscriptEvent, question_parts
 from ..session_guide_markers import strip_session_guide
 from ..transcript_reader import (
     AGENT_TEXT,
@@ -328,6 +328,7 @@ _DEVELOPER_PREAMBLES = (
     "You are Codex, an agent based on GPT-6. You and the user share a workspace",
     "You are running in an AgentDeck-owned session.\n\n"
     "Complete the user's whole requested workflow",
+    "<agentdeck-rules ",
 )
 
 
@@ -964,6 +965,30 @@ def async_question_list(questions: object) -> tuple[tuple[str, tuple[tuple[str, 
                 choices.append((" ".join(option.split()), ""))
         found.append((_title_lines(title), tuple(choices)))
     return tuple(found)
+
+
+def asked_questions(path: Path) -> list[AskedQuestion]:
+    """Every question the rollout asks with options, oldest first (#6604). Its answer comes
+    as an ordinary message later, so none is read here."""
+    found: list[AskedQuestion] = []
+    with path.open("rb") as handle:
+        for raw in handle:
+            if ASYNC_QUESTION_TOOL.encode() not in raw:
+                continue
+            try:
+                line = json.loads(raw)
+                payload = line["payload"]
+                if payload.get("name") != ASYNC_QUESTION_TOOL:
+                    continue
+                questions = json.loads(payload["arguments"])["questions"]
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+            at = _parse_ts(line.get("timestamp"))
+            found += [
+                AskedQuestion(at, title, choices)
+                for title, choices in async_question_list(questions)
+            ]
+    return found
 
 
 def _async_questions(payload: dict) -> tuple[tuple[str, tuple[str, ...]], ...]:

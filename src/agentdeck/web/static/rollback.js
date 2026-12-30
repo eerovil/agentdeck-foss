@@ -59,7 +59,7 @@
   function keepAsDraft(text) {
     var input = document.querySelector('form[data-clear-on-send].inject-form textarea[name="message"]');
     if (!input || !text) return;
-    var key = DRAFT_PREFIX + (input.form.getAttribute('hx-post') || location.pathname);
+    var key = DRAFT_PREFIX + (input.form.dataset.draftPath || input.form.getAttribute('hx-post') || location.pathname);
     var waiting = input.value.trim() ? input.value.replace(/\s+$/, '') + '\n\n' : '';
     try {
       sessionStorage.setItem(key, waiting + text);

@@ -24,7 +24,8 @@ from .deployment import is_deploy_checkout
 from .images import media_type_for_suffix
 from .models import Account, Capability, ForkFrom, InjectResult, Session, TranscriptEvent
 from .pending_events import PendingEvents, carries_notes, refused_before_write, with_notes
-from .providers.base import SessionProvider
+from .providers.base import HeldStartText, SessionProvider
+from .rule_teller import RuleTeller
 
 log = logging.getLogger(__name__)
 
@@ -503,9 +504,13 @@ class InjectionService:
         # Notes the deck keeps for a chat without waking it (#4303): every send below
         # carries the waiting ones in front of its message.
         pending_events: PendingEvents | None = None,
+        # Tells a chat the rules it lacks in front of its next message (#6674). None keeps
+        # the older way, a note about the whole start text (#6669).
+        rule_teller: RuleTeller | None = None,
     ):
         self.config = config
         self.pending_events = pending_events
+        self._rule_teller = rule_teller
         self._on_change = on_change or (lambda _session_key: None)
         self._on_sent = on_sent or (lambda _session_key: None)
         self._on_send_failed = on_send_failed or (lambda _session_key: None)
@@ -1049,6 +1054,7 @@ class InjectionService:
         files: Iterable[Path],
         *,
         retry_only: bool = False,
+        held: Callable[[], tuple[str | None, HeldStartText | None]] | None = None,
     ) -> list[str]:
         """The pending notes this send to ``session_key`` carries, kept under ``key`` (#4303).
 
@@ -1066,6 +1072,7 @@ class InjectionService:
                     _submitted_message(with_notes(notes, message), files)
                 ),
                 retry_only=retry_only,
+                held=held,
             )
         except Exception:  # noqa: BLE001 - a note never stops the message it rides on
             log.warning("pending notes not read for %s", session_key, exc_info=True)
@@ -1080,7 +1087,42 @@ class InjectionService:
         except Exception:  # noqa: BLE001 - kept claimed: at most once, never twice
             log.warning("pending notes of %s not released", key, exc_info=True)
 
-    def _with_notes(self, session_key: str, item: QueuedMessage) -> str:
+    async def _with_rules(
+        self, provider: SessionProvider, account: Account, session: Session, key: str, text: str
+    ) -> str:
+        """``text`` as the provider gets it: behind the rules the chat lacks (#6674). The
+        deck's own row for the message stays without them, as the chat's page does."""
+        if self._rule_teller is None or not carries_notes(text):
+            return text
+
+        def fits(rules: str) -> bool:
+            whole = rules + text
+            return not self.config.too_long(whole) and not provider.user_message_refusal(whole)
+
+        try:
+            chat = provider.ruled_chat(account, session)
+            if chat is None:
+                return text
+            # In a thread: it reads the chat's log.
+            tell = self._rule_teller.rules_for
+            return await asyncio.to_thread(tell, key, session.key, chat, fits) + text
+        except Exception:  # noqa: BLE001 - a rule never stops the message it rides on
+            log.warning("no rules told to %s", session.key, exc_info=True)
+            return text
+
+    def _rules_refused(self, key: str | None) -> None:
+        """The message kept under ``key`` was surely not sent, nor the rules in front of it."""
+        if self._rule_teller is not None and key:
+            self._rule_teller.refused(key)
+
+    def held_by(self, provider: SessionProvider, account: Account, session: Session):
+        """``claim_notes``'s ``held``: the chat's role and the start text it holds (#6669).
+        Nothing with a teller: a note left waiting by the older way is then dropped."""
+        if self._rule_teller is not None:
+            return lambda: (None, None)
+        return lambda: (session.owned_role, provider.held_start_text(account, session))
+
+    def _with_notes(self, session_key: str, item: QueuedMessage, held=None) -> str:
         """``item``'s text with its pending notes in front (#4303), set on the item so its
         optimistic row matches the transcript line the provider writes. A second attempt of
         the same item takes the same notes back under the same key."""
@@ -1088,7 +1130,9 @@ class InjectionService:
             item.base_text = item.text
         if item.notes_key is None:
             item.notes_key = item.client_action_id or f"inject:{uuid.uuid4().hex}"
-        notes = self.claim_notes(session_key, item.notes_key, item.base_text, item.files)
+        notes = self.claim_notes(
+            session_key, item.notes_key, item.base_text, item.files, held=held
+        )
         if item.dispatch:
             item.dispatch.notes = notes
         item.text = with_notes(notes, item.base_text)
@@ -1236,7 +1280,8 @@ class InjectionService:
         notes: list[str] = []
         try:
             _, after_seq = await provider.transcript_cursor(account, session)
-            notes = self.claim_notes(session.key, notes_key, message, files)
+            held = self.held_by(provider, account, session)
+            notes = self.claim_notes(session.key, notes_key, message, files, held=held)
             message = with_notes(notes, message)
             item = self._begin_delivery(
                 session.key,
@@ -1249,26 +1294,30 @@ class InjectionService:
             kwargs = {"images": images} if images else {}
             if allow_over_budget:
                 kwargs["allow_over_budget"] = True
+            sent = await self._with_rules(provider, account, session, notes_key, message)
             handoff_started = True
             # The steer carries its delivery id like a queued send does, so a retry of
             # an uncertain steer (which takes the same notes back, #4303) is replayed by
             # the runtime's delivery fence instead of written twice.
             with client_action_context(client_action_id) if client_action_id else nullcontext():
-                result = await provider.steer(account, session, message, **kwargs)
+                result = await provider.steer(account, session, sent, **kwargs)
             handoff_started = False
         except BaseException as exc:  # noqa: BLE001 -- re-raised after compensation
             if item is not None:
                 self._finish_delivery(
                     session.key, item, InjectResult(False, str(exc) or "steering failed")
                 )
-            if notes and not handoff_started:
-                self.release_notes(notes_key)
+            if not handoff_started:
+                self._rules_refused(notes_key)
+                if notes:
+                    self.release_notes(notes_key)
             cleanup_uploaded_files(images if handoff_started and files else uploads)
             raise
         self._finish_delivery(session.key, item, result)
         if notes and refused_before_write(result):
             self.release_notes(notes_key)
         if refused_before_write(result):
+            self._rules_refused(notes_key)
             cleanup_uploaded_files(uploads)
         elif not result.accepted:
             cleanup_uploaded_files(images)
@@ -1513,7 +1562,12 @@ class InjectionService:
                         if item.client_action_id
                         else nullcontext()
                     )
-                    text = item.text if item.dispatch else self._with_notes(session.key, item)
+                    held = self.held_by(provider, account, session)
+                    text = item.text if item.dispatch else self._with_notes(session.key, item, held)
+                    if not item.dispatch:
+                        text = await self._with_rules(
+                            provider, account, session, item.notes_key, text
+                        )
                     with action_context:
                         kept_files.update(item.files)
                         result = await provider.inject(
@@ -1525,6 +1579,8 @@ class InjectionService:
                         )
                     if refused_before_write(result):
                         kept_files.difference_update(item.files)
+                        if not item.dispatch:
+                            self._rules_refused(item.notes_key)
                         # Release notes only for the owner of the refusal.
                         release = (
                             item.dispatch is None
@@ -1630,6 +1686,7 @@ class InjectionService:
                     "timed out waiting for image transcript event in %s", session.key
                 )
                 return
+            # The provider writes the transcript and says nothing when it does.
             await asyncio.sleep(0.1)
 
     async def _wait_for_acknowledgement(
@@ -1894,7 +1951,8 @@ class InjectionService:
                 kwargs["fork_from"] = fork_from
             if sandbox is not None:
                 kwargs["sandbox"] = sandbox
-            # Only a Work agent's start and the deck chat's name a role (#2895 step 5b, #4831).
+            # Only a Work agent's start, the deck chat's and a reviewer's name a role (#2895
+            # step 5b, #4831, #6669).
             if role:
                 kwargs["role"] = role
             # Only a start that took a spare CLI names its key (#3420).
@@ -2196,6 +2254,8 @@ class InjectionService:
             )
             return
         final_message = None
+        # The provider may say the turn ended before its last line is in the transcript file,
+        # and nothing says when that lands.
         for _ in range(50):
             final_message = await provider.session_result(account, session_id)
             if final_message:

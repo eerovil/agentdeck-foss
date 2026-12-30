@@ -21,6 +21,11 @@ each code repository. One name, ``epic/<n>``, in every one of them, so CI pairs 
 #n and #n in each of its project's trackers, exactly one may be an opted-in epic; two are a
 conflict, and neither uses the branch. A Work start and a part's review both decide by it.
 
+An epic may also gather parts in another project's code repository of the same GitHub owner,
+which its text names on a line ``Epic code: owner/repo`` (#6434, ``_named_code``). The owner rule
+then counts #n in every managed repository of that owner whose epic names the repository, so the
+repository's own epic sees the claim as well. Limit: ``epic_preview`` builds no preview there.
+
 Read live at the start, never from the cache: a part is linked and started within seconds,
 before any cached parent would show it. A read that fails is said in the brief, never
 guessed as "no epic": the brief tells the agent to say so and stop, so a part cannot quietly
@@ -32,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -46,6 +52,7 @@ LABEL = "epic-branch"
 #: the release does not wait for a pull request of it.
 AFTER_LABEL = "after-release"
 GH_TIMEOUT_S = 15.0
+_CODE_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?\**Epic code:(.+)$", re.IGNORECASE | re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -142,6 +149,15 @@ def _opted_in(parent: dict) -> bool:
     return LABEL in names
 
 
+def _named_code(epic: dict) -> frozenset[str]:
+    """The lowercased repositories the epic's ``Epic code:`` lines name (#6434)."""
+    words = " ".join(_CODE_LINE.findall(str(epic.get("body") or ""))).lower()
+    return frozenset(
+        word.strip("`*.;").removeprefix("https://github.com/")
+        for word in re.split(r"[\s,]+", words)
+    )
+
+
 def _parent_ref(parent: dict, fallback: str) -> str:
     url = str(parent.get("repository_url") or "")
     owner_repo = "/".join(url.rstrip("/").split("/")[-2:]) if url else fallback
@@ -227,6 +243,20 @@ async def _opted_in_issue(
     return isinstance(names, list) and LABEL in names, ""
 
 
+async def _outside_claim(
+    repository: str, number: int, code_repository: str, *, strict: bool
+) -> tuple[bool, str]:
+    """Whether ``repository#number``, in another project, is an opted-in epic whose text names
+    ``code_repository`` (#6434): ``(claims, "")``, or ``(False, why)`` when unread."""
+    found, unread = await _opted_in_issue(repository, number, strict=strict)
+    if unread or not found:
+        return False, unread
+    issue, unread = await _parent(repository, number, itself=True)
+    if issue is None:
+        return False, unread or "its text could not be read"
+    return code_repository.lower() in _named_code(issue), ""
+
+
 def _short(err: bytes) -> str:
     return err.decode(errors="replace").strip()[:200]
 
@@ -241,8 +271,9 @@ async def _owner_problem(
     parent read showed). Exactly one, and it ``epic``: two epics never share a branch, and a
     branch a start finds already made is taken only after this check (#5250 design). The rule
     is the same from either side: a repository's own epic reads its project's trackers too,
-    so a tracker's epic that made the branch first is never taken over by a later opt-in. A
-    repository with no tracker reads nothing new, as before."""
+    so a tracker's epic that made the branch first is never taken over by a later opt-in.
+    #number in every other managed repository of the same GitHub owner is a candidate too, when
+    its text names ``code_repository`` (#6434)."""
     trackers = layout.trackers.get(code_repository.lower(), ())
     candidates: dict[str, str] = {}
     for repository in (code_repository, *trackers):
@@ -259,6 +290,23 @@ async def _owner_problem(
             return f"{candidate} could not be read ({unread})"
         if found:
             owners.append(candidate)
+    account = code_repository.partition("/")[0].lower()
+    outside = sorted(
+        repository
+        for repository in {*layout.code, *layout.trackers} - candidates.keys()
+        if repository.partition("/")[0] == account
+    )
+    if epic.rpartition("#")[0].lower() in outside:
+        outside.remove(epic.rpartition("#")[0].lower())
+        owners.append(epic)
+    claims = await asyncio.gather(
+        *(_outside_claim(other, number, code_repository, strict=strict) for other in outside)
+    )
+    for repository, (claimed, unread) in zip(outside, claims, strict=True):
+        if unread:
+            return f"{repository}#{number} could not be read ({unread})"
+        if claimed:
+            owners.append(f"{repository}#{number}")
     if [owner.lower() for owner in owners] == [epic.lower()]:
         return ""
     others = [owner for owner in owners if owner.lower() != epic.lower()]
@@ -267,7 +315,10 @@ async def _owner_problem(
             f"`{branch_name(number)}` in {code_repository} is claimed by {', '.join(others)}"
             f" as well as {epic}; two epics never share a branch"
         )
-    return f"{code_repository} is not a code repository of {epic}'s project"
+    return (
+        f"{code_repository} is not a code repository of {epic}'s project, nor of another"
+        " managed project of the same GitHub owner"
+    )
 
 
 async def owner_problem(code_repository: str, number: int, epic: str, layout: Layout) -> str:
@@ -415,7 +466,7 @@ async def _sub_issues(repository: str, number: int) -> tuple[tuple[tuple[str, st
 
 def epic_reader(poller_root: object):
     """``epic_part`` placed by the projects' code repositories under ``poller_root`` (#5250),
-    as ``read_epic(repository, number, base, pull_repository)``: what both reviewers read. A
+    as ``read_epic(repository, number, base, pull_repository)``: what the reviewer reads. A
     layout that cannot be read places it as before, in the issue's own repository."""
 
     async def read(repository: str, number: int, base: str, pull_repository: str) -> EpicPart:
@@ -461,8 +512,10 @@ async def _placed(
     if branch_name(epic_number_) != base:
         return f"its epic {epic} gathers its parts on another branch", None, None
     targets, _elsewhere = code_repositories(repository, layout)
-    if code_repository.lower() not in {target.lower() for target in targets}:
-        return f"its epic {epic} gathers no parts in {code_repository}", None, None
+    places = {target.lower() for target in targets} | _named_code(parent or {})
+    if code_repository.lower() not in places:
+        why = f"its epic {epic} gathers no parts in {code_repository}"
+        return f"{why}: its text has no line `Epic code: {code_repository}`", None, None
     problem = await _owner_problem(code_repository, epic_number_, epic, layout, strict=strict)
     if problem:
         return problem, None, None

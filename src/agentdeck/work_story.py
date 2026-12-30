@@ -24,14 +24,13 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from . import wayfinder_map, work_date
+from . import wayfinder_map, work_date, work_waits
 from .models import question_parts
-from .wake_on import KIND_TIME
 from .work_hidden import asked_now
 from .work_overview import (
     HANDOFF_STATES,
@@ -57,29 +56,27 @@ CHAT_ACTION = "chat_action"
 PARKED_WAIT = "parked_wait"
 _WAITS = frozenset({PARKED_WAIT})
 #: A Controller Work whose next step is its agent's while no chat on it runs a turn (#5877)
-#: and something will wake it: listed under Waiting; its row keeps the ``Next:`` line.
+#: and it waits for something (``WorkCard.waits``): listed under Waiting.
 AGENT_IDLE = "agent_idle"
-#: The same, and nothing will wake that agent (#6106), nor did the deck's one ask help
+#: The same, and it waits for nothing (#6106), nor did the deck's one ask help
 #: (#6346, ``work_view._settled``): it could not go on, so it needs the person.
 YOUR_TURN = "your_turn"
 AGENT_STOPPED = "Agent stopped"
 STOPPED_LINE = "The agent could not go on and needs your help"
 #: Its agent listed steps or questions for the person (``person-steps``, #6346).
 PERSON_STEPS = "person_steps"
+# A draft of its agent waits (#6479). Never for whom: other people see this list.
+DRAFT_STEP = "Look at the message its agent wrote for someone, in the conversations on this page"
 YOUR_TURN_YOU = "Write in the chat, close the issue, or label it parked"
 #: A Controller Work with no decision to show and no chat running a turn (#5883): waiting,
 #: never Working.
 CONTROLLER_UNKNOWN = "controller_unknown"
-# Merged, and the agent checks it live before the Work finishes (#3578): its own front-page
-# group.
-LIVE_CHECKING = "live_checking"
-_LIVE = frozenset({LIVE_CHECKING})
 _IDLE_KINDS = _WAITS | {AGENT_IDLE, CONTROLLER_UNKNOWN}
-# Ready for merge and handed to a person to test (#5109): its own front-page group (#5225),
-# outside Needs you, whose rows carry Merge.
-IN_TESTING = "in_testing"
 # An open issue no agent works on (#3558): a person starts one or handles it themselves.
 NOT_STARTED = "not_started"
+# A wait on the person that is no question (#6701, ``work_waits``): a message the agent never
+# acknowledged, say.
+PERSON_WAIT = "person_wait"
 # How much of a question the status repeats; the chat has the rest.
 _QUESTION_SHOWN = 140
 
@@ -225,23 +222,19 @@ def blocker_line(blocker: Any) -> str:
     return f"{blocker.cause}{subject}{step}"
 
 
-def wait_text(wait: Any) -> str:
-    """A chat's wake-on in words: until when and what for, or the event it waits for."""
-    if wait.kind != KIND_TIME:
-        return f"Waiting for {wait.target}."
-    until = work_date.waiting_text(datetime.fromtimestamp(wait.deadline, UTC), datetime.now(UTC))
-    return f"{until}: {wait.target.rstrip('.')}."
-
-
 def _other_wait(card: WorkCard, blockers: Sequence[Any]) -> str:
     """What a Work with steps for the person also waits for, in one line; "" for nothing."""
-    if card.wait is not None:
-        return wait_text(card.wait)
-    if (deck := next((b for b in blockers if b.party == "deck"), None)) is not None:
+    named = _named(card)
+    deck = next((b for b in blockers if b.party == "deck"), None)
+    if deck is not None and not (named and named.kind in {work_waits.REMINDER, work_waits.EVENT}):
         return f"{blocker_line(deck).rstrip('.')}."
-    if card.job_pending:
-        return "Waiting for its queued job."
-    return "Waiting for its open sub-issues." if card.open_parts else ""
+    return named.full_line if named is not None else ""
+
+
+def _named(card: WorkCard) -> work_waits.Wait | None:
+    """The wait its line tells of: not one that is its agent's own next turn."""
+    first = card.waits[0] if card.waits else None
+    return None if first is None or first.who == work_waits.AGENT else first
 
 
 def controller_story(card: WorkCard) -> WorkStatus:
@@ -271,6 +264,7 @@ def controller_story(card: WorkCard) -> WorkStatus:
             you=NOTHING_NEEDED,
             kind="" if busy else CONTROLLER_UNKNOWN,
         )
+    named = _named(card)
     owner = view.owner_blockers
     others = [b for b in view.blockers if b.party != "owner"]
     if owner:
@@ -286,7 +280,7 @@ def controller_story(card: WorkCard) -> WorkStatus:
         summary += "."
     waiting = others[0] if others and view.status not in CONTROLLER_DONE else None
     headline = status.capitalize()
-    more = ""
+    more = detail = ""
     if view.press_held and not owner:
         # The owner asked for more after the Ready (#6126): Merge is back once the agent stops.
         headline = "Working"
@@ -295,34 +289,33 @@ def controller_story(card: WorkCard) -> WorkStatus:
         # The owner answered, or the agent went on by itself (#6257).
         headline = "Working"
         summary = "The agent is working. Its request to you returns if it is still open then."
+        if named is not None and not _busy(card):
+            # The Mac command they approved runs (#6513); its outcome wakes the agent.
+            tone, kind, headline, summary = IDLE, AGENT_IDLE, "Waiting", named.line
+            detail = named.end
     if not owner and waiting and view.has("pull request unreadable", "deck"):
         # A failed read is a deck wait even when another pull has work in progress.
         tone, kind, headline = IDLE, CONTROLLER_UNKNOWN, "Deck can’t read a pull request"
         waiting = None
-    if not owner and waiting is not None and waiting.party == "agent" and not _busy(card):
-        # The agent's move, and no chat on the Work runs a turn: nothing moves it by itself
-        # (#5877), so it is not Working.
+    if not owner and waiting is not None and waiting.party != "deck" and not _busy(card):
+        # The agent's move, and no chat on the Work runs a turn (#5877): it waits for what its
+        # waits say, or it stopped. An actor nobody knows is a wait too, never a stop (#6701).
         tone, kind, headline = IDLE, AGENT_IDLE, "Waiting for the agent"
         live_report = waiting.cause in {"waiting to check live", "live check failed"}
-        if card.wait is not None:
-            # It set itself a wake-up (#6076): what for says more than its next step.
-            headline = "Waiting"
-            # [Help] A scheduled reminder may say less than the actual live-check report.
-            reminder = wait_text(card.wait)
-            if live_report and waiting.next_step not in reminder:
-                more = reminder
+        if named is None and waiting.party != "agent":
+            named = work_waits.unknown()
+        if named is not None:
+            headline, detail = "Waiting", named.end
+            # [Help] A reminder may say less than the actual live-check report.
+            if live_report and waiting.next_step not in named.line:
+                if named.kind in {work_waits.REMINDER, work_waits.EVENT}:
+                    more = named.full_line
+                elif summary != named.line:
+                    summary, more = named.line, summary
             else:
-                summary, more = first_sentence(reminder)
+                summary, more = first_sentence(named.line)
             waiting = None
-        elif not (
-            card.job_pending
-            or card.open_parts
-            or card.parked_label
-            or card.scheduled
-            or card.resumes_until is not None
-            # The deck starts it again by itself, as after a usage limit.
-            or any(item.recovering for item in card.attention)
-        ):
+        elif not card.waits:
             tone, kind, headline, you = ATTENTION, YOUR_TURN, AGENT_STOPPED, YOUR_TURN_YOU
             waiting = None
             report = f"{summary} No check is scheduled." if live_report else ""
@@ -330,7 +323,6 @@ def controller_story(card: WorkCard) -> WorkStatus:
             more = " ".join(part for part in (report, card.said, card.said_more) if part)
     elif not owner and waiting is not None and waiting.party == "agent" and status == "blocked":
         headline = "Working"  # the agent is on it: nothing blocks the Work (#6070)
-    detail = ""
     if (
         card.person_items
         and not owner
@@ -344,6 +336,10 @@ def controller_story(card: WorkCard) -> WorkStatus:
         you, more = "Do it, then write in the chat", " · ".join(rest)
         if card.work_state == "done":
             you = "Answer in the chat, or press Finish to drop it"
+        if first == DRAFT_STEP:
+            you = "Send it or turn it down there"
+            if card.work_state == "done":
+                you += ", or press Finish to leave it"
         detail = _other_wait(card, others)
     return WorkStatus(
         tone=tone,
@@ -546,6 +542,17 @@ def _chat_wait(card: WorkCard) -> WorkStatus | None:
             where=first.chat_title,
             where_href=first.href,
         )
+    yours = next((wait for wait in card.waits if wait.who == work_waits.PERSON), None)
+    if yours is not None:
+        return WorkStatus(
+            tone=ATTENTION,
+            headline="Needs you",
+            summary=yours.line if yours.what else "Something in its chat waits for you.",
+            detail="",
+            next="",
+            you="Open the chat",
+            kind=PERSON_WAIT,
+        )
     return None
 
 
@@ -561,10 +568,6 @@ QUIET = "idle"  # recent, nothing current and not finished: counted, not listed
 # How long a finished Work stays on the front page, however many there are; after that it is
 # under Show older (#6268, the owner's pick).
 FINISHED_SHOWN = timedelta(hours=24)
-# How many Works Recently stopped lists (#2283): a shortcut to where they landed, not a list.
-MAX_STOPPED = 5
-# How many rows Recently opened lists (#4962).
-MAX_OPENED = 5
 
 
 @dataclass(frozen=True)
@@ -628,6 +631,11 @@ class FrontRow:
     def actor(self) -> WorkCard:
         """The Work the row's controls act on: the leading child's, when the row shows one."""
         return self.lead.card if self.lead is not None else self.card
+
+    @property
+    def old_since(self) -> datetime | None:
+        """When the state it shows was read, while the Work Controller does not answer (#6699)."""
+        return self.actor.old_since or self.card.old_since
 
     @property
     def headline(self) -> str:
@@ -702,15 +710,16 @@ class FrontRow:
 
     @property
     def finish_all_id(self) -> str:
-        """The Work **Finish all** takes this row for (#4623), or "": only an Issue closed row
-        whose Finish asks nothing, since one press for all must not answer for an open pull
+        """The Work a swipe or the row's Finish button finishes (#4623), or "": only an Issue
+        closed row whose Finish asks nothing, since that press must not answer for an open pull
         request. The actor's, as the row's own Finish."""
         from .work_attention import ISSUE_CLOSED
 
         if getattr(self.attention, "category", "") != ISSUE_CLOSED:
             return ""
         actor = self.actor
-        if not actor.awaiting_finish or actor.finish_held or self.finish.confirm:
+        held = actor.finish_held or actor.control_silent
+        if not actor.awaiting_finish or held or self.finish.confirm:
             return ""
         return actor.work_id
 
@@ -741,12 +750,7 @@ class FrontRow:
                 return f"{self.lead_ref} is ready to merge"
             return f"{self.lead_ref}: {lead.line or lead.headline}"
         if self.attention is not None:
-            from .work_attention import NEEDS_REVIEW
-
-            line = plain_reason(self.attention.reason)
-            if not line and self.attention.category == NEEDS_REVIEW:
-                return "Waiting for your review"
-            return line
+            return plain_reason(self.attention.reason)
         return self.reason
 
     @property
@@ -755,11 +759,6 @@ class FrontRow:
         from .work_attention import GLYPHS
 
         return GLYPHS.get(self.attention.category, "") if self.attention is not None else ""
-
-    @property
-    def live(self) -> bool:
-        """Listed under Live checking: merged, before its live check is recorded (#3578)."""
-        return self.section == IN_PROGRESS and self.status.kind in _LIVE
 
     @property
     def waits(self) -> bool:
@@ -776,38 +775,54 @@ class FrontRow:
         status, not its card: a folded parent shows its leading child's status on its own card."""
         return self.section == IN_PROGRESS and self.status.kind == PARKED_WAIT
 
-    @property
-    def testing(self) -> bool:
-        """Listed under In testing (#5225): ready, and a person tests it before the Merge."""
-        return self.section == IN_PROGRESS and self.status.kind == IN_TESTING
 
-    @property
-    def controlled(self) -> tuple:
-        """Merge during review too (#6008), or the control for a Needs you row."""
-        if getattr(self.actor, "controller", None) is None or (
-            self.section != NEEDS_YOU and not self.actor.controller.early_merge
-        ):
-            return ()
-        from .work_actions import controller_buttons
+def working_now(row: FrontRow) -> bool:
+    """A row whose Work is working now (#5247): in progress and waiting on nothing, neither a
+    job nor a park."""
+    return row.section == IN_PROGRESS and not row.waits
 
-        return self._named_buttons(controller_buttons(self.actor))
+
+def finish_only(row: FrontRow) -> bool:
+    """A row that only asks to be finished: its issue closed, nothing else to do (#5247)."""
+    from .work_attention import ISSUE_CLOSED
+
+    return (
+        row.section == NEEDS_YOU
+        and row.attention is not None
+        and row.attention.category == ISSUE_CLOSED
+    )
+
+
+PART_DONE, PART_YOU, PART_WORKING, PART_WAITING = "done", "you", "working", "waiting"
+
+
+def part_kind(part: FrontRow, held: Collection[str] = frozenset()) -> str:
+    """What an epic's part is, for every place that counts or lists parts (#6701): done, needs
+    you, working or waiting. ``held`` are a map's tickets that wait on another of them, and a
+    part that only asks for Finish asks the person nothing yet (#5247)."""
+    if part.section == FINISHED or finish_only(part):
+        return PART_DONE
+    if part.section == NEEDS_YOU and part.card.work_id not in held:
+        return PART_YOU
+    return PART_WORKING if working_now(part) else PART_WAITING
+
+
+def asking(row: FrontRow) -> tuple[FrontRow, ...]:
+    """The Works that wait for the person on a Needs you row, each as its own row: a plain
+    row's own, a parent's own ask and each part of it that needs you (``part_kind``)."""
+    if row.own is None:
+        return (row,)
+    own = (row.own,) if row.own.section == NEEDS_YOU else ()
+    return (*own, *(part for part in row.children if part_kind(part, row.held) == PART_YOU))
 
 
 @dataclass(frozen=True)
 class FrontGroup:
-    """One category of Needs you on the front page, in ``work_attention.FRONT_ORDER``."""
+    """One category of Needs you in the Inbox, in ``work_attention.FRONT_ORDER``."""
 
     category: str
     label: str
-    glyph: str
     rows: tuple[FrontRow, ...]
-    # What the group means, beside its header, when the label alone does not say (#2888).
-    note: str = ""
-
-    @property
-    def new(self) -> int:
-        """Rows that stopped here since the operator last opened them (#2283)."""
-        return sum(1 for row in self.rows if row.unseen)
 
 
 def _needs_you(card: WorkCard, story: WorkStatus) -> tuple[str, str, int]:
@@ -821,7 +836,7 @@ def _needs_you(card: WorkCard, story: WorkStatus) -> tuple[str, str, int]:
     if story.kind == YOUR_TURN:
         said = f": {card.said.rstrip('.')}" if card.said else ""
         return f"{STOPPED_LINE}{said}", "Open", 0
-    if story.kind == PERSON_STEPS:
+    if story.kind in {PERSON_STEPS, PERSON_WAIT}:
         return story.summary.rstrip("."), "Open", 0
     if card.controller is not None and story.kind not in {CHAT_QUESTION, CHAT_ACTION}:
         # The Controller's owner blockers are the only other wait on a person (#5826); a date
@@ -926,15 +941,6 @@ def idle_deadline(rows: Sequence[FrontRow], now: datetime) -> datetime | None:
     return min(due, default=None)
 
 
-# The counts-line keys whose words change with the count: (one, several).
-SUMMARY_PLURALS = {"answer": ("question", "questions"), "review": ("review", "reviews")}
-
-
-def summary_words(key: str, count: int) -> str:
-    one, many = SUMMARY_PLURALS[key]
-    return one if count == 1 else many
-
-
 @dataclass(frozen=True)
 class FrontSections:
     needs_you: tuple[FrontRow, ...] = ()
@@ -948,27 +954,20 @@ class FrontSections:
     # Current Works waiting only on something automatic, kept out of ``active``: a job or the
     # deck's own wait (#2573).
     waiting: tuple[FrontRow, ...] = ()
-    # The Needs you rows that most recently stopped, newest first (#2283): each is also in
-    # its category, so this is a shortcut to where it landed, never a move.
-    stopped: tuple[FrontRow, ...] = ()
-    # Current Works merged and checked live now (#3578), kept out of ``active`` and ``waiting``.
-    live: tuple[FrontRow, ...] = ()
     # Starred Works with nothing current and nothing finished (#4121): quiet, but still listed.
     idle: tuple[FrontRow, ...] = ()
     # Current Works a person parked until they write (#4305), kept out of ``waiting``.
     parked: tuple[FrontRow, ...] = ()
-    # Current Works In testing (#5225): ready, with a person testing them; out of Needs you.
-    testing: tuple[FrontRow, ...] = ()
     # The ``finished`` rows listed only for their star (#4121): finished too long ago, or with
-    # no known finish time, for Recently finished. Starred lists them and no other group.
+    # no known finish time, so listed as a face above the list only.
     kept: frozenset[str] = frozenset()
 
     @property
     def rows(self) -> tuple[FrontRow, ...]:
-        """Every row the sections hold, each once; Recently stopped only repeats Needs you."""
+        """Every row the sections hold, each once."""
         return (
-            *self.needs_you, *self.active, *self.waiting, *self.live,
-            *self.testing, *self.idle, *self.finished, *self.parked,
+            *self.needs_you, *self.active, *self.waiting,
+            *self.idle, *self.finished, *self.parked,
         )
 
     @property
@@ -984,7 +983,7 @@ class FrontSections:
         return tuple(
             item if item is row else replace(item, stopped_at=None)
             for section in (
-                self.needs_you, self.active, self.waiting, self.live, self.testing,
+                self.needs_you, self.active, self.waiting,
                 self.idle, self.finished, self.parked,
             )
             for row in section
@@ -992,50 +991,10 @@ class FrontSections:
             if item.card.starred
         )
 
-    def opened(self, visited: Sequence[str], limit: int = MAX_OPENED) -> tuple[FrontRow, ...]:
-        """The page's Recently opened group (#4962): the rows of the Works a person last
-        opened, in ``visited``'s order (newest first), at most ``limit``.
-
-        Only a display, like Starred: each row stays in its own group too. A Work folded
-        under a parent's row shows as its own row; one the page does not list (quiet, or
-        finished over a day ago) is left out rather than built here."""
-        by: dict[str, FrontRow] = {}
-        for row in (
-            *self.needs_you, *self.active, *self.waiting, *self.live, *self.testing,
-            *self.idle, *self.recent, *self.parked,
-        ):
-            for item in (row, *row.children):
-                by.setdefault(item.card.work_id.casefold(), item)
-        found: list[FrontRow] = []
-        seen: set[str] = set()
-        for work_id in visited:
-            key = work_id.casefold()
-            row = by.get(key)
-            if row is None or key in seen:
-                continue
-            seen.add(key)
-            found.append(row)
-            if len(found) >= limit:
-                break
-        return tuple(found)
-
-    @property
-    def starred_new(self) -> int:
-        return sum(1 for row in self.starred if row.unseen)
-
     @property
     def recent(self) -> tuple[FrontRow, ...]:
-        """The rows Recently finished lists: ``finished`` without those only a star keeps."""
+        """The Works that finished lately: ``finished`` without those only a star keeps."""
         return tuple(row for row in self.finished if row.card.work_id not in self.kept)
-
-    @property
-    def new(self) -> int:
-        """Needs you rows that stopped since the operator last opened them (#2283)."""
-        return sum(1 for row in self.needs_you if row.unseen)
-
-    @property
-    def stopped_new(self) -> int:
-        return sum(1 for row in self.stopped if row.unseen)
 
     @property
     def needs_you_works(self) -> tuple[FrontRow, ...]:
@@ -1043,104 +1002,24 @@ class FrontSections:
 
         What tells a person per Work (the top bar's list, a needs-you wake-on) reads this, so a
         child's question is still its own Work's there, under its own id."""
-        found: list[FrontRow] = []
-        for row in self.needs_you:
-            if row.own is None:
-                found.append(row)
-                continue
-            found.extend(
-                item
-                for item in (row.own, *row.children)
-                if item.section == NEEDS_YOU and item.card.work_id not in row.held
-            )
-        return tuple(found)
+        return tuple(item for row in self.needs_you for item in asking(row))
 
     @property
     def groups(self) -> tuple[FrontGroup, ...]:
         """Needs you by category, in the front page's order; each keeps Needs you's order."""
-        return self._grouped(self.needs_you)
-
-    def _grouped(self, rows: Sequence[FrontRow]) -> tuple[FrontGroup, ...]:
-        from .work_attention import FRONT_ORDER, GLYPHS, LABELS, NOTES
+        from .work_attention import FRONT_ORDER, LABELS
 
         by: dict[str, list[FrontRow]] = {}
-        for row in rows:
+        for row in self.needs_you:
             category = row.attention.category if row.attention is not None else ""
             by.setdefault(category, []).append(row)
         known = [category for category in FRONT_ORDER if category in by]
         # A category the order does not know yet is listed last rather than dropped.
         known += [category for category in by if category not in FRONT_ORDER]
         return tuple(
-            FrontGroup(category, LABELS.get(category, "Needs you"), GLYPHS.get(category, "!"),
-                       tuple(by[category]), NOTES.get(category, ""))
+            FrontGroup(category, LABELS.get(category, "Needs you"), tuple(by[category]))
             for category in known
         )
-
-    def groups_in(self, place: str) -> tuple[FrontGroup, ...]:
-        """The groups listed at one place in the front page's flow (``FRONT_PLACES``). A
-        starred row is in its group as well as in Starred (#4745)."""
-        from .work_attention import FRONT_PLACES
-
-        return tuple(
-            group for group in self._grouped(self.needs_you)
-            if FRONT_PLACES.get(group.category, "cleanup") == place
-        )
-
-    def groups_of(self, part: str) -> tuple[FrontGroup, ...]:
-        """The groups one live part lists (#5131): its own category's, and in the last part
-        any category ``FRONT_ORDER`` does not know yet."""
-        from .work_attention import FRONT_ORDER
-
-        return tuple(
-            group for group in self._grouped(self.needs_you)
-            if group.category == part
-            or (part == FRONT_ORDER[-1] and group.category not in FRONT_ORDER)
-        )
-
-    @property
-    def finishable(self) -> tuple[FrontRow, ...]:
-        """The rows the page's Finish all may take (#4623): the Issue closed group's own, but
-        never a starred one, though the group lists it now (#4745)."""
-        return tuple(row for row in self.needs_you if row.finish_all_id and not row.starred)
-
-    @property
-    def summary(self) -> tuple[tuple[str, int, str], ...]:
-        """``(key, count, words)`` for the counts line at the top, zero counts left out."""
-        from .work_attention import SUMMARY_GROUPS
-
-        counts = {group.category: len(group.rows) for group in self.groups}
-        # The groups each count adds up are the ones its link jumps to (#5324).
-        of = {key: sum(counts.get(c, 0) for c in groups) for key, groups in SUMMARY_GROUPS.items()}
-        items = (
-            ("new", self.new, "new"),
-            ("running", len(self.active), "running"),
-            ("merge", of["merge"], "to merge"),
-            ("stuck", of["stuck"], "stuck"),
-            ("cleanup", of["cleanup"], "cleanup"),
-            ("answer", of["answer"], summary_words("answer", of["answer"])),
-            ("review", of["review"], summary_words("review", of["review"])),
-        )
-        return tuple(item for item in items if item[1])
-
-    @property
-    def summary_plurals(self) -> dict[str, tuple[str, str]]:
-        return SUMMARY_PLURALS
-
-    @property
-    def summary_by_project(self) -> dict[str, dict[str, int]]:
-        """Each counts-line key's count per project (#2311), zero counts left out, so the
-        page can take a project it hides out of the counts line too."""
-        projects = {row.card.project for row in (*self.needs_you, *self.active)}
-        by: dict[str, dict[str, int]] = {}
-        for project in sorted(projects):
-            part = replace(
-                self,
-                needs_you=tuple(row for row in self.needs_you if row.card.project == project),
-                active=tuple(row for row in self.active if row.card.project == project),
-            )
-            for key, count, _ in part.summary:
-                by.setdefault(key, {})[project] = count
-        return by
 
 
 def front_sections(
@@ -1153,8 +1032,7 @@ def front_sections(
 
     Needs you: the most recent Work activity first, never cut; the page groups it by
     category, and each category keeps that order (#2267). Active: the most recent Work
-    activity, the first ``max_active`` listed and the rest counted. Live checking (#3578): the
-    in-progress Works merged and checked live, never cut.
+    activity, the first ``max_active`` listed and the rest counted.
     Finished: every one, newest first by when the Work finished (its issue's
     ``closed_at``), within ``FINISHED_SHOWN`` of ``now`` and never cut (#6268); one that
     finished before that is not called recent and is only counted as quiet. A done Work whose
@@ -1168,10 +1046,6 @@ def front_sections(
     finished, or with no known finish time, and an open one that went quiet is listed in
     ``idle`` rather than counted; Starred alone lists those (``kept``, ``idle``), since no
     other group would.
-    Recently stopped is the ``MAX_STOPPED`` shown Needs you rows with the newest
-    ``stopped_at`` (#2283); a row with none yet, or whose issue closed (#3388), is not
-    listed there. A star changes nothing in it (#4745): a starred stop takes a place like any
-    other, and is past the bound like any other, since Starred lists it anyway.
     """
 
     def stamp(row: FrontRow) -> float:
@@ -1182,7 +1056,7 @@ def front_sections(
         NEEDS_YOU: [], IN_PROGRESS: [], FINISHED: [], QUIET: []
     }
     if now is not None:
-        # A folded Work too: Starred and Recently opened list it as its own row (#6055).
+        # A folded Work too: Starred lists it as its own row (#6055).
         rows = [
             replace(
                 row,
@@ -1215,10 +1089,6 @@ def front_sections(
 
     needs = sorted(by[NEEDS_YOU], key=order)
     active = sorted(by[IN_PROGRESS], key=order)
-    live = [row for row in active if row.live]
-    active = [row for row in active if not row.live]
-    testing = [row for row in active if row.testing]
-    active = [row for row in active if not row.testing]
     parked = [row for row in active if row.parked]
     active = [row for row in active if not row.parked]
     waiting = [row for row in active if row.waits]
@@ -1232,20 +1102,8 @@ def front_sections(
 
     finished = sorted(by[FINISHED], key=finished_rank)
     idle = sorted((row for row in by[QUIET] if row.starred), key=order)
-    from .work_attention import ISSUE_CLOSED, UNSTARTED
-
-    # A closed issue only waits for Finish: it is not a stop worth a shortcut (#3388). Nor is
-    # an issue no agent ever started on (#3558).
-    stopped = sorted(
-        (
-            row for row in needs
-            if row.stopped_at is not None
-            and getattr(row.attention, "category", "") not in {ISSUE_CLOSED, UNSTARTED}
-        ),
-        key=lambda row: (-row.stopped_at.timestamp(), row.card.work_id),
-    )[:MAX_STOPPED]
     shown = (
-        *needs, *active[:active_limit], *waiting, *live, *testing,
+        *needs, *active[:active_limit], *waiting,
         *idle, *finished, *parked,
     )
     repositories = {row.card.source_label.rpartition("#")[0].casefold() for row in shown}
@@ -1258,10 +1116,7 @@ def front_sections(
         quiet=len(by[QUIET]) - len(idle),
         one_repository=len(repositories) <= 1,
         waiting=tuple(waiting),
-        live=tuple(live),
-        testing=tuple(testing),
         idle=tuple(idle),
-        stopped=tuple(stopped),
         parked=tuple(parked),
         kept=frozenset(kept),
     )

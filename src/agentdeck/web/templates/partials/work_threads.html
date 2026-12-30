@@ -1,0 +1,199 @@
+{# A Work's conversations with people (#6471), read when shown and never on the page's stream.
+   `part` picks one: the linked threads, one thread's messages, what the owner may connect, or
+   that the messages cannot be read. Everything in them is other people's text.
+   A row that a new list replaced while it was opened is open before htmx hears its toggle, so
+   it is read on load too. #}
+{% macro name(place) %}{{ place.title }}{% if place.id == place.conversation %}{% if place.last.id == "new-topic" %}<small>{{ "new email" if place.address else "new topic" }}</small>{% elif place.kind != "MAIL" %}<small>whole conversation</small>{% endif %}{% endif %}{% endmacro %}
+{% macro said(message, short=False) %}
+{%- if message.text %}{% if short %}{{ message.text }}{% else %}{{ message.text | urlize(target="_blank", rel="noopener noreferrer") }}{% endif %}{% elif message.more %}Attachment{% endif %}
+{%- endmacro %}
+{#- What an agent wrote for this conversation (#6479). The text box and what the owner had seen
+   stay through a redraw while the draft is the same one, so words being typed are not lost and
+   a press never answers a message that came under the finger. #}
+{% macro draft(one, read) %}
+{%- set newest = read.place.last.id if read and read.place else "" %}
+{%- set key = one.id ~ "-" ~ one.revision %}
+<form class="wt-draft" hx-post="{{ press_url }}/draft" hx-include="#work-people-list input[name=open]" hx-target="#work-people-list" hx-swap="innerHTML" hx-disabled-elt="find .wt-foot button">
+  <input type="hidden" name="draft" value="{{ one.id }}"><input type="hidden" name="revision" value="{{ one.revision }}">
+  {%- if one.state == "waiting" %}
+  <p class="wt-by"><b>{{ "Your agent's message" if one.chat_id else "Your message" }}</b> · not sent</p>
+  {%- if one.reason %}<p class="bg-note bg-bad" role="status">{{ one.reason }}</p>{% endif %}
+  {%- if newest and newest != one.seen %}<p class="bg-note">Something new was written here after the agent wrote this.</p>{% endif %}
+  <textarea id="wt-text-{{ key }}" name="text" rows="4" maxlength="4000" aria-label="The message to send" hx-preserve>{{ one.text }}</textarea>
+  {%- if newest %}
+  <input type="hidden" id="wt-seen-{{ key }}" name="seen" value="{{ newest }}" hx-preserve>
+  {%- if read.place.to %}<p class="wt-by">To: {{ read.place.to | join(", ") }}</p>
+  {%- if read.place.cc %}<label class="wt-by"><input type="checkbox" id="wt-all-{{ key }}" name="all" value="1" hx-preserve> Also to: {{ read.place.cc | join(", ") }}</label>{% endif %}
+  {%- else %}<p class="wt-by">To: {{ read.place.title }}{% if newest == "new-topic" %}, as a new topic everyone there sees{% elif read.place.id != read.place.conversation %}, in this thread{% endif %}</p>{% endif %}
+  {%- endif %}
+  <p class="wt-foot">{% if newest %}<button type="submit" class="chip wt-send" name="action" value="send">Send</button>{% endif %}
+    <button type="submit" class="chip" name="action" value="dismiss" formnovalidate>Don't send</button></p>
+  {%- else %}
+  <p class="wt-by"><b>{{ "Your agent's message" if one.chat_id else "Your message" }}</b> · {{ {"sending": "sending…", "refused": "was not sent", "uncertain": "not known whether it was sent"}[one.state] }}</p>
+  <p class="wt-text">{{ one.text }}</p>
+  {%- if one.state != "sending" %}
+  <p class="bg-note bg-bad" role="status">{{ one.reason or "The service gave no reason." }} {{ "Look there whether it was sent." if one.state == "uncertain" and read and read.place and read.place.address else "Look in the conversation whether it arrived." if one.state == "uncertain" else "" }}</p>
+  <p class="wt-foot">{% if read and read.place and read.place.address %}<a class="chip" href="{{ read.place.link }}" target="_blank" rel="noopener noreferrer">Look in Gmail's sent mail ↗</a>{% else %}<button type="submit" class="chip wt-send" name="action" value="again">Try again</button>{% endif %}
+    <button type="submit" class="chip" name="action" value="dismiss">Close it</button></p>
+  {%- endif %}
+  {%- endif %}
+</form>
+{% endmacro %}
+{#- The owner's own message (#6480). Kept through a redraw until it is sent: the key moves then. #}
+{% macro own(id, read) %}
+{%- set key = own_key(id) %}
+<form class="wt-draft wt-own" hx-post="{{ press_url }}/reply" hx-include="#work-people-list input[name=open]" hx-target="#work-people-list" hx-swap="innerHTML" hx-disabled-elt="find button">
+  <input type="hidden" name="place" value="{{ id }}"><input type="hidden" id="wt-id-{{ key }}" name="id" value="{{ new_id() }}" hx-preserve>
+  <input type="hidden" id="wt-saw-{{ key }}" name="seen" value="{{ read.messages[-1].id }}" hx-preserve>
+  <textarea id="wt-own-{{ key }}" name="text" rows="1" maxlength="4000" required placeholder="Write to {{ read.place.title }}" aria-label="Your message" hx-preserve></textarea>
+  {%- if read.place.cc %}<label class="wt-by"><input type="checkbox" id="wt-cc-{{ key }}" name="all" value="1" hx-preserve> Also to: {{ read.place.cc | join(", ") }}</label>{% endif %}
+  <button type="submit" class="chip wt-send">Send</button>
+</form>
+{% endmacro %}
+{#- Whose conversation it is (#6532): decides which projects' agents may read it. #}
+{% macro whose(id, read) %}
+{%- set now = read.place.clients or [] %}
+<details class="wd-fold wt-client" data-keep-open="client:{{ id }}"><summary>Client: {{ now | join(" and ") or "none" }}</summary>
+  <form hx-post="{{ press_url }}/client" hx-include="#work-people-list input[name=open]" hx-target="#work-people-list" hx-swap="innerHTML" hx-disabled-elt="find button">
+    <input type="hidden" name="place" value="{{ id }}">
+    <p class="wt-by">Agents of this client's projects may read it.{% if read.place.id != read.place.conversation %} The choice is for everything in {{ read.place.title }}.{% endif %}</p>
+    {%- for one in read.known %}<label><input type="checkbox" name="client" value="{{ one }}"{% if one in now %} checked{% endif %}> {{ one }}</label>{% endfor %}
+    <p class="wt-foot"><button type="submit" class="chip">Save</button>{% if read.place.chosen %}<button type="submit" class="chip" name="usual" value="1">Back to the usual</button>{% endif %}</p>
+  </form></details>
+{% endmacro %}
+{#- Who wrote it (#6532). One without a photo leaves what was there, and its Work's emoji (#6642). #}
+{% macro face(message, look) %}<img class="{{ look }}" src="/partials/messages/face?message={{ message | urlencode }}" alt="" loading="lazy" onerror="this.nextElementSibling?.matches('.ms-via:not([data-ms-mark])') && this.nextElementSibling.remove(); this.remove()">{% endmacro %}
+{% macro thread(id, read) %}
+<input type="hidden" name="open" value="{{ id }}">
+{%- if not read.place %}<p class="bg-note">Older than what is kept here.</p>{% else %}
+{%- if read.older %}<p class="bg-note">Only the newest are here.</p>{% endif %}
+{#- Read once the newest is in sight (#6532), never by a redraw of a page nobody looks at. #}
+<ol class="wt-messages{% if read.place.personal %} wt-private{% endif %}">
+  {%- for message in read.messages %}
+  <li{% if message.mine %} class="is-mine"{% endif %}{% if loop.last %} hx-post="{{ press_url }}/seen" hx-vals="{{ {'place': id, 'message': message.id} | tojson | forceescape }}" hx-include="unset" hx-target="this" hx-trigger="intersect once" hx-swap="none"{% endif %}><p class="wt-by">{% if message.face %}{{ face(message.face, "wt-face") }} {% endif %}<b>{{ "You" if message.mine else message.sender }}</b> <time datetime="{{ message.created }}">{{ when(message.created) | chat_time }}</time>{% if message.edited %} · edited{% endif %}</p>
+    {%- if message.earlier %}{% set from, to = message.earlier %}
+    <p class="wt-text">{{ message.text[:from] | urlize(target="_blank", rel="noopener noreferrer") }}</p>
+    <details class="wt-earlier"><summary>Earlier messages in this mail</summary><p class="wt-text">{{ message.text[from:to] | urlize(target="_blank", rel="noopener noreferrer") }}</p></details>
+    {%- if message.text[to:].strip() %}<p class="wt-text">{{ message.text[to:] | urlize(target="_blank", rel="noopener noreferrer") }}</p>{% endif %}
+    {%- elif message.text %}<p class="wt-text">{{ said(message) }}</p>{% endif %}
+    {%- if message.more %}<div class="wd-shots-row wt-shots"{% if read.place.service != "Gmail" and not read.place.personal %} data-message-pictures="{{ message.id }}" data-place="{{ id }}" data-from="{{ press_url }}/pictures" data-alt="Picture from {{ "you" if message.mine else message.sender }}"{% endif %}></div>
+    <p class="wt-by wt-attached">Has an attachment{% if read.place.link %} · <a href="{{ read.place.link }}" target="_blank" rel="noopener noreferrer">open in {{ read.place.service }} ↗</a>{% endif %}</p>{% endif %}
+    {%- if message.reactions %}<p class="wt-reactions" aria-label="Reactions">{% for one in message.reactions %}<span>{{ one.emoji }}{% if one.count > 1 %} {{ one.count }}{% endif %}</span>{% endfor %}</p>{% endif %}</li>
+  {%- endfor %}
+</ol>
+{%- endif %}
+{%- if id in drafts %}{{ draft(drafts[id], read) }}{% elif read.messages %}{{ own(id, read) }}{% endif %}
+{%- if read.place and read.known and not read.place.personal %}{{ whose(id, read) }}{% endif %}
+<p class="wt-foot">{% if read.place and not read.place.address and read.place.link %}<a class="chip" href="{{ read.place.link }}" target="_blank" rel="noopener noreferrer">Open in {{ "Gmail" if read.place.personal else read.place.service }} ↗</a>{% endif %}
+  {%- if not alone %}
+  <button type="button" class="chip" hx-post="{{ press_url }}" hx-vals="{{ {'action': 'disconnect', 'place': id} | tojson | forceescape }}" hx-include="#work-people-list input[name=open]" hx-target="#work-people-list" hx-swap="innerHTML"
+    hx-confirm="{{ "Take this conversation out of the matter?" if ticketless else "Disconnect this conversation from the Work?" }} The messages stay where they are.">{{ "Remove" if ticketless else "Disconnect" }}</button>{% endif %}</p>
+{% endmacro %}
+{%- if part == "unavailable" %}
+{#- Nothing on the stream tells that they can be read again, so this line asks while it shows. #}
+{%- set agent = slot == "agent" %}
+<p class="bg-note bg-bad" role="status" hx-get="{{ read_url }}{{ "/agent" if agent }}" hx-trigger="load delay:30s" hx-target="{{ "#matter-agent" if agent else "#work-people-list" }}" hx-include="{{ "unset" if agent else "#work-people-list input[name=open]" }}" hx-swap="innerHTML">Messages unavailable right now.{% if note %} {{ note }}{% endif %}</p>
+{%- elif part == "messages" %}{{ thread(id, read) }}
+{%- elif part == "list" %}
+<div id="work-people-note" hx-swap-oob="innerHTML"></div>
+{%- if note %}<p class="bg-note bg-bad" role="status">{{ note }}</p>{% endif %}
+{%- for fault in faults %}<p class="bg-note bg-bad" role="status">{{ fault }}</p>{% endfor %}
+{%- for link, place in rows %}
+{%- if place %}
+<details class="wt-row" data-keep-open="work-{{ "draft:" ~ drafts[link.place].id if link.place in drafts else "thread" }}:{{ link.work_id }}:{{ link.place }}"{% if link.place in drafts or alone or rows | length == 1 and ticketless %} data-open-by-default open{% endif %}{% if link.place in messages %} data-filled{% endif %}
+  hx-get="{{ read_url }}/read" hx-vals="{{ {'place': link.place} | tojson | forceescape }}" hx-include="unset" hx-trigger="toggle[this.open && !this.hasAttribute('data-filled')], load[this.open && !this.hasAttribute('data-filled')]" hx-target="find .wt-body" hx-swap="innerHTML">
+  <summary><span class="wt-head"><b>{{ name(place) }}</b><time datetime="{{ place.last.created }}">{{ when(place.last.created) | chat_time }}</time></span>
+    <span class="wt-last"><i>{{ place.service }}</i> {% if place.last.id == "new-topic" %}Nothing written yet{% else %}{{ "You" if place.last.mine else place.last.sender }}: {{ said(place.last, True) }}{% endif %}</span>
+    {%- if link.source == "helper" %}<span class="wt-by wt-why">Connected by AI: {{ link.why }}</span>{% endif %}</summary>
+  {%- if link.place in news %}
+  <p class="wt-news">New since the agent was last told <button type="button" class="chip" hx-post="{{ press_url }}/tell" hx-vals="{{ {'place': link.place} | tojson | forceescape }}" hx-include="#work-people-list input[name=open]" hx-target="#work-people-list" hx-swap="innerHTML">Tell the agent</button></p>
+  {%- endif %}
+  <div class="wt-body">{% if link.place in messages %}{{ thread(link.place, messages[link.place]) }}{% else %}<p class="bg-note" role="status">Reading…</p>{% endif %}</div>
+</details>
+{%- else %}
+<div class="wt-row wt-gone"><span class="wt-last"><i>{{ link.service }}</i> A conversation older than what is kept here{% if link.url %} · <a href="{{ link.url }}" target="_blank" rel="noopener noreferrer">open the original ↗</a>{% endif %}</span>
+  {% if not alone %}<button type="button" class="chip" hx-post="{{ press_url }}" hx-vals="{{ {'action': 'disconnect', 'place': link.place} | tojson | forceescape }}" hx-include="#work-people-list input[name=open]" hx-target="#work-people-list" hx-swap="innerHTML">Disconnect</button>{% endif %}</div>
+{%- if link.place in drafts %}{{ draft(drafts[link.place], none) }}{% endif %}
+{%- endif %}
+{%- endfor %}
+{%- if ticketless and not in_work %}
+<form class="wt-foot" hx-post="{{ press_url }}/handled" hx-include="unset" hx-swap="none">
+  {%- for link, place in rows if place %}<input type="hidden" name="place" value="{{ link.place }}"><input type="hidden" name="up_to" value="{{ place.last.created }}">{% endfor %}
+  <button type="submit" class="chip" title="Off the list until someone writes again">Done</button></form>
+{%- endif %}
+{%- elif part == "agent" %}
+{#- The agent's side of a matter (#6480), read as its owner for the projects it may offer. #}
+<div id="work-agent-note" hx-swap-oob="innerHTML"></div>
+{%- for id in held %}<p class="bg-note{% if not id.startswith("matter:") %} ms-held{% endif %}">This conversation belongs to the Work <a href="{{ href(id) }}">{{ work_name(id) }}</a>. Ask its agent there.</p>{% endfor %}
+{%- if named %}
+<div class="wt-draft"><p class="wt-by">A message here names the Work <a href="{{ href(named.work_id) }}">{{ named.title }}</a>.</p>
+  <p class="wt-foot"><button type="button" class="chip" hx-post="{{ press_url }}/move" hx-vals="{{ {'work': named.source_label} | tojson | forceescape }}" hx-target="#matter-agent" hx-swap="innerHTML">Move all of this there</button></p></div>
+{%- endif %}
+{%- if chat_url %}
+<p class="wt-foot"><a class="chip wt-send" href="{{ chat_url }}" data-session-key="{{ chat_key }}">Open the agent's chat</a></p>
+{%- elif matter and matter.start in ("pending", "started") %}<p class="bg-note" role="status">The agent is starting…</p>
+{%- elif matter and matter.start == "uncertain" %}<p class="bg-note bg-bad" role="status">It is not known whether the agent started ({{ matter.reason }}). Its chat opens here if it did.</p>
+{%- else %}
+{%- if matter and matter.reason %}<p class="bg-note bg-bad" role="status">The agent did not start: {{ matter.reason }}</p>{% endif %}
+{%- if projects %}
+<form class="wt-draft" hx-post="{{ press_url }}/ask" hx-target="#matter-agent" hx-swap="innerHTML" hx-disabled-elt="find button">
+  <label class="wt-by" for="{{ ask_key }}">Ask an agent</label>
+  <textarea id="{{ ask_key }}" name="text" rows="3" maxlength="4000" required placeholder="What should it find out, or answer?" hx-preserve>{{ asked }}</textarea>
+  <div class="wt-foot">{% if projects | length == 1 %}<span class="wt-by">Asks an agent of {{ projects[0] }}</span>{% else %}<select name="repository" id="{{ ask_key }}-in" aria-label="Project" hx-preserve>{% for one in projects %}<option>{{ one }}</option>{% endfor %}</select>{% endif %}
+  <button type="submit" class="chip wt-send">Ask</button></div>
+</form>
+{%- elif not held %}<p class="bg-note">No project's agents may read these messages, so none can be asked. The deck's settings name each client's projects (<code>messages.clients</code>).</p>{% endif %}
+{%- endif %}
+{%- if note %}<p class="bg-note bg-bad" role="status">{{ note }}</p>{% endif %}
+<div class="wt-foot">
+  {%- if chat_url %}{% if matter.wanted %}<span class="bg-note" role="status">The agent writes the Work's issue…</span>
+  <button type="button" class="chip" hx-post="{{ press_url }}/work" hx-target="#matter-agent" hx-swap="innerHTML">Check again</button>
+  {%- else %}<button type="button" class="chip" hx-post="{{ press_url }}/work" hx-target="#matter-agent" hx-swap="innerHTML" hx-confirm="Make this a Work? The agent writes its GitHub issue and goes on as its agent.">Make it a Work</button>{% endif %}{% endif %}
+  <details class="wd-fold"><summary>Move to a Work…</summary>
+    <form class="wt-move" hx-post="{{ press_url }}/move" hx-target="#matter-agent" hx-swap="innerHTML">
+      <input name="work" id="{{ ask_key }}-to" list="wt-works" required autocomplete="off" placeholder="Pick a Work, or its issue's address" aria-label="Work" hx-preserve>
+      <datalist id="wt-works">{% for label, title in works %}<option value="{{ label }}">{{ title }}</option>{% endfor %}</datalist>
+      <button type="submit" class="chip">Move</button></form></details>
+</div>
+{%- elif part == "tab" %}
+{%- set kept = "#front-messages input[type=hidden], #ms-words" %}
+<input type="hidden" name="box" value="{{ box }}">
+{#- One client's at a time (#6622). A tap writes its choice down at once and takes the place of a
+    live update on its way, so neither that one nor the next brings the last choice back. #}
+{%- set noted = "Object.entries(JSON.parse(this.getAttribute('hx-vals'))).forEach(([name, value]) => { document.querySelector(`#front-messages > input[name=${name}]`).value = value; })" %}
+{%- set all = (buttons or []) + ([("private", "Private", private_unread)] if private else []) %}
+{%- if all | length > 1 %}
+<div class="ch-chips" role="group" aria-label="Which messages">
+  {%- for key, label, dot in all %}
+  <button type="button" class="ch-chip" aria-pressed="{{ "true" if key == box else "false" }}" hx-post="/partials/messages" hx-vals="{{ {'box': key, 'pages': 1} | tojson | forceescape }}" hx-include="#ms-words" hx-target="#front-messages" hx-swap="innerHTML" hx-sync="#front-messages:replace" hx-on:click="{{ noted }}">{{ label }}{% if dot %} <span class="ms-dot" role="img" aria-label="unread"></span>{% endif %}</button>
+  {%- endfor %}
+</div>
+{%- endif %}
+{%- if away %}<p class="bg-note bg-bad" role="status" hx-post="/partials/messages" hx-trigger="load delay:30s" hx-include="{{ kept }}" hx-target="#front-messages" hx-swap="innerHTML">Messages unavailable right now.</p>{% endif %}
+{%- for fault in faults %}<p class="bg-note bg-bad" role="status">{{ fault }}</p>{% endfor %}
+{%- for id, place, count, chat, new, _clients, _needs in rows %}
+{%- set work = linked.get(place.id) %}{% set mark = emoji.get(work) %}
+<article class="fr ch-row{% if new %} ch-unread{% endif %}" data-work-id="{{ id }}">
+  <a class="fr-body ch-body" href="{{ href(id) }}"{% if chat %} data-chat-href="{{ chat }}"{% endif %}>
+    <span class="ch-lead"><span class="ch-face" aria-hidden="true">{% set via = {"Google Chat": "💬", "Slack": "#️⃣", "Gmail": "✉️", "Personal Gmail": "✉️"}.get(place.service, "💬") %}{{ via }}{% if place.face %}{{ face(place.face, "ms-face") }}{% endif %}{% if mark %}<span class="ms-via" data-ms-mark>{{ mark }}</span>{% elif place.face %}<span class="ms-via">{{ via }}</span>{% endif %}</span></span>
+    <span class="ch-main">
+      <span class="ch-top"><span class="fr-title ch-name">{{ place.title }}</span> <time class="ch-time" datetime="{{ place.last.created }}" data-list-time>{{ when(place.last.created) | list_time }}</time></span>
+      <span class="ch-under"><span class="ch-says">{% if place.id in drafts %}<b class="ch-label">{{ "Message to approve" if drafts[place.id].state == "waiting" else "Message not settled" }}</b> {% endif %}{{ "You" if place.last.mine else place.last.sender }}: {{ said(place.last, True) }}</span></span>
+      {%- if place.count > 1 and (place.id != place.conversation or place.kind == "MAIL") %}
+      <span class="ch-foot">{{ place.first.text[:80] }} · {{ place.count }} messages</span>{% endif %}
+      {%- if work %}<span class="ch-foot ms-work">In Work: {{ work_name(work) }}</span>{% endif %}
+      {%- if chat or count > 1 %}<span class="ch-foot">{% if chat %}Agent asked{% endif %}{% if chat and count > 1 %} · {% endif %}{% if count > 1 %}{{ count }} conversations{% endif %}</span>{% endif %}
+    </span></a>
+</article>
+{%- endfor %}
+{%- if not rows and not away %}<p class="ch-none">{{ "Nothing found." if words else "No messages waiting." }}</p>{% endif %}
+{%- if not away %}<input type="hidden" name="pages" value="{{ pages }}">{% endif %}
+{%- if more %}<button type="button" class="ch-quiet" hx-post="/partials/messages" hx-vals="{{ {'pages': pages + 1, 'box': box} | tojson | forceescape }}" hx-include="#ms-words" hx-target="#front-messages" hx-swap="innerHTML" hx-sync="#front-messages:replace" hx-on:click="{{ noted }}">Show older</button>{% endif %}
+{%- elif part == "found" %}
+{%- for place in places %}
+<div class="wt-row wt-found"><span><span class="wt-head"><b>{{ name(place) }}</b><time datetime="{{ place.last.created }}">{{ when(place.last.created) | chat_time }}</time></span>
+    <span class="wt-last"><i>{{ place.service }}</i> {{ place.first.sender }}: {{ said(place.first, True) }}</span></span>
+  <button type="button" class="chip" hx-post="{{ press_url }}" hx-vals="{{ {'action': 'connect', 'place': place.id} | tojson | forceescape }}" hx-include="#work-people-list input[name=open]" hx-target="#work-people-list" hx-swap="innerHTML" hx-on::after-request="if (event.detail.successful && !event.detail.xhr.getResponseHeader('HX-Retarget')) this.closest('.wt-row').remove()">Connect</button></div>
+{%- else %}<p class="bg-note">Nothing found among the messages kept here.</p>
+{%- endfor %}
+{%- endif %}

@@ -21,6 +21,7 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -42,6 +43,7 @@ from ...models import (
     SNAPSHOT_VOICE_DENY_V1,
     STALL_S,
     Account,
+    AskedQuestion,
     Capability,
     ForkFrom,
     InjectResult,
@@ -59,6 +61,7 @@ from ...models import (
     runtime_turn_state,
     turn_stalled,
 )
+from ...rule_teller import RuledChat
 from ...transcript_rollbacks import HIDDEN
 from .. import transcript_reader as transcript_reader_mod
 from .._filecache import FileCache, SharedFileCache, size_mtime_sig
@@ -66,6 +69,7 @@ from .._tailcache import TranscriptTailCache
 from ..base import (
     BackgroundCommand,
     EffortChoice,
+    HeldStartText,
     ModelChoice,
     NewSessionDefaults,
     SessionProvider,
@@ -74,6 +78,9 @@ from ..base import (
 from . import history as history_mod
 from . import registry as registry_mod
 from . import transcripts as transcripts_mod
+from .held_start_text import held_start_text
+from .locked import LOCKED_ROLE
+from .rules_in_log import read_rules
 from .usage import ClaudeUsagePoller, fetch_usage_once
 from .worker_client import ClaudeWorkerClient
 
@@ -123,9 +130,6 @@ THINKING_WINDOW_S = 25.0
 # How often the worker snapshot is read when the runtime cannot say it moved: one
 # from before its change feed, or none reachable (#2865).
 WORKER_FALLBACK_S = 1.0
-# Drafts are read only when the feed names them (#4543); without the feed nothing reads
-# them, and this is only how often a draft watcher looks at the feed's mode again.
-DRAFT_FALLBACK_S = 60.0
 
 # How long the liveness sweep trusts "this session id has no transcript file".
 # Resolving a miss walks every project directory twice (#1325), so a session
@@ -366,12 +370,11 @@ def _moved_cwd(cwd: Path | None, worker_cwd: str | None) -> Path | None:
     return Path(worker_cwd)
 
 def _role_for(client, role: str | None) -> str | None:
-    """``role`` as this runtime can take it: the deck chat's ``deck`` role (#4831) is a
-    plain primary start on a runtime that has not restarted onto it, which would refuse
-    the start outright."""
-    if role == "deck" and not client.supports(models_mod.SNAPSHOT_DECK_ROLE_V1):
-        return None
-    return role
+    """``role`` as this runtime can take it: the deck chat's ``deck`` role (#4831) and a
+    reviewer's (#6669) are a plain primary start on a runtime that has not restarted onto
+    them, which would refuse the start outright."""
+    needs = models_mod.ROLE_CAPABILITIES.get(role or "")
+    return None if needs and not client.supports(needs) else role
 
 
 class ClaudeCodeProvider(SessionProvider):
@@ -557,9 +560,6 @@ class ClaudeCodeProvider(SessionProvider):
         self._workers: dict[str, ClaudeWorkerClient] = {}
         self._states: dict[str, object] = {}
         self._watch_tasks: dict[str, asyncio.Task] = {}
-        # The 🔊 replies being written, by account and chat session id (#4543).
-        self._drafts: dict[str, dict[str, dict]] = {}
-        self._draft_tasks: dict[str, asyncio.Task] = {}
         # The questions each account's chats were seen asking, by request id (#4927): only
         # one first seen while its chat's page has voice mode on is turned down. None
         # until the first snapshot, which marks every question already open as seen, so
@@ -583,9 +583,6 @@ class ClaudeCodeProvider(SessionProvider):
         self._watch_tasks[account.key] = asyncio.create_task(
             self._watch(account, client), name=f"claude-workers:{account.key}"
         )
-        self._draft_tasks[account.key] = asyncio.create_task(
-            self._watch_drafts(account, client, state), name=f"claude-drafts:{account.key}"
-        )
 
     async def _watch(self, account: Account, client: ClaudeWorkerClient) -> None:
         """Re-read the worker snapshot when the runtime says it moved (#2865).
@@ -607,55 +604,11 @@ class ClaudeCodeProvider(SessionProvider):
                     failed = True
                     log.debug("claude worker refresh failed for %s: %s", account.key, exc)
 
-    async def _watch_drafts(self, account: Account, client: ClaudeWorkerClient, state) -> None:
-        """Follow the replies this account's workers are writing (#4543).
-
-        Read only when the runtime's feed names this account's drafts, which it does once
-        a sentence; never on a timer. Each changed or gone draft wakes its chat's open
-        page, which sends it to voice mode.
-        """
-        item = runtime_feed.drafts_item(account.provider_id, account.label)
-        with runtime_feed.shared().subscribe(item) as changes:
-            failed = False
-            while True:
-                # A failed read is tried again on the fallback cadence, or the draft's
-                # last change could be lost until the next one.
-                await changes.wait(DRAFT_FALLBACK_S, retry=failed)
-                if changes.closed or runtime_feed.shared().mode != runtime_feed.FEED:
-                    # With no feed nothing says when a draft moves or ends, so a draft
-                    # kept now could be read as new by a page that connects later.
-                    drafts = {}
-                else:
-                    drafts = await client.read_drafts()
-                    failed = drafts is None
-                    if failed:
-                        continue
-                before = self._drafts.get(account.key, {})
-                self._drafts[account.key] = drafts
-                moved = [
-                    f"{account.key}:{session_id}"
-                    for session_id in set(before) | set(drafts)
-                    if before.get(session_id) != drafts.get(session_id)
-                ]
-                try:
-                    state.wake_chat_pages(moved, only_open=True)
-                except Exception as exc:  # noqa: BLE001 -- the transcript still reads it
-                    log.debug("waking chat pages for drafts failed: %s", exc)
-
-    def draft(self, account: Account, session_id: str) -> dict | None:
-        """The 🔊 reply this chat's worker is writing now, or None (#4543)."""
-        return self._drafts.get(account.key, {}).get(session_id)
-
     async def stop_account(self, account: Account) -> None:
         task = self._watch_tasks.pop(account.key, None)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        drafts_task = self._draft_tasks.pop(account.key, None)
-        if drafts_task is not None:
-            drafts_task.cancel()
-            await asyncio.gather(drafts_task, return_exceptions=True)
-        self._drafts.pop(account.key, None)
         self._states.pop(account.key, None)
         self._sidechain_parents.pop(account.key, None)
         client = self._workers.pop(account.key, None)
@@ -757,6 +710,26 @@ class ClaudeCodeProvider(SessionProvider):
         if path is None or "subagents" in path.parts:
             return "This chat's history is not on this host."
         return None
+
+    def held_start_text(self, account: Account, session: Session) -> HeldStartText | None:
+        path = self._transcript_path(account, session)
+        return held_start_text(path) if path is not None else None
+
+    def ruled_chat(self, account: Account, session: Session) -> RuledChat | None:
+        client = self._workers.get(account.key)
+        role = client.told_role(session.session_id) if client is not None else None
+        path = self._transcript_path(account, session)
+        if role is None or role == LOCKED_ROLE or path is None:
+            return None
+        hidden = None
+        if HIDDEN.hides_any(session.key):
+            hidden = partial(HIDDEN.hides, session.key)
+        return RuledChat(
+            role,
+            "claude_code",
+            rules=lambda: read_rules(path, hidden),
+            read_since=lambda at: bool(transcripts_mod.read_messages(path, since=at)),
+        )
 
     def fork_settings(self, account: Account, session: Session) -> tuple[str | None, str | None]:
         client = self._workers.get(account.key)
@@ -869,7 +842,7 @@ class ClaudeCodeProvider(SessionProvider):
 
         The person is listening, not reading, so the agent is told to ask it in speech.
         Only a question first seen while voice mode is on: one already open when voice
-        mode turned on stays, and the page reads it aloud. The runtime answers a request
+        mode turned on stays on the page, unread. The runtime answers a request
         id once (``interaction_not_pending`` after that), so a second try is refused; one
         that never reached the runtime is forgotten and tried on the next snapshot.
         """
@@ -2365,6 +2338,11 @@ class ClaudeCodeProvider(SessionProvider):
     def use_transcript(self, account: Account, session: Session) -> Path | None:
         return self._transcript_path(account, session, tolerate_stale_miss=True)
 
+    def folder_transcripts(self, account: Account, cwd: Path) -> list[Path]:
+        # Claude Code names a project's folder after its real path, other signs as dashes.
+        name = re.sub(r"[^a-zA-Z0-9]", "-", str(cwd.resolve()))
+        return list((account.root.expanduser() / "projects" / name).rglob("*.jsonl"))
+
     def _transcript_path(
         self, account: Account, session: Session, *, tolerate_stale_miss: bool = False
     ) -> Path | None:
@@ -2440,6 +2418,10 @@ class ClaudeCodeProvider(SessionProvider):
             path, lambda item: transcripts_mod.read_events(item).events, []
         )
         return [event for event in events if event.seq > after_seq]
+
+    def asked_questions(self, account: Account, session: Session) -> list[AskedQuestion]:
+        path = self._transcript_path(account, session)
+        return transcripts_mod.asked_questions(path) if path is not None else []
 
     async def last_event(self, account: Account, session: Session) -> TranscriptEvent | None:
         path = self._transcript_path(account, session)

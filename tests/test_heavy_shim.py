@@ -596,6 +596,21 @@ def test_the_guard_catches_python_m_pytest(python_guard, tmp_path):
     assert "python -m pytest --version" in result.stderr
 
 
+def test_the_guard_lets_a_few_named_files_through(python_guard, tmp_path):
+    """Codex follows the same rule as the Claude hook (#6603)."""
+    entry_point = tmp_path / "pytest"
+    entry_point.write_text("print('the tests started')\n")
+    files = [f"tests/test_{name}.py" for name in "abcd"]
+
+    short = python_guard([str(entry_point), "-q", *files[:3]])
+    long = python_guard([str(entry_point), "-q", *files])
+    slow = python_guard([str(entry_point), "-q", files[0]], AGENTDECK_RUN_TOO_SLOW="1")
+
+    assert (short.returncode, short.stdout.strip()) == (0, "the tests started")
+    assert (long.returncode, long.stdout) == (install.EXIT_REFUSED, "")
+    assert (slow.returncode, slow.stdout) == (install.EXIT_REFUSED, "")
+
+
 def test_the_guard_leaves_ordinary_python_alone(python_guard):
     result = python_guard(["-c", "print('fine')"])
 

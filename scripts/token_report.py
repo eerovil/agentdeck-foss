@@ -79,22 +79,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agentdeck import kanban  # noqa: E402
-from agentdeck.chat_use import INPUT, OUTPUT, READ, WRITE  # noqa: E402, F401
+from agentdeck.chat_use import INPUT, OUTPUT, READ, WRITE, model_price  # noqa: E402, F401
 from agentdeck.command_artifacts import BASH_OUTPUT_CHARS  # noqa: E402
 from agentdeck.deck_notices import without_routine  # noqa: E402
 from agentdeck.models import IssueRef  # noqa: E402
 from agentdeck.note_text import split_notes, without_notes  # noqa: E402
+from agentdeck.rule_text import without_rules  # noqa: E402
 
 ACCOUNTS = {"main": ("~/.claude", 1), "alt": ("~/.claude2", 2)}
 DB = "~/.local/share/agentdeck/agentdeck.db"
 COLD_GAP = 3600  # the cache lives an hour, so a longer pause writes the context again
 AFTER_COMPACT = 62_000  # median context measured right after a compaction
 BIG_CONTEXT = 300_000  # past this a chat should have compacted: the default window since #6389
-# A model's list price against Opus's, the same for every kind of token: Haiku $1/$5 and
-# Sonnet $3/$15 per million against Opus's $5/$25. Assumed to be how the weekly limit counts
-# them (#4467). Fable is no list price: one 50-minute sample on Nov 18 moved the meter about 4
-# times what Opus's weights say (#4683, an estimate). Any other model counts as Opus.
-MODEL_PRICE = {"haiku": 0.2, "sonnet": 0.6, "fable": 4.0}
 # One-off model tests (#4682, #4683), each Work's with the hours (UTC) its runs without a
 # transcript filled on the main account, or None when its runs were subagents and have one.
 ONE_OFF_TESTS = {
@@ -306,11 +302,6 @@ def continued_from(text: str) -> tuple[str, str]:
     rest = text[start.start() :]
     chat, issue = EARLIER_CHAT.search(rest), ISSUE_REF.search(rest)
     return chat.group(1) if chat else "", issue.group(1).lower() if issue else ""
-
-
-def model_price(model: str | None) -> float:
-    """A model's price against Opus's, by its family's name in the model id."""
-    return next((price for name, price in MODEL_PRICE.items() if name in (model or "")), 1.0)
 
 
 def trigger(text: str) -> str:
@@ -691,7 +682,7 @@ def read_transcript(
                         output = isinstance(block, dict) and block.get("type") == "tool_result"
                         held.arrived(TOOL_OUTPUT if output else MESSAGES, _size([block]))
                 else:
-                    text = _text(content)
+                    text = without_rules(_text(content))
                     meta = row.get("isMeta")
                     if not meta:
                         turns.append((ts, text))
@@ -779,7 +770,7 @@ def _guides(attachment: dict, guides: dict | None) -> None:
             guides.setdefault("files", sizes)
     elif attachment.get("type") == "prompt_snapshot":
         for part in attachment.get("systemPrompt") or []:
-            if isinstance(part, str) and part.lstrip().startswith(SESSION_GUIDE):
+            if isinstance(part, str) and SESSION_GUIDE in part.lstrip()[: 2 * len(SESSION_GUIDE)]:
                 guides["session"] = len(part)
 
 

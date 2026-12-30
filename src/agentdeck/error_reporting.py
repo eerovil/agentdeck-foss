@@ -46,6 +46,15 @@ _SECRET_VALUE = re.compile(
     r"|gh[pousr]_[A-Za-z0-9]{16,}"
     r"|xox[abposr]-[A-Za-z0-9-]{8,}"
 )
+# A mail conversation's id, as it stands or in a web address: it has the owner's address, and a
+# new email's has the recipient's too (#6525). And a chat's session token in the three addresses
+# that carry one; a lookup's token can hold slashes. Kept out of the web process's log as well.
+PRIVATE_PLACE = re.compile(
+    r"(?i)gmail-[^\s&\"']*(?:@|%40)[^\s&\"']*"
+    r"|(?<=/sessions/by-token/)[^\s?\"']+"
+    r"|(?<=/sessions/starting/)[^\s?/\"']+"
+    r"|(?<=/partials/starting-chat/)[^\s?/\"']+"
+)
 # Keys whose value is a credential regardless of how it is spelled.
 _SECRET_KEYS = frozenset(
     {
@@ -78,9 +87,9 @@ def reporting_enabled() -> bool:
 
 
 def redact(value: str) -> str:
-    """Replace credential-shaped substrings in ``value``."""
+    """Replace credential shapes, mail addresses in conversation ids, and session tokens."""
 
-    return _SECRET_VALUE.sub(_REDACTED, value)
+    return PRIVATE_PLACE.sub(_REDACTED, _SECRET_VALUE.sub(_REDACTED, value))
 
 
 def _scrub(value: Any, depth: int = 0) -> Any:

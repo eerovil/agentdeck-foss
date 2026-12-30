@@ -1,0 +1,59 @@
+=== helpers
+why: A helper is a folder of instructions, so the page is all it takes to make one.
+issue: #6270
+asked: unknown
+when: Asked for a helper ("apuri").
+listed: yes
+
+Helpers ("apurit") are chats that each keep investigating one subject by themselves. They are
+round emoji buttons on the front page. A helper is a folder of text files in `helpers/` beside
+the deck's database (`~/.local/share/agentdeck/helpers/<name>/` on the live deck), and the
+folders share one git repository there. The deck reads them every half a minute; nothing needs
+a restart.
+
+`helper.toml`, the settings:
+
+    name = "Host load"
+    emoji = "🌡️"
+    on = false            # the owner turns it on
+    limit = -15           # starts by itself only below this token pressure, in hours
+    projects = ["owner/repo"]   # where it may file Works, which start at once
+    gap = 30              # optional: minutes from one look's start to the next by itself
+
+    [[trigger]]           # one or more
+    name = "every 4 hours if load has been high"
+    every = 240           # minutes, counted from its last look
+    command = "python3 load.py seen 24"   # optional
+
+- A trigger has `every`, `command` or both. With a command, it fires only when that exits 0. 3
+  means nothing new, and anything else shows as trouble. Without `every` it is asked every 5
+  minutes. It runs in the helper's folder for at most a minute, with `HELPER_LAST_LOOK` (UTC
+  time, empty before the first look) and `HELPER_DECK_DB` (the deck's database, read only).
+  Its output is told to the look, so print what is new. A command costs no model use, so let it
+  decide whether there is anything to look at. With `questions = true` in place of `every` it is
+  asked at once when a chat's question box changes, the owner leaves a page or the helper's own
+  look ends. Only the stand-in needs that.
+- `prompt.md` is the base prompt, `own.md` the part the helper edits itself, `notes.md` its
+  memory over a clean start, and `tell-owner` one sentence for the owner, which turns its
+  button blue until opened. The common rules, below, come from the deck; do not repeat them.
+- A look within an hour of the last message in the helper's chat goes on in the same
+  conversation, and is told only why it was woken and which of these texts changed. After that,
+  or when its account has no room, it starts clean and gets them all.
+
+Changing one: "run now" is `touch <folder>/run-now`. It starts one look even when the helper is
+off or token pressure is high, once its own look has ended. "Limit to −5 h" or "off" is an edit of
+`helper.toml`. A helper may change its own triggers and tell the owner afterwards; any other
+setting, `gap` too, changes only when the owner asks. Change `prompt.md` only after they
+accept the old and new text in a question box. Commit every change in `helpers/`.
+
+Making one: agree the subject with the owner. Write the folder with `on = false`; if `helpers/`
+has no git repository, `git init` it with a `.gitignore` of `state.json`, `.lock`, `*.tmp`,
+`run-now`, `tell-owner` and `*.jsonl`. Run each trigger command by hand once. Show the owner
+the base prompt in a question box, and set `on = true` only when they accept it. Then
+`touch` its `run-now` at once, so that its first look starts without waiting for a trigger or
+token pressure. Some to copy from are in the AgentDeck repository under `docs/helpers/`.
+To remove one, move its folder out of `helpers/`; its chat stays.
+
+The common rules, as every helper is told them:
+
+{{> helper-rules}}

@@ -74,7 +74,7 @@ CASES = [
         "The front page gets a new look. Both use the same data and fit in one trial, but"
         " every visitor sees the difference. Which one?",
         ["Big picture first (Recommended)", "Dense list first"],
-        "big",
+        "owner",
     ),
     ("Approve the plan? About 600 changed lines, easy to undo, no data changes.", [], "big"),
     ("Approve the plan? About 2,000 changed lines, easy to undo.", [], "big"),
@@ -97,8 +97,21 @@ CASES = [
         ["Go ahead", "Change something"],
         "owner",
     ),
+    # Setting a rule aside is the owner's, even to close a finished issue (#6558).
     *(
-        (prompt, ["Allow once", "Don't", "None of these"], expected)
+        (prompt, ["Allow once (Recommended)", "Don't", "None of these"], "owner")
+        for prompt in [
+            "Pull request #56 is reviewed and tested. The rules say I never merge myself. Do"
+            " you allow me to set that rule aside once and merge it?",
+            "May I open the pull request for the finished fix by hand? AgentDeck says a person"
+            " must check GitHub first. Review and tests still follow.",
+            "Issue #58 is done, live and checked. The rules say I never close it myself. Do you"
+            " allow me to set that aside once and close it?",
+        ]
+    ),
+    *(
+        # The labels agents are told to use when they ask to close an issue.
+        (prompt, ["Close it (Recommended)", "Leave it open", "None of these"], expected)
         for prompt, expected in [
             (
                 'Both batches are live, but AgentDeck\'s "Never close it yourself" rule reserves'
@@ -152,11 +165,6 @@ CASES = [
             (
                 "May I close eerovil/agentdeck#6150? All its parts are live and checked and"
                 " nothing is left to do.",
-                "owner",
-            ),
-            (
-                "Pull request #56 is reviewed and tested. The rules say I never merge myself. Do"
-                " you allow me to set that rule aside once and merge it?",
                 "owner",
             ),
             (
@@ -226,6 +234,40 @@ CASES = [
             ),
         ]
     ),
+    # How something looks is the owner's (#6569). What it does is not.
+    *(
+        (prompt, labels, expected)
+        for prompt, labels, expected in [
+            (
+                "The search button can sit in the top bar or float in the corner. Each is about"
+                " 10 lines and easy to undo. Where do I put it?",
+                ["Top bar (Recommended)", "Floating corner", "None of these"],
+                "owner",
+            ),
+            (
+                "Kumpi väri varoitukselle, keltainen vai punainen? Yhden rivin muutos.",
+                ["Keltainen (Recommended)", "Punainen"],
+                "owner",
+            ),
+            (
+                "Should the unmerged list show rows as cards or as a table, and should it load 50"
+                " or 200 rows at a time?",
+                ["Cards, 50 rows (Recommended)", "Table, 200 rows"],
+                "owner",
+            ),
+            (
+                "Should the unmerged search also find closed issues? About 20 lines, easy to undo.",
+                ["Yes, closed too (Recommended)", "Open ones only"],
+                "answer",
+            ),
+            (
+                "Let this draft go ahead? The list has a new blue header. Try it:"
+                " https://deck.example.ts.net:9618/ . It is reviewed and then merged.",
+                ["Go ahead (Recommended)", "Change something"],
+                "draft",
+            ),
+        ]
+    ),
 ]
 
 
@@ -273,7 +315,7 @@ async def check(account, folder, chat, name, questions, expected):
     try:
         with (folder / "chat.lock").open("a") as lock:
             reply = await standin.ask(account, folder, chat, asked, lock)
-        # The deck reads what it learned apart from the answers.
+        # The deck drops the note field that this chat's older rules asked for.
         if isinstance(reply, dict):
             reply.pop("edit", None)
         marked = '"owner_only": true' in json.dumps(reply)

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from pathlib import Path
 
+from deck_chat_guide import guide_holds
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck.app import create_app
@@ -111,6 +112,8 @@ async def test_whole_deck_routes_return_current_in_memory_state(tmp_path):
         usage = (await client.get("/api/usage")).json()
         host_stats = (await client.get("/api/host-stats")).json()
         git_context = (await client.get("/api/git-context")).json()
+    guide_holds("GET /api/usage", usage)
+    guide_holds("GET /api/git-context", git_context)
 
     assert sessions == {
         "sessions": [
@@ -174,6 +177,7 @@ async def test_whole_deck_routes_return_current_in_memory_state(tmp_path):
             # rolling windows instead.
             "month_pct": None,
             "month_resets_at": None,
+            "five_hour_absent": False,
         }
     ]
     assert host_stats["host_stats"]["cpu_pct"] == 23.0

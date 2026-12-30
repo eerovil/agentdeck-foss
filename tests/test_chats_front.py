@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import re
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -31,15 +32,14 @@ from test_work_ui import (
 from agentdeck import work_chats, work_date, work_story
 from agentdeck.helpers import Circle
 from agentdeck.standin import Journal
-from agentdeck.web.front_choice import COOKIE
 from agentdeck.web.work_view import _shown_as_new
 from agentdeck.work import WorkRef
 from agentdeck.work_attention import (
     ISSUE_CLOSED,
     NEEDS_ANSWER,
-    NEEDS_REVIEW,
     READY_FOR_MERGE,
     UNSTARTED,
+    WORK_ERROR,
     OperatorAttention,
 )
 from agentdeck.work_derived import first_sentence
@@ -49,8 +49,6 @@ from agentdeck.work_story import (
     AGENT_IDLE,
     FINISHED,
     IN_PROGRESS,
-    IN_TESTING,
-    LIVE_CHECKING,
     NEEDS_YOU,
     PARKED_WAIT,
     QUIET,
@@ -58,8 +56,6 @@ from agentdeck.work_story import (
     front_sections,
 )
 from agentdeck.work_tree import fold
-
-pytestmark = pytest.mark.chats_front
 
 
 def _ids(html: str, part: str = "works-chats") -> list[str]:
@@ -70,35 +66,26 @@ def _ids(html: str, part: str = "works-chats") -> list[str]:
 # --- which page ------------------------------------------------------------------------------
 
 
-def test_the_chats_page_is_the_front_page_and_the_older_one_is_a_choice(tmp_path):
+def test_the_front_page_is_the_chats_list_whatever_an_old_address_asks_for(tmp_path):
     client = _client(_deck(tmp_path))
-    chats = client.get("/").text
-    assert 'sse-connect="/events?view=works-chats"' in chats
-    assert 'id="works-chats"' in chats and 'id="front-needs"' not in chats
-    assert '<a class="hp is-off" href="/standin"' in chats  # the stand-in (#6150, #6336)
-    assert sorted(_ids(chats)) == sorted(work.work_id.lower() for work in (STORE, BAZAAR, DECK))
-
-    moved = client.get("/?front=classic", follow_redirects=False)
-    assert moved.status_code == 303 and moved.headers["location"] == "/"
-    old = client.get("/").text
-    assert 'sse-connect="/events?view=works"' in old
-    assert 'id="front-needs"' in old and 'id="works-chats"' not in old
-    assert old.count('href="/?front=chats"') == 1
-    # Neither front page shows the owner's name at its foot any more (#5895).
-    assert "Eero Vilpponen" not in chats and "Eero Vilpponen" not in old
-    # Both say how Works are tested, outside the board the live update replaces (#5922).
+    page = client.get("/").text
+    assert 'sse-connect="/events?view=works-chats"' in page
+    assert 'id="works-chats"' in page and "/?front=" not in page
+    assert '<a class="hp is-off" href="/standin"' in page  # the stand-in (#6150, #6336)
+    assert sorted(_ids(page)) == sorted(work.work_id.lower() for work in (STORE, BAZAAR, DECK))
+    # The page shows no owner's name at its foot any more (#5895).
+    assert "Eero Vilpponen" not in page
+    # It says how Works are tested, outside the board the live update replaces (#5922).
     full = "Tests: each Work's agent runs its own; the whole suite runs every night at 03:00."
     short = "Tests: agents run their own; full suite nightly at 03:00."
-    for page in (chats, old):
-        after_board = page.split('id="front-board"', 1)[1].split("</footer>", 1)[1]
-        assert f'<p class="front-tests" title="{full}">{short}</p>' in after_board
+    after_board = page.split('id="front-board"', 1)[1].split("</footer>", 1)[1]
+    assert f'<p class="front-tests" title="{full}">{short}</p>' in after_board
 
-    client.get("/?front=chats")
-    assert 'id="works-chats"' in client.get("/").text
-    # A choice this version does not know is the default, and is never kept.
-    client.cookies.set(COOKIE, "timeline")
-    assert 'id="works-chats"' in client.get("/").text
-    assert client.get("/?front=timeline", follow_redirects=False).status_code == 200
+    # A bookmark of the page with groups, and the choice it kept (#6700).
+    client.cookies.set("agentdeck_front", "classic")
+    for address in ("/", "/?front=classic", "/?front=chats", "/?front=timeline"):
+        answer = client.get(address, follow_redirects=False)
+        assert answer.status_code == 200 and 'id="works-chats"' in answer.text, address
 
 
 # --- one row ---------------------------------------------------------------------------------
@@ -122,7 +109,7 @@ def _row(number: int = 1, section: str = IN_PROGRESS, category: str = "", **fiel
     ("section", "category", "state"),
     [
         (NEEDS_YOU, NEEDS_ANSWER, work_chats.ASK),
-        (NEEDS_YOU, NEEDS_REVIEW, work_chats.STUCK),
+        (NEEDS_YOU, WORK_ERROR, work_chats.STUCK),
         (NEEDS_YOU, ISSUE_CLOSED, work_chats.TIDY),
         (NEEDS_YOU, UNSTARTED, work_chats.TIDY),
         (IN_PROGRESS, "", work_chats.RUN),
@@ -142,8 +129,6 @@ def test_a_row_says_which_state_its_work_is_in(section, category, state):
     [
         (AGENT_IDLE, work_chats.WAIT, "Waiting"),
         (PARKED_WAIT, work_chats.PARK, "Parked"),
-        (IN_TESTING, work_chats.TEST, "In testing"),
-        (LIVE_CHECKING, work_chats.LIVE, "Live checking"),
     ],
 )
 def test_a_row_that_waits_says_for_what_beside_what_its_agent_said(kind, state, label):
@@ -168,7 +153,7 @@ def test_a_reply_does_not_redraw_the_starred_strip_but_a_new_state_does():
     later = replace(row, card=replace(row.card, last_activity=NOW, said="More", said_at=NOW))
     later = work_chats.chat_row(replace(later, unseen=True))
     assert later.revision != first.revision and later.star_revision == first.star_revision
-    stuck = work_chats.chat_row(_row(2, NEEDS_YOU, NEEDS_REVIEW, card={"starred": True}))
+    stuck = work_chats.chat_row(_row(2, NEEDS_YOU, WORK_ERROR, card={"starred": True}))
     assert stuck.star_revision != first.star_revision
 
 
@@ -291,10 +276,10 @@ def test_a_merge_leads_stopped_chats_but_never_a_real_request(tmp_path):
         page = templates.get_template("partials/work_front.html").make_module(
             {"work_overview": overview, "part": ""}
         )
-        for html in (page.row(row), page.card(row)):
-            assert "Working" in html and "#12 is ready to merge" in html
-            assert "Merge #12" in html and f'hx-confirm="{merge.card.source_label} ' in html
-            assert f'hx-post="{merge.card.href}/' in html and 'name="confirmed" value="7"' in html
+        html = page.card(row)
+        assert "Working" in html and "#12 is ready to merge" in html
+        assert "Merge #12" in html and f'hx-confirm="{merge.card.source_label} ' in html
+        assert f'hx-post="{merge.card.href}/' in html and 'name="confirmed" value="7"' in html
         assert chat.parts[0].href == merge.card.href
         assert chat.revision != work_chats.chat_row(folded(*kids, closed=1)).revision
         for kind in (work_story.CHAT_QUESTION, work_story.CHAT_ACTION, work_story.CONTROLLER_OWNER):
@@ -389,7 +374,7 @@ def test_a_stopped_row_says_the_agents_own_words_and_not_how_it_ended(before, sa
             "12:24",
         ]
     )
-    row = _row(section=NEEDS_YOU, category=NEEDS_REVIEW)
+    row = _row(section=NEEDS_YOU, category=WORK_ERROR)
     row = replace(row, attention=replace(row.attention, reason=line))
     assert work_chats.chat_row(row).line == shown
 
@@ -419,7 +404,7 @@ def test_an_epics_row_opens_the_epic_and_says_what_its_sub_issue_needs():
     """#6230: the tap lands in the epic's own chat, whichever sub-issue the row speaks for."""
     at = {"last_activity": NOW}
     asks = _row(2, NEEDS_YOU, NEEDS_ANSWER, card=at | {"chat_href": "/chats/two", "said_at": NOW})
-    merge = _row(3, NEEDS_YOU, NEEDS_REVIEW, card=at | {"chat_href": "/chats/three"})
+    merge = _row(3, NEEDS_YOU, WORK_ERROR, card=at | {"chat_href": "/chats/three"})
     own = _row(1, NEEDS_YOU, NEEDS_ANSWER, card=at | {"chat_href": "/chats/epic"})
     epic = replace(own, lead=asks, children=(asks, merge))
     first, then = (work_chats.chat_row(replace(epic, lead=lead)) for lead in (asks, merge))
@@ -470,9 +455,9 @@ def test_a_reply_after_the_last_look_is_unread_until_the_work_is_opened():
     running = work_chats.chat_row(_row(1, card=told), opened={key: NOW - timedelta(minutes=1)})
     assert running.state == work_chats.RUN and not running.unread
     # A stop the person has not seen is unread on its own (#2283).
-    assert work_chats.chat_row(_row(1, NEEDS_YOU, NEEDS_REVIEW, unseen=True)).unread
+    assert work_chats.chat_row(_row(1, NEEDS_YOU, WORK_ERROR, unseen=True)).unread
     # Marked read since the last pass built the row: read at once, but not for an earlier mark.
-    stop = _row(1, NEEDS_YOU, NEEDS_REVIEW, unseen=True, stopped_at=NOW)
+    stop = _row(1, NEEDS_YOU, WORK_ERROR, unseen=True, stopped_at=NOW)
     for minutes, unread_still in ((0, False), (-1, True)):
         chat = work_chats.chat_row(stop, opened={key: NOW + timedelta(minutes=minutes)})
         assert (chat.unread, chat.unseen) == (unread_still, unread_still)
@@ -480,7 +465,7 @@ def test_a_reply_after_the_last_look_is_unread_until_the_work_is_opened():
     before = {key: NOW - timedelta(minutes=1)}
     for minutes, newest in ((-5, NOW), (5, NOW + timedelta(minutes=5))):
         at = NOW + timedelta(minutes=minutes)
-        stopped = _row(1, NEEDS_YOU, NEEDS_REVIEW, card=told, unseen=True, stopped_at=at)
+        stopped = _row(1, NEEDS_YOU, WORK_ERROR, card=told, unseen=True, stopped_at=at)
         assert work_chats.chat_row(stopped, opened=before).newest == newest
     later = _row(1, FINISHED, card=told | {"said_at": NOW + timedelta(seconds=1)})
     drawn = [work_chats.chat_row(r, opened=before) for r in (row, later)]
@@ -543,12 +528,17 @@ def test_opening_a_work_reads_its_reply_and_redraws_the_open_pages(tmp_path):
 
     published = []
     app.state.app_state.bus.publish = lambda topic, *a, **k: published.append(topic)
-    note_work_opened(app, WORK.work_id)
+    # #6753: a save can wait seconds for the database, so it never runs on the loop.
+    control, threads = app.state.control_db, []
+    save = control.note_work_opened
+    control.note_work_opened = lambda *a: threads.append(threading.current_thread()) or save(*a)
+    asyncio.run(note_work_opened(app, WORK.work_id))
+    assert threads and threading.current_thread() not in threads
     assert published == ["works"]
     (row,) = chats_front(app, overview)
     assert not row.unread
     # Read already: nothing to redraw.
-    note_work_opened(app, WORK.work_id)
+    asyncio.run(note_work_opened(app, WORK.work_id))
     assert published == ["works"]
 
 
@@ -711,9 +701,9 @@ def test_leaving_a_chat_reads_only_the_replies_that_were_on_screen(
     [
         (NEEDS_ANSWER, 5, False),  # the message on screen is what asks
         (NEEDS_ANSWER, 300, True),  # something else asked, later
-        (NEEDS_REVIEW, 5, True),  # the chat does not say it
-        (NEEDS_REVIEW, 300, True),
-        (NEEDS_REVIEW, -3600, False),  # it was there when the Work was opened
+        (WORK_ERROR, 5, True),  # the chat does not say it
+        (WORK_ERROR, 300, True),
+        (WORK_ERROR, -3600, False),  # it was there when the Work was opened
     ],
 )
 def test_leaving_a_chat_keeps_a_stop_it_did_not_show(tmp_path, category, after, unseen):
@@ -808,8 +798,8 @@ def test_opening_and_leaving_a_sub_issues_chat_reads_its_epics_row(tmp_path):
     assert client.post("/works/seen", data=own).status_code == 200
     assert not row().unread
 
-    # A new stop of the sub-issue: opening the epic reads the epic's row on the old page and
-    # in Recently stopped too (#6230), and the top bar keeps the sub-issue as new.
+    # A new stop of the sub-issue: opening the epic reads its row (#6230), and the top bar
+    # keeps the sub-issue as new.
     control = app.state.control_db
     stop = control.work_stops()[part.work_id]
     at = datetime.now(UTC)
@@ -820,14 +810,14 @@ def test_opening_and_leaving_a_sub_issues_chat_reads_its_epics_row(tmp_path):
         front = app.state.work_overview.overview.front
         return [
             [item.card.work_id for item in rows if item.unseen]
-            for rows in (front.needs_you, front.stopped, front.needs_you_works)
+            for rows in (front.needs_you, front.needs_you_works)
         ]
 
-    assert new() == [[epic.work_id], [epic.work_id], [part.work_id]]
+    assert new() == [[epic.work_id], [part.work_id]]
     assert client.get(path("claude_code:test:epic")).status_code == 200
-    assert new() == [[], [], [part.work_id]]
+    assert new() == [[], [part.work_id]]
     assert client.get(path("claude_code:test:part")).status_code == 200
-    assert new() == [[], [], []]
+    assert new() == [[], []]
 
 
 def test_a_link_to_a_group_lists_what_the_old_page_has_in_it():
@@ -863,13 +853,13 @@ def test_a_row_nothing_moved_on_for_two_days_is_quiet_unless_it_is_the_persons_o
         (shown,) = work_chats.chat_rows(front, opened=opened)
         return shown.quiet
 
-    for kind in (AGENT_IDLE, PARKED_WAIT, LIVE_CHECKING):
+    for kind in (AGENT_IDLE, PARKED_WAIT):
         assert quiet(49, kind=kind) and not quiet(47, kind=kind), kind
         assert not quiet(49, kind=kind, reply=True), kind
         # Its agent left the person a step, which the row's foot says.
         assert not quiet(49, kind=kind, for_person="1 step", for_person_count=1), kind
-    assert not quiet(49) and not quiet(49, kind=IN_TESTING)
-    for category in (NEEDS_ANSWER, NEEDS_REVIEW, ISSUE_CLOSED):
+    assert not quiet(49)
+    for category in (NEEDS_ANSWER, WORK_ERROR, ISSUE_CLOSED):
         assert not quiet(49, NEEDS_YOU, category), category
 
 
@@ -880,25 +870,55 @@ def test_an_older_row_says_its_issue_is_still_open(tmp_path):
     app.state.issues.cached_issues = lambda refs: {ref: dict(record) for ref in refs}
     client = _client(app)
     client.get("/")
-    assert "data-older-open" in client.get("/works/finished?look=chats").text
+    assert "data-older-open" in client.get("/works/finished").text
     record["state"] = "CLOSED"
-    older = client.get("/works/finished?look=chats").text
+    older = client.get("/works/finished").text
     assert _older_ids(older) == [WORK.work_id] and "data-older-open" not in older
 
 
-def test_show_older_answers_in_the_look_of_the_page_that_asks(tmp_path):
+def test_show_older_answers_with_the_lists_own_rows(tmp_path):
     app = _app(tmp_path)
     _add(app, "claude_code:test:worker", WORK, last_activity=NOW - timedelta(days=30))
     client = _client(app)
-    page = client.get("/").text
-    assert page.count("""hx-vals='{"look": "chats"}'""") == 2
-    older = client.get("/works/finished?look=chats").text
+    client.get("/")
+    older = client.get("/works/finished").text
     assert _older_ids(older) == [WORK.work_id] and "ch-row" in older
     # It is not a live row, so it does not order the project tabs, and it opens its Work page.
     assert "data-work-active" not in older and "data-chat-href" not in older
-    # The old page, open in another tab, still gets its own rows.
-    older = client.get("/works/finished").text
-    assert _older_ids(older) == [WORK.work_id] and "ch-row" not in older
+    # An old tab still names the look it wants.
+    assert client.get("/works/finished?look=chats").text == older
+
+
+@pytest.mark.asyncio
+async def test_an_old_page_open_through_the_update_gets_no_rows_and_no_error(tmp_path):
+    """#6700: its stream still asks for `view=works`, which no page draws any more."""
+    import agentdeck.web.routes_sse as sse
+
+    app = _deck(tmp_path)
+    await app.state.work_overview.refresh()
+
+    class _Request:
+        def __init__(self):
+            self.app = app
+            self.query_params = {"view": "works"}
+            self.headers = {}
+            self.cookies = {}
+            self.url = httpx.URL("http://deck/events?view=works")
+
+        async def is_disconnected(self):
+            return False
+
+    stream = sse._stream(_Request())
+    try:
+        app.state.app_state.bus.publish("works")
+        app.state.app_state.bus.publish("usage")
+        while True:  # up to the usage push, which comes after the Works'
+            chunk = await asyncio.wait_for(anext(stream), 5)
+            assert "event: works" not in chunk
+            if "event: usage" in chunk:
+                break
+    finally:
+        await stream.aclose()
 
 
 @pytest.mark.asyncio
@@ -1353,7 +1373,7 @@ async def test_a_swipe_to_the_left_finishes_a_work_that_waits_for_nothing_else(
     from test_work_signoff import _closed_works, _releases
 
     _releases(monkeypatch)
-    app, _records, (seen, starred, opened) = _closed_works(tmp_path, monkeypatch, 3)
+    app, _records, (seen, starred, opened, wide) = _closed_works(tmp_path, monkeypatch, 4)
     control = app.state.control_db
     control.star_work(starred.work_id)
     # A new deck takes every stop as seen; these two are new.
@@ -1396,6 +1416,41 @@ async def test_a_swipe_to_the_left_finishes_a_work_that_waits_for_nothing_else(
             await touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
 
         assert await page.locator("#works-chats .ch-unread").count() == 2
+        # A wide screen has no swipe, so a button does it (#6700); a phone does not show it.
+        press = "[data-ch-finish-press]"
+        assert await row(wide).locator(press).count() == 1
+        assert not await row(wide).locator(press).is_visible()
+        desk = await browser.new_page(
+            viewport={"width": 1280, "height": 800}, service_workers="block"
+        )
+        await desk.goto(base + "/")
+
+        def there(work):
+            return desk.locator(f'#works-chats [data-work-id="{work.work_id}"]')
+
+        assert await there(starred).locator(press).is_visible()
+        assert await there(opened).locator(press).count() == 0
+        await _shot(desk, "finish-button")
+        sent = []
+
+        async def refuse(route):
+            sent.append(route.request.url)
+            await desk.wait_for_timeout(300)
+            await route.fulfill(status=409)
+
+        await desk.route("**/works/finish-all", refuse)
+        await there(wide).locator(press).dblclick()
+        await desk.locator('.ch-row[data-ch-mark="failed"]').wait_for()
+        assert len(sent) == 1 and finished() == set()
+        await desk.unroute("**/works/finish-all")
+        await there(wide).locator(press).click()
+        await desk.locator(
+            f'#works-chats [data-work-id="{wide.work_id}"][data-ch-state="done"]'
+        ).wait_for(timeout=15000)
+        assert finished() == {wide.work_id} and desk.url == base + "/"
+        assert await there(wide).locator(press).count() == 0
+        await desk.close()
+
         # One with an open pull request has a question left: its swipe only reads it.
         assert await label(opened) == '"Mark read"'
         await lift()
@@ -1403,7 +1458,7 @@ async def test_a_swipe_to_the_left_finishes_a_work_that_waits_for_nothing_else(
             'id => !document.querySelector(`#works-chats [data-work-id="${id}"].ch-unread`)',
             arg=opened.work_id,
         )
-        assert finished() == set()
+        assert finished() == {wide.work_id}
 
         # A refusal is said on the row, which stays as it was.
         await page.route("**/works/finish-all", lambda route: route.fulfill(status=409))
@@ -1411,7 +1466,7 @@ async def test_a_swipe_to_the_left_finishes_a_work_that_waits_for_nothing_else(
         await page.locator('.ch-row[data-ch-mark="failed"]').wait_for()
         says = "r => getComputedStyle(r.querySelector('.ch-says'), '::before').content"
         assert "Not finished" in await row(seen).evaluate(says)
-        assert finished() == set()
+        assert finished() == {wide.work_id}
         # The page is left before the answer: coming back says it did not go through, and nothing
         # is finished unseen.
         await page.unroute("**/works/finish-all")
@@ -1431,7 +1486,7 @@ async def test_a_swipe_to_the_left_finishes_a_work_that_waits_for_nothing_else(
         await page.goto(base + "/")
         await page.locator('.ch-row[data-ch-mark="failed"]').wait_for()
         assert "Not finished" in await row(seen).evaluate(says)
-        assert finished() == set() and not any("/works/finish-all" in url for url in posts)
+        assert finished() == {wide.work_id} and not any("/works/finish-all" in url for url in posts)
 
         # Read already, or unread and starred: both are finished, and none is left unread.
         assert await label(seen) == '"Finish"'
@@ -1442,7 +1497,7 @@ async def test_a_swipe_to_the_left_finishes_a_work_that_waits_for_nothing_else(
             await page.locator(
                 f'#works-chats [data-work-id="{work.work_id}"][data-ch-state="done"]'
             ).wait_for(timeout=15000)
-        assert finished() == {seen.work_id, starred.work_id}
+        assert finished() == {seen.work_id, starred.work_id, wide.work_id}
         assert await page.locator("#works-chats .ch-unread").count() == 0
         assert page.url == base + "/"
         await browser.close()
@@ -2132,8 +2187,6 @@ async def test_the_chips_narrow_the_list_and_hold_through_a_push(tmp_path):
         )
         for group, key in (
             ("waiting", "wait"),
-            ("testing", "test"),
-            ("live", "live"),
             ("parked", "park"),
             ("finished", "done"),
         ):
@@ -2157,7 +2210,7 @@ async def test_the_chips_narrow_the_list_and_hold_through_a_push(tmp_path):
         await _shot(page, "test-linked")
         # A chip for as long as its link holds: not under another, nor back at the bare page.
         pressed = "() => document.querySelector('[data-ch-pick=all]').ariaPressed === 'true'"
-        for address in ("/#front-group-nothing", "/"):
+        for address in ("/#front-group-live", "/"):  # a group that was removed (#6700)
             await page.evaluate("() => { location.hash = '#front-group-finished'; }")
             await chip("done").wait_for(state="visible")
             await page.evaluate(
@@ -2173,7 +2226,7 @@ async def test_the_chips_narrow_the_list_and_hold_through_a_push(tmp_path):
 
         # Emptied by hand and closed before that was sent, Show older is back all the same.
         await page.locator("[data-find-open]").click()
-        async with page.expect_response(lambda got: "q=%238&" in got.url):
+        async with page.expect_response(re.compile(r"q=%238(&|$)")):
             await page.locator("#front-find-input").fill("#8")
         await page.locator("#front-find-input").fill("")
         await page.locator("[data-find-close]").click()

@@ -1,0 +1,43 @@
+=== role-general
+why: unknown
+issue: unknown
+asked: unknown
+
+Session role: primary user-facing coordinator.
+
+=== codex-helpers
+why: Only Codex has these helper roles. Claude was told to use them too, against its own rule to work alone.
+issue: #6097
+asked: unknown
+only: codex
+
+When subagent tools are available,
+use them proactively for independent, bounded investigations or reviews on
+non-trivial tasks. Choose the least expensive configured role that fits: scout
+for quick mechanical discovery, investigator for multi-file tracing or diagnosis,
+and reviewer for high-stakes correctness, security, or architecture judgment.
+Prefer each role's configured defaults; set explicit reasoning effort only when
+the tool supports overrides and the task warrants one, and never try to override
+a role whose settings are fixed. Judge what to delegate by how many
+tool calls it will take, not by whether it only reads: every call you make in this
+thread re-sends the whole conversation, so a long command sequence costs far less
+in a subagent that starts empty.
+
+=== delegate
+why: How to hand work to another account; the parent link keeps it under this chat.
+issue: #1551, #2015, #2600
+asked: unknown
+
+To delegate through a different AgentDeck
+account, use `~/agentdeck/.venv/bin/agentdeck delegate --account <provider:label>`
+(for example `codex:alt` or `claude_code:main`), provide the task on stdin, and
+set `--cwd` plus the narrowest suitable `--sandbox`; account keys come from the
+configured AgentDeck accounts. {{> name-the-parent-claude}}{{> name-the-parent-codex}} Without the
+parent link each delegated chat remains its own top-level row in session
+history, and its work cannot roll up into your handoff or activity.
+`--sandbox read-only` leaves the child with no network of any kind,
+so a read-only reviewer cannot fetch an issue
+or pull request itself: paste the text it needs into the prompt, or delegate
+`workspace-write` and brief the child to stay read-only. Use this cross-account
+bridge only from a primary coordinator. Keep final decisions and overlapping edits
+in this thread, and verify important delegated claims.

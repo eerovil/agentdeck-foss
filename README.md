@@ -235,9 +235,8 @@ poller; actual tokens must not).
 
 The public copy at [eerovil/agentdeck-foss](https://github.com/eerovil/agentdeck-foss) is
 exported from the author's own repository, one commit per sync. It leaves out the author's
-poller projects and notes, the features that drive ChatGPT's website (so a Work merges when
-you press Merge), the Mac command-approval tool, the remote test pods, and the helpers that
-fit only the author's machine. [docs/self-hosting-tips.md](docs/self-hosting-tips.md)
+poller projects and notes, the Mac command-approval tool, the remote test pods, and the helpers
+that fit only the author's machine. [docs/self-hosting-tips.md](docs/self-hosting-tips.md)
 describes those helpers so you can build your own, and
 [docs/github-setup.md](docs/github-setup.md) connects your deck to GitHub. Report problems
 and send changes on the public repository; they are carried over by hand.

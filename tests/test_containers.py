@@ -114,6 +114,50 @@ def test_inspect_rows_are_read_and_odd_rows_skipped(tmp_path):
     assert containers.parse_inspect({"not": "a list"}) == []
 
 
+USER = "/user.slice/user-1000.slice/user@1000.service"
+
+
+@pytest.mark.parametrize(
+    ("group", "service"),
+    [
+        (f"{USER}/app.slice/trial-copy.service", "trial-copy.service"),
+        (
+            f"{USER}/app.slice/app-robot\\x2db.slice/robot-b@1.service",
+            "robot-b@1.service",
+        ),
+        ("/system.slice/shop.service/supervisor", "shop.service"),
+        (f"{USER}/app.slice/agentdeck-worker-alt-chat-a05e-r1-24.scope", ""),
+        (f"{USER}/app.slice/run-p2266001-i19034713.scope", ""),
+        (f"{USER}/user.slice/libpod-conmon-1efa.scope", ""),
+        (f"{USER}/app.slice/podman.service", ""),
+        (f"{USER}/app.slice/run-p12-i34.service", ""),
+        (f"{USER}/app.slice/agentdeck-codex.service", ""),
+        (f"{USER}/app.slice/agentdeck.service", ""),
+    ],
+)
+async def test_inspect_names_the_service_whose_group_holds_the_monitor(
+    monkeypatch, tmp_path, group, service
+):
+    """#6463: real cgroup paths of this host. Podman's own group for the container
+    (``CgroupPath``) looks the same whoever started it."""
+    (tmp_path / "77").mkdir()
+    (tmp_path / "77" / "cgroup").write_text(f"0::{group}\n")
+    row = {"Id": "a" * 64, "Pod": "p1", "State": {"Running": True, "ConmonPid": 77}}
+    read = containers.running_service
+
+    async def podman(*args, timeout):
+        return 0, json.dumps([row])
+
+    monkeypatch.setattr(containers, "_podman", podman)
+    monkeypatch.setattr(containers, "running_service", lambda pid: read(pid, tmp_path))
+    (box,) = await containers.inspect(["a" * 64])
+    assert (box.service, box.pod) == (service, "p1")
+    # The monitor gone, or not named: unread, never "no service".
+    for state in ({"Running": True, "ConmonPid": 78}, {"Running": True}):
+        row["State"] = state
+        assert (await containers.inspect(["a" * 64]))[0].service is None
+
+
 def test_memory_counts_swap_too(tmp_path):
     cg = tmp_path / "machine.slice" / "libpod-x.scope"
     cg.mkdir(parents=True)
@@ -291,6 +335,40 @@ def test_idle_chats_stop_it_and_a_working_unknown_or_young_one_never_does():
         assert _decide(_box(), Owner(kind, ("k1",)), idle).stop == ""
 
 
+def test_what_a_service_runs_is_left_by_every_rule_and_so_is_an_unread_one():
+    """#6463: the owner's test copies, made by a chat, run by an enabled service."""
+    idle = {"k1": ChatFacts(False, IDLE, ("w1",))}
+    for done, closed in (({"w1": True}, None), (None, {"w1": True}), (None, None)):
+        assert _decide(_box(), OWNED, idle, done, closed=closed).stop
+        ran = _decide(replace(_box(), service="trial-copy.service"), OWNED, idle, done)
+        assert (ran.stop, ran.why) == ("", "trial-copy.service runs it")
+        assert not _decide(replace(_box(), service=None), OWNED, idle, done, closed=closed).stop
+
+
+def test_a_pod_stops_whole_or_not_at_all():
+    idle = {"k1": ChatFacts(False, IDLE), "k2": ChatFacts(True, NOW)}
+
+    def stops(*members):
+        verdicts = [
+            _decide(replace(_box(name, **kw), pod=pod), owner, idle)
+            for name, pod, owner, kw in members
+        ]
+        return [v.container.name for v in containers.whole_pods(verdicts) if v.stop]
+
+    db, web = ("db", "p1", OWNED, {}), ("web", "p1", OWNED, {})
+    others = (("a", "", OWNED, {}), ("b", "", Owner(containers.UNOWNED), {}))
+    assert stops(db, web, *others) == ["db", "web", "a"]
+    # Another chat's busy part, one nobody owns, one kept by name, or a young one.
+    for held in (
+        ("web", "p1", Owner(containers.TAGGED, ("k2",)), {}),
+        ("web", "p1", Owner(containers.UNOWNED), {}),
+        ("web", "p1", Owner(containers.KEPT), {}),
+        ("web", "p1", OWNED, {"days": 0}),
+    ):
+        assert stops(db, held, *others) == ["a"]
+        assert stops(held, db, ("c", "p2", OWNED, {})) == ["c"]
+
+
 # --- the runtime's check under the delivery lock ---------------------------------------------
 
 
@@ -325,7 +403,9 @@ class _Host:
         return {"workers": {str(i): row for i, row in enumerate(self._rows)}}
 
 
-async def _runtime_stop(monkeypatch, tmp_path, hosts, *, seen, keys=("acct:s1",), expect="o1"):
+async def _runtime_stop(
+    monkeypatch, tmp_path, hosts, *, seen, keys=("acct:s1",), expect="o1", actor="sweep"
+):
     stops = []
 
     async def inspect(ids):
@@ -344,7 +424,7 @@ async def _runtime_stop(monkeypatch, tmp_path, hosts, *, seen, keys=("acct:s1",)
         expect_owner=expect,
         idle_after_s=None,
         reason=containers.STOP_FINISHED,
-        actor="sweep",
+        actor=actor,
         log_path=tmp_path / "stopped.jsonl",
     )
     return answer, stops
@@ -369,6 +449,14 @@ async def test_the_runtime_checks_again_before_it_stops(monkeypatch, tmp_path):
     assert answer["reason"] == "it is not the container the request named" and stops == []
     answer, stops = await _runtime_stop(monkeypatch, tmp_path, {}, seen=[])
     assert answer["reason"] == "it is not running" and stops == []
+    # A service took it over since the web looked, or that cannot be read (#6463).
+    for service, why in (("x.service", "x.service runs it"), (None, "what runs it could not be")):
+        ran = replace(box, service=service)
+        answer, stops = await _runtime_stop(monkeypatch, tmp_path, {}, seen=[ran])
+        assert answer["reason"].startswith(why) and stops == []
+    # A person's own press still stops it.
+    answer, stops = await _runtime_stop(monkeypatch, tmp_path, {}, seen=[ran], actor="person")
+    assert answer["stopped"] and stops == ["c" * 64]
 
 
 async def test_the_runtime_route_stops_under_the_delivery_lock(monkeypatch):
@@ -822,8 +910,10 @@ async def test_the_sweep_stops_a_closed_works_container_but_not_its_leftover_pro
     owner = containers.owner_id("tok")
     asked = []
 
+    boxes = [_tagged(owner=owner)]
+
     async def list_running():
-        return [_tagged(owner=owner)]
+        return boxes
 
     async def finish_facts(inputs, work_ids):
         inputs.issues = {W1: {"state": "closed", "closedAt": last.isoformat()}}
@@ -850,7 +940,13 @@ async def test_the_sweep_stops_a_closed_works_container_but_not_its_leftover_pro
     assert asked[0]["reason"] == "work_closed" and asked[0]["idle_after_s"] == 3600
     assert sweep.scope_report.left == (("u", "its chats are still in use"),)
 
+    # Half of its pod run by a service: the whole pod stays (#6463).
     asked.clear()
+    proto = replace(boxes[0], pod="p1")
+    boxes[:] = [proto, replace(proto, id="d" * 64, name="web", service="trial-copy.service")]
+    assert (await sweep.sweep()).stopped == () and asked == []
+    boxes[:] = [replace(proto, pod="")]
+
     waits.append("chat:acct:s1")
     assert (await sweep.sweep()).stopped == ()
 

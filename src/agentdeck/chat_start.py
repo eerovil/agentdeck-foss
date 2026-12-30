@@ -21,8 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .work_facts import work_finished_at
-from .work_side_chat import local_repository_checkout
-from .work_workspace import parse_work_id
+from .work_workspace import local_repository_checkout, parse_work_id
 from .work_workspace_claims import SPARE_PREFIX, GitHost
 
 log = logging.getLogger(__name__)

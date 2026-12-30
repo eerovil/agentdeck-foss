@@ -337,46 +337,13 @@ def test_needs_you_is_grouped_by_category_in_the_front_pages_order():
     works = (closed, answer, held, ready)
     front = front_sections([front_row(work, current=True) for work in works])
 
-    # Most needing the owner first (#3818), each at its place in the page's flow.
+    # Most needing the owner first (#3818).
     assert [group.category for group in front.groups] == [
         NEEDS_ANSWER,
         READY_FOR_MERGE,
         RELEASE_BLOCKED,
         ISSUE_CLOSED,
     ]
-    assert [group.glyph for group in front.groups] == ["?", "↑", "⊘", "☐"]
-    assert [
-        [group.category for group in front.groups_in(place)]
-        for place in ("start", "release", "stuck", "cleanup")
-    ] == [[NEEDS_ANSWER], [READY_FOR_MERGE, RELEASE_BLOCKED], [], [ISSUE_CLOSED]]
-    assert dict((key, count) for key, count, _ in front.summary) == {
-        "merge": 1,
-        "stuck": 1,
-        "answer": 1,
-        "cleanup": 1,
-    }
-
-
-def test_a_closed_issue_is_not_listed_as_recently_stopped():
-    """Issue closed only waits for Finish: Needs you lists it, Recently stopped does not (#3388)."""
-    from datetime import UTC, datetime
-
-    from agentdeck.work_story import front_sections
-
-    at = datetime(2026, 10, 22, 12, tzinfo=UTC)
-    rows = [
-        replace(front_row(_work(attention=(_ask(),)), current=True), stopped_at=at)
-        for _ in range(2)
-    ]
-    closed = replace(
-        rows[1],
-        card=replace(rows[1].card, work_id="github_issue:owner/repo#2"),
-        attention=replace(rows[1].attention, category=ISSUE_CLOSED),
-    )
-
-    front = front_sections([rows[0], closed])
-
-    assert closed in front.needs_you and front.stopped == (rows[0],)
 
 
 def test_each_needs_you_category_lists_its_most_recent_work_first():
@@ -534,7 +501,7 @@ def test_a_work_with_only_tests_and_docs_says_so(tmp_path):
     overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
 
     assert work.diffstat == DiffStat(0, 0, 0, 0, 0)
-    html = render_work_front(_templates(tmp_path), overview, "release")
+    html = render_work_front(_templates(tmp_path), overview, "inbox")
     assert (
         '<span class="fr-merge fr-merge-unmerged" data-work-merge="unmerged">unmerged</span> '
         '<span class="fr-size" data-work-diffstat>no source change</span>'
@@ -571,27 +538,23 @@ def test_a_row_says_whether_its_changes_are_merged_with_or_without_a_size(tmp_pa
         rows = {PR.lower(): {**row, "isDraft": draft} for row in rows}
         work = _work(rows=rows, blockers=(HELD,))
         overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
-        return render_work_front(templates, overview, "release")
+        return render_work_front(templates, overview, "inbox")
 
     tag = '<span class="fr-merge fr-merge-{0}" data-work-merge="{0}">{0}</span>'
     size = '<span class="fr-size" data-work-diffstat>'
     reason = '<span class="fr-reason">Held for a person: decide on it</span>'
-    # It leads the size, and a draft has changes to merge just the same.
-    assert f"{reason} · {tag.format('unmerged')} {size}+40" in html([_row()])
+    # It leads the size, before the reason, so a long reason's ellipsis never cuts it (#5349);
+    # and a draft has changes to merge just the same.
+    card = html([_row()])
+    assert f"</span> · {tag.format('unmerged')} {size}+40" in card
+    assert card.index(size) < card.index(f'<span class="ib-reason"> · {reason}</span>')
     assert tag.format("unmerged") in html([_row()], draft=True)
     # Merged, nothing is left to review: the word alone, no size or diff square (#4195).
     done = html([_row("merged")])
-    assert f"{reason} · {tag.format('merged')}</span>" in done
+    assert f"</span> · {tag.format('merged')}<" in done
     assert "data-work-diffstat" not in done and "data-work-diff=" not in done
-    # An Inbox card (#5349) puts it before the reason, so a long reason's ellipsis never cuts
-    # it, and the open card, which hides the reason, keeps it.
-    work = _work(rows={PR.lower(): _row()}, blockers=(HELD,))
-    overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
-    card = render_work_front(templates, overview, "inbox")
-    assert f"</span> · {tag.format('unmerged')} {size}+40" in card
-    assert card.index(size) < card.index(f'<span class="ib-reason"> · {reason}</span>')
     # Before the size is known the word still shows, and no separator trails it.
-    assert f"{reason} · {tag.format('unmerged')}</span>" in html([_row(sized=False)])
+    assert f"</span> · {tag.format('unmerged')}<" in html([_row(sized=False)])
 
     # A merge changes the row's revision, so an open page swaps the word without a reload.
     work = _work(rows={PR.lower(): _row()})
@@ -601,7 +564,7 @@ def test_a_row_says_whether_its_changes_are_merged_with_or_without_a_size(tmp_pa
     # With no pull request the row says nothing, and leaves no stray separator.
     bare = _work(rows={}, blockers=(HELD,))
     overview = WorkOverview(front=front_sections([front_row(bare, current=True)]))
-    empty = render_work_front(templates, overview, "release")
+    empty = render_work_front(templates, overview, "inbox")
     assert "data-work-merge" not in empty and f"{reason}</span>" in empty
 
 
@@ -777,23 +740,22 @@ def test_the_needs_you_row_names_the_category_its_reason_and_the_size(tmp_path):
     work = _work(rows=rows, blockers=(HELD,))
     overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
 
-    html = render_work_front(_templates(tmp_path), overview, "release")
+    html = render_work_front(_templates(tmp_path), overview, "inbox")
 
     assert 'data-op-category="release_blocked"' in html
-    assert 'data-op-actions="open"' in html
-    # The category heads its group; the row gives the reason (#2254).
-    assert 'data-front-group="release_blocked"' in html and ">Release blocked<" in html
+    # The category heads its group; the card gives the reason (#2254).
+    assert 'data-key="group:release_blocked"' in html and ">Release blocked<" in html
     assert '<span class="fr-reason">Held for a person: decide on it</span>' in html
     assert "+40/&minus;3 · 2 files (1 new)" in html and "into release" in html
     # GitHub's diff square leads the title: 33 lines in an edited file is a green [•] (#3617).
     assert re.search(
-        r'<span class="fr-title"><span class="fr-diff fr-diff-good" role="img" '
+        r'<span class="ib-title"><span class="fr-diff fr-diff-good" role="img" '
         r'title="Diff: 10 lines in 1 new file, 33 lines in 1 edited file" '
         r'aria-label="Diff: 10 lines in 1 new file, 33 lines in 1 edited file"[^>]*'
         r'data-work-diff="good edited"><svg[^>]*>.*?<circle',
         html,
     )
-    # Every action is on the Work page; the row only opens it.
+    # Every action is on the Work page; the card only opens it.
     assert "data-front-action" not in html
 
 
@@ -804,9 +766,9 @@ def test_a_ready_row_opens_the_work_and_master_is_not_named(tmp_path):
     work = _work(blockers=(PRESS,), ready=3)
     overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
 
-    html = render_work_front(_templates(tmp_path), overview, "release")
+    html = render_work_front(_templates(tmp_path), overview, "inbox")
 
-    assert 'data-front-group="ready_for_merge"' in html and ">Ready for merge<" in html
+    assert 'data-key="group:ready_for_merge"' in html and ">Ready for merge<" in html
     # Its one control is the Controller's Merge for the Ready it shows (#5826).
     assert 'data-front-action="merge"' in html and f'href="{PR}"' not in html
     assert "data-work-diffstat" in html and "data-work-target" not in html
@@ -817,9 +779,9 @@ def test_a_ready_row_opens_the_work_and_master_is_not_named(tmp_path):
 
     staged = replace(work, staging=StagingCopy("s1", (("Store", "https://s1.example/"),)))
     overview = WorkOverview(front=front_sections([front_row(staged, current=True)]))
-    html = render_work_front(_templates(tmp_path), overview, "release")
+    html = render_work_front(_templates(tmp_path), overview, "inbox")
     assert (
-        '<span class="fr-staging" data-work-staging>ready to test</span> · <span class="fr-reason'
+        '<span class="fr-staging" data-work-staging>ready to test</span>'
     ) in html
     assert "https://s1.example/" not in html
 

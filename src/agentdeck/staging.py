@@ -1064,8 +1064,8 @@ def deploy(ctx: Context, ref: str, *, restart_runtime: bool = False) -> None:
     done = subprocess.run(argv, check=False)
     if done.returncode != 0:
         raise StagingError(f"staging-checkout.sh exited {done.returncode}")
-    # staging-checkout.sh's own probe can time out while the web boots, and still exits 0,
-    # and it can be answered by the worker the reload is replacing (#2628).
+    # staging-checkout.sh's own probe can be answered by the worker the reload is replacing
+    # (#2628).
     _, staging = ctx.configs()
     health = wait_healthy(
         staging.server.port, expect=_git("rev-parse", "HEAD") or None, out=ctx.out

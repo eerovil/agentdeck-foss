@@ -293,6 +293,7 @@ async def test_a_press_free_part_reads_a_404_rival_as_missing_only_in_a_readable
         answers[f"repos/{WEB}/issues/5"] = labels
     # The repository's metadata reads in every case: that alone proves nothing about issues.
     answers[f"repos/{WEB}"] = (0, b"acme/web\n", b"")
+    answers[f"repos/{API}/issues?per_page=1&state=all"] = (0, b"array", b"")
     if repo_read is not None:
         answers[f"repos/{WEB}/issues?per_page=1&state=all"] = repo_read
     _repos(monkeypatch, answers)
@@ -333,6 +334,7 @@ async def test_a_code_repositorys_own_epic_of_the_same_number_is_a_conflict(monk
         f"repos/{WEB}/issues/7/parent": (0, json.dumps(own).encode(), b""),
         f"repos/{TRACKER}/issues/5": (0, b'["epic-branch"]', b""),
         f"repos/{WEB}/git/ref/heads/epic/5": (0, b"refs/heads/epic/5\n", b""),
+        f"repos/{API}/issues/5": NOT_FOUND,
     }
     asked = _repos(monkeypatch, code_side)
     found = await epic_base(WEB, 7, LAYOUT)
@@ -392,7 +394,9 @@ async def test_6372_the_epics_own_work_may_use_its_own_branch(monkeypatch):
     answers = {
         issue: _tracker_epic(),
         **_code_repo(WEB),
+        **_code_repo(API),
         f"repos/{WEB}/issues?per_page=1&state=all": (0, b"array", b""),
+        f"repos/{API}/issues?per_page=1&state=all": (0, b"array", b""),
         subs: (0, b"", b""),
     }
     asked = _repos(monkeypatch, answers)
@@ -423,6 +427,7 @@ async def test_a_tracker_parts_review_finds_its_epic_from_the_works_issue(monkey
     answers = {
         TRACKER_PARENT: _tracker_epic(),
         **_code_repo(WEB),
+        **_code_repo(API),
         subs: (0, json.dumps({"title": "Part", "state": "open", "url": "u7"}).encode(), b""),
     }
     _repos(monkeypatch, answers)
@@ -432,7 +437,7 @@ async def test_a_tracker_parts_review_finds_its_epic_from_the_works_issue(monkey
     assert (found.epic, found.title, found.problem) == (f"{TRACKER}#5", "Epic", "")
     assert found.parts == (("u7", "Part", "open"),)
     found = await epic_branch.epic_part(TRACKER, 7, "epic/5", "acme/other", LAYOUT)
-    assert found.problem == f"its epic {TRACKER}#5 gathers no parts in acme/other"
+    assert found.problem.startswith(f"its epic {TRACKER}#5 gathers no parts in acme/other")
     _repos(monkeypatch, {**answers, **_code_repo(WEB, labelled=True)})
     found = await epic_branch.epic_part(TRACKER, 7, "epic/5", WEB, LAYOUT)
     assert "claimed by acme/web#5" in found.problem and not found.epic
@@ -440,4 +445,118 @@ async def test_a_tracker_parts_review_finds_its_epic_from_the_works_issue(monkey
     # placed, as before #5250.
     _repos(monkeypatch, answers)
     found = await epic_branch.epic_part(TRACKER, 7, "epic/5", WEB)
-    assert found.problem == f"its epic {TRACKER}#5 gathers no parts in {WEB}"
+    assert found.problem.startswith(f"its epic {TRACKER}#5 gathers no parts in {WEB}")
+
+
+# #6434: an epic of one project whose code is in another project's repository. Every managed
+# repository is in ``trackers`` or ``code``; keys are lowercased, GitHub's spelling is not.
+PLAN, APP, OTHER = "acme/plan", "acme/App", "acme/other"
+APART = epic_branch.Layout(trackers={PLAN: (), APP.lower(): (), OTHER: (), "beta/app": ()})
+
+
+def _apart(monkeypatch, epics: dict[str, str], unread: str = "") -> list[str]:
+    """``epics`` maps a repository to the text of its opted-in #5; #7 is a part of each.
+    Any other issue is missing from a readable repository; ``unread`` fails."""
+    asked: list[str] = []
+
+    async def gh(argv, _repository):
+        path = next(a for a in argv[1:] if not a.startswith("-"))
+        asked.append(path)
+        where, _, rest = path.removeprefix("repos/").partition("/issues")
+        found = next((r for r in epics if r.lower() == where.lower()), None)
+        if where.lower() == unread.lower():
+            return 1, b"", b"HTTP 502"
+        if rest.startswith("?"):
+            return 0, b"array", b""
+        if "sub_issues" in rest:
+            return 0, b'{"title": "Part", "state": "open", "url": "u7"}', b""
+        if found is None:
+            return NOT_FOUND
+        if "[.labels[].name]" in argv:
+            return 0, b'["epic-branch"]', b""
+        body = {
+            "number": 5,
+            "repository_url": f"https://api.github.com/repos/{found}",
+            "labels": [{"name": "epic-branch"}],
+            "title": "Epic",
+            "body": epics[found],
+        }
+        return 0, json.dumps(body).encode(), b""
+
+    monkeypatch.setattr(epic_branch, "_gh", gh)
+    return asked
+
+
+NAMES_APP = f"Goal\r\n\r\nEpic code: {APP}\r\nMore"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        NAMES_APP,
+        f"- **Epic code:** `{OTHER}`, https://github.com/{APP}",
+        f"Epic code: {OTHER}\nepic code: {APP.lower()}",
+    ],
+)
+async def test_6434_a_part_goes_into_the_other_projects_repository_its_epic_names(
+    monkeypatch, text
+):
+    _apart(monkeypatch, {PLAN: text})
+    assert await epic_branch.part_problem(PLAN, 7, "epic/5", APP, APART) == ""
+    # The epic's own Work too, and the epic's own repository stays a place.
+    assert await epic_branch.part_problem(PLAN, 5, "epic/5", APP, APART) == ""
+    assert await epic_branch.part_problem(PLAN, 7, "epic/5", PLAN, APART) == ""
+    # The reviewer gets the epic and its parts.
+    found = await epic_branch.epic_part(PLAN, 7, "epic/5", APP, APART)
+    assert (found.epic, found.body, found.problem) == (f"{PLAN}#5", text, "")
+    assert found.parts == (("u7", "Part", "open"),)
+
+
+@pytest.mark.parametrize(
+    ("epics", "base", "where", "unread", "why"),
+    [
+        ({PLAN: "Goal"}, "epic/5", APP, "", f"has no line `Epic code: {APP}`"),
+        ({PLAN: f"The Epic code: {APP}"}, "epic/5", APP, "", "has no line"),
+        ({PLAN: f"Epic code: {APP}-two"}, "epic/5", APP, "", "has no line"),
+        ({PLAN: NAMES_APP}, "epic/6", APP, "", "on another branch"),
+        ({}, "epic/5", APP, "", "has no parent epic"),
+        ({PLAN: NAMES_APP, APP: ""}, "epic/5", APP, "", "claimed by acme/App#5"),
+        ({PLAN: NAMES_APP, OTHER: NAMES_APP}, "epic/5", APP, "", "claimed by acme/other#5"),
+        ({PLAN: NAMES_APP}, "epic/5", APP, OTHER, "acme/other#5 could not be read"),
+        ({PLAN: NAMES_APP}, "epic/5", APP, APP, "acme/App#5 could not be read"),
+        ({PLAN: NAMES_APP}, "epic/5", APP, PLAN, "could not be read"),
+        ({PLAN: "Epic code: beta/app"}, "epic/5", "beta/app", "", "same GitHub owner"),
+    ],
+    ids=[
+        "not named",
+        "in a sentence",
+        "a longer name",
+        "another number",
+        "no epic",
+        "its own epic",
+        "two outside epics",
+        "unread outsider",
+        "unread repository",
+        "unread parent",
+        "another owner",
+    ],
+)
+async def test_6434_any_other_pull_request_into_the_other_repository_is_refused(
+    monkeypatch, epics, base, where, unread, why
+):
+    _apart(monkeypatch, epics, unread)
+    assert why in await epic_branch.part_problem(PLAN, 7, base, where, APART)
+
+
+async def test_6434_an_outside_claim_stops_the_repositorys_own_epic_too(monkeypatch):
+    _apart(monkeypatch, {APP: "", PLAN: NAMES_APP})
+    assert "claimed by acme/plan#5" in await epic_branch.part_problem(APP, 7, "epic/5", APP, APART)
+    # An epic of that number that does not name the repository is no rival.
+    asked = _apart(monkeypatch, {APP: "", PLAN: f"Epic code: {OTHER}"})
+    assert await epic_branch.part_problem(APP, 7, "epic/5", APP, APART) == ""
+    assert not any("beta/" in path for path in asked)
+    # A repository the deck does not manage can claim nothing.
+    _apart(monkeypatch, {PLAN: NAMES_APP})
+    unmanaged = epic_branch.Layout(trackers={APP.lower(): ()})
+    found = await epic_branch.part_problem(PLAN, 7, "epic/5", APP, unmanaged)
+    assert "is not a code repository" in found

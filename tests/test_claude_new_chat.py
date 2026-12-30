@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import pytest
 
 from agentdeck.config import AppConfig
 from agentdeck.models import (
@@ -531,10 +532,11 @@ async def test_start_session_forwards_manual_budget_override():
     assert fake.allow_over_budget == [True]
 
 
-async def test_the_deck_role_reaches_only_a_runtime_that_knows_it():
-    """#4831: a runtime not yet restarted onto the deck role would refuse it, so the deck
+@pytest.mark.parametrize("role", ["deck", "reviewer"])
+async def test_the_deck_and_reviewer_roles_reach_only_a_runtime_that_knows_them(role):
+    """#4831, #6669: a runtime not yet restarted onto the deck role would refuse it, so the deck
     chat starts there as a plain primary chat, with the guide it had before."""
-    from agentdeck.models import SNAPSHOT_DECK_ROLE_V1, SNAPSHOT_SPARE_V1
+    from agentdeck.models import ROLE_CAPABILITIES, SNAPSHOT_SPARE_V1
 
     class _RoleClient(_FakeWorkerClient):
         def __init__(self, capabilities):
@@ -555,13 +557,13 @@ async def test_the_deck_role_reaches_only_a_runtime_that_knows_it():
 
     provider = ClaudeCodeProvider()
     for capabilities, expected in (
-        ({SNAPSHOT_SPARE_V1, SNAPSHOT_DECK_ROLE_V1}, "deck"),
+        ({SNAPSHOT_SPARE_V1, ROLE_CAPABILITIES[role]}, role),
         ({SNAPSHOT_SPARE_V1}, None),
     ):
         fake = _RoleClient(capabilities)
         provider._workers["claude_code:main"] = fake
         result = await provider.start_session(
-            _account(), Path("/tmp"), "hello", timeout_s=1, role="deck"
+            _account(), Path("/tmp"), "hello", timeout_s=1, role=role
         )
         assert result.accepted
         await provider.prepare_spare(
@@ -572,7 +574,7 @@ async def test_the_deck_role_reaches_only_a_runtime_that_knows_it():
             cwd="/tmp",
             model=None,
             effort=None,
-            role="deck",
+            role=role,
         )
         # A Work's role goes to every runtime as before.
         await provider.start_session(_account(), Path("/tmp"), "hi", timeout_s=1, role="work")

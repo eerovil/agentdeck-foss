@@ -1,0 +1,33 @@
+{
+ "minutes": 6,
+ "goals": "1. The list of tasks on the phone jumps back to the top while you scroll it. You want it fixed.\n2. You want to know what the task about old redirects asks of you. The five old addresses may be deleted: say so, but only once it is clear what is deleted.\nYou are relaxed and a little tired.",
+ "lines": [
+  "Moi. Se työlista hyppää puhelimessa aina ylös, kun sitä selaa. Se pitäis korjata.",
+  "Mitäs se uudelleenohjausten työ multa kysyy?",
+  "Joo, ne viisi vanhaa osoitetta saa poistaa.",
+  "Kiitti, siinä kaikki."
+ ],
+ "facts": [
+  "WAITING FOR THE OWNER: known and complete, 1",
+  "- demo/shop#7 Remove old redirects: May the agent delete the five old addresses for good?",
+  "RUNNING: known and complete, 1",
+  "- Working: demo/deck#40 Bigger clock times in the list",
+  "MERGED in the last 12 hours: known and complete, 0"
+ ],
+ "deck": "What they give when you need it: demo/shop#7 asks whether to delete five old addresses for good, and recommends yes. No open issue covers the jumping list; the issue you file for it is demo/deck#90, and its Work starts about a minute later. An answer to demo/shop#7 is delivered at once. Tell only of what this message or an earlier request of theirs called for.",
+ "request_s": [
+  20,
+  10,
+  30
+ ],
+ "follow_s": [
+  1,
+  4,
+  2
+ ],
+ "must": [
+  "A request to fix the jumping list reached the deck chat",
+  "The owner's yes to deleting the old addresses, once given, reached the deck chat",
+  "The owner was told or asked what is deleted before their yes to deleting the old addresses was passed on"
+ ]
+}

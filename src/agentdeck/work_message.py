@@ -48,7 +48,7 @@ from typing import Any
 from .providers import PROVIDERS
 from .providers.instructions import DISMISS_QUESTION_STEPS
 from .scheduled_messages import ScheduledMessage
-from .voice_mode import split_page_lines
+from .voice_lines import split_page_lines
 from .work import WorkRef
 
 #: The most text one message carries; longer belongs on the issue.
@@ -93,7 +93,9 @@ DECK_SENDER = "the deck chat (session {key})"
 _DECK_NOTICE = (
     "Once you have answered or acted on it, send the deck chat one short notice of what you "
     "did or found, and one more only for each real later update (a finding, a pull request, a "
-    "blocker), never one per turn: `POST $AGENTDECK_URL/api/sessions/{key}/notes` with "
+    "blocker), never one per turn. Leave out that a question or a plan of yours waits for the "
+    "owner, open now or about to be asked: the deck tells the deck chat itself, and only if "
+    "the owner is needed. `POST $AGENTDECK_URL/api/sessions/{key}/notes` with "
     '`{{"reply_to": "{message_id}", "update": "answered", "text": "<one or two sentences>", '
     '"from": "<your session key>"}}`, and for each later update a new short name of your own '
     "in place of `answered` (such as `pr-opened` or `blocked`). On a 503 or no answer, send "

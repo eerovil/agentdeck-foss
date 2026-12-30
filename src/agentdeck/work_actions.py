@@ -86,14 +86,6 @@ RETIRED_ACTIONS = frozenset(
 # Not a press (#5789): the deck closed the issue, as nobody tried it in time.
 TRY_TIMEOUT = "try_timeout"
 WRITES = frozenset({CLOSE, MERGE, START})
-# A side chat started from the Work's page (#2388). Its press is reserved in the same store,
-# so a replay of its action id answers with that press, but it has its own route, not
-# ``/action``, and is never one of the Work's offered actions.
-NEW_CHAT = "new_chat"
-# The side chat of a working Work (#4199): a copy of its working chat to ask questions in.
-# Reserved in the same store, so a replay answers with that press, and the Work's newest done
-# one is the side chat a later press carries on. Its own route, never an offered action.
-SIDE_CHAT = "side_chat"
 # A new Work filed from the deck (#2415): reserved in the same store under the press's id, so a
 # replay answers with what that press did. Its ``work_id`` is ``new-work:<owner/repo>``, since
 # the Work it starts has no issue number until the press makes one.
@@ -132,8 +124,9 @@ LABELS = {
     TRY_TIMEOUT: "Automatic close",
     LATER: "Later",
     FINISH: "Finish",
-    NEW_CHAT: "New chat",
-    SIDE_CHAT: "Side chat",
+    # No longer offered (#6700): only old presses name them.
+    "new_chat": "New chat",
+    "side_chat": "Side chat",
     NEW_WORK: "New work",
     TAKE_OVER: "Take over",
     **LINKS,
@@ -339,6 +332,8 @@ def finish_control(card: Any, attention: OperatorAttention | None) -> ActionButt
     """
     if not getattr(card, "awaiting_finish", False) or getattr(card, "finish_held", ""):
         return None
+    if getattr(card, "control_silent", False):
+        return None  # the present state is not known (#6699)
     if attention is not None and FINISH in attention.actions:
         return None
     return finish_button(card)

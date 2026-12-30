@@ -23,7 +23,6 @@ import uvicorn
 from uvicorn.main import STARTUP_FAILURE
 
 from . import loop_watchdog, shutdown
-from .app import create_app
 from .command_artifact_client import ArtifactClientError, request_artifact
 from .command_artifacts import ACCOUNT_KEY_ENV
 from .config import DEFAULT_DELEGATION_TIMEOUT_S, AppConfig, config_path, load_config
@@ -189,6 +188,10 @@ def _serve_web(path: Path, config: AppConfig, listeners: list[socket.socket]) ->
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # Loaded here, not at the top: every other command would wait over half a second for it.
+    from .app import create_app
+    from .web_worker import _install_redaction_filter
+
     # Never emit bearer tokens even if something tries to log one.
     _install_redaction_filter()
     initialize_error_reporting("web")
@@ -252,6 +255,7 @@ class _WebServer(uvicorn.Server):
             watchdog.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await watchdog
+        shutdown.end_held()
         await super().shutdown(sockets)
 
 
@@ -341,9 +345,9 @@ def _deck_request(argv: list[str]) -> int:
     request_id = hashlib.sha256(f"{issue}\n{command}".encode()).hexdigest()[:40]
     # A deck that does not answer is usually one mid-restart (#2974: a hung web reload ate a
     # reviewer's verdict in two 30-second tries), so keep asking for a while. A 503 is the
-    # deck's own "uncertain", the restarting deck's "send it again" among them, so it is asked
-    # again too. The id is the same each time, so a try the deck did receive is never a second
-    # request: a recorded "uncertain" only repeats its answer. A 4xx refusal is final.
+    # deck's own "uncertain", the restarting deck's "send it again" among them, and a 504 is the
+    # Work Controller's lost answer, so both are asked again too. A try it did receive is never
+    # a second verdict: the review's own row settles once. A 4xx refusal is final.
     deadline = time.monotonic() + DECK_REQUEST_PATIENCE_S
     pause = 5.0
     while True:
@@ -366,15 +370,15 @@ def _deck_request(argv: list[str]) -> int:
         except httpx.HTTPError as exc:
             why = f"the deck did not answer ({exc})"
         else:
-            why = "the deck could not say whether it was asked (503)"
-        if response is not None and response.status_code != 503:
+            why = f"the deck could not say whether it was asked ({response.status_code})"
+        if response is not None and response.status_code not in (503, 504):
             break
         # A try is not started that could run past the patience: the whole call stays inside
         # the ten minutes the reviewer's shell gives it.
         if time.monotonic() + pause + DECK_REQUEST_TIMEOUT_S >= deadline:
             if response is None:
                 parser.exit(1, f"agentdeck deck-request: {why}\n")
-            break  # the last 503's own detail is the answer
+            break  # the last 503's or 504's own detail is the answer
         print(f"agentdeck deck-request: {why}; trying again", file=sys.stderr)
         time.sleep(pause)
         pause = min(pause * 2, 30.0)
@@ -615,7 +619,8 @@ def _job(argv: list[str]) -> int:
     listing.add_argument(
         "--all", action="store_true", help="every job the queue keeps, with its whole command"
     )
-    status = subcommands.add_parser("status", help="show one job")
+    # Agents type "show" for it, 40 times in the 14 days to 29 December 2026.
+    status = subcommands.add_parser("status", aliases=["show"], help="show one job")
     status.add_argument("job_id")
     logs = subcommands.add_parser("logs", help="print a job's output")
     logs.add_argument("job_id")
@@ -637,7 +642,7 @@ def _job(argv: list[str]) -> int:
             for line in _job_list(list_jobs(socket_path), everything=args.all):
                 print(line)
             return 0
-        if args.subcommand == "status":
+        if args.subcommand in ("status", "show"):
             print(_job_line(get_job(socket_path, args.job_id)))
             return 0
         if args.subcommand == "logs":
@@ -837,17 +842,37 @@ def _job_announcement(job: dict, *, progress: bool) -> str:
     return said
 
 
+#: How long a token lookup keeps asking a deck that is away, as in a short restart.
+TOKEN_LOOKUP_PATIENCE_S = 60.0
+
+
 def _resolve_session_token(token: str) -> dict:
-    """What the deck knows about the chat holding this session token."""
+    """What the deck knows about the chat holding this session token.
+
+    Only reads, so it is asked again while the deck does not answer. An error names the
+    status alone: httpx's own words hold the address, and the token in it.
+    """
     base = os.environ.get("AGENTDECK_URL", "").strip()
     if not base:
         raise JobClientError("--session-token needs AGENTDECK_URL to resolve it")
     url = urljoin(base + "/", f"api/sessions/by-token/{quote(token, safe='')}")
+    deadline = time.monotonic() + TOKEN_LOOKUP_PATIENCE_S
+    while True:
+        try:
+            response = httpx.get(url, timeout=10.0)
+        except httpx.HTTPError as exc:
+            why, away = str(exc) or type(exc).__name__, True
+        else:
+            why = f"the deck answered {response.status_code}"
+            away = response.status_code in (502, 503, 504)
+            if response.is_success:
+                break
+        if not away or time.monotonic() + 2.0 >= deadline:
+            raise JobClientError(f"could not resolve the session token: {why}")
+        time.sleep(2.0)
     try:
-        response = httpx.get(url, timeout=10.0)
-        response.raise_for_status()
         payload = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
+    except ValueError as exc:
         raise JobClientError(f"could not resolve the session token: {exc}") from None
     if not isinstance(payload, dict) or not payload.get("session_key"):
         raise JobClientError("that session token is bound to no session")
@@ -1050,11 +1075,9 @@ def _job_run(args, binding: dict | None) -> tuple[str, str]:
     """The Work and Run a job submitted from this chat belongs to (#2154, #2622).
 
     Read from the deck's own binding of the calling chat, never from anything the caller
-    types: the chat a poller delivery landed in is bound to that delivery's Run (#2142), so
-    the token is the one input and the Run is the deck's answer. Every job a Run's chat
-    queues carries it, so the poller can tell a worker waiting on its suite from one that
-    ended without reporting; only a ``--verification`` job is ever evidence, and only it
-    refuses a chat that is in no Run.
+    types: the token is the one input, and the deck answers with the chat's one Work. The Run
+    is empty since #6734. Only a ``--verification`` job is ever evidence, and only it refuses
+    a chat that is in no Work.
     """
     if not args.verification:
         if binding is None:
@@ -1062,7 +1085,7 @@ def _job_run(args, binding: dict | None) -> tuple[str, str]:
         return str(binding.get("work_id") or ""), str(binding.get("run_id") or "")
     if binding is None:
         raise JobClientError(
-            "--verification needs --session-token: the job is attached to the Run of the chat "
+            "--verification needs --session-token: the job is attached to the Work of the chat "
             "that token names"
         )
     work_id = str(binding.get("work_id") or "")

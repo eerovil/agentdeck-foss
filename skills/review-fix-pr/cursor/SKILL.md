@@ -10,16 +10,9 @@ phases (scope → review → fix → PR), and what the final report contains.
 
 The review phase runs the installed sibling `rate-my-pr` procedure
 (`../rate-my-pr/REVIEW.md`; in the tracked source, `../../rate-my-pr/REVIEW.md`).
-Realize its `SPAWN_SUBREVIEWER(prompt, tier)` exactly as the sibling
-`../rate-my-pr/SKILL.md` (Cursor flavour) defines it — the Task tool with
-`subagent_type: "generalPurpose"`, that adapter's model pins, its `wc -c` read
-guard, and its "You are a read-only reviewer." brief prefix on every review
-lane. Those pins and guards live in that adapter, not here; if they drift, fix
-them there once.
+Run it yourself, in this chat, and start no other agent or chat (#5510).
 
-Unlike `rate-my-pr`, this skill **does** edit — but only in the main thread,
-during the fix phase. A Cursor subagent can write files, so the read-only brief
-prefix on review-lane subagents is what keeps the review honest; never delegate
-the fix phase to a subagent.
+Unlike `rate-my-pr`, this skill **does** edit: the fix phase applies changes in
+this chat. The review phase itself stays read-only.
 
 Commit-trailer and PR-body conventions come from the repository's root guide.

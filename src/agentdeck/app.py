@@ -32,6 +32,9 @@ from . import (
     work_status_log,
 )
 from .action_context import client_action_context
+from .agent_guide import first_message as work_first_message
+from .agent_guide.pages import fingerprints as page_fingerprints
+from .agent_guide.publish import publish
 from .assistant import AssistantService
 from .auth_watch import AuthWatch
 from .auto_dream import AutoDream, settled
@@ -44,12 +47,13 @@ from .chat_owners import owner_of_issue as work_owner_of_issue
 from .chat_owners import owner_of_pull as work_owner_of_pull
 from .chat_start import session_start_choice, work_accounts
 from .collector import Collector
-from .config import AppConfig
-from .db import open_db
+from .config import AppConfig, owned_session_base_url
+from .db import NotSaved, open_db
 from .deployment import current_deployment_status, skills_sha
 from .epic_preview import EpicPreviewService
 from .epic_preview import layout as epic_preview_layout
 from .github_webhook_log import WebhookLog
+from .helper_use import HelperUseMeter
 from .helpers import service_for as helper_service
 from .inject import InjectionService
 from .issue_context import IssueResolver
@@ -61,25 +65,27 @@ from .memory_retry import MemoryRetryService
 from .memory_retry import death_at as memory_death_at
 from .memory_retry import wake_wanted as memory_wake_wanted
 from .meta_chat import deck_chat_session_key
+from .old_version import OldVersion
 from .pending_events import PendingEvents
 from .providers import PROVIDERS, chat_target_for, delivery_target_for
 from .providers.codex.runtime_client import runtime_socket_path
-from .providers.instructions import guide_topic_fingerprints
 from .providers.usage import read_shared_cache, shared_cache_dir, warm_usage_state
 from .public_origin import record_public_origin
 from .push import PushService
 from .quota_retry import QuotaRetryService
 from .restart_nudge import session_key_parts
+from .rule_shelf import Shelf
+from .rule_teller import RuleTeller
 from .run_execution import MAX_CONTINUATIONS
-from .scheduled_messages import ScheduledMessage, ScheduledMessageService, replaced_web_workers
+from .scheduled_messages import ScheduledMessage, ScheduledMessageService
 from .staging_deploys import StagingDeployService
 from .state import AppState
 from .usage_move import UsageMoveService, start_moved_leg
 from .view_commands import ViewCommands
-from .voice_mode import deck_line
+from .voice_lines import deck_line
 from .wake_on import WakeOnService, check_account_env, read_live
 from .web import render as render_mod
-from .web import standin
+from .web import standin, standin_helper
 from .web.account_settings import saved_chat_defaults
 from .web.action_timing import ActionTiming, identify_action
 from .web.compression import RangeSafeGZipMiddleware
@@ -95,7 +101,10 @@ from .web.routes_guide import router as guide_router
 from .web.routes_helpers import router as helpers_router
 from .web.routes_live_prototype import router as live_prototype_router
 from .web.routes_mac_runner import router as mac_runner_router
+from .web.routes_messages import router as messages_router
 from .web.routes_meta_chat import router as meta_chat_router
+from .web.routes_new_message import router as new_message_router
+from .web.routes_pages import check_new_chat_cwds
 from .web.routes_pages import router as pages_router
 from .web.routes_partials import router as partials_router
 from .web.routes_push import router as push_router
@@ -105,13 +114,14 @@ from .web.routes_rollback import router as rollback_router
 from .web.routes_side_chat import router as side_chat_router
 from .web.routes_speech import router as speech_router
 from .web.routes_sse import router as sse_router
-from .web.routes_voice_talk import router as voice_talk_router
+from .web.routes_voice import router as voice_router
 from .web.routes_webhook import router as webhook_router
+from .web.routes_work_threads import router as work_threads_router
 from .web.routes_works import new_work_form
 from .web.routes_works import router as works_router
 from .web.shared_fragments import SharedFragments
 from .web.start_spares import StartSpares
-from .web.static_files import VersionedStaticFiles, file_marks
+from .web.static_files import VersionedStaticFiles, file_marks, stylesheet
 from .web.uploads import sweep_abandoned_uploads, sweep_abandoned_uploads_periodically
 from .web.work_view import (
     WORK_INPUTS_TOPIC,
@@ -126,6 +136,7 @@ from .web.work_view import (
 from .webhook_status_cache import WebhookStatusCacheService
 from .webhook_tailer import WebhookWatcher
 from .work_claims import make_deck_claims
+from .work_controller import first_message
 from .work_message import notice_wake_wanted
 from .work_message import on_delivered as work_message_delivered
 from .worktree_diff import WorktreeDiffReader
@@ -244,16 +255,9 @@ def create_app(config: AppConfig) -> FastAPI:
     render_mod.register_filters(templates)
     templates.env.globals["app_version"] = VERSION
     templates.env.globals["build_id"] = _build_id()
-    # Voice mode uses the host's speech service when one is configured (#3409).
+    # 🎤 and 🎧 use the host's speech service when one is configured (#3409).
     templates.env.globals["host_speech"] = bool(config.speech.socket)
     templates.env.globals["speech_language"] = config.speech.language
-    templates.env.globals["voice_idle_seconds"] = config.speech.idle_listen_seconds
-    # Clear phrases go without waiting for the fast agent (#4924).
-    templates.env.globals["voice_skip_clear"] = config.speech.sends_clear_words
-    # Who decides a phrase heard while waiting woke voice mode (#3476).
-    templates.env.globals["voice_wake"] = (
-        config.speech.wake if config.speech.wake_socket else "whisper"
-    )
     # The deploy timer may advance the persistent runtime after the web process
     # has already started, so this is no startup snapshot: the collector rereads the
     # markers in a thread on every change, and a render only reads that (#4849).
@@ -279,7 +283,9 @@ def create_app(config: AppConfig) -> FastAPI:
     # to the old URL and falls through to the network.
     # The marks are read first: a file written after them is never kept (VersionedStaticFiles).
     asset_marks = file_marks(str(_STATIC_DIR))
-    asset_version = cache_stamp()
+    css = stylesheet(_STATIC_DIR)
+    worker = (_STATIC_DIR / "sw.js").read_bytes()
+    asset_version = cache_stamp({"app.css": css, "sw.js": worker})
     templates.env.globals["asset_ver"] = asset_version
     collector = Collector(config, state)
 
@@ -289,11 +295,21 @@ def create_app(config: AppConfig) -> FastAPI:
         chat = state.chat_for_session(session_key)
         return [chat.chat_id, session_key] if chat is not None else [session_key]
 
-    pending_events = PendingEvents(db, chats_of)
+    pending_events = PendingEvents(db, chats_of, db.token_of_session)
     # Delivered notes are kept a week for the record; waiting ones stay until they go.
     pending_events.prune()
     # A separate guide this deploy changed is told to each older chat with its next message.
-    db.record_guide_texts(guide_topic_fingerprints())
+    db.record_guide_texts(page_fingerprints())
+    first_message.use(work_first_message.write)
+    # The start texts for whoever starts a chat, and what running chats lack of them (#6674).
+    publish(config.history.rules_path)
+    rule_teller = RuleTeller(
+        Shelf(config.history.rules_path),
+        db,
+        token_of=db.token_of_session,
+        mac_on=mac_runner.switched_on,
+    )
+    rule_teller.prune()
     injector = InjectionService(
         config.inject,
         on_change=lambda session_key: state.sessions_changed((session_key,)),
@@ -313,6 +329,7 @@ def create_app(config: AppConfig) -> FastAPI:
         delegation_store=db,
         session_key_for_token=state.session_key_for_token,
         pending_events=pending_events,
+        rule_teller=rule_teller,
     )
     # Web Push keys, subscriptions and mode are operational configuration, not history.
     push = PushService(config.push, db)
@@ -401,8 +418,6 @@ def create_app(config: AppConfig) -> FastAPI:
         # A due row waiting on its chat (no target yet, runtime restarting) is retried on
         # the next chat change rather than on a one-second tick (#2865).
         bus=state.bus,
-        # A web worker sends nothing while the one it replaced still can (#5107).
-        predecessors=replaced_web_workers,
         # A message never goes to an older agent because only it is loaded (#5625).
         chat_leg=scheduled_chat_leg,
         # A finished Work's chat is let go from memory: a message brings it back (#6322).
@@ -584,7 +599,6 @@ def create_app(config: AppConfig) -> FastAPI:
             lambda: services_link.services_socket_path(config),
             state=state,
             scheduled_messages=scheduled_messages,
-            wake_on=wake_on,
             enabled=(
                 config.github_webhook.enabled
                 if config.services.enabled is None
@@ -738,50 +752,78 @@ def create_app(config: AppConfig) -> FastAPI:
         )
         push.start()
         await collector.start()
-        adviser = asyncio.create_task(standin.run(app), name="standin")
         # After the collector, so the provider clients a taken-over wait uses exist (#2582).
         injector.start_delegation_takeover(lambda: collector.accounts, PROVIDERS)
-        # After the collector too: a spare is asked of the runtime through those clients.
-        app.state.start_spares.start()
-        scheduled_messages.start()
         quota_retries.start()
         memory_retries.start()
-        usage_moves.start()
         issue_refresh.start()
         webhook_status_cache.start()
         latest_comments.start()
         issue_marks.start()
         staging_deploys.start()
-        epic_preview.start()
         # Stops the containers agent chats leave running, and lists unowned ones (#4884).
         app.state.container_sweep = ContainerSweep(
             app, config.containers, config.claude_workers.state_path
         )
         app.state.container_sweep.start()
         chat_notes.start()
-        wake_on.start()
         if services_follower is not None:
             services_follower.start()
-
-        if config.auto_dream.enabled:
-            auto_dream.start()
-        if app.state.helpers is not None:
-            app.state.helpers.start()
         await assistant.start()
         board_watch.start()
         app.state.work_overview.start()
+        # When the deck started, for drafts that wait until the owner has been away.
+        app.state.draft_start = asyncio.get_running_loop().time()
+        app.state.draft_wake = None
+        adviser: asyncio.Task | None = None
+
+        def start_adviser() -> None:
+            nonlocal adviser
+            adviser = asyncio.create_task(standin.run(app), name="standin")
+
+        # Every job that sends or starts something goes here, never above: an update runs
+        # the old version beside this one, still doing the same jobs (#6659).
+        acting = [
+            state.reload_pull_requests,  # what chats registered with the old one (#3244)
+            app.state.start_spares.start,
+            scheduled_messages.start,
+            usage_moves.start,
+            epic_preview.start,
+            wake_on.start,
+            push.seed,
+            app.state.work_overview.old_version_gone,
+            start_adviser,
+        ]
+        if config.auto_dream.enabled:
+            acting.append(auto_dream.start)
+        if app.state.helpers is not None:
+            acting.append(app.state.helpers.start)
+        waiting = [app.state.old_version.start_jobs(acting)]
+        if waiting[0] is not None and app.state.helpers is not None:
+            waiting.append(asyncio.create_task(app.state.helpers.show_saved()))
+
+        async def check_cwds() -> None:
+            await collector.wait_initial_scans(START_SCAN_WAIT_SECONDS)
+            await check_new_chat_cwds(app.state.accounts, state)
+
+        waiting.append(asyncio.create_task(check_cwds(), name="new-chat-cwds"))
         try:
             yield
         finally:
+            # First: no job may start while the others stop.
+            for task in filter(None, waiting):
+                task.cancel()
+            await asyncio.gather(*filter(None, waiting), return_exceptions=True)
             await app.state.start_spares.stop()
             await app.state.work_overview.stop()
             await board_watch.stop()
             upload_sweeper.cancel()
             with suppress(asyncio.CancelledError):
                 await upload_sweeper
-            adviser.cancel()
-            with suppress(asyncio.CancelledError):
-                await adviser
+            if adviser is not None:
+                adviser.cancel()
+                with suppress(asyncio.CancelledError):
+                    await adviser
             status_log_pruner.cancel()
             with suppress(asyncio.CancelledError):
                 await status_log_pruner
@@ -820,6 +862,7 @@ def create_app(config: AppConfig) -> FastAPI:
             db.close()
 
     app = FastAPI(title="agentdeck", version=VERSION, lifespan=lifespan)
+    app.state.service_worker = worker
     made["app"] = app
     # Session pages are dominated by server-rendered transcript/sidebar text.
     # Compress that HTML and the static shell at the application boundary so
@@ -827,6 +870,7 @@ def create_app(config: AppConfig) -> FastAPI:
     # Starlette deliberately skips text/event-stream responses.
     app.add_middleware(RangeSafeGZipMiddleware, minimum_size=500, compresslevel=5)
     app.state.config = config
+    app.state.old_version = OldVersion()
     app.state.revision = started_revision
     # One per process, before any request: its lock caps agents' deck-bug reports (#4579).
     app.state.deck_bug_limiter = deck_bug.Limiter()
@@ -852,16 +896,9 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.chat_notes = chat_notes
     app.state.github_image_cache = config.github_webhook.store_path / "github-images"
     app.state.wake_on = wake_on
-    # The Work router and merge release were removed for the Work rewrite (#5829); a route
-    # that needs them answers that Work automation is unavailable.
-    app.state.work_router = None
-    app.state.work_release = None
     app.state.services_follower = services_follower
     # The Work list leaves out an unlabelled issue another deck would work (#3731).
     app.state.deck_claims = deck_claims
-    # Open blockers were the Work router's start gate, removed for the rewrite (#5829).
-    app.state.open_blockers = None
-    app.state.work_endings = None
     # A chat waiting on the deck is pinged before its prompt cache runs out (#4737). Off
     # wherever the deck asks its chats nothing, for the same reason.
     app.state.keep_warm = (
@@ -891,12 +928,14 @@ def create_app(config: AppConfig) -> FastAPI:
             app,
             pressure=token_pressure,
             usage_cache=lambda: shared_cache_dir(config.usage.shared_cache_dir),
-            others=replaced_web_workers,
             ready=lambda: collector.wait_initial_scans(START_SCAN_WAIT_SECONDS),
+            deck_url=owned_session_base_url(config),
         )
         if config.helpers.enabled
         else None
     )
+    # What they and the stand-in used, read when its page is opened (#6496).
+    app.state.helper_use = HelperUseMeter()
     app.state.control_db = db
     app.state.budget_db = db
     # One render of a shared fragment per event, however many boards are
@@ -945,8 +984,6 @@ def create_app(config: AppConfig) -> FastAPI:
         else None
     )
 
-    app.state.work_services = None
-
     @app.exception_handler(services_link.ServicesUnavailable)
     async def services_unavailable(_request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=503)
@@ -954,6 +991,13 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.exception_handler(services_link.ServicesUncertain)
     async def services_uncertain(_request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=504)
+
+    @app.exception_handler(NotSaved)
+    async def not_saved(_request, _exc):
+        return JSONResponse(
+            {"detail": "not saved: the deck's store refused the write; send the same call again"},
+            status_code=503,
+        )
 
     # A real request is the only place this deck learns the address people
     # actually reach it on, and sessions started by the runtime never see one
@@ -1008,7 +1052,9 @@ def create_app(config: AppConfig) -> FastAPI:
 
     app.mount(
         "/static",
-        VersionedStaticFiles(directory=str(_STATIC_DIR), version=asset_version, marks=asset_marks),
+        VersionedStaticFiles(
+            directory=str(_STATIC_DIR), version=asset_version, marks=asset_marks, css=css
+        ),
         name="static",
     )
     app.include_router(pages_router)
@@ -1022,10 +1068,13 @@ def create_app(config: AppConfig) -> FastAPI:
     app.include_router(webhook_router)
     app.include_router(mac_runner_router)
     app.include_router(controller_router)
+    app.include_router(messages_router)  # before the Work page's own open-ended path
+    app.include_router(new_message_router)
+    app.include_router(work_threads_router)  # before the Work page's own open-ended path
     app.include_router(works_router)
     app.include_router(chat_notes_router)
     app.include_router(speech_router)
-    app.include_router(voice_talk_router)
+    app.include_router(voice_router)
     app.include_router(meta_chat_router)
     app.include_router(rollback_router)
     app.include_router(side_chat_router)
@@ -1036,5 +1085,6 @@ def create_app(config: AppConfig) -> FastAPI:
     # Deliberately last: the local-file route is a catch-all for absolute paths
     # such as /tmp/report.md:12 and must never shadow AgentDeck's own routes.
     app.include_router(standin.router)
+    app.include_router(standin_helper.router)
     app.include_router(files_router)
     return app

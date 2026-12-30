@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .work_controller.policy import LIVE_ACTION
+from .work_controller.policy import LIVE_ACTION, NEEDS_PRESS
 from .work_overview import WorkCard
 from .work_story import (
     AGENT_STOPPED,
@@ -30,6 +30,7 @@ from .work_story import (
     DONE,
     NOT_STARTED,
     PERSON_STEPS,
+    PERSON_WAIT,
     YOUR_TURN,
     WorkStatus,
     _needs_you,
@@ -40,8 +41,6 @@ from .work_story import (
 # The categories, in the operator's words.
 READY_FOR_MERGE = "ready_for_merge"
 NEEDS_ANSWER = "needs_answer"
-NEEDS_REVIEW = "needs_review"
-NEEDS_RETRY = "needs_retry"
 RELEASE_BLOCKED = "release_blocked"
 WORK_ERROR = "work_error"
 # The issue closed, by a merge or a person on GitHub, and nobody has finished the
@@ -53,8 +52,6 @@ UNSTARTED = "unstarted"
 LABELS = {
     READY_FOR_MERGE: "Ready for merge",
     NEEDS_ANSWER: "Needs answer",
-    NEEDS_REVIEW: "Needs review",
-    NEEDS_RETRY: "Needs retry",
     RELEASE_BLOCKED: "Release blocked",
     WORK_ERROR: "Work error",
     ISSUE_CLOSED: "Issue closed — finish it?",
@@ -82,64 +79,23 @@ START = "start"
 LINKS = {ANSWER: "Answer", OPEN: "Open", INSPECT: "Inspect", REVIEW: "Review"}
 
 # The front page's Needs you groups, most needing the owner first (#3818, replacing #3578's
-# order of a Work's life): a question, a merge or review, a stopped Run, then the quick
-# tidy-ups below Working now. Each has a glyph so the category never rests on colour alone.
+# order of a Work's life): a question, a merge, a stopped Run, then the quick tidy-ups.
+# Each has a glyph so the category never rests on colour alone.
 FRONT_ORDER = (
     NEEDS_ANSWER,
     READY_FOR_MERGE,
-    NEEDS_REVIEW,
     RELEASE_BLOCKED,
-    NEEDS_RETRY,
     WORK_ERROR,
     ISSUE_CLOSED,
     UNSTARTED,
 )
-# Where each group sits among the front page's other groups (#3818), one keyed part each, the
-# page's order being ``start``, ``release``, ``stuck``, Working now, ``cleanup``, then Waiting,
-# Live checking and Recently finished. A category not named here is clean-up.
-FRONT_PLACES = {
-    NEEDS_ANSWER: "start",
-    NEEDS_RETRY: "stuck",
-    WORK_ERROR: "stuck",
-    NEEDS_REVIEW: "release",
-    RELEASE_BLOCKED: "release",
-    READY_FOR_MERGE: "release",
-    ISSUE_CLOSED: "cleanup",
-    UNSTARTED: "cleanup",
-}
-# Every Needs you group is a live part of its own, named by its category (#5131), so a desktop
-# can draw each as a column; a place is a section holding its groups' parts. A category the
-# order does not know is drawn in the last part.
-PLACE_GROUPS = {
-    place: tuple(c for c in FRONT_ORDER if FRONT_PLACES.get(c, "cleanup") == place)
-    for place in ("start", "release", "stuck", "cleanup")
-}
-# The Needs you groups each count in the front page's top line adds up (#5324), in the page's
-# order: the count's link goes to the first of them shown, so it lands where the count starts.
-SUMMARY_GROUPS = {
-    key: tuple(c for c in FRONT_ORDER if c in members)
-    for key, members in (
-        ("merge", {READY_FOR_MERGE}),
-        ("stuck", {NEEDS_RETRY, RELEASE_BLOCKED, WORK_ERROR}),
-        ("cleanup", {ISSUE_CLOSED}),
-        ("answer", {NEEDS_ANSWER}),
-        ("review", {NEEDS_REVIEW}),
-    )
-}
 GLYPHS = {
     READY_FOR_MERGE: "↑",
     NEEDS_ANSWER: "?",
-    NEEDS_REVIEW: "◐",
-    NEEDS_RETRY: "↻",
     RELEASE_BLOCKED: "⊘",
     WORK_ERROR: "!",
     ISSUE_CLOSED: "☐",
     UNSTARTED: "○",
-}
-# A short line beside a group's header, where the label alone does not say why a Work is there.
-NOTES = {
-    NEEDS_RETRY: "stopped; nothing restarts it on its own",
-    UNSTARTED: "no agent label; start one or handle it yourself",
 }
 
 @dataclass(frozen=True)
@@ -157,9 +113,6 @@ class OperatorAttention:
     actions: tuple[str, ...]
     target: str = ""
     review_url: str = ""
-    # Set only when the Work waits here because AgentDeck broke (#2888): the cause it is
-    # reported under, one of the ``BUG_*`` names, a refused start's carrying the refusal.
-    bug: str = ""
     name: str = ""  # its own label within the category (#6346)
 
     @property
@@ -186,6 +139,10 @@ def operator_attention(card: WorkCard, story: WorkStatus) -> OperatorAttention |
         # A part is finished after its epic's release and its live check (#5269).
         kept = tuple(action for action in attention.actions if action != FINISH)
         attention = replace(attention, actions=kept)
+    if attention is not None and getattr(card, "control_silent", False):
+        # Nothing that rests on the present state is offered without it (#6699).
+        kept = tuple(a for a in attention.actions if a not in {MERGE, FINISH, CLOSE})
+        return replace(attention, actions=kept)
     if attention is None or CLOSE in attention.actions or not close_offered(card):
         return attention
     kept = tuple(action for action in attention.actions if action != FINISH)
@@ -227,6 +184,8 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
         return made(NEEDS_ANSWER, row_reason, *controlled, answer)
     if story.kind == YOUR_TURN:
         return replace(made(NEEDS_ANSWER, row_reason, OPEN), name=AGENT_STOPPED)
+    if story.kind == PERSON_WAIT:
+        return replace(made(NEEDS_ANSWER, row_reason, *controlled, OPEN), name="Needs you")
     if story.kind == PERSON_STEPS:
         # On a finished Work, Finish drops the list without starting its agent (#6393).
         done = (FINISH,) if card.work_state == "done" else ()
@@ -259,6 +218,9 @@ def _controller(card: WorkCard, row_reason: str, made) -> OperatorAttention:
     view = card.controller
     if view.press_offered:
         return made(READY_FOR_MERGE, row_reason, MERGE, OPEN)
+    if view.old_since and view.has(NEEDS_PRESS):
+        # It stays in its group while the Controller does not answer, without the button (#6699).
+        return made(READY_FOR_MERGE, row_reason, OPEN)
     if view.has(LIVE_ACTION):
         # [Help] Already deployed. The agent needs a reply once access is available.
         return made(NEEDS_ANSWER, row_reason, OPEN)

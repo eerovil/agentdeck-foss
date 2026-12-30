@@ -40,6 +40,12 @@ def test_a_config_naming_the_retired_kanban_pool_still_loads():
     assert not hasattr(config, "max_kanban_workers")
 
 
+def test_a_config_with_the_old_voices_settings_still_loads():
+    old = {"everywhere": True, "idle_listen_seconds": 20, "skip_helper_when_clear": True}
+    config = AppConfig.model_validate({"voice": old, "speech": {"wake": "detector"}})
+    assert config == AppConfig()
+
+
 def test_owned_session_base_url_honors_env_override(monkeypatch):
     monkeypatch.setenv("AGENTDECK_URL", "https://deck.example/ ")
     config = AppConfig(server=ServerConfig(port=8756))
@@ -154,7 +160,7 @@ def test_a_config_with_removed_sections_and_keys_still_loads(tmp_path):
         "auto_nudge_busy_backoff_s = 300\n"
         "max_workers = 6\n"
         "auto_nudge_stalled_after_s = 900\n"
-        # #6096 removed the ChatGPT review chats; `chatgpt` reads as no reviewer named.
+        # #6096 removed the ChatGPT review chats, and #6728 the setting that named a reviewer.
         "enabled = true\n"
         'repository = "your-login/review-chats"\n'
         "[review]\n"
@@ -165,4 +171,4 @@ def test_a_config_with_removed_sections_and_keys_still_loads(tmp_path):
     config = load_config(path)
 
     assert not hasattr(config, "search") and not hasattr(config, "chat_board")
-    assert config.review.reviewer == "chatgpt" and not hasattr(config.review, "chat_reviews")
+    assert not hasattr(config.review, "reviewer") and not hasattr(config.review, "chat_reviews")

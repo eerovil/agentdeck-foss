@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from agentdeck.work_workspace import (
     WorkspaceProbe,
     build_work_workspace,
     gather_work_workspace,
+    local_repository_checkout,
     parse_work_id,
 )
 
@@ -97,10 +99,10 @@ def _held(git, *paths, purpose="implementation", work=WORK):
 
 
 def _leg(
-    key: str, cwd, *, runs=(), chat="chat", git_context=None, exclusive=False
+    key: str, cwd, *, chat="chat", git_context=None, exclusive=False
 ) -> SessionWorkspaceFacts:
     return SessionWorkspaceFacts(
-        key, chat, str(cwd) if cwd else None, tuple(runs), git_context, exclusive
+        key, chat, str(cwd) if cwd else None, git_context, exclusive
     )
 
 
@@ -117,7 +119,7 @@ def test_one_repository_is_one_compact_context(tmp_path, git):
     workspace = build_work_workspace(
         WORK,
         claims=_held(git, tree),
-        sessions=[_leg("claude_code:main:w", tree / "src", runs=("gen-1",))],
+        sessions=[_leg("claude_code:main:w", tree / "src")],
         probe=WorkspaceProbe(git),
     )
 
@@ -129,8 +131,7 @@ def test_one_repository_is_one_compact_context(tmp_path, git):
     assert [tree.path for tree in repo.worktrees] == [str(tree.resolve())]
     (cwd,) = repo.cwds
     assert cwd.registered_worktree == str(tree.resolve())
-    assert cwd.provenance.evidence is WorkspaceEvidence.RUN_SESSION
-    assert cwd.provenance.run_id == "gen-1"
+    assert cwd.provenance.evidence is WorkspaceEvidence.CHAT_SESSION
     assert workspace.primary == "eerovil/agentdeck"
     assert workspace.problems == ()
     evidence = {item.evidence for item in repo.provenance}
@@ -225,7 +226,7 @@ def test_a_cwd_outside_the_registered_worktree_is_a_visible_conflict(tmp_path, g
         WORK,
         claims=_held(git, tree),
         sessions=[
-            _leg("claude_code:main:w", tree, runs=("gen-1",)),
+            _leg("claude_code:main:w", tree),
             _leg("claude_code:main:review", main, chat="review"),
         ],
         probe=WorkspaceProbe(git),
@@ -250,7 +251,7 @@ def test_a_chat_resumed_in_its_repository_after_its_worktree_went_is_no_conflict
     workspace = build_work_workspace(
         WORK,
         claims=_held(git, gone),
-        sessions=[_leg("claude_code:main:w", main, runs=("gen-1",))],
+        sessions=[_leg("claude_code:main:w", main)],
         probe=WorkspaceProbe(git),
     )
 
@@ -455,40 +456,6 @@ def state(tmp_path):
         db.close()
 
 
-def test_a_chat_in_two_works_lends_each_only_its_own_run(tmp_path, state, git):
-    other = WorkRef("eerovil/agentdeck", 9)
-    tree_a = git.add(tmp_path / "issue-2143")
-    tree_b = git.add(tmp_path / "issue-9")
-    shared_old, shared_new = "claude_code:main:s-1", "claude_code:main:s-2"
-    only_b = "claude_code:main:b-1"
-    bystander = "claude_code:main:x-1"
-    state.budget_db.ensure_session_chats((shared_old, only_b, bystander))
-    state.budget_db.append_chat_leg(shared_old, shared_new)
-    state.sessions = {
-        shared_old: _session(shared_old, cwd=tree_a),
-        shared_new: _session(shared_new, cwd=tree_b),
-        only_b: _session(only_b, cwd=tree_b),
-        bystander: _session(bystander, cwd=tree_a),  # a matching cwd is not membership
-    }
-    state.set_issues(
-        shared_old, (IssueRef("eerovil/agentdeck", 2143), IssueRef("eerovil/agentdeck", 9))
-    )
-    state.set_issues(only_b, (IssueRef("eerovil/agentdeck", 9),))
-    state.bind_session_run(shared_old, WORK.work_id, "gen-a")
-    state.bind_session_run(shared_new, other.work_id, "gen-b")
-
-    mine = gather_work_workspace(state, WORK).build(WorkspaceProbe(git))
-    theirs = gather_work_workspace(state, other).build(WorkspaceProbe(git))
-
-    (repo,) = mine.repositories
-    assert [(c.session_key, c.provenance.run_id) for c in repo.cwds] == [(shared_old, "gen-a")]
-    (repo,) = theirs.repositories
-    assert sorted((c.session_key, c.provenance.run_id) for c in repo.cwds) == [
-        (only_b, ""),
-        (shared_new, "gen-b"),
-    ]
-
-
 def test_gather_reads_the_projects_manifest_roles(tmp_path, state, git):
     board = BoardView(
         scopes=(
@@ -603,86 +570,16 @@ async def test_the_deck_builds_the_model_and_knows_an_unknown_work(tmp_path):
 
 
 def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
-    """#2147's canonical Work routes are the workspace's only public surface."""
+    """No route of its own serves a Work's workspace (#2147).
+
+    The exact list of Work routes is kept once, in
+    ``test_work_ui.py::test_the_older_slices_routes_are_the_work_page_now``; a second copy here
+    only failed the nightly run whenever a route was added (#6146, #6553)."""
     from test_work_ui import _route_paths
 
     paths = _route_paths(workspace_app(tmp_path).routes)
-    assert {path for path in paths if "works" in path} == {
-        "/works",
-        # Show older (#4289) lists finished Works' front-page rows; no workspace.
-        "/works/finished",
-        # Recently created (#5064) lists front-page rows the same way; no workspace.
-        "/works/created",
-        "/works/{work_id:path}",
-        # Message this Work (#2218) sends a message; it serves no workspace.
-        "/works/{work_id:path}/message",
-        # The Work action route (#2237) performs an operator action; it serves no workspace.
-        "/works/{work_id:path}/action",
-        # Later (#5341) and Finish (#2510) change this deck's display only; no workspace.
-        "/works/finish-all",  # Finish all (#4623); this deck's record only, no workspace
-        "/works/{work_id:path}/visibility",
-        "/works/{work_id:path}/star",
-        "/api/works/{work_id:path}/star",
-        # An agent's message to the chat running another Work (#3908); no workspace.
-        "/api/works/{work_id:path}/message",
-        # The Work Controller's last decision (#5822); read-only, no workspace.
-        "/api/work-controller/works/{work_id:path}",
-        "/api/works/{work_id:path}/map-layout",
-        "/api/works/{work_id:path}/presentation",  # PR sections, no workspace (#6024)
-        "/api/works/{work_id:path}/question",
-        # Rename (#2328) stores this deck's own name for the Work; no workspace.
-        "/works/{work_id:path}/title",
-        # New chat (#2388) reads the workspace only to pick the new chat's folder; it serves
-        # no workspace.
-        "/works/{work_id:path}/new-chat",
-        # Side chat (#4199) starts a copy of the working chat; it serves no workspace.
-        "/works/{work_id:path}/side-chat",
-        # New work (#2415) files a new issue; there is no Work, so no workspace, yet.
-        "/works/new",
-        "/works/new/retry",
-        "/works/new/guess-project",
-        # The form keeping a Work spare (#3590) asks for a worktree before any Work exists.
-        "/works/new/warm",
-        # The New work receipt's chat link (#3590) redirects to a chat; no workspace.
-        "/works/{work_id:path}/chat",
-        "/works/seen",
-        # The staging population report (#2250) reads the built overview; no workspace.
-        "/api/works/close-check",
-        "/api/works/filed",
-        # An agent's `gh pr ready` (#3903) re-reads a pull request's row; no workspace.
-        "/api/works/pr-ready",
-        # ...and its word that it printed the checklist that press handed it (#4253).
-        "/api/works/pr-ready/received",
-        "/api/works/population",
-        # What needs the owner (#3773) reads the same overview; no workspace.
-        "/api/works/needs-you",
-        # The owner's envelope for the deck chat, and marking it read (#4928); no workspace.
-        "/api/works/envelope",
-        "/api/works/envelope/seen",
-        # The Work search (#4828) reads titles, summaries and held issue bodies.
-        "/api/works/search",
-        # ...and a model's pick from the same reads (#6179).
-        "/works/find",
-        # One Work's status (#4827) reads the same overview and this deck's records; no workspace.
-        "/api/works/{owner}/{repo}/{number:int}",
-        # The day a Work waits for (#5766): this deck's own row; no workspace.
-        "/api/works/{owner}/{repo}/{number:int}/date",
-        # The status log (#2751) reads this deck's own record of status changes; no workspace.
-        "/api/works/status-log",
-        "/api/works/status-log/flaps",
-        "/partials/works/{work_id:path}/background",  # background commands only (#6137)
-        # The Diff fold (#2379) serves the checkouts' diff, never the workspace itself.
-        "/partials/works/{work_id:path}/diff",
-        # The Work page's own stream (#3228) sends the page's sections, the workspace's among
-        # them: the same section the page renders, never the workspace on its own.
-        "/events/works/{work_id:path}",
-        # A Needs-you row's panel (#5341): its summary and question, never the workspace.
-        "/works/{work_id:path}/inbox",
-        # An epic card's Later (#6113): which parts wait and until when, never the workspace.
-        "/works/{work_id:path}/later",
-        # The Work page's open question boxes (#5400), as the row draws them; no workspace.
-        "/works/{work_id:path}/questions",
-    }
+    assert "/works/{work_id:path}" in paths
+    assert not {path for path in paths if "workspace" in path}
 
 
 def test_a_spent_time_budget_leaves_paths_uninspected(tmp_path, git):
@@ -699,14 +596,14 @@ def test_provenance_is_ordered_strongest_first(tmp_path, git):
     workspace = build_work_workspace(
         WORK,
         claims=_held(git, tree),
-        sessions=[_leg("k:a:1", tree, runs=("g",)), _leg("k:a:2", tree)],
+        sessions=[_leg("k:a:1", tree), _leg("k:a:2", tree)],
         probe=WorkspaceProbe(git),
     )
     order = [item.evidence for item in workspace.repositories[0].provenance]
     assert order == [
         WorkspaceEvidence.WORK_CLAIM,
         WorkspaceEvidence.WORK_SOURCE,
-        WorkspaceEvidence.RUN_SESSION,
+        WorkspaceEvidence.CHAT_SESSION,
         WorkspaceEvidence.CHAT_SESSION,
     ]
 
@@ -726,7 +623,7 @@ def test_a_shared_chats_pull_requests_are_not_lent_to_every_work(tmp_path, git):
     assert shared.repositories[0].pull_requests == ()
     bound = build_work_workspace(
         WORK,
-        sessions=[_leg("k:a:1", tree, git_context=context, runs=("g",))],
+        sessions=[_leg("k:a:1", tree, git_context=context, exclusive=True)],
         probe=WorkspaceProbe(git),
     )
     assert [pull.number for pull in bound.repositories[0].pull_requests] == [9]
@@ -764,7 +661,7 @@ def test_a_timed_out_remote_read_is_unreadable_not_remote_less(tmp_path):
     tree = tmp_path / "tree"
     tree.mkdir()
     workspace = build_work_workspace(
-        WORK, sessions=[_leg("k:a:1", tree, runs=("g",))], probe=WorkspaceProbe(runner)
+        WORK, sessions=[_leg("k:a:1", tree)], probe=WorkspaceProbe(runner)
     )
     assert _kinds(workspace) == [WorkspaceIssueKind.UNREADABLE_GIT]
 
@@ -775,7 +672,7 @@ def test_a_nested_checkout_of_another_repository_is_not_inside_the_worktree(tmp_
     workspace = build_work_workspace(
         WORK,
         claims=_held(git, tree),
-        sessions=[_leg("k:a:1", nested, runs=("g",))],
+        sessions=[_leg("k:a:1", nested)],
         probe=WorkspaceProbe(git),
     )
 
@@ -793,7 +690,7 @@ def test_the_innermost_registered_worktree_of_the_same_repository_contains_the_c
     workspace = build_work_workspace(
         WORK,
         claims=_held(git, outer, inner),
-        sessions=[_leg("k:a:1", inner / "src", runs=("g",))],
+        sessions=[_leg("k:a:1", inner / "src")],
         probe=WorkspaceProbe(git),
     )
     (cwd,) = workspace.repository("eerovil/agentdeck").cwds
@@ -805,7 +702,7 @@ def test_an_unfinished_read_keeps_what_git_context_already_knew(tmp_path, git):
     context = GitContext("EeroVil/AgentDeck", "agent/issue-2143", False, head_sha="c" * 40)
     workspace = build_work_workspace(
         WORK,
-        sessions=[_leg("k:a:1", tree, runs=("g",), git_context=context)],
+        sessions=[_leg("k:a:1", tree, git_context=context, exclusive=True)],
         probe=WorkspaceProbe(git, budget_s=0),
     )
 
@@ -926,7 +823,7 @@ def test_an_unreadable_read_keeps_git_contexts_facts_beside_the_diagnostic(tmp_p
     context = GitContext("eerovil/agentdeck", "agent/issue-2143", False, head_sha="d" * 40)
     workspace = build_work_workspace(
         WORK,
-        sessions=[_leg("k:a:1", tree, runs=("g",), git_context=context)],
+        sessions=[_leg("k:a:1", tree, git_context=context, exclusive=True)],
         probe=WorkspaceProbe(git),
     )
     assert workspace.unresolved_observations == ()
@@ -960,25 +857,6 @@ def _pull(status="open", base="master", number=2180):
     )
 
 
-def test_weaker_pull_request_facts_never_overwrite_stronger_ones(tmp_path, git):
-    tree = git.add(tmp_path / "tree")
-    strong = GitContext("eerovil/agentdeck", "b", False, (_pull("merged"),))
-    stale = GitContext("eerovil/agentdeck", "b", False, (_pull("open", base="old"),))
-    workspace = build_work_workspace(
-        WORK,
-        sessions=[
-            _leg("k:a:1", tree, runs=("g",), git_context=strong),
-            # Sorts after the Run-bound leg but would have won a last-write race.
-            _leg("k:a:0", tree, git_context=stale, exclusive=True),
-        ],
-        probe=WorkspaceProbe(git),
-    )
-    (pull,) = workspace.repositories[0].pull_requests
-    assert (pull.status, pull.base_branch) == ("merged", "master")
-    assert {p.source for p in pull.provenance} == {"k:a:0", "k:a:1"}
-    assert _kinds(workspace) == []
-
-
 def test_equal_strength_pull_request_disagreement_is_reported(tmp_path, git):
     tree = git.add(tmp_path / "tree")
     one = GitContext("eerovil/agentdeck", "b", False, (_pull("open"),))
@@ -986,8 +864,8 @@ def test_equal_strength_pull_request_disagreement_is_reported(tmp_path, git):
     workspace = build_work_workspace(
         WORK,
         sessions=[
-            _leg("k:a:1", tree, runs=("g",), git_context=one),
-            _leg("k:a:2", tree, runs=("g",), git_context=two),
+            _leg("k:a:1", tree, git_context=one, exclusive=True),
+            _leg("k:a:2", tree, git_context=two, exclusive=True),
         ],
         probe=WorkspaceProbe(git),
     )
@@ -997,23 +875,23 @@ def test_equal_strength_pull_request_disagreement_is_reported(tmp_path, git):
     assert workspace.repositories[0].issues[0].problem
 
 
-def test_partial_strong_pull_request_facts_are_filled_not_erased_by_weaker_ones(tmp_path, git):
+def test_partial_pull_request_facts_are_filled_by_another_chats(tmp_path, git):
     tree = git.add(tmp_path / "tree")
     partial = PullRequestContext(
         "eerovil/agentdeck", 2180, "t", "https://github.com/eerovil/agentdeck/pull/2180", "open"
     )
     strong = GitContext("eerovil/agentdeck", "b", False, (partial,))
-    complete = GitContext("eerovil/agentdeck", "b", False, (_pull("merged", base="master"),))
+    complete = GitContext("eerovil/agentdeck", "b", False, (_pull("open", base="master"),))
     workspace = build_work_workspace(
         WORK,
         sessions=[
-            _leg("k:a:1", tree, runs=("g",), git_context=strong),
+            _leg("k:a:1", tree, git_context=strong, exclusive=True),
             _leg("k:a:0", tree, git_context=complete, exclusive=True),
         ],
         probe=WorkspaceProbe(git),
     )
     (pull,) = workspace.repositories[0].pull_requests
-    # Status comes from the stronger leg; the branches it did not know come from the weaker.
+    # The branches one chat did not know come from the other.
     assert (pull.status, pull.head_branch, pull.base_branch) == (
         "open",
         "agent/issue-2143",
@@ -1106,3 +984,38 @@ def test_unreadable_claims_are_unknown_not_absent(tmp_path, git):
     )
 
     assert WorkspaceIssueKind.CLAIMS_UNAVAILABLE in _kinds(workspace)
+
+
+# --- a checkout of the Work's repository on this host (#2388) ---
+
+
+def _checkout(path, remote: str = "https://github.com/eerovil/agentdeck.git"):
+    path.mkdir(parents=True, exist_ok=True)
+    git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q", "-b", "master"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    subprocess.run([*git, "remote", "add", "origin", remote], check=True)
+    return path
+
+
+def test_a_local_checkout_is_a_main_checkout_of_the_works_repository(tmp_path):
+    other = _checkout(tmp_path / "other", "https://github.com/eerovil/trailhead.git")
+    ours = _checkout(tmp_path / "agentdeck")
+    (ours / "src").mkdir()
+    candidates = [str(other), "", str(ours / "src"), str(tmp_path / "missing"), str(ours)]
+    assert local_repository_checkout(WORK, candidates) == str(ours.resolve())
+    assert local_repository_checkout(WORK, [str(other)]) == ""
+
+
+def test_the_works_own_checkout_is_found_past_the_probes_folder_limit(tmp_path):
+    # #4443: the overlays list 40 folders, the wanted one 33rd, and the probe inspects only 24.
+    others = [
+        _checkout(tmp_path / f"o{n}", f"https://github.com/eerovil/o{n}.git") for n in range(3)
+    ]
+    # A longer name that starts with the Work's is not its repository, so it is not tried first.
+    others.append(_checkout(tmp_path / "fork", "https://github.com/eerovil/agentdeck-fork.git"))
+    ours = _checkout(tmp_path / "agentdeck", "git@github.com:EeroVil/AgentDeck.git")
+    candidates = [str(others[-1]), *map(str, others[:-1]), str(ours)]
+    assert local_repository_checkout(WORK, candidates, WorkspaceProbe(limit=1)) == str(
+        ours.resolve()
+    )

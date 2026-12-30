@@ -15,7 +15,7 @@ import logging
 import os
 import signal
 import uuid
-from collections.abc import Awaitable, Callable, Hashable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -46,8 +46,10 @@ MEMORY_WAKE_MOVED = (
 SCHEDULED_BATCH_PREFIX = "batch:"
 SCHEDULED_RIDER_PREFIX = "with:"
 #: How long the deck waits for more once the newest deck message fell due, and how long
-#: past the oldest it waits at most, quiet or busy chat alike (#5228).
-GATHER_QUIET = timedelta(seconds=8)
+#: past the oldest it waits at most, quiet or busy chat alike (#5228). The wait is for notices
+#: one event sends at once: each as its own turn muddles the chat, voice mode most of all. A
+#: second catches most (55 of 88 in 20 days); later ones gather while the chat's turn runs.
+GATHER_QUIET = timedelta(seconds=1)
 GATHER_LIMIT = timedelta(minutes=5)
 BATCH_MOVED = (
     "not sent again: the chat moved to another session while these messages were being "
@@ -105,14 +107,6 @@ _OBSOLETE_REVIEW_NOTICES = {
     "Starts are on hold.",
 }
 
-#: How often a new web worker looks whether the worker it replaced has exited (#5107).
-PREDECESSOR_POLL_S = 1.0
-#: How long it waits before it stops the worker itself. The supervisor already asked
-#: that worker to stop; one still there after this hangs on its way out. A hot reload's
-#: new worker served within 28 s at the median and 497 s at worst over 1,749 reloads in
-#: the deploy log (4 Dec 2026). It never sends beside a live one it recorded, even then
-#: (#5107; the known limit is at ``replaced_web_workers``).
-PREDECESSOR_WAIT_LIMIT_S = 600.0
 _WEB_WORKER = b"agentdeck.web_worker"
 
 #: One process as this host knows it: its pid and its start time in clock ticks since
@@ -222,7 +216,7 @@ def stop_process(process: ProcessIdentity) -> None:
     except ProcessLookupError:
         return  # gone already
     except (OSError, AttributeError):
-        log.warning("scheduled messages: cannot pin web worker %d to stop it", pid, exc_info=True)
+        log.warning("cannot pin web worker %d to stop it", pid, exc_info=True)
         return
     try:
         if still_running(process):
@@ -230,7 +224,7 @@ def stop_process(process: ProcessIdentity) -> None:
     except ProcessLookupError:
         pass  # exited after the check; the signal reached nobody else
     except (OSError, AttributeError):
-        log.warning("scheduled messages: could not stop web worker %d", pid, exc_info=True)
+        log.warning("could not stop web worker %d", pid, exc_info=True)
     finally:
         os.close(handle)
 
@@ -570,9 +564,6 @@ class ScheduledMessageService:
         gathers: Callable[[str], bool] = lambda _chat_id: False,
         too_long: Callable[[str], bool] = lambda _text: False,
         bus=None,
-        predecessors: Callable[[], Iterable[Hashable]] = frozenset,
-        alive: Callable[[Hashable], bool] = still_running,
-        stop_predecessor: Callable[[Hashable], None] = stop_process,
         chat_leg: Callable[[str], tuple[str | None, str | None]] | None = None,
         load_leg: Callable[[str], Awaitable[None]] | None = None,
         owner: str | None = None,
@@ -628,16 +619,6 @@ class ScheduledMessageService:
         # When each held answer stops waiting for its question to show, once the runtime
         # is back. In memory: a web restart only gives the question another minute.
         self._question_deadlines: dict[str, datetime] = {}
-        # The web workers that were running beside this one when it started (#5107).
-        # Until every one has exited this process sends nothing and settles nothing:
-        # one of them may still be sending the same rows, and a second send of a row
-        # whose text came out different (its voice line) was refused as a conflict and
-        # shown as "Not sent" though the agent had it. Only their exit lets this one
-        # go; the supervisor's drained command names no worker, so it is no proof.
-        self._predecessors_of = predecessors
-        self._alive = alive
-        self._stop_predecessor = stop_predecessor
-        self._waiting_for: set[Hashable] = set()
         # The chat's last stored agent and the agent it is with, loaded here or not (#5625).
         self._chat_leg = chat_leg
         # Brings back an agent this process let go, as opening its chat does (#6322).
@@ -652,9 +633,6 @@ class ScheduledMessageService:
     def start(self) -> None:
         if self._task is not None:
             return
-        # Taken now, not when the loop first runs: a worker that starts later is this
-        # one's replacement, never something to wait for.
-        self._waiting_for = set(self._predecessors_of())
         self._task = asyncio.create_task(self._run(), name="scheduled-messages")
 
     async def stop(self) -> None:
@@ -1421,7 +1399,6 @@ class ScheduledMessageService:
         chat change on the bus wakes it while some chat's rows are waiting on one, and
         otherwise it sleeps exactly until `next_due`.
         """
-        await self._wait_for_predecessors()
         sessions = self._bus.subscribe("sessions") if self._bus is not None else None
         try:
             while True:
@@ -1436,41 +1413,6 @@ class ScheduledMessageService:
         finally:
             if sessions is not None:
                 sessions.close()
-
-    async def _wait_for_predecessors(self) -> None:
-        """Hold every pass until each web worker this one replaced has exited (#5107).
-
-        Only its exit ends the wait. One still there after ``PREDECESSOR_WAIT_LIMIT_S``
-        is stopped, and this one still waits until it is gone: it never sends beside one it
-        recorded. One missed at start or misread as gone is an accepted limit (owner,
-        #5107)."""
-        told = False
-        stopped = False
-        loop = asyncio.get_running_loop()
-        stop_at = loop.time() + PREDECESSOR_WAIT_LIMIT_S
-        while True:
-            self._waiting_for = {item for item in self._waiting_for if self._alive(item)}
-            if not self._waiting_for:
-                if told:
-                    log.info("scheduled messages: the replaced web worker exited; sending")
-                return
-            names = ", ".join(str(item) for item in sorted(self._waiting_for, key=str))
-            if not told:
-                log.info(
-                    "scheduled messages: waiting for web worker(s) %s to exit before sending",
-                    names,
-                )
-                told = True
-            if not stopped and loop.time() >= stop_at:
-                log.warning(
-                    "scheduled messages: web worker(s) %s still there after %.0f s; stopping",
-                    names,
-                    PREDECESSOR_WAIT_LIMIT_S,
-                )
-                for item in list(self._waiting_for):
-                    self._stop_predecessor(item)
-                stopped = True
-            await asyncio.sleep(PREDECESSOR_POLL_S)
 
     async def _wait_for_change(self, sessions) -> None:
         due = self.next_due(datetime.now(UTC))
