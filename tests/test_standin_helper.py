@@ -9,31 +9,23 @@ import shutil
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 import pytest
 import uvicorn
 from public_copy import shipped
 from test_helpers import SAMPLES
 from test_standin import LEG, WORK, complete, example
+from test_standin import questions as listed
 from test_web import _client
 
-from agentdeck.helpers import RESTING, TROUBLE, Circle
 from agentdeck.models import InjectResult
-from agentdeck.question_answer_store import Advice
-from agentdeck.standin import LEFT, big_choice
-from agentdeck.step_questions import question_key
-from agentdeck.web import standin as ui
+from agentdeck.standin import big_choice
 from agentdeck.work_controller.store import Refused, WorkStore
 
 
 def away(app, minutes=60):
     app.state.draft_start = 0.0
     app.state.app_state.last_operator_input_at = datetime.now(UTC) - timedelta(minutes=minutes)
-
-
-async def listed(client):
-    return (await client.get("/api/standin/questions")).json()["boxes"]
 
 
 async def answer(client, box_id, *replies, mark="small", note="Not from the owner."):
@@ -53,7 +45,7 @@ def actions(j):
 @pytest.mark.parametrize("finished", [False, True])
 @pytest.mark.parametrize("mark", ["small", "bigger", "draft"])
 async def test_one_answer_is_sent_once_with_its_mark(tmp_path, monkeypatch, mark, finished):
-    app, j, boxes, _, send = example(tmp_path, monkeypatch)
+    app, j, boxes, send = example(tmp_path, monkeypatch)
     if finished:
         complete(j, boxes)
     away(app)
@@ -66,21 +58,17 @@ async def test_one_answer_is_sent_once_with_its_mark(tmp_path, monkeypatch, mark
         # The box still shows for a moment, but takes nothing more.
         assert await listed(client) == []
         assert (await answer(client, box["id"])).status_code == 409
-        page = (await client.get("/standin")).text
-        said = "Answered by the stand-in" if mark == "small" else "waits for your Merge"
-        assert said in page or finished
     assert send.call_count == 1
     [(outcome, result)] = actions(j)
     assert outcome == "done" and result["big"] is (mark != "small")
     assert big_choice(j.db, WORK, app.state.config.work_controller) is (mark != "small")
-    assert not j.switch().enabled
 
 
 @pytest.mark.parametrize(
     "case", ["viewing", "draft early", "changed", "missing", "empty", "password", "no such option"]
 )
 async def test_a_refused_answer_sends_and_records_nothing(tmp_path, monkeypatch, case):
-    app, j, boxes, _, send = example(tmp_path, monkeypatch)
+    app, j, boxes, send = example(tmp_path, monkeypatch)
     away(app, 4 if case == "draft early" else 60)
     question = boxes[0].questions[0]
     if case == "missing":
@@ -111,7 +99,7 @@ async def test_a_refused_answer_sends_and_records_nothing(tmp_path, monkeypatch,
 async def test_an_unclear_send_is_never_repeated_and_a_refused_one_may_be(
     tmp_path, monkeypatch, uncertain
 ):
-    app, j, _, _, send = example(tmp_path, monkeypatch)
+    app, j, _, send = example(tmp_path, monkeypatch)
     away(app)
     send.return_value = InjectResult(False, "gone", write_uncertain=uncertain)
     async with _client(app) as client:
@@ -119,7 +107,6 @@ async def test_an_unclear_send_is_never_repeated_and_a_refused_one_may_be(
         first = await answer(client, box["id"], mark="bigger")
         send.return_value = InjectResult(True)
         again = await answer(client, box["id"])
-        assert (await client.get("/standin")).status_code == 200
     if uncertain:
         assert (first.status_code, again.status_code, send.call_count) == (504, 409, 1)
         assert [outcome for outcome, _ in actions(j)] == [None]  # which holds the merge
@@ -130,7 +117,7 @@ async def test_an_unclear_send_is_never_repeated_and_a_refused_one_may_be(
 
 
 async def test_a_box_with_several_questions_goes_whole(tmp_path, monkeypatch):
-    app, _, boxes, _, send = example(tmp_path, monkeypatch)
+    app, _, boxes, send = example(tmp_path, monkeypatch)
     away(app)
     question = boxes[0].questions[0]
     boxes[0] = replace(boxes[0], questions=(question, replace(question, id="r2.0", prompt="And?")))
@@ -142,7 +129,7 @@ async def test_a_box_with_several_questions_goes_whole(tmp_path, monkeypatch):
 
 
 async def test_a_question_left_shows_why_and_stays_open(tmp_path, monkeypatch):
-    app, j, boxes, _, send = example(tmp_path, monkeypatch)
+    app, j, boxes, send = example(tmp_path, monkeypatch)
     away(app)
     question = boxes[0].questions[0]
     boxes[0] = replace(boxes[0], questions=(question, replace(question, id="r2.0", prompt="And?")))
@@ -164,43 +151,10 @@ async def test_a_question_left_shows_why_and_stays_open(tmp_path, monkeypatch):
     assert not send.called and actions(j) == []
 
 
-@pytest.mark.parametrize(
-    ("case", "quiet"),
-    [("open", True), ("late", False), ("left", False), ("epic", False), ("sent", True)]
-    + [("off", False), ("kept by the old one", True)],
-)
-async def test_the_deck_chat_is_quiet_only_while_it_may_answer(tmp_path, monkeypatch, case, quiet):
-    app, j, boxes, _, _ = example(tmp_path, monkeypatch)
-    away(app)
-    now = datetime.now(UTC).timestamp()
-    boxes[0] = replace(boxes[0], asked_at=now - (ui.ANSWERING_S + 1 if case == "late" else 1))
-    chat = app.state.app_state.chat_identity_key(LEG)
-    # One that is off can still show an old trouble.
-    off = case == "off"
-    circle = Circle(ui.HELPER_SLUG, "", "", TROUBLE if off else RESTING, "", None, on=not off)
-    app.state.helpers = SimpleNamespace(circles=(circle,))
-    key = question_key(boxes[0], boxes[0].questions[0])
-    if case in ("left", "epic"):
-        advice = Advice(LEFT if case == "left" else "github_issue:acme/widgets#1", "", "why")
-        j.db.put_question_advice(chat, key, advice)
-    if case == "kept by the old one":
-        [(target, _)] = (await ui.live_threaded(app)).values()
-        j.toggle(0, "claude_code:test")
-        turn = j.reserve(j.switch(), target, boxes[0].asked_at)
-        j.finish(turn, target, [{"owner_only": True}], boxes[0].asked_at)
-        j.toggle(1, "")
-    if case == "sent":
-        async with _client(app) as client:
-            [box] = await listed(client)
-            await answer(client, box["id"])
-    held = await ui.answering(app, {chat: boxes[0].questions[0].prompt}, now)
-    assert (chat in held) is quiet
-
-
 async def test_one_press_settles_only_the_choices_in_the_work_it_was_pressed_on(
     tmp_path, monkeypatch
 ):
-    app, j, boxes, _, _ = example(tmp_path, monkeypatch)
+    app, j, boxes, _ = example(tmp_path, monkeypatch)
     away(app)
     store = WorkStore(j.db.path)
     config = app.state.config.work_controller
@@ -310,7 +264,7 @@ def test_a_draft_wakes_it_only_when_the_owner_has_been_away(tmp_path, monkeypatc
 
 @shipped("docs/helpers/stand-in")
 async def test_the_shipped_commands_speak_to_the_real_routes(tmp_path, monkeypatch):
-    app, _, _, _, send = example(tmp_path, monkeypatch)
+    app, _, _, send = example(tmp_path, monkeypatch)
     away(app)
     folder = tmp_path / "stand-in"
     shutil.copytree(SAMPLES / "stand-in", folder)

@@ -1,14 +1,10 @@
-"""The provider-neutral keyed-worker seam and its at-most-once delivery receipts.
+"""What both providers share about a delivery, and its at-most-once receipts.
 
-``KeyedWorkerHost`` declares the small interface both provider adapters expose to
-the persistent runtime, so the neutral control path is typed rather than ``Any``
-and the two adapters cannot silently drift apart.
-
-The persistent runtime guarantees each keyed-worker delivery is applied at most
-once, keyed by a stable ``delivery_id`` (AGENTS.md). This module owns that
-guarantee as one value object over a worker's durable receipt dict: it hides the
-fingerprint recipe, the prepared-vs-finalized record shapes, retry-horizon pruning,
-and the uncertain-replay rule behind a narrow interface.
+The runner guarantees each delivery to a worker is applied at most once, keyed by a
+stable ``delivery_id`` (AGENTS.md). This module owns that guarantee as one value object
+over a worker's durable receipt dict: it hides the fingerprint recipe, the
+prepared-vs-finalized record shapes, retry-horizon pruning, and the uncertain-replay rule
+behind a narrow interface.
 
 It WRAPS the durable dict rather than owning it, so the on-disk state format
 (``WorkerRecord.deliveries``, serialized by the host) stays byte-identical across
@@ -19,19 +15,14 @@ caller's to control, since only it knows when the child write happens.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
-
-from ..models import InjectResult
-from .session_roles import SessionRole
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -79,11 +70,6 @@ class DeliverResult:
     reason: str | None = None
     session_id: str | None = None
     provider_write_state: str = "not_started"
-    successor_created: bool = False
-    retryable_same_delivery: bool = False
-    context_maintenance_status: str | None = None
-    context_maintenance_reason: str | None = None
-    context_rollover: bool = False
     delivery_stage: str | None = None
     provider_turn_id: str | None = None
     # The Work and Run the delivery belongs to, as durably recorded on its receipt (#2142).
@@ -175,99 +161,6 @@ class DeliveryCorrelation:
             "run_session_id": session_id,
             "run_delivery_id": delivery_id,
         }
-
-
-@runtime_checkable
-class KeyedWorkerHost(Protocol):
-    """The keyed-worker seam the persistent runtime drives provider-neutrally.
-
-    One host owns the deck's workers for one Provider Account and maps stable
-    opaque keys onto durable sessions. ``ClaudeWorkerHost`` and
-    ``CodexWorkerHost`` both satisfy this; ``WorkerDeliveries``, ``RestartNudges``
-    and the ``/workers/accounts/{provider}/{label}/...`` routes reach a host
-    only through the operations declared here.
-
-    Deliberately narrow. Claude-only lifecycle controls (``interrupt``,
-    ``answer``, ``stop_worker``, ``forget``, ``has_worker``,
-    ``has_live_worker``) and the Codex-only ``thread_changed`` stay off the
-    protocol: each is reached through its own provider-specific route, and a
-    contract only one adapter can keep would be worse than no contract at all.
-
-    ``delegated`` is keyword-only and REQUIRED. It resolves (through
-    ``resolve_session_role``) to the trust level deciding whether a session may
-    spawn sub-agents, so no caller may inherit it from an adapter's own default
-    — the two adapters previously defaulted it to opposite values.
-    """
-
-    async def deliver(
-        self,
-        key: str,
-        message: str,
-        *,
-        cwd: str | None = None,
-        fresh: bool = False,
-        images: list[str] | None = None,
-        model: str | None = None,
-        effort: str | None = None,
-        permission_mode: str | None = None,
-        delivery_id: str | None = None,
-        allow_over_budget: bool = False,
-        require_idle: bool = False,
-        require_active: bool = False,
-        expected_last_result_at: float | None = None,
-        expected_session_id: str | None = None,
-        context_maintenance: bool = False,
-        context_rollover: bool = False,
-        delegated: bool,
-        role: SessionRole | None = None,
-        session_token: str | None = None,
-        command_artifacts: dict[str, Any] | None = None,
-        correlation: DeliveryCorrelation | None = None,
-        automated: bool = False,
-        past_cap: bool = False,
-    ) -> DeliverResult:
-        """Idempotent keyed delivery: steer if live, revive if finished, else spawn.
-
-        ``correlation`` rides on the delivery receipt only (#2142): it changes nothing
-        about what is delivered, to whom, or whether.
-
-        ``automated`` says no person sent this message — a revival, a restart nudge,
-        a job notice — so a host with an account-local cap holds even a person's own
-        chat to it (#3009). ``past_cap`` is a Continue or a New work press
-        (#6022), which starts past the cap whatever its role (#5598). A host with no
-        such cap ignores both.
-        """
-        ...
-
-    def snapshot(self) -> dict[str, Any]:
-        """Normalized worker state for the web side, keyed by worker key."""
-        ...
-
-    async def release_worker(self, key: str) -> DeliverResult:
-        """Terminate and forget a key atomically; safe to retry after success."""
-        ...
-
-    async def park_worker(self, key: str) -> DeliverResult:
-        """End this key's running execution and keep its session; idempotent (#2159)."""
-        ...
-
-    def find_key_by_session(self, session_id: str) -> str | None:
-        """The worker key whose session lineage matches, if any."""
-        ...
-
-    def worker_role(self, key: str) -> SessionRole | None:
-        """The role this key's worker was last delivered under."""
-        ...
-
-    def delivery_receipt(self, key: str, delivery_id: str) -> dict[str, Any] | None:
-        """Read one durable receipt for reconciliation without writing."""
-        ...
-
-    async def resolve_context_delivery(
-        self, key: str, delivery_id: str, choice: str, rationale: str
-    ) -> DeliverResult:
-        """Settle one uncertain context receipt without provider I/O."""
-        ...
 
 
 class DeliveryReceipts:
@@ -424,11 +317,6 @@ class DeliveryReceipts:
         receipt: dict[str, Any], *, include_write_state: bool = True
     ) -> dict[str, Any]:
         fields = (
-            "successor_created",
-            "retryable_same_delivery",
-            "context_maintenance_status",
-            "context_maintenance_reason",
-            "context_rollover",
             "delivery_stage",
             "provider_turn_id",
             "work_id",
@@ -494,33 +382,6 @@ class DeliveryReceipts:
         receipt["at"] = time.time()
         return True
 
-    def identify_turn(
-        self,
-        delivery_id: str | None,
-        fingerprint: str,
-        turn_id: str,
-        *,
-        session_id: str | None = None,
-    ) -> bool:
-        """Record exact provider acceptance before the caller returns it."""
-        if not delivery_id or not turn_id:
-            return False
-        receipt = self._store.get(delivery_id)
-        if (
-            receipt is None
-            or receipt.get("fingerprint") != fingerprint
-            or "delivery_stage" not in receipt
-        ):
-            return False
-        receipt.update(
-            delivery_stage="provider_turn_identified",
-            provider_turn_id=turn_id,
-            at=time.time(),
-        )
-        if session_id is not None:
-            receipt["session_id"] = session_id
-        return True
-
     def finalize(
         self, delivery_id: str | None, fingerprint: str, result: DeliverResult
     ) -> None:
@@ -552,11 +413,6 @@ class DeliveryReceipts:
                 if result.provider_write_state != "not_started"
                 else None
             ),
-            "successor_created": result.successor_created or None,
-            "retryable_same_delivery": result.retryable_same_delivery or None,
-            "context_maintenance_status": result.context_maintenance_status,
-            "context_maintenance_reason": result.context_maintenance_reason,
-            "context_rollover": result.context_rollover or None,
             "provider_turn_id": result.provider_turn_id,
         }
         receipt.update(
@@ -591,46 +447,6 @@ class DeliveryReceipts:
                 latest = (at, delivery_id, correlation, session_id or None)
         return latest[1:] if latest is not None else None
 
-    def resolve(
-        self,
-        delivery_id: str,
-        choice: str,
-        rationale: str,
-        *,
-        session_id: str | None,
-    ) -> DeliverResult:
-        """Audit and settle a staged receipt without touching the provider."""
-        receipt = self._store.get(delivery_id)
-        if receipt is None or not receipt.get("phase_delivery_id"):
-            return DeliverResult(False, "rejected", reason="context_delivery_not_found")
-        previous_choice = receipt.get("resolution_choice")
-        previous_rationale = receipt.get("resolution_rationale")
-        if previous_choice is not None:
-            if previous_choice != choice or previous_rationale != rationale:
-                return DeliverResult(False, "rejected", reason="resolution_conflict")
-            return DeliverResult(True, "resolved", session_id=session_id)
-        if receipt.get("action") or choice not in {
-            "accepted",
-            "not_written",
-            "abandoned",
-        }:
-            return DeliverResult(False, "rejected", reason="resolution_conflict")
-        receipt.update(
-            resolution_choice=choice,
-            resolution_rationale=rationale,
-            resolved_at=time.time(),
-            at=time.time(),
-        )
-        if choice == "accepted":
-            receipt.update(action="accepted", delivery_stage="provider_turn_completed")
-        elif choice == "abandoned":
-            receipt.update(
-                action="rejected", accepted=False, reason="operator_abandoned"
-            )
-        else:
-            receipt["delivery_stage"] = "prepared_before_write"
-        return DeliverResult(True, "resolved", session_id=session_id)
-
     def expire_settled(self) -> None:
         """Drop settled history past the retry horizon, with no delivery in hand."""
         self._prune()
@@ -650,7 +466,6 @@ class DeliveryReceipts:
                 receipt.get("action")
                 and receipt["action"] != "uncertain"
                 and receipt.get("provider_write_state") != "unknown"
-                and not receipt.get("retryable_same_delivery")
                 and now - float(receipt.get("at", 0.0)) > DELIVERY_RETRY_HORIZON_S
             ):
                 self._store.pop(did, None)
@@ -675,219 +490,3 @@ class ReceiptSweep:
         self._next_at = now + RECEIPT_SWEEP_INTERVAL_S
         for receipts in stores:
             receipts.expire_settled()
-
-
-class SessionDeliveryFence:
-    """At-most-once fencing for the writes that reach a session with no worker key.
-
-    A thread or agent the deck started from the dashboard has no keyed worker, so
-    ``KeyedWorkerHost``'s receipt store does not cover it — yet the restart nudge
-    still has to be at-most-once, or one uncertain write becomes a duplicate user
-    message. Every app-server runtime needs exactly that guarantee, so it lives
-    here once and is constructed per provider rather than copied per provider.
-
-    Owns its own durable file (one per provider) and one lock per session, and
-    persists after ``prepare``/``forget``/``finalize`` so a crash inside the
-    write→confirm window replays as ``uncertain`` instead of re-delivering.
-    """
-
-    def __init__(
-        self,
-        path: Path,
-        *,
-        budget_exhausted: Callable[[str, str], bool] | None = None,
-    ) -> None:
-        # Retired in #1497. The argument remains compatible for callers
-        # upgrading independently, but no delivery is refused for spend.
-        del budget_exhausted
-        self._path = path
-        self._accounts: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
-        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
-        self._readable = False
-        self._load()
-
-    def _load(self) -> None:
-        try:
-            raw = json.loads(self._path.read_text())
-        except FileNotFoundError:
-            self._readable = True
-            return
-        except (OSError, ValueError):
-            return
-        accounts = raw.get("accounts") if isinstance(raw, dict) else None
-        if not isinstance(accounts, dict):
-            return
-        self._readable = True
-        for label, sessions in accounts.items():
-            if not isinstance(label, str) or not isinstance(sessions, dict):
-                self._readable = False
-                continue
-            valid = {
-                session_id: receipts
-                for session_id, receipts in sessions.items()
-                if isinstance(session_id, str) and isinstance(receipts, dict)
-            }
-            if len(valid) != len(sessions):
-                self._readable = False
-            if valid:
-                self._accounts[label] = valid
-
-    def receipt(self, label: str, session_id: str, delivery_id: str) -> dict | None:
-        store = self._accounts.get(label, {}).get(session_id, {})
-        if not self._readable or (
-            delivery_id in store and not isinstance(store[delivery_id], dict)
-        ):
-            raise ValueError("unreadable session receipt")
-        return store.get(delivery_id)
-
-    def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"accounts": self._accounts}, indent=1))
-        temporary.replace(self._path)
-
-    async def deliver(
-        self,
-        label: str,
-        session_id: str,
-        message: str,
-        *,
-        images: list[Path],
-        effort: str | None = None,
-        operation: str,
-        delivery_id: str | None,
-        send: Callable[[], Awaitable[InjectResult]],
-    ) -> DeliverResult:
-        """Fence one session-addressed write by its client action id."""
-        action = "queued" if operation == "queue" else "steered"
-        if not delivery_id:
-            result = await send()
-            return DeliverResult(
-                result.accepted,
-                action if result.accepted else "rejected",
-                reason=result.reason,
-                session_id=session_id if result.accepted else result.session_id,
-            )
-
-        fingerprint = DeliveryReceipts.fingerprint(
-            message,
-            cwd=None,
-            fresh=False,
-            images=[str(path) for path in images],
-            model=None,
-            effort=effort,
-            permission_mode=None,
-            target=session_id,
-            operation=operation,
-        )
-        lock = self._locks.setdefault((label, session_id), asyncio.Lock())
-        async with lock:
-            store = self._accounts.setdefault(label, {}).setdefault(session_id, {})
-            receipts = DeliveryReceipts(store)
-            cached = receipts.lookup(
-                delivery_id, fingerprint, live_session_id=session_id
-            )
-            if cached is not None:
-                return cached
-            receipts.prepare(delivery_id, fingerprint, session_id=session_id)
-            self._save()
-            try:
-                result = await send()
-            except Exception:  # the child may have accepted before transport failed
-                return DeliverResult(True, "uncertain", session_id=session_id)
-            if not result.accepted:
-                receipts.forget(delivery_id, write_started=False)
-                self._save()
-                return DeliverResult(
-                    False,
-                    "rejected",
-                    reason=result.reason,
-                    session_id=result.session_id,
-                )
-
-            delivered = DeliverResult(True, action, session_id=session_id)
-            receipts.finalize(delivery_id, fingerprint, delivered)
-            self._save()
-            return delivered
-
-    def _forget_unsent(self, receipts: DeliveryReceipts, delivery_id: str) -> None:
-        """Free an id that wrote nothing. Unsaved, the file keeps it begun at worst: a
-        restart then never sends it, and this process may still retry it."""
-        receipts.forget(delivery_id, write_started=False)
-        try:
-            self._save()
-        except OSError as exc:
-            log.warning("could not save a freed delivery id: %s", exc)
-
-    async def deliver_staged(
-        self,
-        label: str,
-        session_id: str,
-        message: str,
-        *,
-        delivery_id: str,
-        send: Callable[[Callable[[], None]], Awaitable[InjectResult]],
-    ) -> DeliverResult:
-        """Fence one queued write that may wait long before it is written (#5400).
-
-        The receipt stays ``prepared_before_write`` while ``send`` waits, so a restart
-        then leaves the same id free to send. ``send`` calls the arm it is given just
-        before its write may begin; from then on a crash or an exception reads as
-        ``uncertain`` and is never sent again. An exception before the arm wrote
-        nothing, so it is a refusal and the id stays free.
-        """
-        fingerprint = DeliveryReceipts.fingerprint(
-            message,
-            cwd=None,
-            fresh=False,
-            images=[],
-            model=None,
-            effort=None,
-            permission_mode=None,
-            target=session_id,
-            operation="queue",
-        )
-        lock = self._locks.setdefault((label, session_id), asyncio.Lock())
-        async with lock:
-            store = self._accounts.setdefault(label, {}).setdefault(session_id, {})
-            receipts = DeliveryReceipts(store)
-            cached = receipts.lookup(delivery_id, fingerprint, live_session_id=session_id)
-            if cached is not None:
-                return cached
-            receipts.prepare(delivery_id, fingerprint, session_id=session_id)
-            store[delivery_id]["delivery_stage"] = "prepared_before_write"
-            try:
-                self._save()
-            except OSError as exc:
-                # Nothing was sent: free the id here, so the caller can try again.
-                store.pop(delivery_id, None)
-                return DeliverResult(False, "rejected", reason=f"not recorded: {exc}")
-            armed = False
-
-            def arm() -> None:
-                # Armed only once that is on disk; a failed save raises before any write
-                # and leaves the receipt staged, as it is on disk (#5409 review).
-                nonlocal armed
-                receipts.begin_write(delivery_id, fingerprint, session_id=session_id)
-                try:
-                    self._save()
-                except OSError:
-                    store[delivery_id]["delivery_stage"] = "prepared_before_write"
-                    raise
-                armed = True
-
-            try:
-                result = await send(arm)
-            except Exception as exc:
-                if armed:  # the child may have accepted before transport failed
-                    return DeliverResult(True, "uncertain", session_id=session_id)
-                self._forget_unsent(receipts, delivery_id)
-                return DeliverResult(False, "rejected", reason=str(exc))
-            if not result.accepted:
-                # ``send`` returns a refusal only when nothing was taken.
-                self._forget_unsent(receipts, delivery_id)
-                return DeliverResult(False, "rejected", reason=result.reason)
-            delivered = DeliverResult(True, "queued", session_id=session_id)
-            receipts.finalize(delivery_id, fingerprint, delivered)
-            self._save()
-            return delivered

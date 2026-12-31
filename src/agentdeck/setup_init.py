@@ -13,8 +13,8 @@ find out:
 5. a checkout, and a small poller project for the repository (no board, no extensions,
    merged when a person presses Merge), checked with the engine's ``set-up``, and the same
    repository in the config's ``[work_controller]``, which is what starts its agents (#6064);
-6. the deck's systemd units; its services process files the project's issues (#6096). While
-   they are stopped a new deck, or one still on the old core, gets the new core (#6849).
+6. the deck's systemd units; its services process files the project's issues (#6096). A deck
+   that was never moved off the old core is refused first (#6849).
 
 Each step that finds its result already there leaves it alone and says so, so running it
 again after a failure carries on where it stopped. Nothing here keeps or prints the user's
@@ -948,39 +948,29 @@ def share_runtime_settings(units: Path) -> None:
             link.symlink_to(Path("..") / file.parent.name / file.name)
 
 
-def lacks_new_core() -> bool:
-    """Whether the deck's database does not name the new core yet. Raises where setup must stop
-    the deck and may not: in one of its chats, as setup would then end with the chat. On a Mac
-    every run stops it, and nobody would be left to start it again."""
+def check_deck() -> None:
+    """Before anything is stopped: whether this version can run the deck, and whether setup may
+    run here. On a Mac every run stops the deck, and in one of its chats setup would end with
+    the chat, with nobody left to start the deck again."""
     from .config import load_config
-    from .core.ownership import saved_mode
-    from .core.records import NEW
+    from .core.ownership import NotMoved, ready
+    from .db import Db
 
-    lacks = saved_mode(Path(load_config().history.db_path).expanduser()) != NEW
-    # The last one is all that every chat's shell has, a Codex chat's too.
     marks = ("AGENTDECK_SESSION_TOKEN", "AGENTDECK_SESSION_KEY", "AGENTDECK_GH_CONSUMER")
-    if (lacks or sys.platform == "darwin") and any(os.environ.get(name) for name in marks):
+    # The last one is all that every chat's shell has, a Codex chat's too.
+    if sys.platform == "darwin" and any(os.environ.get(name) for name in marks):
         raise SetupError(
             "setup must stop the deck for a moment, and this runs in one of its chats, which would "
             "stop too: run the same command in a terminal outside the deck"
         )
-    return lacks
-
-
-def choose_new_core() -> str:
-    """Choose it, with the old core's chats and waiting messages taken over in the same step.
-    Everything must be stopped. Returns why it was not done, or nothing; then nothing changed."""
-    from .config import load_config
-    from .core.command import main as core
-    from .db import Db
-
+    database = Path(load_config().history.db_path).expanduser()
+    new = not database.exists()
     try:
-        Db(Path(load_config().history.db_path).expanduser()).close()  # makes a new deck's tables
-        if core(["use", "new"]) == 0:
-            return ""
-        return "the deck was not moved to the new core (the lines above say why)"
-    except Exception as exc:  # noqa: BLE001 - whatever it was, the deck must be started again
-        return f"the deck was not moved to the new core: {type(exc).__name__}: {exc}"
+        ready(database)
+    except NotMoved as exc:
+        raise SetupError(str(exc)) from None
+    if new:
+        Db(database).close()  # the tables, which the runner may ask for before the web makes them
 
 
 def step_linger(then: str) -> None:
@@ -1011,19 +1001,13 @@ def _systemctl(*words: str) -> None:
 
 
 def step_services(then: str) -> None:
-    choose = lacks_new_core()
-    trouble = ""
+    check_deck()
     if sys.platform == "darwin":
         from . import launchd
 
         home = Path.home()
         jobs = launchd.deck_jobs(REPO, home)
-        if choose:
-            trouble = "; ".join(launchd.stop(jobs)) or choose_new_core()
-        failures = launchd.install(jobs, home)
-        if trouble:
-            failures.insert(0, trouble)
-        if failures:
+        if failures := launchd.install(jobs, home):
             raise SetupError("; ".join(failures))
         _say("✓ the deck is running as launchd agents.")
         return
@@ -1036,20 +1020,10 @@ def step_services(then: str) -> None:
     write_path_dropins(units, Path.home())
     share_runtime_settings(units)
     _systemctl("daemon-reload")
-    if choose:
-        # In one command, and with the socket: a page request would start the web, and that the
-        # runtime, in the middle.
-        try:
-            _systemctl("stop", *DECK_UNITS)
-            trouble = choose_new_core()
-        except SetupError as exc:
-            trouble = str(exc)
     # A rerun on a running deck: these read their settings and code at start. The runtime is
     # left alone, as restarting it could stop the queued commands it runs.
     _systemctl("try-restart", "agentdeck-runner", "agentdeck-services", "agentdeck")
     _systemctl("enable", "--now", *DECK_UNITS)
-    if trouble:
-        raise SetupError(trouble)
     _say("✓ the deck is running.")
     step_linger(then)
 

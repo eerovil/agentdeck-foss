@@ -222,10 +222,6 @@ async def test_the_deck_reports_the_working_leg_as_the_chats_current_one(tmp_pat
     # through the published chat URL and what every control write resolves.
     assert state.chat_current_session_key(QUIET_KEY) == WORKING_KEY
     assert state.current_session_for_chat(chat).key == WORKING_KEY
-    assert (
-        state.current_leg_for_published_url(f"http://deck/chats/{chat.chat_id}")
-        == WORKING_KEY
-    )
     row = state.session_presentation().top_level[0]
     assert row.chat_account_keys == ("claude_code:main", "claude_code:alt")
     async with _client(app) as client:

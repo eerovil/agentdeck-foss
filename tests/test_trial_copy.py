@@ -13,8 +13,6 @@ from pathlib import Path
 import pytest
 
 from agentdeck.config import AppConfig
-from agentdeck.core.command import _report
-from agentdeck.core.importing import gather
 from agentdeck.staging import config_paths
 
 
@@ -96,7 +94,6 @@ def test_the_new_cores_copy_has_only_an_account_of_its_own_and_a_model_on_this_c
     assert ran.stdout == "it runs\n"
     chats = trial_copy.core_chats(folder)
     assert [chat["key"] for chat in chats] == list(trial_copy.CORE_CHATS)
-    assert _report(gather(copy)) == 0, "agentdeck core use new takes them all over"
 
 
 def test_the_stand_in_model_reads_only_what_the_person_wrote():

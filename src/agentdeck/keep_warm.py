@@ -159,10 +159,10 @@ def at_limit(usage: Any, cache_dir: Path | None = None) -> bool:
 def has_pending(status: Any) -> bool:
     """Whether a chat's message queue holds anything still on its way.
 
-    A queue's status keeps its finished rows too, so a chat that was ever sent a message
-    has items for good: only a pending one says a message is coming.
+    Its status lists only messages the agent has not read, so any row is one on its way or
+    one that the person still has to deal with.
     """
-    return any(item.is_pending for item in getattr(status, "items", None) or ())
+    return bool(getattr(status, "items", None))
 
 
 class KeepWarmService:

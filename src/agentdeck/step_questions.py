@@ -171,10 +171,8 @@ async def admit(db: Any, chat_id: str, claims: dict[str, NewClaim], *, board_id:
     return gate
 
 
-def advice_for(
-    db: Any, chat_id: str, interaction: PendingInteraction | None, *, leg: str = ""
-) -> dict[str, Advice]:
-    """The epic's picks for the box's questions, by question id; none on a failed read."""
+def advice_for(db: Any, chat_id: str, interaction: PendingInteraction | None) -> dict[str, Advice]:
+    """The epic's picks, and what the stand-in left, by question id; none on a failed read."""
     if interaction is None or interaction.kind != "question" or db is None:
         return {}
     keys = {question_key(interaction, q): q.id for q in interaction.questions}
@@ -183,16 +181,7 @@ def advice_for(
     except Exception:  # noqa: BLE001 - a pick unread is a pick not shown
         log.debug("question advice read failed", exc_info=True)
         return {}
-    result = {keys[key]: advice for key, advice in held.items()}
-    if leg and hasattr(db, "_query_or_raise"):
-        from .standin import suggestions
-
-        try:
-            for qid, advice in suggestions(db, chat_id, leg, interaction):
-                result.setdefault(qid, Advice("standin", advice["reply"], advice["reason"]))
-        except sqlite3.Error:
-            log.debug("stand-in unavailable")
-    return result
+    return {keys[key]: advice for key, advice in held.items()}
 
 
 @dataclass(frozen=True)
@@ -351,7 +340,7 @@ def _open_questions(
             if any(q.secret for q in interaction.questions):
                 out.append(StepQuestion(name, title, href, SECRET_PROMPT))
             elif eligible(app, target, interaction, projection):
-                picks = advice_for(db, state.chat_identity_key(leg.key), interaction, leg=leg.key)
+                picks = advice_for(db, state.chat_identity_key(leg.key), interaction)
                 out.append(
                     StepQuestion(
                         name, title, href, "", target, interaction, tuple(sorted(picks.items()))
@@ -377,6 +366,6 @@ def view_parts(app: Any, session: Any, interaction: PendingInteraction | None, w
     db = getattr(app.state, "db", None)
     chat_id = state.chat_identity_key(session.key) if state is not None else session.key
     return {
-        "advice": tuple(sorted(advice_for(db, chat_id, interaction, leg=session.key).items())),
+        "advice": tuple(sorted(advice_for(db, chat_id, interaction).items())),
         "step_questions": for_keeper(app, session, watch),
     }

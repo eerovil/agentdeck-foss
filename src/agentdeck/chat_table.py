@@ -119,7 +119,7 @@ class _Picture:
 class ChatTable:
     """``readings`` by account key; make them with ``recent=RECENT`` and ``newest=NEWEST``.
 
-    ``core`` when the new core is the chosen one: today's says nothing here. ``follow`` runs
+    ``core`` is what the runner saved of the chats. ``follow`` runs
     for as long as the program does. Nothing is known before ``ready``."""
 
     def __init__(

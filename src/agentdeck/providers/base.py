@@ -34,7 +34,6 @@ from ..models import (
 
 if TYPE_CHECKING:
     from ..events import EventBus
-    from ..rule_teller import RuledChat
     from ..state import AppState
 
 
@@ -62,21 +61,6 @@ def sum_token_totals(items) -> TokenTotals:
 #: 404 so the reader is told the fix rather than left guessing at an outage.
 RUNTIME_UNIT = "agentdeck-codex.service"
 WEB_UNIT = "agentdeck.service"
-
-
-def unknown_account_detail(provider_name: str, label: str, known: Iterable[str]) -> str:
-    """404 detail for a runtime asked about an account label it does not have.
-
-    The account list is built once per process (``app.py`` and ``Collector``),
-    while the runtime addresses workers and bridges by ``{provider}/{label}``.
-    Renaming a label in ``config.toml`` and restarting only one service splits
-    that namespace, and a bare "unknown account" reads as a runtime outage — so
-    the detail names the labels this runtime *does* know and the fix (#788)."""
-    return (
-        f"unknown {provider_name} account {label!r}; this runtime knows "
-        f"{sorted(known)} — after renaming an account label, restart both "
-        f"{WEB_UNIT} and {RUNTIME_UNIT}"
-    )
 
 
 def log_runtime_account_split(log, provider_name: str, account_key: str, exc: object) -> bool:
@@ -164,17 +148,6 @@ class BackgroundCommand:
     description: str = ""
     command: str = ""
     started_at: datetime | None = None
-
-
-@dataclass(frozen=True)
-class ContextObservation:
-    """One provider-versioned context reading for an exact keyed worker leg."""
-
-    worker_key: str
-    source_session_id: str
-    tokens: int
-    observed_at: datetime
-    source_version: int
 
 
 class SessionProvider(ABC):
@@ -311,12 +284,6 @@ class SessionProvider(ABC):
         """
         return None
 
-    async def context_observations(
-        self, account: Account, sessions: Iterable[Session]
-    ) -> tuple[ContextObservation, ...]:
-        """Current context readings whose keyed-worker mapping is exact."""
-        return ()
-
     def use_transcript(self, account: Account, session: Session) -> Path | None:
         """The file ``chat_use`` can read this chat's model calls from (#4163).
 
@@ -382,24 +349,10 @@ class SessionProvider(ABC):
         """
         return None
 
-    def ruled_chat(self, account: Account, session: Session) -> RuledChat | None:
-        """How to tell which rules the chat holds, or None when unknown or when its rules are
-        not told with messages (#6674)."""
-        return None
-
     async def transcript_cursor(self, account: Account, session: Session) -> tuple[int, int]:
         """Current end-of-transcript cursor ``(byte_offset, seq)`` — the point a
         live tail should start from so it streams only subsequent events."""
         return (0, 0)
-
-    def transcript_at_end(self, account: Account, session: Session, offset: int) -> bool:
-        """A stalled tail alone cannot distinguish EOF from a failed or partial read."""
-        path = self._transcript_path(account, session)
-        if path is None or path.stat().st_size != offset:
-            return False
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            return not handle.read(1)
 
     async def tail_transcript(
         self,
@@ -547,38 +500,6 @@ class SessionProvider(ABC):
         seq = self.newest_fork_seq(account, session)
         cut = self.fork_ref(account, session, seq) if seq else None
         return (seq, cut) if seq and cut else None
-
-    def rewind_refusal(self, account: Account, session: Session) -> str | None:
-        """Why ``session`` cannot be rolled back to before one of its messages, or None.
-
-        A rollback continues the same session from an earlier line (#3474). Only a
-        provider whose own runtime can do that in place says yes.
-        """
-        return "This kind of chat cannot be rolled back."
-
-    def rewind_floor(self, account: Account, session: Session) -> int:
-        """The line of the first prompt, which a rollback cannot go before; 0 if unknown."""
-        return 0
-
-    def rewind_ref(self, account: Account, session: Session, seq: int) -> str | None:
-        """The provider's name for the point before the prompt on line ``seq``, or None."""
-        return None
-
-    async def rewind(
-        self,
-        account: Account,
-        session: Session,
-        at: str,
-        *,
-        chat_keys: Iterable[str] = (),
-        since: float | None = None,
-    ) -> InjectResult:
-        """Make the session's next turn continue from ``at`` (``rewind_ref``'s answer).
-
-        With ``since``, the same call cancels, unannounced, the jobs any of ``chat_keys``
-        submitted from then on: the agent no longer remembers asking for them.
-        """
-        return InjectResult(False, "this kind of chat cannot be rolled back")
 
     async def inject(
         self,

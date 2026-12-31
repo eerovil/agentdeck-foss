@@ -43,7 +43,6 @@ CODEX_SWITCHES = {
 NEEDS_YOU_AFTER_S = 300.0
 # What this version writes. A runner leaves rows of a higher number alone.
 FORMAT = 1
-OLD, NEW = "old", "new"
 SET_ASIDE = "Its program still runs, but the deck has no way to it."
 
 _PROVIDER_IDS = uuid.UUID("5b0d3f0e-6e1c-4a55-9c4e-1f7a3f6a6692")
@@ -291,19 +290,11 @@ def chat_by_id(saver: Saver, chat_id: str) -> Chat | None:
     return next(iter(chats(saver, "id = ?", (chat_id,))), None)
 
 
-def mode(saver: Saver) -> str:
-    """Which core may own the agents. A failed read raises: then neither may."""
-    rows = saver.read("SELECT mode FROM core_mode")
-    chosen = rows[0][0] if rows else OLD
-    if chosen not in (OLD, NEW):
-        raise ValueError(f"unknown choice of core: {chosen!r}")
-    return chosen
-
-
-def choose_mode(chosen: str) -> Step:
-    return Step(
-        (Statement("INSERT OR REPLACE INTO core_mode VALUES (0, ?)", (chosen,), 1),), durable=True
-    )
+# This core is the one the deck is on. There was another before it, and an earlier version still
+# asks which one.
+CHOOSE = Step(
+    (Statement("INSERT OR REPLACE INTO core_mode VALUES (0, 'new')", (), 1),), durable=True
+)
 
 
 def provider_id(send_id: str) -> str:

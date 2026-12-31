@@ -1,7 +1,7 @@
-/* The helpers' use and limits (#6496, `helpers.html`), in the stand-in page's look. */
+/* The helpers' use and limits (#6496, `helpers.html`). */
 .hu-row { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 14px; scroll-margin-top: 60px; }
 .hu-row:target { border-color: var(--remote); }
-:scope .hu-row h2 { display: flex; gap: 8px; align-items: baseline; margin: 0; color: inherit; font-size: 16px; }
+:scope .hu-row h2 { display: flex; gap: 8px; align-items: baseline; margin: 0; font-size: 16px; font-weight: 600; }
 .hu-row h2 b { margin-left: auto; }
 .hu-row label { display: flex; gap: 12px; align-items: center; justify-content: space-between; line-height: 1.3; }
 :scope .hu-row select { flex: none; width: auto; max-width: 60%; margin: 4px 0; padding: 0 8px; }

@@ -1,7 +1,6 @@
 """The rules a chat lacks, put in front of its next message (#6674), for the runner.
 
-``rule_teller`` works them out. This gives it the chat as the core knows it, and keeps the rows in
-the table that today's core uses, so a switch between the cores tells no rule twice.
+``rule_teller`` works them out. This gives it the chat as the core knows it.
 """
 
 from __future__ import annotations

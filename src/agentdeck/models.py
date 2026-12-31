@@ -58,7 +58,6 @@ SNAPSHOT_CAPABILITIES_KEY = "snapshot_capabilities"
 # produced any output. Without it there is no way to measure silence at all, so a reader
 # that treats its absence as silence would revive a working worker (#1400, #1402).
 SNAPSHOT_ACTIVITY_CLOCK = "activity_clock"
-SNAPSHOT_CONTEXT_MANAGEMENT_V1 = "context_management_v1"
 # The runtime can start a new session as a copy of another one cut at a chosen point
 # (#2485). A web process sending a fork to a runtime without it would get a fresh chat
 # with none of the history it asked for, so the deck offers a side chat only when the
@@ -88,10 +87,6 @@ SNAPSHOT_DECK_ROLE_V1 = "deck_role_v1"
 # The runtime knows the ``reviewer`` role (#6669); one without it starts a plain primary chat.
 SNAPSHOT_REVIEWER_ROLE_V1 = "reviewer_role_v1"
 ROLE_CAPABILITIES = {"deck": SNAPSHOT_DECK_ROLE_V1, "reviewer": SNAPSHOT_REVIEWER_ROLE_V1}
-# The runtime can roll an idle chat back to before one of its messages, in place (#3474):
-# it ends the process and resumes the next turn at the line before that message. A web
-# process asking a runtime without it would hide the messages while the agent kept them.
-SNAPSHOT_REWIND_V1 = "rewind_v1"
 # The runtime resumes an idle chat whose working directory is gone in the repository that
 # held it, keeping the same conversation (#2524). A web process sending into such a chat
 # through a runtime without it would wake a CLI in a directory that no longer exists and
@@ -303,8 +298,6 @@ class Capability(StrEnum):
     BYPASS_PERMISSIONS = "bypass_permissions"
     # The chat's next turns can be moved to another model in place (#5721).
     MODEL_SWITCH = "model_switch"
-    CONTEXT_COMPACT = "context_compact"
-    CONTEXT_ROLLOVER = "context_rollover"
     # The owning runtime resumes this chat in its repository when its own directory is
     # gone (#2524), so a gone directory does not stop a person answering it.
     RESUME_ELSEWHERE = "resume_elsewhere"
@@ -324,8 +317,6 @@ CONTROL_CAPABILITIES = frozenset(
         Capability.PERMISSION_PROMPTS,
         Capability.BYPASS_PERMISSIONS,
         Capability.MODEL_SWITCH,
-        Capability.CONTEXT_COMPACT,
-        Capability.CONTEXT_ROLLOVER,
         Capability.RESUME_ELSEWHERE,
     }
 )
@@ -569,14 +560,11 @@ class Session:
     # words, else "" (#5358). Today a Codex model the account cannot use: every turn of the
     # chat fails the same way, so asking it for a next step cannot help.
     turn_refusal: str = ""
-    # The chat's process died with its turn still open — a runtime restart or crash cut it
-    # off — and nothing has run since (#3008). The runtime's revival answers it; until then,
-    # or when the revival is refused, the turn neither ended nor failed on its own.
+    # The chat's process died with its turn still open — a restart or crash cut it off — and
+    # nothing has run since (#3008): the turn neither ended nor failed on its own.
     turn_cut_off: bool = False
-    # When that turn was last fed, and whether the runtime still owes it a revival: it
-    # revives only at its own boot, so a worker that died alone is owed none (#3008).
+    # When that turn was last fed.
     turn_cut_off_at: datetime | None = None
-    revival_due: bool = False
     # A provider-declared instant when this failed turn can be retried automatically. None
     # means either that the failure was not quota exhaustion or that no trustworthy boundary
     # was supplied. Provider adapters normalize this; views never parse provider prose.
@@ -907,21 +895,6 @@ class InjectResult:
             write_uncertain=data.get("action") == "uncertain"
             or data.get("provider_write_state") in {"started", "unknown"},
         )
-
-    def to_wire(self) -> dict:
-        """The wire envelope a runtime endpoint sends back. ``transcript_expected``
-        is intentionally web-side only and never crosses the socket. A write that may
-        have reached the agent says so as ``action: uncertain``, which ``from_wire``
-        reads back, so the web never takes it for a refusal that wrote nothing."""
-        wire = {
-            "accepted": self.accepted,
-            "reason": self.reason,
-            "session_id": self.session_id,
-        }
-        if self.write_uncertain:
-            wire["action"] = "uncertain"
-        return wire
-
 
 @dataclass(frozen=True)
 class InteractionOption:

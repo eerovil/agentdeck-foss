@@ -31,20 +31,10 @@ from .models import Account, Session, TranscriptDetail
 #: leg-0 identity is indistinguishable from the bare seq it used to be.
 LEG_SEPARATOR = "."
 
-#: The "no rollover reasons known" default. A shared read-only mapping, so a
+#: The "no reasons known" default. A shared read-only mapping, so a
 #: caller that has none — a test, or a deck with no database — costs nothing
 #: and cannot be handed a default that another call could mutate.
 MAPPING_PROXY_EMPTY: Mapping[str, str] = MappingProxyType({})
-
-#: Plain words for each reason ``context_policy`` records against a rollover.
-#: A reason with no entry — a newer one this deck has not learned yet — falls
-#: back to saying only that the chat rolled over, which is still true.
-ROLLOVER_WORDS: Mapping[str, str] = MappingProxyType({
-    "threshold": "the context window had filled up",
-    "new_generation": "new work arrived on a full context window",
-    "compact_failed": "compacting the context failed",
-    "compact_insufficient": "compacting the context did not free enough",
-})
 
 
 def chat_event_id(leg_index: int, seq: int) -> str:
@@ -100,11 +90,8 @@ class LegSwitch:
     from_provider_id: str
     to_account_label: str | None
     to_provider_id: str
-    #: Why context management moved the chat here, from the successor leg's
-    #: frozen delivery row. ``None`` for every seam that was not a rollover.
-    #: A rollover can leave and arrive on the *same* account, where the row
-    #: would otherwise read as "continued on another account" — which is not
-    #: what happened (#1667).
+    #: Why the deck itself began a fresh session here: ``IDLE_RESET``, the deck chat's own
+    #: reset after an idle hour (#3403). ``None`` for every other seam.
     reason: str | None = None
 
     @property
@@ -116,32 +103,8 @@ class LegSwitch:
         return self.from_provider_id != self.to_provider_id
 
     @property
-    def is_rollover(self) -> bool:
-        return self.reason is not None
-
-    @property
     def is_fresh_start(self) -> bool:
-        """The deck chat's own reset after an idle hour (#3403), not context management."""
         return self.reason == IDLE_RESET
-
-    @property
-    def rollover_label(self) -> str:
-        return "fresh start" if self.is_fresh_start else "context rollover"
-
-    @property
-    def rollover_words(self) -> str:
-        """What to say the rollover was, in words a reader has not had to learn."""
-        if self.is_fresh_start:
-            return (
-                "fresh start — no message for an hour, so the deck chat continued in a "
-                "fresh session with a clean context"
-            )
-        explained = ROLLOVER_WORDS.get(self.reason or "")
-        return (
-            f"context rollover — {explained}, so the chat continued in a fresh session"
-            if explained
-            else "context rollover — the chat continued in a fresh session"
-        )
 
 
 @dataclass(frozen=True)
@@ -244,13 +207,13 @@ def _switch_after(
     resolved: list[_ResolvedLeg],
     position: int,
     account_labels: dict[str, str],
-    rollover_reasons: Mapping[str, str] = MAPPING_PROXY_EMPTY,
+    fresh_starts: Mapping[str, str] = MAPPING_PROXY_EMPTY,
 ) -> LegSwitch | None:
     """How this chat left the leg at ``position``, if it left it at all."""
     if position + 1 >= len(resolved):
         return None
     return _switch_between(
-        resolved[position], resolved[position + 1], account_labels, rollover_reasons
+        resolved[position], resolved[position + 1], account_labels, fresh_starts
     )
 
 
@@ -258,7 +221,7 @@ def _switch_between(
     leaving: _ResolvedLeg,
     arriving: _ResolvedLeg,
     account_labels: dict[str, str],
-    rollover_reasons: Mapping[str, str] = MAPPING_PROXY_EMPTY,
+    fresh_starts: Mapping[str, str] = MAPPING_PROXY_EMPTY,
 ) -> LegSwitch:
     return LegSwitch(
         to_index=arriving.index,
@@ -266,9 +229,7 @@ def _switch_between(
         from_provider_id=leaving.account.provider_id,
         to_account_label=account_labels.get(arriving.account.key),
         to_provider_id=arriving.account.provider_id,
-        # Keyed on the leg being *arrived at*: a rollover's delivery row names
-        # the successor it created, and that is the boundary being drawn here.
-        reason=rollover_reasons.get(arriving.session.key),
+        reason=fresh_starts.get(arriving.session.key),
     )
 
 
@@ -280,7 +241,7 @@ def switch_into_leg(
     accounts_by_key: dict[str, Account],
     account_labels: dict[str, str],
     from_leg_index: int | None = None,
-    rollover_reasons: Mapping[str, str] = MAPPING_PROXY_EMPTY,
+    fresh_starts: Mapping[str, str] = MAPPING_PROXY_EMPTY,
 ) -> LegSwitch | None:
     """The seam that belongs directly *above* leg ``leg_index``'s first event.
 
@@ -318,7 +279,7 @@ def switch_into_leg(
         if leaving is None or leaving == position:
             return None
     return _switch_between(
-        resolved[leaving], resolved[position], account_labels, rollover_reasons
+        resolved[leaving], resolved[position], account_labels, fresh_starts
     )
 
 
@@ -331,7 +292,7 @@ async def load_chat_transcript(
     providers,
     account_labels: dict[str, str],
     window: int,
-    rollover_reasons: Mapping[str, str] = MAPPING_PROXY_EMPTY,
+    fresh_starts: Mapping[str, str] = MAPPING_PROXY_EMPTY,
 ) -> ChatTranscript:
     """Load one continuous window ending at the current leg's newest event.
 
@@ -360,7 +321,7 @@ async def load_chat_transcript(
                 detail=detail,
                 is_current=resolved_leg.session.key == current_session_key,
                 switch=_switch_after(
-                    resolved, position, account_labels, rollover_reasons
+                    resolved, position, account_labels, fresh_starts
                 ),
             )
         )
@@ -385,4 +346,3 @@ async def load_chat_transcript(
     return ChatTranscript(
         legs=tuple(legs), current=current, earlier_before=earlier_before
     )
-

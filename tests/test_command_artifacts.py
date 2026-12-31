@@ -20,7 +20,6 @@ from agentdeck.command_artifacts import (
     ACCOUNT_KEY_ENV,
     CONTEXT_DIR_ENV,
     SESSION_TOKEN_ENV,
-    UNCOVERED_SUMMARY_LIMIT,
     ArtifactError,
     ArtifactStore,
     context_identity_from_environment,
@@ -836,146 +835,11 @@ def _capture_for(store: ArtifactStore, session_key: str, *, stdout: bytes = b"ok
     )
 
 
-def test_coverage_index_totals_every_chat_exactly_as_the_per_chat_read(tmp_path):
-    store = ArtifactStore(tmp_path)
-    for _ in range(3):
-        _capture_for(store, "codex:main:session-1")
-    _capture_for(store, "codex:main:session-2")
+def test_generated_capture_hooks_only_run_before_and_after_bash():
+    from agentdeck.command_artifacts import hook_groups, hook_script
 
-    index = store.coverage_index()
-
-    assert index.bytes_for("codex:main:session-1") == store.model_visible_bytes(
-        "codex:main:session-1"
-    )
-    assert index.bytes_for("codex:main:session-2") == store.model_visible_bytes(
-        "codex:main:session-2"
-    )
-    assert index.bytes_for("codex:main:session-1") > 0
-    assert index.bytes_for("codex:main:never-ran") == 0
-
-
-def test_coverage_index_honours_the_since_cut(tmp_path):
-    store = ArtifactStore(tmp_path)
-    _capture_for(store, "codex:main:session-1")
-
-    future = datetime.now(UTC) + timedelta(hours=1)
-
-    assert store.coverage_index().bytes_for("codex:main:session-1") > 0
-    assert store.coverage_index(since=future).bytes_for("codex:main:session-1") == 0
-    assert store.model_visible_bytes("codex:main:session-1", since=future) == 0
-
-
-def test_coverage_index_reports_uncovered_rows_per_chat(tmp_path):
-    store = ArtifactStore(tmp_path)
-    for session_key in ("codex:main:session-1", "codex:main:session-2"):
-        store.observe_uncovered(
-            {
-                "session_key": session_key,
-                "worker_key": "eerovil/agentdeck#1553",
-                "policy": {"phase": "execute"},
-            },
-            "sleep 1 & wait",
-            "background_shell",
-        )
-
-    index = store.coverage_index()
-
-    assert index.uncovered_for("codex:main:session-1") == store.uncovered_summary(
-        "codex:main:session-1"
-    )
-    assert index.uncovered_for("codex:main:session-1")[0]["reason"] == "background_shell"
-    assert index.uncovered_for("codex:main:session-2")[0]["reason"] == "background_shell"
-    assert index.uncovered_for("codex:main:session-3") == []
-
-
-def test_coverage_index_caps_uncovered_rows_per_chat(tmp_path):
-    store = ArtifactStore(tmp_path)
-    for _ in range(UNCOVERED_SUMMARY_LIMIT + 5):
-        store.observe_uncovered(
-            {
-                "session_key": "codex:main:session-1",
-                "worker_key": "eerovil/agentdeck#1553",
-                "policy": {"phase": "execute"},
-            },
-            "sleep 1 & wait",
-            "background_shell",
-        )
-
-    rows = store.coverage_index().uncovered_for("codex:main:session-1")
-
-    assert len(rows) == UNCOVERED_SUMMARY_LIMIT
-    assert rows == store.uncovered_summary("codex:main:session-1")
-
-
-def test_an_unreadable_ledger_row_condemns_coverage_for_every_chat(tmp_path):
-    store = ArtifactStore(tmp_path)
-    store.observe_uncovered(
-        {
-            "session_key": "codex:main:session-1",
-            "worker_key": "eerovil/agentdeck#1553",
-            "policy": {"phase": "execute"},
-        },
-        "sleep 1 & wait",
-        "background_shell",
-    )
-    with (tmp_path / "uncovered.jsonl").open("a") as handle:
-        handle.write("not json\n")
-
-    index = store.coverage_index()
-
-    for session_key in ("codex:main:session-1", "codex:main:never-ran"):
-        assert index.uncovered_for(session_key) == [
-            {"reason": "unreadable_coverage_ledger", "command_fingerprint": ""}
-        ]
-        assert index.uncovered_for(session_key) == store.uncovered_summary(session_key)
-
-
-def test_coverage_index_ignores_artifacts_captured_outside_enforce_mode(tmp_path):
-    store = ArtifactStore(tmp_path)
-    context = _context(mode="observe")
-    context["session_key"] = "codex:main:session-9"
-    now = datetime.now(UTC)
-    store.capture(
-        context=context,
-        command="printf result",
-        stdout=b"ok\n",
-        stderr=b"",
-        exit_code=0,
-        term_signal=None,
-        timed_out=False,
-        started_at=now,
-        finished_at=now + timedelta(milliseconds=12),
-    )
-
-    assert store.coverage_index().bytes_for("codex:main:session-9") == 0
-    assert store.model_visible_bytes("codex:main:session-9") == 0
-
-
-def test_the_generated_hooks_include_the_approval_cache(tmp_path):
-    """The cache only ever sees a request if Codex is told to run its hook (#1738)."""
-    from agentdeck.command_artifacts import approval_cache_hook_script, hook_groups, hook_script
-
-    groups = hook_groups()
-    assert set(groups) == {"PreToolUse", "PostToolUse", "PermissionRequest"}
-
-    def commands(event):
-        return [handler["command"] for group in groups[event] for handler in group["hooks"]]
-
-    capture, approvals = str(hook_script()), str(approval_cache_hook_script())
-    assert commands("PreToolUse") == [capture]
-    # Both, and in this order: the capture hook must not be displaced by the one
-    # that turns a deferred approval into a grant.
-    assert commands("PostToolUse") == [capture, approvals]
-    assert commands("PermissionRequest") == [approvals]
-
-
-def test_the_hook_overrides_keep_every_handler_for_one_event():
-    """A second `-c` for the same key would replace the first, not add to it."""
-    from agentdeck.command_artifacts import approval_cache_hook_script, hook_script
-    from agentdeck.providers.codex.appserver import _hook_config_overrides
-
-    overrides = _hook_config_overrides()
-    post = next(value for value in overrides if value.startswith("hooks.PostToolUse="))
-    assert str(hook_script()) in post
-    assert str(approval_cache_hook_script()) in post
-    assert any(value.startswith("hooks.PermissionRequest=") for value in overrides)
+    capture = {"type": "command", "command": str(hook_script()), "timeout": 120}
+    assert hook_groups() == {
+        "PreToolUse": [{"matcher": "Bash", "hooks": [capture]}],
+        "PostToolUse": [{"matcher": "Bash", "hooks": [capture]}],
+    }

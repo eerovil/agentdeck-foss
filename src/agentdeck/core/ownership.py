@@ -1,9 +1,7 @@
-"""Only one core owns the agents: the one that holds the lock.
+"""Only one runner owns the agents: the one that holds the lock.
 
-Both cores take the same lock before they join, start, wake or sweep anything, and keep it for
-their whole life; the kernel lets it go when the program ends, however it ends. Which of them
-may run is saved in the database, changed only by a command that holds the lock, and read again
-once the lock is held.
+It takes the lock before it joins, starts, wakes or sweeps anything, and keeps it for its whole
+life; the kernel lets it go when the program ends, however it ends.
 """
 
 from __future__ import annotations
@@ -15,14 +13,10 @@ import sqlite3
 import time
 from pathlib import Path
 
-from ..config import AppConfig
-from .records import NEW, OLD
+from ..saving import Saver
+from . import records
 
 log = logging.getLogger(__name__)
-
-
-class Taken(Exception):
-    """Another program owns the agents."""
 
 
 class AgentsLock:
@@ -33,15 +27,13 @@ class AgentsLock:
         self.path = database.with_name(database.name + ".agents.lock")
         self._file: int | None = None
 
-    def take(self, *, wait: bool) -> None:
+    def take(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                if not wait:
-                    raise Taken(f"another program holds {self.path}") from None
                 log.warning("another program owns the agents; waiting for it to end")
                 started = time.monotonic()
                 fcntl.flock(handle, fcntl.LOCK_EX)
@@ -57,49 +49,54 @@ class AgentsLock:
             self._file = None
 
 
-def saved_mode(database: Path) -> str:
-    """The saved choice, read without making anything: no database or no table is the old core.
-    Any other failure raises, and then nobody may start."""
+# The last version that moves a deck off the old core, in the public copy (#6849).
+MOVER = "commit 2eb8d1bf5d4e of agentdeck-foss (30 December 2026)"
+
+
+class NotMoved(SystemExit):
+    """The deck was never moved off the old core, which this version does not have. Ends the
+    program that meets it, with these words."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This deck still has its chats in the old core, and this version cannot move them. "
+            f"Nothing was changed. Install {MOVER} and run `uv run agentdeck-init` there, with the "
+            "same --login and --repo as before: it moves the chats. After that, install this "
+            "version again."
+        )
+
+
+def moved(database: Path) -> bool:
+    """Whether the deck is on the core. Read without making anything; a failure raises, and
+    then nobody may start."""
     if not database.exists():
-        return OLD
+        return False
     conn = sqlite3.connect(f"{database.absolute().as_uri()}?mode=ro", uri=True, timeout=30.0)
     try:
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'core_mode'").fetchone():
-            return OLD
-        row = conn.execute("SELECT mode FROM core_mode").fetchone()
+        if _has(conn, "core_mode"):
+            row = conn.execute("SELECT mode FROM core_mode").fetchone()
+            if row is not None and row[0] == "new":
+                return True
+        if _has(conn, "chat_legs") and conn.execute("SELECT 1 FROM chat_legs").fetchone():
+            raise NotMoved
     finally:
         conn.close()
-    if row is None or row[0] == OLD:
-        return OLD
-    if row[0] == NEW:
-        return NEW
-    raise ValueError(f"unknown choice of core: {row[0]!r}")
+    return False
 
 
-def own_agents(database: Path, wanted: str) -> AgentsLock | None:
-    """The lock, when ``wanted`` is the core that may run; None when it is the other one."""
-    lock = AgentsLock(database)
-    # Asked first without the lock, so that the core that may not run waits for nobody.
-    while saved_mode(database) == wanted:
-        lock.take(wait=True)
-        try:
-            if saved_mode(database) == wanted:
-                return lock
-        except BaseException:
-            lock.release()
-            raise
-        lock.release()
-    return None
+def _has(conn: sqlite3.Connection, table: str) -> bool:
+    found = conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone()
+    return found is not None
 
 
-def without_agents(config: AppConfig) -> AppConfig:
-    """Today's core for as long as the new one owns the agents: it keeps its other work (jobs,
-    slots, claims) and knows no account, so it can start, join, wake or sweep nobody."""
-    config = config.model_copy(deep=True)
-    config.accounts = []
-    config.claude_workers.enabled = False
-    config.containers.enabled = False
-    # The chats that asked to be woken after a restart are the runner's to wake.
-    path = config.restart_nudge.path
-    config.restart_nudge.file = str(path.with_name(f"{path.name}.none"))
-    return config
+def ready(database: Path) -> None:
+    """Every program's first step. A deck without chats gets the choice written that an earlier
+    version, and a later return to one, asks for; one that was not moved raises ``NotMoved``."""
+    if moved(database):
+        return
+    database.parent.mkdir(parents=True, exist_ok=True)
+    saver = Saver(database, records.FORMS)
+    try:
+        saver.save(records.CHOOSE)
+    finally:
+        saver.close()

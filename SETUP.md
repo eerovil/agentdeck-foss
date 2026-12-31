@@ -101,20 +101,27 @@ everything that is there, adds what a newer version needs and restarts the dashb
 services. Do this also on a deck where **New work** files an issue but no agent starts: decks set
 up before 22 December 2026 have no `[work_controller]` settings, and this adds them.
 
-- The first update to a version from 30 December 2026 or later also moves the deck to its new core,
-  the program `agentdeck-runner` that hands messages to the agents. The chats and the waiting
-  messages come along, and the deck is away for a few seconds. Run this one from a terminal, not
-  from a chat in the deck: it stops the program that such a chat runs under, so there it refuses
-  and says so. Run it when no chat is working. If the move fails, the command says why and the
-  deck goes on as it was.
+- A deck that was last updated before 30 December 2026 has to be moved to the program
+  `agentdeck-runner`, which hands messages to the agents. Commit `2eb8d1bf5d4e` of agentdeck-foss
+  (30 December 2026) does that. A later version does not start on such a deck, changes nothing and
+  says so. Then move the deck first, with the same `--login` and `--repo` as in step 4, and update
+  as above after it:
+
+  ```sh
+  cd ~/agentdeck
+  git checkout 2eb8d1bf5d4e && uv sync
+  uv run agentdeck-init --login <login> [--repo owner/name]
+  git checkout -   # back to the branch, so that `git pull` works again
+  ```
+
 - On Linux the runtime, which runs the queued commands, keeps running its old code. When no
   command is running, restart it with `systemctl --user restart agentdeck-codex`.
 - On a Mac the setup command restarts everything, so always run it from a terminal outside the
   deck; in a deck chat it refuses. It cuts the chats that are working; they are woken
   and go on, but it is kinder to run it when none is.
-- A deck on Linux whose services were linked by hand, without this command, is moved like this, in a
-  terminal outside the deck. If `core use new` refuses, it says why, and the last line starts the
-  deck as it was.
+- A deck on Linux whose services were linked by hand, without this command, is moved in that same
+  version like this, in a terminal outside the deck. If `core use new` refuses, it says why, and
+  the last line starts the deck as it was. After that, update again.
 
   ```sh
   cd ~/agentdeck

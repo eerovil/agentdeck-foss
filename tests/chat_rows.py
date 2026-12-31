@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 from agentdeck.chats import Kind, Refused, Start
+from agentdeck.saving import ANY_NUMBER, Statement, Step
 from agentdeck.state import _reports
 
 
 def save(db, change):
     """What ``change`` of ``Chats`` answers, once saved."""
     return db.saves.put((), change).result()
+
+
+def tie(db, token: str, session_key: str) -> None:
+    """``Db.tie_session``, which may not run on a loop's own thread."""
+    with ThreadPoolExecutor(1) as beside:
+        beside.submit(db.tie_session, token, session_key).result()
+
+
+def rests(app, session_key: str) -> None:
+    """The runner that has contact with this chat says that it rests."""
+    account = session_key.rpartition(":")[0]
+    joined = "INSERT OR REPLACE INTO core_joined (account, alive_at) VALUES (?, ?)"
+    step = Step((Statement(joined, (account, time.time()), ANY_NUMBER),))
+    with ThreadPoolExecutor(1) as beside:
+        beside.submit(app.state.injector.door.saver.save, step).result()
+    with_box(app, session_key)
 
 
 def give_chats(db, keys) -> list:
@@ -65,23 +82,17 @@ def reports(db) -> dict:
 
 
 def with_box(app, session_key):
-    """Let the chat's page write: the new core's table has the chat, resting. No runner runs,
+    """Let the chat's page write: the core's table has the chat, resting. No runner runs,
     so what is sent waits."""
-    from agentdeck.core import records
-    from agentdeck.core.door import Door
-    from agentdeck.saving import Statement, Step
-
-    pages, state = app.state.chat_pages, app.state.app_state
+    door, state = app.state.injector.door, app.state.app_state
     account, _, session = session_key.rpartition(":")
-    pages.door = pages.door or Door(Path(app.state.config.history.db_path))
     chat = state.chat_identity_key(session_key)
-    new_core = Statement("INSERT OR REPLACE INTO core_mode VALUES (0, ?)", (records.NEW,), 1)
     insert = Statement(
         "INSERT INTO core_chats (id, account, worker_key, session, role, known)"
         " VALUES (?, ?, ?, ?, 'primary', 1)",
         (chat, account, f"w-{chat}", session),
         1,
     )
-    with ThreadPoolExecutor(1) as elsewhere:  # a save refuses to hold up a running loop
-        elsewhere.submit(pages.door.saver.save, Step((new_core, insert))).result()
+    with ThreadPoolExecutor(1) as beside:  # a save refuses to hold up a running loop
+        beside.submit(door.saver.save, Step((insert,))).result()
     return app

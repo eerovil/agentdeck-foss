@@ -21,7 +21,6 @@ class Core:
 
     def __init__(self, door: Door) -> None:
         self.door, self.now = door, time.time()
-        door.saver.save(records.choose_mode(records.NEW))
         self.write(
             "INSERT INTO core_chats (id, account, worker_key, session, role, known)"
             " VALUES ('c1', ?, 'w-c1', 's-c1', 'primary', 1)",
@@ -47,7 +46,7 @@ class Core:
         def from_now(at: float | None) -> int | None:
             return None if at is None else round(at - self.now)
 
-        found = waits.of_chat(self.door.saver, chat, self.now + after)
+        found = waits.of_chats(self.door.saver, [chat], self.now + after)[chat]
         assert all(wait.thing for wait in found)
         return [(one.who, one.kind, from_now(one.since), from_now(one.until)) for one in found]
 
@@ -58,7 +57,7 @@ def core(tmp_path):
 
 
 def test_a_resting_chat_waits_for_nothing(core):
-    assert core.waits() == [] and core.door.waits("c1") == []
+    assert core.waits() == [] and core.door.waits(["c1"])["c1"] == []
 
 
 @pytest.mark.parametrize("kind", ["message", "answer", "start", "wake-up"])
@@ -131,7 +130,7 @@ def work_rows(core, after, monkeypatch):
     member = SimpleNamespace(chat_id="c1", direct=True)
     other = SimpleNamespace(chat_id="other", direct=False)
     work = SimpleNamespace(memberships=[member, other, member])
-    return work_view.core_waits(core.door, work)
+    return work_view.core_waits(core.door.waits(["c1"]), work)
 
 
 def test_unknown_delivery_needs_the_person_even_while_working(core, monkeypatch):
@@ -173,17 +172,14 @@ def test_missing_contact_is_an_unnamed_wait(core, monkeypatch):
 
 
 def test_only_direct_chats_add_to_existing_waits_in_new_mode(core, monkeypatch):
-    from types import SimpleNamespace
 
     from test_work_waits import JOB, shown
 
-    from agentdeck.web import work_view
 
     core.sent("waiting")
     (wait,) = work_rows(core, 0, monkeypatch)
     assert wait.who == "deck" and wait.kind == "message"
     assert shown(wait, JOB)[1].waits
-    assert work_view.core_waits(None, SimpleNamespace()) == []
 
 
 async def test_a_send_alone_or_a_silent_runner_refreshes_both_pages(core, monkeypatch):
@@ -203,6 +199,6 @@ async def test_a_send_alone_or_a_silent_runner_refreshes_both_pages(core, monkey
 
     monkeypatch.setattr(core_page, "rings", turns)
     await core_page.watch_waits(
-        core.door, lambda: seen.append([w.who for w in core.door.waits("c1")])
+        core.door, lambda: seen.append([w.who for w in core.door.waits(["c1"])["c1"]])
     )
     assert seen == [[], ["person"], [], ["not known"]]

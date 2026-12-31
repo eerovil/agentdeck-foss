@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from chat_rows import pending_next
+from chat_rows import pending_next, rests, tie
 from message_program import MessageProgram
 from public_copy import shipped
 from test_meta_chat import KEY, _app, _client
@@ -32,7 +32,7 @@ from agentdeck.events import EventBus
 from agentdeck.helper_use import HelperUseMeter, Use
 from agentdeck.models import Account, Capability, InjectResult, Session, SessionStatus
 from agentdeck.providers import PROVIDERS
-from agentdeck.standin import Journal
+from agentdeck.saving import SaveError
 from agentdeck.work_derived import clock
 
 NOW = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
@@ -1010,25 +1010,17 @@ async def test_a_look_is_the_next_leg_of_one_chat_on_any_account(tmp_path, monke
     # Once its chat exists, both legs are one chat.
     new = f"{second}:new"
     state.update_session(Session(new, second, "new", SessionStatus.IDLE, cwd=cwd))
-    await state.session_started(look.token, new)
+    tie(state.budget_db, look.token, new)
     assert state.chat_newest_leg_key(KEY) == new
 
 
 class Conversation:
-    """A helper's chat in the real queue, with the provider faked."""
+    """A helper's chat that the core has contact with, and the real way to send it a message."""
 
     def __init__(self, tmp_path, monkeypatch, idle=59):
         self.app, self.starts, _ = _app(tmp_path, idle_minutes=idle)
         del self.app.state.injector.start  # the real one
-        self.sent = []
-        self.answer = InjectResult(True)
         self.full: set[str] = set()
-
-        async def inject(account, session, message, **kwargs):
-            self.sent.append((session.key, message))
-            if isinstance(self.answer, BaseException):
-                raise self.answer
-            return self.answer
 
         async def answer(account):
             return InjectResult(True)
@@ -1036,10 +1028,13 @@ class Conversation:
         def full(cache, key, **_):
             return ("weekly window at 100%", None) if key in self.full else ("", None)
 
-        monkeypatch.setattr(PROVIDERS["claude_code"], "inject", inject)
         monkeypatch.setattr(self.app.state.injector, "new_start_answer", answer)
         monkeypatch.setattr("agentdeck.poller_engine.github.account_refusal_detail", full)
         self.look = replace(_look(tmp_path / "helpers", "t" * 32, KEY), more="Go on.")
+
+    def sent(self) -> list[str]:
+        chat = self.app.state.app_state.chat_identity_key(KEY)
+        return [send.text for send in self.app.state.injector.door.open_sends(chat)]
 
     async def start(self):
         return await helpers.start_look(self.app, None, self.look)
@@ -1048,63 +1043,45 @@ class Conversation:
 @pytest.mark.parametrize("idle", [59, 61])
 async def test_a_look_within_the_hour_goes_to_the_same_conversation(tmp_path, monkeypatch, idle):
     chat = Conversation(tmp_path, monkeypatch, idle)
+    rests(chat.app, KEY)
     if idle < 60:
         assert await chat.start() == (True, helpers.CONTINUED)
-        assert chat.sent == [(KEY, "Go on.")] and not chat.starts
+        assert chat.sent() == ["Go on."] and not chat.starts
         assert pending_next(chat.app.state.db, KEY) is None
     else:
         assert await chat.start() == (True, "")
-        assert not chat.sent and [start["message"] for start in chat.starts] == ["Study."]
+        assert not chat.sent() and [start["message"] for start in chat.starts] == ["Study."]
 
 
 @pytest.mark.parametrize("why", ["refused", "full", "unknown", "moved on"])
 async def test_a_conversation_that_cannot_go_on_gives_one_clean_look(tmp_path, monkeypatch, why):
     chat = Conversation(tmp_path, monkeypatch)
     state = chat.app.state.app_state
-    if why == "refused":
-        chat.answer = InjectResult(False, "at_capacity")
-    elif why == "full":
+    if why != "refused":  # a chat that the core does not know is
+        rests(chat.app, KEY)
+    if why == "full":
         chat.full = {"claude_code:main"}
     elif why == "unknown":
         chat.look = replace(chat.look, more="")
-    else:
+    elif why == "moved on":
         monkeypatch.setattr(state, "chat_newest_leg_key", lambda key: "claude_code:main:later")
     assert await chat.start() == (True, "")
-    assert len(chat.sent) == (why == "refused")
+    assert not chat.sent()
     ((start),) = chat.starts
     assert start["message"] == "Study." and start["origin"] == "continue"
     if why == "full":
         assert start["account"] == "codex:other"
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        InjectResult(False, "connection lost", write_uncertain=True),
-        InjectResult(True, write_uncertain=True),
-        RuntimeError("the socket broke"),
-    ],
-)
-async def test_an_unclear_send_starts_nothing_else(tmp_path, monkeypatch, answer):
+async def test_an_unclear_send_starts_nothing_else(tmp_path, monkeypatch):
     chat = Conversation(tmp_path, monkeypatch)
-    chat.answer = answer
-    assert await chat.start() == (True, helpers.UNCLEAR)
-    assert len(chat.sent) == 1 and not chat.starts
 
+    def lost(*_args, **_kwargs):
+        raise SaveError("the disk did not answer")
 
-async def test_a_send_that_takes_too_long_counts_as_started(tmp_path, monkeypatch):
-    chat, gate = Conversation(tmp_path, monkeypatch), asyncio.Event()
-
-    async def slow(*args, **kwargs):
-        await gate.wait()
-        return InjectResult(True)
-
-    monkeypatch.setattr(PROVIDERS["claude_code"], "inject", slow)
-    monkeypatch.setattr(helpers, "SEND_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(chat.app.state.injector.door, "send", lost)
     assert await chat.start() == (True, helpers.UNCLEAR)
     assert not chat.starts
-    gate.set()
-    await chat.app.state.injector.wait_for_delivery(KEY)
 
 
 async def test_a_lost_connection_counts_as_started(tmp_path, monkeypatch):
@@ -1260,22 +1237,15 @@ async def test_the_page_shows_everyones_use_and_sets_limits(tmp_path):
     account = next(a for a in app.state.accounts if a.provider_id == "claude_code")
     encoded = re.sub(r"[^a-zA-Z0-9]", "-", str(folder.resolve()))
     _spend(account.root / "projects" / encoded / "one.jsonl", ("m1", 0.1))
-    home = Path(db.path).resolve().parent / "standin"
-    encoded = re.sub(r"[^a-zA-Z0-9]", "-", str(home))
-    path = home / "private" / "projects" / encoded / "s.jsonl"
-    _spend(path, ("h1", 0.1), model="claude-haiku-5-5")
-    journal = Journal(db)
-    journal.toggle(0, account.key)
     async with _client(app) as client:
-        assert "Stand-in" in (await client.get("/helpers")).text  # a deck without helpers
+        assert "All together" in (await client.get("/helpers")).text  # a deck without helpers
         service = app.state.helpers = Deck(root).service
         service._show((_circle("time", chat=KEY),))
         page = (await client.get("/helpers")).text
-        assert "<b>1.7&nbsp;%</b> of one account" in page
-        assert page.index('id="helper-time"') < page.index('id="stand-in"')
+        assert "<b>1.4&nbsp;%</b> of one account" in page
         bad = page[page.index('id="helper-bad"') :].split("</article>")[0]
         assert "helper.toml: name Field required" in bad and "<select" not in bad
-        assert 'value="-10.0" selected' in page and 'value="0.0" selected' in page
+        assert 'value="-10.0" selected' in page
         assert "ran on Codex" not in page
         codex = Account("codex:codex", "codex", "codex", tmp_path / "codex")
         app.state.accounts.append(codex)
@@ -1295,7 +1265,6 @@ async def test_the_page_shows_everyones_use_and_sets_limits(tmp_path):
         service._show((_circle("time"),))
         assert link not in (await client.get(f"/sessions/{KEY}")).text
         assert link in (await client.get("/helpers/time")).text
-        assert "/helpers#stand-in" in (await client.get("/standin")).text
 
         async def post(path, limit, **headers):
             return (await client.post(path, data={"limit": limit}, headers=headers)).status_code
@@ -1303,12 +1272,9 @@ async def test_the_page_shows_everyones_use_and_sets_limits(tmp_path):
         before = (folder / "helper.toml").read_text()
         for wrong in ("nan", "inf", "5000", "soon"):
             assert await post("/helpers/time/limit", wrong) == 422
-            assert await post("/standin/limit", wrong) == 422
         assert await post("/helpers/time/limit", "5", **{"sec-fetch-site": "cross-site"}) == 403
-        assert await post("/standin/limit", "5", **{"sec-fetch-site": "cross-site"}) == 403
         assert await post("/helpers/nobody/limit", "5") == 404
         assert await post("/helpers/bad/limit", "5") == 409
-        assert (folder / "helper.toml").read_text() == before and journal.limit() == 0
+        assert (folder / "helper.toml").read_text() == before
         assert await post("/helpers/time/limit", "-20") == 303
-        assert await post("/standin/limit", "-30") == 303
-        assert helpers.read_helper(folder).settings.limit == -20 and journal.limit() == -30
+        assert helpers.read_helper(folder).settings.limit == -20

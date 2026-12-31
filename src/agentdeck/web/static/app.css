@@ -1919,9 +1919,9 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 
 /* The chats front page (#5763, `chats_front.html`): every Work a row like a messenger's. Its
    rows are `.fr` rows, so a tap, a swipe and the desktop columns work on them. */
-.ch-list, .ch-stars, .ch-bar, .si { --ask: #58a6ff; --run: #3fb950; --try: #a371f7; }
+.ch-list, .ch-stars, .ch-bar { --ask: #58a6ff; --run: #3fb950; --try: #a371f7; }
 @media (prefers-color-scheme: light) {
-  .ch-list, .ch-stars, .ch-bar, .si { --ask: #0b6bcb; --run: #1a7f37; --try: #7c3aed; }
+  .ch-list, .ch-stars, .ch-bar { --ask: #0b6bcb; --run: #1a7f37; --try: #7c3aed; }
 }
 .ch-chips { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding: 6px 0; scrollbar-width: none; }
 .ch-chips::-webkit-scrollbar { display: none; }
@@ -1940,18 +1940,15 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   background: currentColor; animation: ch-blink 1.2s infinite; }
 .ch-typing i:nth-child(2) { animation-delay: .2s; }
 .ch-typing i:nth-child(3) { animation-delay: .4s; }
-/* The stand-in's own page (#6150, `standin.html`). */
+/* The page of the helpers' use (#6496, `helpers.html`). */
 .si { max-width: 720px; margin: 0 auto; padding: 4px 12px 90px; overflow-wrap: anywhere; }
 .si a { color: inherit; }
 .si p { margin: .35rem 0; line-height: 1.45; }
 .si h1 { margin: 0; font-size: 1.15rem; }
-.si h2 { margin: 20px 0 8px; color: var(--muted); font-size: 14px; font-weight: 600; }
 .si .muted { color: var(--muted); font-size: 14px; }
-.si .words { white-space: pre-wrap; }
-.si summary { cursor: pointer; }
-.si button, .si textarea, .si select { box-sizing: border-box; min-height: 44px; border: 1px solid var(--line);
+.si button, .si select { box-sizing: border-box; min-height: 44px; border: 1px solid var(--line);
   border-radius: 12px; background: var(--panel2); color: inherit; font: inherit; }
-.si textarea, .si select { display: block; width: 100%; margin: .4rem 0 .6rem; padding: .6rem; }
+.si select { display: block; width: 100%; margin: .4rem 0 .6rem; padding: .6rem; }
 .si button { padding: 0 16px; font-weight: 600; cursor: pointer; }
 @keyframes ch-blink { 0%, 60%, 100% { opacity: .25; } 30% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .ch-typing i { animation: none; } }

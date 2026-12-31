@@ -1,13 +1,10 @@
-"""Restart nudges: the registry, its consumption on boot, CLI and API (#453).
+"""Restart nudges: the registry, CLI and API (#453). ``test_core_crashes`` has their delivery.
 
 Replaces the per-session ``restart-continue`` marker tests (#20). The detached
 restart trigger itself still lives in ``providers/claude_code/restart.py``.
 """
 
 from __future__ import annotations
-
-import time
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -25,13 +22,11 @@ from agentdeck.providers.claude_code.restart import (
     detect_runtime_unit,
     looks_like_runtime_unit,
 )
-from agentdeck.providers.delivery import DeliverResult
 from agentdeck.restart_nudge import (
     NUDGE_MESSAGE,
     NudgeEntry,
     RestartNudgeRegistry,
 )
-from agentdeck.runtime import create_runtime_app
 
 TTL_S = 3600.0
 
@@ -147,204 +142,6 @@ def test_entry_owns_stable_delivery_identity_and_staleness():
 )
 def test_session_key_parts(session_key, expected):
     assert NudgeEntry(session_key=session_key, registered_at=0.0).parts == expected
-
-
-# --- delivery on runtime boot ---------------------------------------------
-
-
-
-
-def _runtime(
-    tmp_path,
-    *,
-    claude=True,
-    codex=False,
-):
-    accounts = []
-    if claude:
-        accounts.append(
-            AccountConfig(provider="claude_code", label="main", config_dir=str(tmp_path))
-        )
-    if codex:
-        accounts.append(AccountConfig(provider="codex", label="main", config_dir=str(tmp_path)))
-    config = AppConfig.model_validate(
-        {
-            "claude_workers": {"enabled": claude, "state_dir": str(tmp_path)},
-            "keyed_workers": {"state_dir": str(tmp_path)},
-            "restart_nudge": {
-                "file": str(tmp_path / "restart-nudge.json"),
-                "ttl_s": TTL_S,
-            },
-            "history": {"db_path": str(tmp_path / "budgets.db")},
-            "accounts": [account.model_dump() for account in accounts],
-        }
-    )
-    return create_runtime_app(config).state
-
-
-def _claude_host(*, key="issue-1", accepted=True):
-    host = MagicMock()
-    host.find_key_by_session = MagicMock(return_value=key)
-    host.worker_role = MagicMock(return_value=None)
-    host.deliver = AsyncMock(
-        return_value=DeliverResult(
-            accepted,
-            "revived" if accepted else "rejected",
-            reason=None if accepted else "at capacity",
-            session_id="sid-1",
-        )
-    )
-    return host
-
-
-async def test_boot_nudges_a_claude_worker_session_and_clears_the_registry(tmp_path):
-    state = _runtime(tmp_path)
-    host = _claude_host()
-    state.claude_workers.hosts["main"] = host
-    nudges = state.restart_nudges
-    entry = nudges.registry.register("claude_code:main:sid-1")
-
-    await nudges.deliver_all()
-
-    host.deliver.assert_awaited_once()
-    args, kwargs = host.deliver.await_args
-    assert args[0] == "issue-1"
-    assert args[1] == NUDGE_MESSAGE
-    assert kwargs["delivery_id"] == entry.delivery_id
-    assert nudges.registry.entries() == []
-
-
-async def test_boot_queues_a_nudge_onto_an_owned_codex_thread(tmp_path):
-    state = _runtime(tmp_path, claude=False, codex=True)
-    client = MagicMock()
-    client.queue_turn = AsyncMock(
-        return_value=MagicMock(accepted=True, reason=None, session_id="thread-9")
-    )
-    state.runtime.clients["main"] = client
-    nudges = state.restart_nudges
-    nudges.registry.register("codex:main:thread-9")
-
-    await nudges.deliver_all()
-
-    client.queue_turn.assert_awaited_once_with("thread-9", NUDGE_MESSAGE)
-    assert nudges.registry.entries() == []
-
-
-@pytest.mark.parametrize(
-    "session_key,setup",
-    [
-        # Session the runtime has no record of.
-        ("claude_code:main:ghost", "unknown-session"),
-        # Account that is not configured any more.
-        ("claude_code:gone:sid-1", "none"),
-        ("codex:gone:thread-9", "none"),
-        # A provider this deck does not have (Cursor, removed in #2600).
-        ("cursor:main:sid-1", "none"),
-        # Malformed key written by hand.
-        ("sid-only", "none"),
-    ],
-)
-async def test_undeliverable_entries_are_logged_and_cleared(tmp_path, session_key, setup):
-    state = _runtime(tmp_path)
-    if setup == "unknown-session":
-        state.claude_workers.hosts["main"] = _claude_host(key=None)
-    nudges = state.restart_nudges
-    nudges.registry.register(session_key)
-
-    await nudges.deliver_all()  # must not raise
-
-    assert nudges.registry.entries() == []
-
-
-async def test_a_refused_delivery_is_not_retained(tmp_path):
-    state = _runtime(tmp_path)
-    state.claude_workers.hosts["main"] = _claude_host(accepted=False)
-    nudges = state.restart_nudges
-    nudges.registry.register("claude_code:main:sid-1")
-
-    await nudges.deliver_all()
-
-    assert nudges.registry.entries() == []
-
-
-async def test_one_raising_entry_does_not_skip_the_rest(tmp_path):
-    state = _runtime(tmp_path)
-    host = _claude_host()
-    host.deliver = AsyncMock(
-        side_effect=[
-            RuntimeError("worker host exploded"),
-            DeliverResult(True, "revived", session_id="sid-2"),
-        ]
-    )
-    state.claude_workers.hosts["main"] = host
-    nudges = state.restart_nudges
-    nudges.registry.register("claude_code:main:sid-1")
-    nudges.registry.register("claude_code:main:sid-2")
-
-    await nudges.deliver_all()
-
-    assert host.deliver.await_count == 2
-    assert nudges.registry.entries() == []
-
-
-async def test_stale_entry_is_dropped_without_delivery(tmp_path):
-    state = _runtime(tmp_path)
-    host = _claude_host()
-    state.claude_workers.hosts["main"] = host
-    nudges = state.restart_nudges
-    nudges.registry.register("claude_code:main:sid-1", now=time.time() - TTL_S - 60)
-
-    await nudges.deliver_all()
-
-    host.deliver.assert_not_awaited()
-    assert nudges.registry.entries() == []
-
-
-async def test_boot_is_a_quiet_no_op_with_nothing_registered(tmp_path):
-    state = _runtime(tmp_path)
-    await state.restart_nudges.deliver_all()
-
-
-# --- the Secretary desk, nudged without registering (#847) ----------------
-
-
-DESK_SESSION_KEY = "claude_code:main:desk-sid"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-async def test_claude_nudge_is_skipped_when_workers_are_disabled(tmp_path):
-    state = _runtime(tmp_path, claude=False)
-    nudges = state.restart_nudges
-    nudges.registry.register("claude_code:main:sid-1")
-
-    await nudges.deliver_all()
-
-    assert nudges.registry.entries() == []
 
 
 # --- the local API surface ------------------------------------------------
@@ -508,6 +305,7 @@ def test_cli_requires_an_identifiable_session(tmp_path, monkeypatch):
 
 
 def test_cli_refuses_an_ambiguous_claude_account(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENTDECK_ACCOUNT_KEY", raising=False)  # a chat of the deck runs this
     from agentdeck import __main__ as cli
 
     config = AppConfig.model_validate(

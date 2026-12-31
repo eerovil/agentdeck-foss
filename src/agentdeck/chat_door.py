@@ -205,8 +205,6 @@ class ChatDoor:
 def _new_table(config: AppConfig) -> ChatTable:
     # Here, because these load the agent programs' code, which itself loads who asks the door.
     from .chat_table import NEWEST, RECENT, ChatTable
-    from .core.ownership import saved_mode
-    from .core.records import NEW
     from .core_says import CoreRecords
     from .reading import CLAUDE, CODEX, Reading, keep_path
 
@@ -220,6 +218,4 @@ def _new_table(config: AppConfig) -> ChatTable:
             readings[key] = Reading(
                 program, folder, keep_path(database, key), recent=RECENT, newest=NEWEST
             )
-    # The choice only changes while this program is stopped.
-    core = CoreRecords(database) if saved_mode(database) == NEW else None
-    return ChatTable(database, readings, core)
+    return ChatTable(database, readings, CoreRecords(database))

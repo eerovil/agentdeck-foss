@@ -365,8 +365,6 @@ class Background:
                 state.bus.elsewhere = value
             else:
                 setattr(state, name, value)
-        if "session_sent_at" in facts:  # a message is on its way: its chat's card goes
-            self._app.state.assistant.request_refresh()
 
 
 async def run(app: FastAPI, socket: Path) -> int:
@@ -397,6 +395,7 @@ async def run(app: FastAPI, socket: Path) -> int:
 def main(argv: list[str] | None = None) -> None:
     from .app import BACKGROUND, create_app
     from .config import config_path, load_config
+    from .core.ownership import ready
     from .error_reporting import initialize_error_reporting, install_redaction_filter
     from .github_accounts import check_at_start
 
@@ -410,7 +409,9 @@ def main(argv: list[str] | None = None) -> None:
     initialize_error_reporting("web-background")
     check_at_start("web-background")
     os.umask(0o077)
-    app = create_app(load_config(config_path()), BACKGROUND)
+    config = load_config(config_path())
+    ready(Path(config.history.db_path).expanduser())
+    app = create_app(config, BACKGROUND)
     raise SystemExit(asyncio.run(run(app, args.socket)))
 
 

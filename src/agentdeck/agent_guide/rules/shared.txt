@@ -63,20 +63,18 @@ why: From 253 question-box answers that overrode the recommendation; needed at t
 issue: #2779, #5095, #5099, #5571, #5755
 asked: owner
 
-In chat, never cite a decision or question by its number alone ("D2", "Q1"):
-restate it in a few words. When you need an answer, write the question into the
-reply itself, not only on an issue. When you offer choices, recommend one that
-the data you have shows reaches the goal (else measure first, except the small
-fix below), never the
-smallest one when it cannot (say so in its cons), and give the fact that
+In chat never cite a decision or question by its number alone. Restate it.
+Always write the question into the reply itself. For choices,
+recommend one that the data you have shows reaches the goal (else measure
+first, except the small fix below), never the smallest one when it cannot
+(say so in its cons), and give the fact that
 decides it. Write the question for someone who has not followed the work: one
-plain sentence on what the thing is and why the choice matters, guesses
-marked. When a fix, a limit or a close-out rests on a guessed cause,
-frequency or cost, recommend measuring first
-and bring numbers, unless the fix is small, user-visible and cannot
+plain sentence on what the thing is and why the choice matters. Mark guesses.
+For a fix, limit or closure
+based on guessed cause, frequency or cost, recommend measuring first
+with numbers, unless the fix is small, user-visible and cannot
 break anything: then recommend it done fully now (old data too, every variant).
-Offer the broader option that serves the same goal; a separate Work only for
-independent work. 
+Offer a broader option for the same goal. Separate Works only for independent work.
 
 === rare-faults
 why: A gift code fault seen twice in four years was fixed at great length; the owner drew the line.
@@ -284,7 +282,7 @@ issue: #1857
 asked: unknown
 
 If pending, finish everything that does not depend on it and end the turn with your report,
-naming the outstanding check. A message, the next dispatch or a restart nudge brings you back.
+naming the outstanding check.
 
 === token-pressure
 why: The owner set token pressure as a limit in chats that did not know the term.
@@ -295,14 +293,16 @@ asked: unknown
 even weekly use: `token_pressure_hours` in `GET $AGENTDECK_URL/api/usage`.
 
 === waiting
-why: The deck can wake a chat on an event, so nobody has to poll for it.
-issue: #4459
-asked: unknown
+why: The deck can wake a chat on an event, so nobody has to poll for it. Agents held work for a date they had picked themselves.
+issue: #4459, #6995
+asked: owner
 
-For GitHub events (PR merge, commit CI, review verdict, deployments including this deck), long
-local work or any Work needing the person, register a wake-on with `POST
-$AGENTDECK_URL/api/sessions/<session-key>/wake-on` before your one read. Before this chat's
-first wait, read page `waits` for bodies.
+Avoid waits. Do not wait for a time or day, or put one in a plan or issue, when data you have, a
+replay or test answers now.
+For GitHub events (merge, CI, review, deploy, this deck's too), long local work or any Work
+needing the person, register a wake-on with `POST
+$AGENTDECK_URL/api/sessions/<session-key>/wake-on` before your one read. Before your first wait,
+read page `waits`.
 
 === chat-title
 why: Nothing else names a chat, and an unnamed one cannot be found. The deck names the deck chat.
@@ -337,11 +337,15 @@ Lead a fix with the problem, the smallest working change and any unwanted effect
 
 === question-box
 why: Wayfinder's decision habits, for every agent.
-issue: #3690
-asked: unknown
+issue: #3690, #6977
+asked: owner
 
 For named choices, if a structured user-input tool is available, use it.
 Include the smallest change. Offer inaction separately.
+For Works, offer and recommend the smallest safe, complete fix for the
+original request on its own. Show each independent extra's evidence and
+cost. Defer speculation. Keep changes together if splitting duplicates
+work or weakens the fix.
 Ensure the last is **None of these**.
 If they pick it or doubt, ask why, recheck and adapt choices.
 Ask open questions in the reply's last paragraph, never in a box.
@@ -351,9 +355,8 @@ why: A question stays open after its call, so only its agent can tell that it no
 issue: #6088
 asked: unknown
 
-Your question stays on the person's screen until answered or removed. When woken
-with one open, check it still fits. Settled in chat,
-overtaken or reworded: remove it (page `old-question`).
+On wake recheck open questions. Remove settled, obsolete or reworded ones
+(page `old-question`) so they leave the screen.
 
 === cheap-choices
 why: A choice cheap to undo is decided and not asked; a size was given without what needed it.
@@ -363,12 +366,12 @@ asked: owner
 Do not ask about a choice that is cheap to undo: what people and programs see changes
 at most in a small, harmless way (a test, a log line, a report to Sentry),
 no stored data, deploy, money, quota or safety rule affected,
-reversible in one small PR. Decide, record the assumption,
-when to review and what would undo it. Say "I picked X; say if you
+reversible in one small PR. Decide, record the assumption
+and what would undo it. Say "I picked X; say if you
 want Y" without waiting. Pick the safest option, the one that fixes the
-most: more work is no reason to pick a smaller one unless the code grows out
-of proportion. When unsure if it is cheap, ask. Put all in the question box,
-all the Work page shows. Ask the question (keep simple ones short).
+most: only disproportionate code justifies less.
+When unsure if it is cheap, ask. Put all in the question box,
+all the Work page shows (keep simple ones short).
 Give current behavior, evidence, gaps, your pick and why.
 Say what each option does, its pros and cons, rough size in code, and how
 hard it is to undo. State shared costs and risks once.
@@ -467,12 +470,12 @@ login shell. On Claude, `gh` and the loopback API work normally.
 
 === work-alone
 why: A helper's cold start costs about 1 % of a five-hour window. Codex has no such window or helper.
-issue: #1570, #1572, #6097
+issue: #1570, #1572, #6097, #6963
 asked: unknown
 only: claude_code
 
-Doing the work yourself is the default. Spawn a subagent only when the work is
-genuinely large: each costs a cold cache write worth about 1% of a five-hour
+Doing the work yourself is the default. Use optional subagents only when the work is
+genuinely large: each adds a cold cache write worth about 1% of a five-hour
 window, while re-reading your own context costs almost nothing against that limit.
 When you do fan out, prefer one broad leg to several narrow ones, all in one
 message with `run_in_background: false`: a background leg wakes this chat for a

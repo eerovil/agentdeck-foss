@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import subprocess
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
@@ -38,7 +37,7 @@ from agentdeck.providers.codex.appserver import (
     _turn_input,
 )
 from agentdeck.providers.codex.diagnostics import redact_diagnostic
-from agentdeck.providers.delivery import DELIVERY_RETRY_HORIZON_S, SessionDeliveryFence
+from agentdeck.providers.delivery import DELIVERY_RETRY_HORIZON_S
 from agentdeck.providers.session_guide_markers import strip_session_guide
 from agentdeck.providers.session_roles import (
     relocation_notice,
@@ -191,7 +190,11 @@ bearer_token_env_var = "ABACUS_MCP_TOKEN"
     socket = tmp_path / "agentdeck-app-server-test" / "control.sock"
     socket.parent.mkdir()
     socket.touch()
-    server = CodexAppServer(Account("codex:test", "codex", "test", tmp_path), shelf=SHELF)
+    server = CodexAppServer(
+        Account("codex:test", "codex", "test", tmp_path),
+        artifact_root=tmp_path / "artifacts",
+        shelf=SHELF,
+    )
     monkeypatch.setattr(
         server,
         "_backend_identity",
@@ -1215,86 +1218,6 @@ async def test_a_primary_thread_installs_no_worker_hooks(tmp_path):
     server._ensure_command_artifact_hooks.assert_not_awaited()
 
 
-async def test_existing_codex_thread_can_receive_artifact_hooks_before_next_turn(tmp_path):
-    server = CodexAppServer(
-        Account("codex:test", "codex", "test", tmp_path),
-        persistent_backend=False,
-        artifact_root=tmp_path / "artifacts",
-        shelf=SHELF,
-    )
-    server.start = AsyncMock()
-    server._owned.add("thread-1")
-    capture = str(Path(__file__).parents[1] / "scripts" / "command_output_hook.py")
-    approvals = str(Path(__file__).parents[1] / "scripts" / "approval_cache_hook.py")
-    hook_entries = [
-        {
-            "key": f"hook-{index}",
-            "currentHash": f"sha256:{index}",
-            "command": command,
-            "source": "sessionFlags",
-            "trustStatus": "untrusted",
-            "eventName": event,
-            "handlerType": "command",
-            "matcher": "Bash",
-            "enabled": True,
-        }
-        for index, (event, command) in enumerate(
-            (
-                ("preToolUse", capture),
-                ("postToolUse", capture),
-                ("postToolUse", approvals),
-                ("permissionRequest", approvals),
-            )
-        )
-    ]
-    trusted_entries = [dict(hook, trustStatus="trusted") for hook in hook_entries]
-    server._request = AsyncMock(
-        side_effect=[
-            {"data": [{"hooks": hook_entries}]},
-            {"data": [{"hooks": trusted_entries}]},
-        ]
-    )
-
-    result = await server.set_command_artifacts(
-        "thread-1",
-        worker_key="repo#1484",
-        session_token="opaque-session-token",
-        artifact_root=tmp_path / "artifacts",
-        artifact_policy={"mode": "observe"},
-    )
-
-    assert result.accepted
-    calls = server._request.await_args_list
-    assert [entry.args[0] for entry in calls] == [
-        "hooks/list",
-        "hooks/list",
-    ]
-    assert server._artifact_hook_states == {
-        "hook-0": "sha256:0",
-        "hook-1": "sha256:1",
-        "hook-2": "sha256:2",
-        "hook-3": "sha256:3",
-    }
-
-
-async def test_disabling_artifacts_does_not_activate_codex_hooks(tmp_path):
-    server = _server(tmp_path)
-    server.start = AsyncMock()
-    server._owned.add("thread-1")
-
-    result = await server.set_command_artifacts(
-        "thread-1",
-        worker_key="repo#1484",
-        session_token="opaque-session-token",
-        artifact_root=tmp_path / "artifacts",
-        artifact_policy={"mode": "off"},
-    )
-
-    assert result.accepted
-    server.start.assert_not_awaited()
-    assert server._artifact_hooks_requested is False
-
-
 async def test_new_thread_receives_current_mcp_servers(tmp_path):
     """A long-lived app-server must not freeze the MCP config it started with."""
     (tmp_path / "config.toml").write_text(
@@ -1738,67 +1661,6 @@ async def test_compact_waits_for_current_turn_and_compaction_completion(tmp_path
     result = await asyncio.wait_for(compacting, timeout=HANG_GUARD_S)
     assert result.accepted
     assert server.active_turn("thread-1") is None
-
-
-async def test_maintained_queue_compacts_before_starting_batch(tmp_path):
-    server = _server(tmp_path)
-    server.start = AsyncMock()
-    server._owned.add("thread-1")
-    server._loaded.add("thread-1")
-    compact_requested = asyncio.Event()
-    calls = []
-
-    async def request(method, params, **kwargs):
-        calls.append((method, params))
-        if method == "thread/compact/start":
-            compact_requested.set()
-            return {}
-        if method == "turn/start":
-            return {"turn": {"id": "turn-batch", "status": "inProgress"}}
-        raise AssertionError(method)
-
-    server._request = request
-    queued = asyncio.create_task(
-        server.queue_turn(
-            "thread-1",
-            "Attention batch",
-            maintain_context=True,
-            after_maintenance=lambda status, reason: calls.append(
-                (f"maintenance/{status}", {"reason": reason})
-            ),
-            before_start=lambda: calls.append(("receipt/prepare", {})),
-        )
-    )
-    await compact_requested.wait()
-    assert [method for method, _params in calls] == ["thread/compact/start"]
-
-    server._notification(
-        "turn/started",
-        {
-            "threadId": "thread-1",
-            "turn": {"id": "turn-compact", "status": "inProgress"},
-        },
-    )
-    server._notification(
-        "turn/completed",
-        {
-            "threadId": "thread-1",
-            "turn": {"id": "turn-compact", "status": "completed"},
-        },
-    )
-
-    result = await asyncio.wait_for(queued, timeout=HANG_GUARD_S)
-
-    assert result.accepted
-    assert [method for method, _params in calls] == [
-        "thread/compact/start",
-        "maintenance/succeeded",
-        "receipt/prepare",
-        "turn/start",
-    ]
-    assert calls[-1][1]["input"] == [
-        {"type": "text", "text": "Attention batch"}
-    ]
 
 
 async def test_queued_followup_does_not_retarget_concurrent_steer(tmp_path):
@@ -2526,9 +2388,8 @@ def _record_starts(server: CodexAppServer, *outcomes) -> list[str]:
 
     async def start(
         thread_id, message, *, images=None, effort=None, wait=True, on_started=None,
-        still_current=None, effort_switches=None,
+        effort_switches=None,
     ):
-        assert still_current is None
         outcome = left.pop(0) if left else InjectResult(True)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -2651,99 +2512,10 @@ async def test_an_answer_that_may_have_landed_stays_closed_and_is_not_tried_agai
     assert server._open_questions.pending() == []
 
 
-async def test_an_answer_left_waiting_by_a_stopped_runtime_is_sent_once_after(tmp_path):
-    """The runtime stops while the answer waits behind another send: its fence was never
-    armed, so the next runtime sends it, once (#5400 design review)."""
-    fence = SessionDeliveryFence(tmp_path / "deliveries.json")
-
-    def fenced(server):
-        async def deliver(thread_id, message, delivery_id, send):
-            result = await fence.deliver_staged(
-                "test", thread_id, message, delivery_id=delivery_id, send=send
-            )
-            return InjectResult(result.accepted, result.reason)
-
-        server._deliver_answer = deliver
-        return server
-
-    server = fenced(_questions_server(tmp_path))
-    _asks(server, "msg-1", "Which colour?")
-    box = server.interaction("thread-1")
-    sent = _record_starts(server)
-    async with server._thread_operation_lock("thread-1"):
-        assert (await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})).accepted
-        await asyncio.sleep(0)
-        await server.cancel_answers()
-    assert sent == []
-
-    fence = SessionDeliveryFence(tmp_path / "deliveries.json")
-    restarted = fenced(_questions_server(tmp_path))
-    resent = _record_starts(restarted)
-    restarted.resume_answers()
-    await _answers_settled(restarted)
-    assert resent == ["My answer to your question:\n\n> Which colour?\n\nRed"]
-    # Settled: a third runtime has nothing left to send.
-    third = fenced(_questions_server(tmp_path))
-    third_sent = _record_starts(third)
-    third.resume_answers()
-    await _answers_settled(third)
-    assert third_sent == []
-
-
-async def test_an_answer_whose_fence_could_not_be_saved_is_tried_again_not_settled(
-    tmp_path, monkeypatch
-):
-    """After the box said "answered", a failed save of the fence, before the write or
-    at its arm, is a known-unsent refusal: tried again, sent once (#5409 review)."""
-    monkeypatch.setattr(appserver, "ANSWER_RETRY_FIRST_S", 0.0)
-    fence = SessionDeliveryFence(tmp_path / "deliveries.json")
-    real_save = fence._save
-    saves = []
-
-    def save():
-        # Save 1: the first try's prepare. Save 2: the second try's prepare,
-        # save 3: its arm. Both 1 and 3 fail; the third try goes through.
-        stages = [
-            receipt.get("delivery_stage")
-            for threads in fence._accounts.values()
-            for receipts in threads.values()
-            for receipt in receipts.values()
-        ]
-        saves.append(stages)
-        if len(saves) in (1, 3):
-            raise OSError("disk full")
-        real_save()
-
-    fence._save = save
-
-    async def deliver(thread_id, message, delivery_id, send):
-        result = await fence.deliver_staged(
-            "test", thread_id, message, delivery_id=delivery_id, send=send
-        )
-        return InjectResult(result.accepted, result.reason)
-
-    server = _questions_server(tmp_path)
-    server._deliver_answer = deliver
-    _asks(server, "msg-1", "Which colour?")
-    box = server.interaction("thread-1")
-    sent = _record_starts(server)
-
-    assert (await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})).accepted
-    await _answers_settled(server)
-
-    assert sent == ["My answer to your question:\n\n> Which colour?\n\nRed"]
-    # The third save was the arm's: it failed, and the try was a refusal.
-    assert saves[2] == ["write_may_have_started"] and saves[3] == []
-    assert len(sent) == 1 and len(saves) >= 5
-    assert server._open_questions.pending() == []
-
-
 async def test_a_settled_answer_whose_removal_cannot_be_saved_is_never_sent_again(
     tmp_path, monkeypatch
 ):
-    """The removal is saved again until it lands; and an answer left pending on disk
-    past ``ANSWER_GIVE_UP_S`` is never sent, as by then the fence may have let go of
-    its receipt (#5409 review)."""
+    """The removal is saved again until it lands (#5409 review)."""
     monkeypatch.setattr(appserver, "ANSWER_RETRY_FIRST_S", 0.0)
     server = _questions_server(tmp_path)
     _asks(server, "msg-1", "Which colour?")
@@ -2765,49 +2537,9 @@ async def test_a_settled_answer_whose_removal_cannot_be_saved_is_never_sent_agai
     assert len(sent) == 1 and not fails
     assert _questions_server(tmp_path)._open_questions.pending() == []
 
-    # A pending answer on disk that is older than that is dropped, not sent.
-    old = _questions_server(tmp_path)
-    old._open_questions.hold_answer(
-        "thread-1", {"msg-1:0"}, "late", time.time() - appserver.ANSWER_GIVE_UP_S - 1
-    )
-    old._open_questions.save()
-    restarted = _questions_server(tmp_path)
-    late = _record_starts(restarted)
-    restarted.resume_answers()
-    await _answers_settled(restarted)
-    assert late == []
-    assert _questions_server(tmp_path)._open_questions.pending() == []
-
 
 def test_answers_are_dropped_well_before_the_fence_forgets_them():
     assert appserver.ANSWER_GIVE_UP_S < DELIVERY_RETRY_HORIZON_S
-
-
-async def test_an_answer_whose_write_may_have_begun_is_never_sent_after_a_restart(tmp_path):
-    path = tmp_path / "deliveries.json"
-    fence = SessionDeliveryFence(path)
-    writes = []
-
-    async def dies_mid_write(arm):
-        arm()
-        writes.append("first")
-        raise asyncio.CancelledError  # the runtime stopping mid-write
-
-    with pytest.raises(asyncio.CancelledError):
-        await fence.deliver_staged(
-            "test", "thread-1", "answer", delivery_id="question-answer:x", send=dies_mid_write
-        )
-
-    async def send(arm):
-        arm()
-        writes.append("again")
-        return InjectResult(True)
-
-    result = await SessionDeliveryFence(path).deliver_staged(
-        "test", "thread-1", "answer", delivery_id="question-answer:x", send=send
-    )
-    assert (result.accepted, result.action) == (True, "uncertain")
-    assert writes == ["first"]
 
 
 async def test_a_request_codex_waits_on_comes_before_the_open_questions(tmp_path):
@@ -2833,108 +2565,3 @@ async def test_a_request_codex_waits_on_comes_before_the_open_questions(tmp_path
 async def _reader_eof(server):
     server._process = SimpleNamespace(stdout=AsyncMock(readline=AsyncMock(return_value=b"")))
     await server._read_loop()
-
-
-@pytest.mark.parametrize("case", ["crash", "cancel", "failed", "replaced", "persistent", "stop"])
-async def test_only_a_drained_local_child_can_publish_on_shutdown(tmp_path, case):
-    server = _server(tmp_path)
-    server._persistent_backend = case == "persistent"
-    server._owned.add("thread")
-    server._note_turn("thread", "cut")
-    writes = []
-
-    async def read():
-        if case == "replaced":
-            server._process = None
-        if case == "cancel":
-            raise asyncio.CancelledError
-        if case == "failed":
-            raise OSError
-        return b""
-
-    server._process = SimpleNamespace(stdout=SimpleNamespace(readline=read))
-    if case != "crash":
-        server.capture_shutdown(lambda: writes.append(server.shutdown_turns()))
-    if case == "cancel":
-        with pytest.raises(asyncio.CancelledError):
-            await server._read_loop()
-    else:
-        await server._read_loop()
-    if case == "stop":
-        with pytest.raises(AppServerError, match="shutting down"):
-            await server.interrupt("thread")
-        assert writes == [{"thread": "cut"}]
-    else:
-        assert not writes
-
-
-@pytest.mark.parametrize("status", ["completed", "failed", "unknown", None])
-async def test_shutdown_does_not_revive_a_finish_or_requested_stop(tmp_path, status):
-    server = _server(tmp_path)
-    server.start = AsyncMock()
-    server._request = AsyncMock(side_effect=TimeoutError)
-    server._owned.update({"early", "late", "done", "web", "waiting"})
-    for thread in server.owned_threads():
-        server._note_turn(thread, "cut")
-    with pytest.raises(TimeoutError):
-        await server.interrupt("early")
-    writes = []
-    server.capture_shutdown(lambda: writes.append(server.shutdown_turns()))
-    with pytest.raises(TimeoutError):
-        await server.interrupt("late")
-    with pytest.raises(TimeoutError):
-        await server._cut_off_web_only_thread(
-            "web", {"turns": [{"id": "cut", "status": "inProgress"}]}
-        )
-    server._notification(
-        "turn/completed",
-        {
-            "threadId": "done",
-            "turn": {"id": "cut", "status": status},
-        },
-    )
-    server.blocking_interaction = lambda thread: thread == "waiting"
-    server.capture_shutdown()
-    await _reader_eof(server)
-    assert writes == [{}]
-
-
-@pytest.mark.parametrize("status", ["completed", "failed", "unknown", None, "interrupted"])
-@pytest.mark.parametrize("wait", [False, True])
-async def test_completion_before_start_reply_wins_at_shutdown(tmp_path, status, wait):
-    server = _server(tmp_path)
-    server.start = AsyncMock()
-    server._owned.add("thread-1")
-    server._loaded.add("thread-1")
-    writes = []
-    started = {"threadId": "thread-1", "turn": {"id": "cut"}}
-
-    async def request(method, params):
-        assert method == "turn/start"
-        server._notification("turn/started", started)
-        server._notification(
-            "turn/completed",
-            {"threadId": "thread-1", "turn": {"id": "older", "status": "completed"}},
-        )
-        assert server.active_turn("thread-1") == "cut"
-        server.capture_shutdown(lambda: writes.append(server.shutdown_turns()))
-        if wait:
-            # A second observer can already be waiting and consume the completion.
-            observer = asyncio.get_running_loop().create_future()
-            server._turn_waiters["cut"] = observer
-        turn = {"id": "cut"}
-        if status is not None:
-            turn["status"] = status
-        server._notification("turn/completed", {"threadId": "thread-1", "turn": turn})
-        if wait:
-            assert observer.result() == turn
-        await _reader_eof(server)
-        assert writes == [{}]
-        return started
-
-    server._request = AsyncMock(side_effect=request)
-    result = await asyncio.wait_for(server.start_turn("thread-1", "go", wait=wait), 1)
-    assert result.accepted == (not wait or status == "completed")
-    assert server.active_turn("thread-1") is None
-    assert server.shutdown_turns() == ({"thread-1": "cut"} if status == "interrupted" else {})
-    assert writes == [{}, server.shutdown_turns()]

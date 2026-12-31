@@ -49,7 +49,7 @@ from .models import Session, SessionStatus
 from .providers.session_roles import WORK_ROLES
 from .saving import NotRead
 from .scheduled_messages import MEMORY_WAKE_SOURCE_PREFIX, ScheduledMessage
-from .worker_limits import EXIT_MEMORY_CAP
+from .worker_limits import EXIT_MEMORY_CAP, MEMORY_ADVICE, MEMORY_STOP
 
 log = logging.getLogger(__name__)
 
@@ -65,15 +65,11 @@ REFUSED_REASON = f"memory wake limit: {PER_HOUR} an hour"
 
 
 def wake_text() -> str:
-    """What the woken chat is told. The cap is not named: an account may set its own."""
+    """What the woken chat is told."""
     return (
-        "AgentDeck stopped your previous turn because this chat used more memory than a chat "
-        "may: the kernel killed its worker, and everything it was running, background "
-        "shells and their programs included, died with it. Nothing you did since is lost from "
-        "the transcript, but the commands that were running did not finish. Continue from "
-        "where you got to, and run the heavy work in a lighter way so it fits: one heavy run "
-        "at a time instead of several at once, queued as an `agentdeck job` where that "
-        "applies, or on smaller inputs."
+        f"AgentDeck stopped your previous turn because {MEMORY_STOP} Nothing you did since is "
+        "lost from the transcript, but the commands that were running did not finish. Continue "
+        f"from where you got to, and {MEMORY_ADVICE}"
     )
 
 

@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from . import loop_watchdog, shutdown
 from .app import ALONE, PAGES, create_app, hold_templates
 from .config import config_path, load_config
+from .core.ownership import ready
 from .error_reporting import initialize_error_reporting
 from .error_reporting import install_redaction_filter as _install_redaction_filter
 from .github_accounts import check_at_start
@@ -240,6 +241,7 @@ def main(argv: list[str] | None = None) -> None:
     initialize_error_reporting("web-worker")
     check_at_start("web-worker")
     config = load_config(config_path())
+    ready(Path(config.history.db_path).expanduser())
     app = create_app(config, PAGES if args.background_socket else ALONE, args.background_socket)
     hold_templates(app)
     # Not serving until the supervisor's activation command (``A``) says so.

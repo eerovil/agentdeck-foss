@@ -17,6 +17,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -188,6 +189,34 @@ def proc_starttime(pid: int, proc_root: Path = PROC_ROOT) -> str | None:
     if len(fields) < 20:  # fields[0] is field 3; starttime (22) is fields[19]
         return None
     return fields[19]
+
+
+# Up to this many processes are read one by one: listing all of ``/proc`` costs more.
+_FEW = 50
+
+
+def alive_among(
+    entries: Iterable[RegistryEntry], proc_root: Path = PROC_ROOT
+) -> list[RegistryEntry]:
+    """Those of ``entries`` whose process runs, reading ``/proc`` only for numbers in use.
+
+    ``is_alive`` for each of the 15,000 files left behind took 0.15 s alone, and over a
+    minute beside a busy thread, at every start (#6753).
+    """
+    entries = [entry for entry in entries if not entry.ended]
+    if len(entries) <= _FEW:
+        return [entry for entry in entries if is_alive(entry, proc_root)]
+    try:
+        used = set(os.listdir(proc_root))
+    except OSError:
+        return [entry for entry in entries if is_alive(entry, proc_root)]
+    running = []
+    for entry in entries:
+        if str(entry.pid) not in used:
+            entry.ended = True  # as ``is_alive`` marks it, so its file is not read again
+        elif is_alive(entry, proc_root):
+            running.append(entry)
+    return running
 
 
 def session_deep_link(pid: int, proc_root: Path = PROC_ROOT) -> str | None:

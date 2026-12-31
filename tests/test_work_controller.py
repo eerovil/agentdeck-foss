@@ -17,11 +17,11 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from chat_rows import tie
 
 from agentdeck.agent_guide.first_message import write
 from agentdeck.agent_review import token_tag
 from agentdeck.config import WorkControllerConfig, WorkControllerRepository, WorkControllerTest
-from agentdeck.core import records as core_records
 from agentdeck.core.door import Door, OtherContent
 from agentdeck.db import Db
 from agentdeck.work_controller import policy as p
@@ -757,10 +757,10 @@ async def test_a3_a_start_sent_without_a_binding_is_never_sent_again(deck):
 
 
 def runtime_bind(controller, token: str, key: str) -> None:
-    """Bind ``token`` the way the runtime does: the deck's own ``record_session_token``."""
+    """Bind ``token`` the way the runtime does: the deck's own ``tie_session``."""
     db = Db(controller.store.path, 30)
     try:
-        db.record_session_token(token, key)
+        tie(db, token, key)
     finally:
         db.close()
 
@@ -4486,10 +4486,9 @@ async def test_only_a_start_that_was_not_sent_is_unsent(deck):
 # --- a review whose start was lost on the way to the agents (#6917) ---
 
 
-async def core_of(controller, mode=core_records.NEW) -> Door:
+async def core_of(controller) -> Door:
     """The agent core's own tables beside the Controller's, as on the live deck."""
     door = Door(controller.store.path)
-    await asyncio.to_thread(door.saver.save, core_records.choose_mode(mode))
     return door
 
 
@@ -4573,17 +4572,6 @@ async def test_6917_the_cores_record_decides_whether_a_start_was_lost(deck, stat
     controller.now[0] += p.LOST_START_S
     await controller.reconcile(WORK)
     assert len(review_starts(deck)) == 1 + again
-
-
-@pytest.mark.parametrize("mode", [None, core_records.OLD])
-async def test_6917_without_the_new_core_no_start_is_taken_for_lost(deck, mode):
-    controller, *_ = deck
-    await lost_review(deck)
-    if mode:
-        await core_of(controller, mode)
-    controller.now[0] += 10 * p.LOST_START_S
-    await controller.reconcile(WORK)
-    assert len(review_starts(deck)) == 1
 
 
 async def test_6917_a_chat_bound_just_before_the_take_back_keeps_its_review(deck):

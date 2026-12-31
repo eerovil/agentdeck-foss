@@ -1064,7 +1064,7 @@ class WorkStore:
                 raise Refused("Merge is not offered for this Ready; look again")
             # One press settles every bigger choice that was in the work it was pressed on
             # (#6595). One made after that Ready keeps its mark, and so do the marks of the
-            # stand-in that is not a helper.
+            # stand-in before it (#6997).
             c.execute(
                 "UPDATE work_actions SET result=json_set(result,'$.big',json('false'))"
                 " WHERE work_id=? AND action_id GLOB 'wc-standin:auto:helper:*'"

@@ -9,6 +9,7 @@ import time
 from datetime import UTC, datetime
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -17,16 +18,19 @@ from test_core import Deck, deck, until  # noqa: F401 -- ``deck`` is a fixture
 from test_core_door import PIXEL
 from test_web import _client
 
-from agentdeck import helpers, mac_runner
+from agentdeck import app, helpers, mac_runner, worker_limits
 from agentdeck.action_context import client_action_context
 from agentdeck.app import create_app
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, InjectConfig
-from agentdeck.core import asking
+from agentdeck.core import asking, records, runner
+from agentdeck.core.connect import ClaudeChats
 from agentdeck.core.door import Refused
-from agentdeck.core.records import CANCELLED, NOT_SENT, READ
+from agentdeck.core.records import CANCELLED, NOT_KNOWN, NOT_SENT, READ
 from agentdeck.core.runner import Runner
-from agentdeck.models import TranscriptEvent
+from agentdeck.memory_retry import DELAY
+from agentdeck.models import IssueRef, TranscriptEvent
 from agentdeck.providers import PROVIDERS
+from agentdeck.providers.claude_code.worker import ClaudeWorkerHost
 from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
 from agentdeck.providers.codex.runtime_client import CodexRuntimeClient
 from agentdeck.runtime_socket import runner_socket_path
@@ -157,6 +161,96 @@ def test_a11_a_page_settles_what_waited_too_long_without_a_runner(page):
         Step((Statement("UPDATE core_sends SET deadline_at = ?", (time.time() - 1,), 1),))
     )
     until(lambda: deck.state("press-001") == NOT_SENT)
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+@pytest.mark.parametrize("first", ["cut", "memory"])
+def test_the_two_notices_of_one_memory_stop(page, monkeypatch, first, uncertain):
+    """#6999: the cut-off notice carries the memory advice, so the retry behind it is cancelled.
+    When the retry goes first the chat is told twice (accepted). Neither is ever sent again."""
+    deck, room, made = page.deck, [], []  # noqa: F811
+    saver, folder = deck.door.saver, deck.folder / "c1"
+    retries, what_became = app.MemoryRetryService, runner.what_became
+    oom_kill = AsyncMock(return_value=worker_limits.RESULT_OOM_KILL)
+    scope = AsyncMock(return_value=("fake.scope", ["env"]))
+    monkeypatch.setattr(ClaudeWorkerHost, "_memory_scope", scope)
+    monkeypatch.setattr(worker_limits, "scope_result", oom_kill)
+    monkeypatch.setattr(worker_limits, "clear_scope", AsyncMock())
+    monkeypatch.setattr(ClaudeChats, "has_place", lambda *_, **__: bool(room))
+    monkeypatch.setattr(runner, "TRY_AGAIN_EVERY_S", 0.05)
+    monkeypatch.setattr(runner, "TRY_AGAIN_APART_S", 0.05)
+    monkeypatch.setattr(core_page, "SETTLED_WITHIN_S", 0.05)
+    monkeypatch.setattr(
+        app, "MemoryRetryService", lambda *a, **k: made.append(retries(*a, **k)) or made[-1]
+    )
+    deck.workers[0]["role"] = "work"
+    (deck.folder / "state/test.json").write_text(json.dumps({"workers": deck.workers}))
+    page.open()
+    page.state.add_issue(KEY, IssueRef("owner/repo", 358))
+    deck.start()
+    (folder / "go").unlink()
+    deck.send("m1", "the job", deck.name)
+    deck.becomes("m1", READ)
+    until(lambda: deck.door.chat(deck.name).working)
+    deck.kill_programs()
+
+    def stopped():
+        page.look()
+        return page.state.sessions[KEY].worker_exit_reason == worker_limits.EXIT_MEMORY_CAP
+
+    until(stopped)
+    (folder / "go").touch()
+    assert made[0].reconcile() == 1
+    until(lambda: records.sends(saver, "kind = 'wake-up'"))
+    ((memory,),) = saver.read("SELECT id FROM scheduled_messages WHERE id LIKE 'memory-retry:%'")
+    (wake_up,) = records.sends(saver, "kind = 'wake-up'")
+    notices = {"cut": wake_up.id, "memory": memory}
+    if uncertain:
+        unsure = records.provider_id(notices[first])
+
+        def lost_sight(host, key, given):
+            return NOT_KNOWN if given == unsure else what_became(host, key, given)
+
+        monkeypatch.setattr(runner, "what_became", lost_sight)
+        (folder / "deaf").touch()  # nor does the log ever prove it
+
+    def cut_goes():
+        room.append(True)
+        deck.becomes(wake_up.id, NOT_KNOWN if uncertain and first == "cut" else READ)
+
+    def memory_comes_due():
+        async def due():
+            await page.app.state.scheduled_messages.dispatch_due(datetime.now(UTC) + 2 * DELAY)
+            await asyncio.gather(*page.app.state.scheduled_messages._chat_tasks.values())
+
+        page.look()
+        page.run(due())
+
+    steps = [cut_goes, memory_comes_due]
+    for step in steps if first == "cut" else reversed(steps):
+        step()
+        until(lambda: len(deck.got()) > 1, "the first notice arrives")
+        if uncertain:
+            until((folder / "unheard").exists)
+            (folder / "deaf").unlink(missing_ok=True)
+        until(lambda: deck.door.chat(deck.name).working is False)
+    memory_comes_due()  # looked at once more, and by a new runner too
+    deck.stop()
+    deck.start()
+    deck.send("m2", "after it", deck.name)
+    deck.becomes("m2", READ)
+
+    job, *told, after = deck.got()
+    assert (job, after) == ("the job", "after it")
+    advice = ["one heavy run at a time" in text for text in told]
+    cut = ["your program stopped by itself" in text for text in told]
+    state = page.app.state.control_db.load_scheduled_message(memory).state
+    if first == "cut":
+        assert (cut, advice, state) == ([True], [True], "cancelled")
+    else:
+        assert (cut, advice, state) == ([False, True], [True, True], "delivered")
+    if uncertain:
+        assert deck.state(notices[first]) == NOT_KNOWN
 
 
 @pytest.fixture
@@ -410,7 +504,7 @@ def test_a_programs_paths_go_to_the_one_that_has_them():
     async def asked(path: str) -> str:
         made = BothPrograms()
         said = {}
-        for name in ("_today", "_runner"):
+        for name in ("_runtime", "_runner"):
 
             def answer(request, name=name):
                 said["by"] = name
@@ -422,26 +516,16 @@ def test_a_programs_paths_go_to_the_one_that_has_them():
 
     assert asyncio.run(asked("/chat-scopes/stop")) == "_runner"
     assert asyncio.run(asked("/containers/stop")) == "_runner"
-    assert asyncio.run(asked("/jobs")) == "_today"
+    assert asyncio.run(asked("/jobs")) == "_runtime"
 
 
 def test_what_does_not_work_with_the_new_core_is_not_offered(page):
     page.deck.start()
     page.look()
-    session = page.state.sessions[KEY]
-    assert page.provider.rewind_refusal(page.client.account, session)
-    assert not page.run(page.client.rewind("s-c1", "line")).accepted
-    old = page.ask("GET", "/api/workers/accounts/claude_code/test/workers")
-    assert old.status_code == 409 and "no worker addresses" in old.json()["detail"]
+    old = "/api/workers/accounts/claude_code/test/workers"
+    assert page.ask("GET", old).status_code == 404  # the old core's address (#2209)
+    assert page.ask("POST", old + "/w1/deliver", json={"message": "hi"}).status_code == 404
     assert page.send("press-001", effort="max").status_code == 422
-
-
-def test_in_todays_mode_the_app_uses_todays_queue_and_client(tmp_path):
-    config = AppConfig(history=HistoryConfig(db_path=str(tmp_path / "deck.db")), accounts=[])
-    app = create_app(config)
-    assert not isinstance(app.state.injector, CoreMessages)
-    assert PROVIDERS["claude_code"].make_client is ClaudeWorkerClient
-    assert PROVIDERS["codex"].make_client is CodexRuntimeClient
 
 
 @pytest.fixture

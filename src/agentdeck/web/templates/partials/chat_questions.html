@@ -23,10 +23,10 @@
     <div class="interaction-prompt">{{ asked }}</div>
     {% if context %}<div class="interaction-prompt interaction-context">{{ context }}</div>{% endif %}
     {% set pick = (advice or {}).get(q.id) %}
-    <div data-suggestion{% if pick %} class="question-advice"{% endif %}>{% if pick %}<strong>{% if pick.work_id == 'standin-left' %}The stand-in left this to you.</strong> {{ pick.why }}{% else %}{% if pick.work_id == 'standin' %}<a href="/standin">Stand-in suggests</a>{% else %}The epic recommends:{% endif %} {{ pick.option }}.</strong> {{ pick.why }}{% endif %}{% endif %}</div>
+    <div data-suggestion{% if pick %} class="question-advice"{% endif %}>{% if pick %}<strong>{% if pick.work_id == 'standin-left' %}The stand-in left this to you.</strong> {{ pick.why }}{% else %}The epic recommends: {{ pick.option }}.</strong> {{ pick.why }}{% endif %}{% endif %}</div>
     {% for opt in q.options %}
     <label class="interaction-option"><input type="{{ 'checkbox' if q.multiselect else 'radio' }}" name="pick:{{ q.id }}" value="{{ opt.value or opt.label }}">
-      <span><strong>{{ opt.label }} <em data-suggestion{% if pick and pick.option == opt.label %} class="question-advice-mark">{{ 'stand-in' if pick.work_id == 'standin' else "epic's pick" }}{% else %}>{% endif %}</em></strong>{% if opt.description %}<small>{{ opt.description }}</small>{% endif %}</span></label>
+      <span><strong>{{ opt.label }} <em data-suggestion{% if pick and pick.option == opt.label %} class="question-advice-mark">epic's pick{% else %}>{% endif %}</em></strong>{% if opt.description %}<small>{{ opt.description }}</small>{% endif %}</span></label>
     {% endfor %}
     {% if q.allow_other or not q.options %}
     <input class="interaction-other" type="{{ 'password' if q.secret else 'text' }}" name="text:{{ q.id }}" autocomplete="{{ 'new-password' if q.secret else 'off' }}" placeholder="Type your answer…" aria-label="{{ q.header }}">

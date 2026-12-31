@@ -27,13 +27,11 @@ from .chat_facts import SaveLine
 from .chat_identity import (
     ChatIdentity,
     LegStanding,
-    published_chat_reference,
     working_leg,
 )
 from .chat_state import State
 from .chat_use import ChatUse
 from .chats import By, Chat, Chats, Link, Question, Report, Seen, Title
-from .context_policy import ContextAction
 from .events import EventBus
 from .host_stats import HostStats
 from .live_window import LiveWindow
@@ -129,22 +127,6 @@ def chat_topic(chat_key: str) -> str:
 
 
 SESSION_SCAN_MAX_AGE_S = 1800.0
-# How long the deck will call a chat working purely on having handed it something,
-# with the chat itself having produced nothing at all since (#2003).
-#
-# The stamp exists to cover one small window: the deck starts a handoff, and the
-# chat has not yet shown up as thinking. That is seconds. Any chat that does
-# *anything* — a token, a tool call, a progress tick — moves past the stamp and
-# clears it on the next read, so this ceiling can only ever be reached by a chat
-# that has gone completely silent since the deck wrote to it. That is not a
-# working chat, it is a stuck one, and the right answer for a stuck one is to
-# stop calling it working so Deckhand raises it for attention.
-#
-# Ten minutes is far past any legitimate handoff window and well short of a
-# person noticing. It exists because six separate races were each able to leave
-# one stamp behind, and an unbounded stamp turns any one of them into a chat
-# pinned under Working for good.
-WORKING_STAMP_MAX_AGE_S = 600.0
 
 
 def _text_digest(text: str) -> str:
@@ -509,19 +491,6 @@ class AppState:
         # Work inventory read path for issues registered before #2140.
         self._record_works(ref for refs in self.session_issues.values() for ref in refs)
         self.attention_reports = _reports(facts.reports) if facts else {}
-        # When the deck last handed this chat something to do — a user message, a
-        # worker instruction, a nudge. Every delivery path records it here (#1450).
-        #
-        # A chat the deck has just given work to is working, whatever its
-        # transcript says yet. Inferring that from the provider's own files means
-        # waiting up to a scan interval to notice, and a turn that starts and
-        # finishes inside that window is never seen working at all — so the
-        # working → not-working edge that Deckhand runs on is silently lost. The
-        # deck caused this turn, so it need not go looking for evidence that it
-        # began. Kept in memory: a restart resolves to "not sent", which the
-        # observed state then corrects, and a stale stamp must never outlive the
-        # process that could reconcile it.
-        self.session_sent_at: dict[str, datetime] = {}
         self.session_last_opened: dict[str, datetime] = dict(facts.opened) if facts else {}
         # Transcript lines people rolled out of their chats (#3474); every transcript read
         # leaves them out through this one registry.
@@ -852,7 +821,6 @@ class AppState:
             work = chat = ""
         entry = self.open_pages[page] = (seq, work, chat)
         if (work, chat) != (old_work, old_chat):
-            self.bus.publish("standin")
             if old_work or old_chat:
                 self.bus.publish("page-left")
 
@@ -861,7 +829,6 @@ class AppState:
                 return
             if work or chat:
                 self.open_pages[page] = (seq, "", "")
-                self.bus.publish("standin")
                 self.bus.publish("page-left")
 
         def forget():
@@ -930,16 +897,6 @@ class AppState:
         self.session_tokens[token] = session_key
         if (db := self.budget_db) is not None:
             self._save((), lambda _: db.tie_session(token, session_key))
-
-    async def session_started(self, token: str, session_key: str) -> None:
-        """``bind_session_token``, for a caller that goes on with the session's chat. Never an
-        error: the agent runs already, and the program that runs it saves the same."""
-        try:
-            await self.sure(lambda: self.bind_session_token(token, session_key))
-            if self.saves:  # one that was in the line before this call
-                await self.saves.saved((), lambda _: None)
-        except (SaveError, NotRead):
-            log.warning("could not save which session was started", exc_info=True)
 
     async def hand_over_start(self, token: str) -> bool:
         """The last thing before an agent program is asked for a new session: whether this
@@ -1081,25 +1038,10 @@ class AppState:
         )
         return chat.chat_id if chat is not None else session_key
 
-    def chat_rollover_reasons(self, session_key: str) -> dict[str, str]:
-        """Successor leg key → why this chat rolled over into it (#1667).
-
-        Read from the frozen context-delivery ledger, which is the only durable
-        record that a leg boundary was a rollover rather than a move to another
-        account. Empty without a database, so the seam simply keeps its existing
-        wording rather than the page failing over a decoration.
-        """
-        if self.db is None:
-            return {}
-        rows = self.db.list_chat_context_deliveries(self.chat_identity_key(session_key))
-        # The deck chat's fresh starts after an idle hour are drawn as the same seam (#3403).
-        return reset_leg_reasons(self, self.db) | {
-            row.target_session_key: row.reason
-            for row in rows
-            if row.executed_action == ContextAction.ROLLOVER.value
-            and row.target_session_key
-            and row.reason
-        }
+    def chat_fresh_starts(self, session_key: str) -> dict[str, str]:
+        """The legs that the deck chat's fresh start after an idle hour began (#3403), which
+        the page draws as that and not as a move to another account."""
+        return {} if self.db is None else reset_leg_reasons(self, self.db)
 
     def chat_current_session_key(
         self, session_key: str, chats: ChatSnapshot | None = None
@@ -1128,37 +1070,6 @@ class AppState:
         (#1582).
         """
         return self.chat_session_keys(session_key, chats)[-1]
-
-    def current_leg_for_published_url(self, url: str) -> str | None:
-        """The leg a follow-up would continue, given a URL some turn published.
-
-        Either spelling of a chat URL resolves, and both resolve to the chat's
-        *current* leg rather than to the leg the URL happens to name — the same
-        rule every other write follows (#1266). ``None`` when the URL names
-        nothing this deck knows, which is a reason to start a fresh chat rather
-        than to refuse the work.
-        """
-        reference = published_chat_reference(url)
-        if reference is None:
-            return None
-        kind, value = reference
-        if kind == "chat":
-            chat = self.chat_by_id(value)
-            if chat is None:
-                return None
-            current = self.current_session_for_chat(chat)
-            return current.key if current is not None else chat.newest_session_key
-        # A dead leg still names its chat, which is the whole point of an alias:
-        # the successor continues the conversation, not the process that ended.
-        if self.chat_for_session(value) is not None:
-            return self.chat_current_session_key(value)
-        return value if value in self.sessions else None
-
-    def record_transcript_rollback(self, session_key: str, first_seq: int, last_seq: int) -> None:
-        """Take lines ``first_seq..last_seq`` of a leg out of its chat for good (#3474)."""
-        HIDDEN.add(session_key, first_seq, last_seq)
-        self._save((session_key,), lambda chats: chats.hide_lines(session_key, first_seq, last_seq))
-        self.sessions_changed([session_key])
 
     def session_key_for_token(self, token: str) -> str | None:
         """Raises when that could not be read (#6734)."""
@@ -1803,78 +1714,7 @@ class AppState:
     def session_scan_revision(self, account_key: str) -> int:
         return self.session_scan_revisions.get(account_key, 0)
 
-    def session_scan_is_current(
-        self,
-        account_key: str,
-        *,
-        now: datetime | None = None,
-        max_age_s: float = SESSION_SCAN_MAX_AGE_S,
-    ) -> bool:
-        """Whether active-session admission may trust this account's last successful scan."""
-        scanned_at = self.session_scan_times.get(account_key)
-        if scanned_at is None:
-            return False
-        return ((now or datetime.now(UTC)) - scanned_at).total_seconds() <= max_age_s
-
     # --- session attention reports -----------------------------------
-
-    def note_session_sent(self, session_key: str) -> None:
-        """The deck has just handed this chat something to do (#1450).
-
-        Called from every path that can give a session work — a user message, a
-        worker instruction, a nudge — so a not-working → working transition the
-        deck itself caused can never be missed. Losing one loses the card that
-        the matching stop would have raised.
-
-        The stamp is optimistic — written when the deck starts handing over,
-        before the provider has taken anything — so a handoff that then fails or
-        is refused must take it back through ``clear_session_sent``.
-        """
-        self.session_sent_at[session_key] = datetime.now(UTC)
-
-    def clear_session_sent(self, session_key: str) -> None:
-        """That delivery reached nothing, so the chat is not working after all.
-
-        Nothing else would ever clear it. ``session_awaiting_reply`` drops the
-        stamp when the chat's own activity moves past it, and a chat that was
-        never actually given anything produces no activity to move — so a
-        refused or failed handoff would hold it classified as working for good,
-        swallowing the working → stopped edge that raises its card (#1450).
-        """
-        self.session_sent_at.pop(session_key, None)
-
-    def session_awaiting_reply(self, session: Session) -> bool:
-        """Whether the deck is still waiting for this chat to answer a delivery.
-
-        True from the moment the deck sends until the chat's own activity moves
-        past that send. The stamp is cleared as soon as it does, so a chat that
-        answered is not held working by a delivery it has already dealt with.
-
-        And it expires, after ``WORKING_STAMP_MAX_AGE_S``. Without a ceiling the
-        only two ways out are the chat acting or a caller taking the stamp back
-        by hand, so a chat that is handed something and then goes silent forever
-        — the whole of #2003 — sits under Working with nothing running and never
-        raises a card. Anything the chat actually does still clears it sooner;
-        the ceiling only decides what happens when the chat does nothing at all.
-        """
-        sent_at = self.session_sent_at.get(session.key)
-        if sent_at is None:
-            return False
-        stamps = [
-            stamp
-            for stamp in (session.last_activity, session.last_progress)
-            if stamp is not None
-        ]
-        if stamps and max(stamps) > sent_at:
-            del self.session_sent_at[session.key]
-            return False
-        if (datetime.now(UTC) - sent_at).total_seconds() >= WORKING_STAMP_MAX_AGE_S:
-            # Dropped rather than merely reported false, so the working → stopped
-            # edge is raised once and the chat becomes a card instead of silently
-            # ceasing to be working every time this is read.
-            del self.session_sent_at[session.key]
-            return False
-        return True
 
     def attention_report_for(
         self, session_key: str, chats: ChatSnapshot | None = None

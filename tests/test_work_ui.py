@@ -22,7 +22,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 import pytest
-from chat_rows import with_box
+from chat_rows import rests, with_box
 from deck_chat_guide import guide_holds
 from older_deck import OlderDeck
 
@@ -317,6 +317,7 @@ async def test_an_open_box_of_a_chat_in_two_works_waits_on_both(
 
     app = _app(tmp_path)
     shared = _add(app, "claude_code:test:shared", WORK, OTHER)
+    rests(app, shared)
     box = PendingInteraction(
         id="box-1", kind=kind, thread_id="shared", turn_id=None, title="Claude is asking",
         questions=(InteractionQuestion("q1", "Scope", "Fix only the retry?"),),
@@ -365,6 +366,8 @@ async def test_a_job_its_chat_queued_reaches_the_works_card(tmp_path, monkeypatc
     app = _app(tmp_path, board=_board())
     mine = _add(app, "claude_code:test:mine", WORK, title="Implement it")
     _add(app, "claude_code:test:other", OTHER, title="Something else")
+    rests(app, mine)
+    rests(app, "claude_code:test:other")
     stamp = NOW.timestamp()
     queue = [
         {"id": "j1", "state": "queued", "session_key": mine, "command": ["pytest", "-q"],
@@ -425,6 +428,7 @@ async def test_a_command_its_agent_left_running_is_what_the_work_waits_for(tmp_p
     # Its last message is older than the deck's ask, as in a long run.
     key = _add(app, "claude_code:test:mine", WORK, thinking=True, status=SessionStatus.LIVE,
                activity=BACKGROUND_TASK_ACTIVITY, last_activity=now - timedelta(minutes=30))
+    rests(app, key)
     state = app.state.app_state
     idle = state.sessions[key]
     commands: list = []
@@ -2188,16 +2192,10 @@ def test_a_background_command_alone_does_not_keep_an_old_work_active(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_running_verification_makes_a_work_current(tmp_path):
-    from agentdeck.run_execution import ExecutionOutcome, OutcomeStore
     from agentdeck.web.work_view import current_work_ids
 
-    executing, verifying = (WorkRef("eerovil/agentdeck", n) for n in (11, 13))
+    verifying = WorkRef("eerovil/agentdeck", 13)
     app = _app(tmp_path)
-    # A Poller Run's open outcome no longer makes its Work current (#3741).
-    store = OutcomeStore(app.state.config.history.db_path)
-    store.record(ExecutionOutcome(executing.work_id, "g1", "running",
-                                  observed_at=NOW.timestamp()))
-    store.close()
     queue = [
         {"id": "j1", "work_id": verifying.work_id.replace("eerovil", "Eerovil"), "run_id": "g",
          "state": "running",
@@ -2990,13 +2988,8 @@ def test_the_works_list_and_show_older_read_no_disk_on_the_event_loop(tmp_path, 
 def test_viewing_and_classifying_works_writes_nothing(tmp_path):
     from pathlib import Path
 
-    from agentdeck.run_execution import ExecutionOutcome, OutcomeStore
-
     app = _archive(tmp_path, 12)
     db = Path(app.state.config.history.db_path)
-    store = OutcomeStore(db)
-    store.record(ExecutionOutcome(WORK.work_id, "g", "running", observed_at=NOW.timestamp()))
-    store.close()
 
     def files() -> dict[str, bytes]:
         # The database and its write-ahead log; ``-shm`` is a reader's shared index, not data.
@@ -4823,7 +4816,7 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
         await page.locator(".dock-handle").click()
         assert await layout.get_attribute("data-dock") == "half"
         work = page.locator(f'.phone-work .work-main[data-work-id="{WORK.work_id}"]')
-        assert await work.locator(".wd-title").is_visible()
+        await work.locator(".wd-title").wait_for()  # read after the chat has opened
         assert not await page.locator("a.session-work-link").is_visible()
         if screenshot_dir:
             await page.screenshot(path=str(Path(screenshot_dir) / "issue-2512-chat-from-row.png"))
@@ -6251,7 +6244,7 @@ async def test_a_search_asks_for_the_work_it_means_by_itself(tmp_path, monkeypat
     from conftest import async_playwright
     from test_web import _live_server
 
-    from agentdeck import guess_cli
+    from agentdeck import guess, guess_cli
 
     app = _app(tmp_path)
     _add(app, "claude_code:test:now", WorkRef("eerovil/agentdeck", 900), thinking=True)
@@ -6276,6 +6269,8 @@ async def test_a_search_asks_for_the_work_it_means_by_itself(tmp_path, monkeypat
         raise AssertionError((asked, stopped))
 
     monkeypatch.setattr(guess_cli, "run_claude", runner)
+    # The made-up account has no login, so it would count as full.
+    monkeypatch.setattr(guess, "account_with_room", lambda app: app.state.accounts[0])
     await app.state.work_overview.refresh()
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()

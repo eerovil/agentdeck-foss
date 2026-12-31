@@ -110,19 +110,17 @@
 .ch-row[data-ch-mark="failed"][data-ch-finish] .ch-says::before { content: "Not finished, try again. "; }
 /* The Work open beside the list is being read. */
 .ch-row.is-open .ch-dot { display: none; }
-/* The stand-in and the helpers (#6270, #6336): the ring says working, resting, off, trouble, or
+/* The helpers (#6270): the ring says working, resting, off, trouble, or
    (blue) that a helper has a question or something to say. */
 .hp-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 .hp-row > div { display: contents; }
-.hp { position: relative; display: grid; place-items: center; width: 44px; height: 44px; box-sizing: border-box;
+.hp { display: grid; place-items: center; width: 44px; height: 44px; box-sizing: border-box;
   border: 2px solid var(--line); border-radius: 50%; background: var(--panel); font-size: 22px; text-decoration: none; }
 .hp.is-working { border-color: #3fb950; box-shadow: 0 0 0 3px color-mix(in srgb, #3fb950 30%, transparent); }
 .hp.is-off { border-style: dashed; filter: grayscale(1); opacity: .5; }
 .hp.is-trouble { border-color: #e5534b; }
 .hp.is-calling { border-color: #1f6feb; background: color-mix(in srgb, #1f6feb 35%, var(--panel));
   box-shadow: 0 0 0 3px color-mix(in srgb, #1f6feb 40%, transparent); }
-.hp-count { position: absolute; top: -5px; right: -5px; min-width: 18px; box-sizing: border-box; padding: 0 5px;
-  border-radius: 999px; background: #1f6feb; color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
 .ch-row.fr-opening .ch-face { opacity: .5; }
 /* What a chip leaves in the list (`chats_front.js`). */
 .ch-list[data-ch-show="ask"] .ch-row:not([data-ch-state="ask"], [data-ch-state="stuck"]),

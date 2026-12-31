@@ -8,7 +8,7 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 
 from ..saving import Saver
@@ -50,32 +50,46 @@ class Wait:
     id: str | None = None
 
 
-def of_chat(saver: Saver, chat_id: str, now: float | None = None) -> list[Wait]:
-    """Empty only when the core knows that the chat waits for nothing."""
+def of_chats(
+    saver: Saver, chat_ids: Collection[str], now: float | None = None
+) -> dict[str, list[Wait]]:
+    """By the chat: empty only when the core knows that the chat waits for nothing. Two reads,
+    however many chats: every pass over the Works asks this of all of theirs."""
+    if not chat_ids:
+        return {}
+    asked = (json.dumps(sorted(chat_ids)),)
     try:
-        return list(_waits(saver, chat_id, time.time() if now is None else now))
+        chats = {
+            chat.id: chat
+            for chat in records.chats(saver, "id IN (SELECT value FROM json_each(?))", asked)
+        }
+        rows: dict[str, list[records.Send]] = {}
+        for send in records.sends(saver, _OPEN, (*asked, waking.LOOPED)):
+            rows.setdefault(send.chat, []).append(send)
     except (sqlite3.Error, ValueError):
-        log.exception("could not read what chat %s waits for", chat_id)
-        return [_unknown("the deck's records cannot be read")]
+        log.exception("could not read what %d chats wait for", len(chat_ids))
+        return {name: [_unknown("the deck's records cannot be read")] for name in chat_ids}
+    now = time.time() if now is None else now
+    return {name: list(_waits(chats.get(name), rows.get(name, []), now)) for name in chat_ids}
+
+
+_OPEN = (
+    "chat IN (SELECT value FROM json_each(?))"
+    " AND (state IN ('waiting', 'handing over', 'taken', 'not known')"
+    " OR (kind = 'wake-up' AND state = 'not sent' AND reason = ?))"
+    # A quoted message goes with the wake-up that quotes it.
+    " AND (carried_by IS NULL OR state != 'taken')"
+    " AND NOT EXISTS (SELECT 1 FROM core_sends again WHERE again.again_of = core_sends.id"
+    " AND again.state != 'cancelled') ORDER BY number"
+)
 
 
 def _unknown(why: str) -> Wait:
     return Wait(NOT_KNOWN, NOT_KNOWN, why, None)
 
 
-def _waits(saver: Saver, chat_id: str, now: float) -> Iterator[Wait]:
-    chat = records.chat_by_id(saver, chat_id)
+def _waits(chat: records.Chat | None, rows: list[records.Send], now: float) -> Iterator[Wait]:
     working = chat.working if chat else None
-    rows = records.sends(
-        saver,
-        "chat = ? AND (state IN ('waiting', 'handing over', 'taken', 'not known')"
-        " OR (kind = 'wake-up' AND state = 'not sent' AND reason = ?))"
-        # A quoted message goes with the wake-up that quotes it.
-        " AND (carried_by IS NULL OR state != 'taken')"
-        " AND NOT EXISTS (SELECT 1 FROM core_sends again WHERE again.again_of = core_sends.id"
-        " AND again.state != 'cancelled') ORDER BY number",
-        (chat_id, waking.LOOPED),
-    )
     starts = False
     for send in rows:
         if send.state == WAITING and now < send.deadline_at:

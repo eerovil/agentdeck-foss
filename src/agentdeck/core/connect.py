@@ -1,4 +1,4 @@
-"""Builds the connections to Claude and Codex from the settings, as today's core does."""
+"""Builds the connections to Claude and Codex from the settings."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def scope_ledger(config: AppConfig) -> Path | None:
 
 
 class ClaudeChats(ClaudeWorkerHost):
-    """Today's connection to Claude, with what the runner asks of Codex too."""
+    """The connection to Claude, with what the runner asks of Codex too."""
 
     connected = True
 
@@ -62,6 +62,14 @@ class ClaudeChats(ClaudeWorkerHost):
             return None
         # A turn that was cut stays open until one ends, so what woke the chat tells them apart.
         return f"{rec.turn_open_at}:{rec.last_delivery_at}", rec.turn_open_at
+
+    def is_ending(self, key: str) -> bool:
+        """Its program ended by itself, and it is not known yet why."""
+        # The reader of a held program always ends soon after it, and then settles why. That of
+        # another may be kept open by a child it left behind.
+        live = self._live.get(key)
+        unread = live is not None and isinstance(live.process, HeldProcess)
+        return key in self.settling or (unread and not self.has_live_worker(key))
 
     def cut_by_a_restart(self) -> list[str]:
         """The working chats whose programs end with this process."""
@@ -121,7 +129,8 @@ def codex_hosts(config: AppConfig, saver: Saver) -> dict[str, Callable[[], Codex
             return CodexAppServer(
                 account,
                 base_url=owned_session_base_url(config),
-                # Today's core names the service after the same socket, so both find one.
+                # The service is named after this socket, though it is the runner's now: another
+                # name would leave the one that runs without anybody.
                 backend_scope=str(runtime_socket_path().resolve()),
                 persistent_backend=own_service,
                 permission_prompts_allowed=lambda thread: known(

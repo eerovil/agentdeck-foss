@@ -11,11 +11,12 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from chat_rows import give_chats, register, save
+from chat_rows import give_chats, register, save, tie
 
-from agentdeck import containers
+from agentdeck import chat_scopes, containers
 from agentdeck.chat_state import Word
 from agentdeck.containers import ChatFacts, Container, Owner
+from agentdeck.core import asking
 from agentdeck.web import container_sweep
 from agentdeck.web.container_sweep import ContainerSweep
 from agentdeck.work_facts import FINISH_SLACK
@@ -376,7 +377,7 @@ def test_a_pod_stops_whole_or_not_at_all():
         assert stops(held, db, ("c", "p2", OWNED, {})) == ["c"]
 
 
-# --- the runtime's check under the delivery lock ---------------------------------------------
+# --- the runner's check, while no chat is given a message ----------------------------------------
 
 
 def test_busy_reason_reads_every_live_field():
@@ -389,7 +390,6 @@ def test_busy_reason_reads_every_live_field():
         ("turn_active", True),
         ("pending_interaction", {"kind": "question"}),
         ("open_questions", [{"id": "q"}]),
-        ("pending_context_delivery_id", "d1"),
         ("turn_open_at", now - 5),
     ):
         assert containers.busy_reason([{**quiet, field: value}], idle_after_s=None, now=now)
@@ -466,37 +466,36 @@ async def test_the_runtime_checks_again_before_it_stops(monkeypatch, tmp_path):
     assert answer["stopped"] and stops == ["c" * 64]
 
 
-async def test_the_runtime_route_stops_under_the_delivery_lock(monkeypatch):
-    from agentdeck import runtime
+async def test_the_runner_stops_no_container_while_a_chat_is_given_a_message(monkeypatch, tmp_path):
+    stopped = []
 
-    order = []
-
-    class Deliveries:
-        def hosts(self):
-            return {}
-
-        async def serialized(self, send):
-            order.append("lock")
-            return await send()
-
-    async def fake_stop(hosts, **kw):
-        order.append(("stop", kw["container_id"], kw["actor"]))
+    async def fake_stop(hosts, **asked):
+        stopped.append((asked["container_id"], asked["actor"]))
         return {"stopped": True, "name": "x"}
 
     monkeypatch.setattr(containers, "runtime_stop", fake_stop)
-    route = runtime.container_stop_route(Deliveries(), enabled=True)
-    body = runtime.ContainerStopRequest(
-        container_id="c" * 64, session_keys=[], expect_owner="", reason="r", actor="person"
-    )
-    assert await route(body) == {"stopped": True, "name": "x"}
-    assert order == ["lock", ("stop", "c" * 64, "person")]
-    order.clear()
-    # A canary or staging runtime (its config leaves containers off) stops nothing.
-    off = runtime.container_stop_route(Deliveries(), enabled=False)
-    assert (await off(body))["reason"] == "container stops are off on this deck"
-    assert order == []
-    with pytest.raises(ValueError):
-        runtime.ContainerStopRequest(container_id="nothex!", reason="r", actor="sweep")
+    runner = SimpleNamespace(no_stops=asking.NoStops(), all_hosts=lambda: {})
+    body = {
+        "container_id": "c" * 64,
+        "session_keys": [],
+        "expect_owner": "",
+        "reason": "r",
+        "actor": "person",
+    }
+
+    async def ask(scopes):
+        transport = httpx.ASGITransport(app=asking._app(runner, scopes))
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+            return (await client.post("/containers/stop", json=body)).json()
+
+    async with runner.no_stops.giving():
+        assert await ask(tmp_path) == {"stopped": False, "reason": asking.BUSY}
+    assert stopped == []
+    assert await ask(tmp_path) == {"stopped": True, "name": "x"}
+    assert stopped == [("c" * 64, "person")]
+    # A test deck's runner has no ledger of what chats start, and stops nothing.
+    assert (await ask(None))["reason"] == "container stops are off on this deck"
+    assert len(stopped) == 1
 
 
 # --- the web's sweep -------------------------------------------------------------------------
@@ -541,7 +540,6 @@ def _sweep(
         chats=SimpleNamespace(
             tokens=lambda: dict(db_tokens or {}), folders=lambda: dict(cwds or {})
         ),
-        session_sent_at={},
         chat_snapshot=lambda: "chats",
         work_link_rows=lambda: ("links",),
         chat_identity_key=lambda key, chats=None: "chat:" + chat_of.get(key, key),
@@ -660,9 +658,6 @@ async def test_chat_facts_use_every_membership_every_leg_and_flag_ambiguous_ones
     # The owner widens to every loaded leg of the chat, so a busy new leg keeps it.
     owner = sweep._legs(inputs, Owner(containers.TAGGED, ("acct:s1",)))
     assert owner.session_keys == ("acct:s1", "acct:s1b")
-    # A message sent after the transcript's last line counts as activity.
-    state.session_sent_at["acct:s1"] = NOW
-    assert sweep._chat(inputs, "acct:s1").last_activity == NOW
     # Its Works' verification queued, or the queue unread: working.
     inputs.verifying = None
     assert sweep._chat(inputs, "acct:s1").working
@@ -786,8 +781,8 @@ async def test_a_restart_or_a_let_go_keeps_owners_and_lists_an_open_works_contai
     register(db, done, issues=[IssueRef("o/r", 1)])
     register(db, open_, issues=[IssueRef("o/r", 2)])
     register(db, side, issues=[IssueRef("o/r", 2)])
-    db.record_session_token("tok-done", done)
-    db.record_session_token("tok-open", open_)
+    tie(db, "tok-done", done)
+    tie(db, "tok-open", open_)
     closed = NOW - timedelta(days=1)
 
     def leg(key, cwd=None, **fields):
@@ -996,14 +991,13 @@ async def test_a_moved_chats_old_leg_does_not_hold_back_its_idle_stop(tmp_path):
 async def test_every_chat_saved_in_a_worktree_reaches_the_runtimes_check(monkeypatch, tmp_path):
     """Review of 6967b3f: a worktree with 65 saved chats is one stop request naming them
     all; the runtime's request model takes it whole, not a 422 or a truncated list."""
-    from agentdeck import runtime
 
     keys = [f"acct:old{n:02}" for n in range(65)]
     sweep, _ = _sweep(tmp_path, [], _Projection({}), cwds={key: WT for key in keys})
     sent = []
 
     async def runtime_stub(body):
-        sent.append(runtime.ContainerStopRequest(**body))
+        sent.append(body)
         return {"stopped": True}
 
     async def inspect(ids):
@@ -1013,7 +1007,7 @@ async def test_every_chat_saved_in_a_worktree_reaches_the_runtimes_check(monkeyp
     monkeypatch.setattr(containers, "inspect", inspect)
     monkeypatch.setattr(sweep, "_now", lambda: NOW)
     assert await sweep.stop_unowned("c" * 64) == {"stopped": True}
-    assert sent[0].session_keys == keys
+    assert sent[0]["session_keys"] == keys
 
 
 async def test_the_sweep_stops_an_idle_chats_leftover_programs_and_keeps_a_waiting_ones(
@@ -1022,7 +1016,6 @@ async def test_the_sweep_stops_an_idle_chats_leftover_programs_and_keeps_a_waiti
     """#4926: the same pass judges the programs chats left in their process groups by the
     same rule; a chat waiting on a wake-on, or a scope no chat of this deck owns, keeps
     them. A failed podman read skips only the containers."""
-    from agentdeck import runtime
 
     sweep, _ = _sweep(
         tmp_path,
@@ -1051,7 +1044,7 @@ async def test_the_sweep_stops_an_idle_chats_leftover_programs_and_keeps_a_waiti
 
         async def post(self, path, json, timeout):
             assert path == "/chat-scopes/stop"
-            sent.append(runtime.ChatScopeStopRequest(**json))
+            sent.append(chat_scopes.StopRequest(**json))
             return SimpleNamespace(status_code=200, json=lambda: {"stopped": True})
 
     async def no_podman():

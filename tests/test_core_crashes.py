@@ -11,6 +11,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -19,6 +20,7 @@ from test_core import ACCOUNT, Deck, Killed, deck, until  # noqa: F401  (deck is
 from test_core_door import reserve, start, web_tables, with_leg
 from test_rules_told import Rules
 
+from agentdeck import worker_limits
 from agentdeck.agent_guide.publish import publish
 from agentdeck.core import codex_chats, records, runner, waking
 from agentdeck.core.codex_chats import CodexChats
@@ -33,6 +35,7 @@ from agentdeck.providers.codex.service_socket import connect as connect_service
 from agentdeck.restart_nudge import RestartNudgeRegistry
 from agentdeck.rule_shelf import Shelf
 from agentdeck.saving import Statement, Step
+from agentdeck.worker_limits import EXIT_MEMORY_CAP, MEMORY_ADVICE, RESULT_OOM_KILL
 
 CODEX = "codex:main"
 
@@ -332,6 +335,134 @@ def test_c8_a_chat_that_crashes_on_its_wake_up_is_shown_and_not_woken_again(deck
     assert len(deck.got()) == 4
 
 
+@pytest.fixture
+def systemd(monkeypatch):
+    """What systemd says of a program that ended, and ``may_answer``: whether it does yet."""
+    said = SimpleNamespace(result=RESULT_OOM_KILL, may_answer=threading.Event())
+
+    async def answers(unit):
+        while not said.may_answer.is_set():
+            await asyncio.sleep(0.005)
+        if said.result is None:
+            raise OSError("no answer")
+        return said.result
+
+    scope = AsyncMock(return_value=("fake.scope", ["env"]))
+    monkeypatch.setattr(ClaudeWorkerHost, "_memory_scope", scope)
+    monkeypatch.setattr(worker_limits, "scope_result", answers)
+    monkeypatch.setattr(worker_limits, "clear_scope", AsyncMock())
+    return said
+
+
+def dies_unexplained(deck, settling=True):  # noqa: F811
+    """The program dies, and the runner looks at its chat before systemd has said why."""
+    host = deck.hosts[-1]
+    deck.kill_programs()
+    until(lambda: not host.has_live_worker("w-c1") and bool(host.settling) is settling)
+    looked = []
+    snapshot_of = host.snapshot_of
+    host.snapshot_of = lambda keys: looked.append(1) or snapshot_of(keys)
+    for count in (1, 2):
+        deck._loop.call_soon_threadsafe(host.on_state_change, "w-c1")
+        until(lambda count=count: len(looked) >= count, "looked")
+    assert deck.door.saver.read("SELECT 1 FROM core_reasons") == []
+
+
+@pytest.mark.parametrize("result", [RESULT_OOM_KILL, "", None])
+def test_a_cut_is_told_once_it_is_known_why_the_program_ended(deck, systemd, result):  # noqa: F811
+    systemd.result = result
+    deck.chat()
+    deck.start()
+    works(deck)
+    dies_unexplained(deck)
+    assert deck.door.chat("c1").working, "what the cut is judged by is not cleared before it"
+    systemd.may_answer.set()
+    words = woken(deck)
+    assert "your program stopped by itself while you were working" in words
+    assert (MEMORY_ADVICE in words) is (result == RESULT_OOM_KILL)
+    assert deck.got() == ["the job", words]
+
+
+def test_a_cut_waits_for_the_last_words_of_the_program_too(deck, systemd, monkeypatch):  # noqa: F811
+    read, reader_ended = threading.Event(), ClaudeWorkerHost._reader_ended
+
+    async def ends_late(host, key, live):
+        while not read.is_set():
+            await asyncio.sleep(0.005)
+        await reader_ended(host, key, live)
+
+    monkeypatch.setattr(ClaudeWorkerHost, "_reader_ended", ends_late)
+    systemd.may_answer.set()
+    deck.chat()
+    deck.start()
+    works(deck)
+    dies_unexplained(deck, settling=False)
+    read.set()
+    assert MEMORY_ADVICE in woken(deck)
+
+
+@pytest.mark.parametrize("first", ["the runner's look", "the message"])
+def test_a_message_waits_until_it_is_known_why_the_program_ended(deck, systemd, first):  # noqa: F811
+    deck.chat()
+    deck.start()
+    works(deck)
+    dies_unexplained(deck)
+    deck.send("m2", "go on")
+    until(lambda: deck.door.chat("c1").id in deck.runner._held_up, "held up")
+    assert deck.state("m2") == WAITING and deck.got() == ["the job"]
+    note = deck.runner._note
+    if first == "the message":
+        deck.runner._note = lambda *_: None
+    systemd.may_answer.set()
+    until(lambda: not deck.hosts[-1].settling)
+    deck._loop.call_soon_threadsafe(deck.runner._try_now.set)
+    deck.becomes("m2", READ)
+    deck.runner._note = note
+    deck._loop.call_soon_threadsafe(note, ACCOUNT, "w-c1")
+    rests(deck)
+    words = woken(deck)
+    assert MEMORY_ADVICE in words and deck.got() == ["the job", "go on", words]
+
+
+def test_a_cut_is_told_when_the_runner_stops_before_it_knows_why(deck, systemd):  # noqa: F811
+    deck.chat()
+    deck.start()
+    works(deck)
+    dies_unexplained(deck)
+    deck.stop()
+    deck.start()
+    words = woken(deck)
+    assert "your program stopped by itself" in words and MEMORY_ADVICE not in words
+    assert deck.got() == ["the job", words]
+
+
+def test_a_second_memory_stop_is_shown_with_its_advice_and_left_to_the_retry(deck, systemd):  # noqa: F811
+    systemd.may_answer.set()
+    deck.chat()
+    deck.start()
+    works(deck)
+    deck.kill_programs()
+    woken(deck)
+    until(lambda: deck.door.chat("c1").working)
+    deck.kill_programs()
+    until(lambda: len(wake_ups(deck)) == 2)
+    shown = wake_ups(deck)[1]
+    assert shown.state == NOT_SENT and MEMORY_ADVICE in shown.text and len(deck.got()) == 2
+    assert deck.hosts[-1].snapshot_of(["w-c1"])["w-c1"]["exit_reason"] == EXIT_MEMORY_CAP
+
+
+def test_lost_background_work_is_told_once_it_is_known_why_the_program_ended(deck, systemd):  # noqa: F811
+    deck.chat()
+    deck.start()
+    works(deck)
+    rests(deck)
+    deck.hosts[-1]._live["w-c1"].background_agents["helper-1"] = time.time()
+    dies_unexplained(deck)
+    systemd.may_answer.set()
+    words = woken(deck)
+    assert "helper agent helper-1" in words and MEMORY_ADVICE in words
+
+
 def test_c9_a_wake_up_waits_for_a_place_and_a_persons_message_goes_before_it(deck):  # noqa: F811
     deck.options["max_workers"] = 1
     deck.chat()
@@ -463,15 +594,20 @@ def test_c11_a_resting_chat_is_told_what_background_work_it_lost(deck, monkeypat
     deck.start()
     works(deck)
     rests(deck)
-    host = deck.hosts[-1]
-    host._live["w-c1"].background_agents["helper-1"] = time.time()
-    host._holders["w-c1"].background_agents["helper-1"] = time.time()
-    host._save_state()
-    if how == "made room":
-        host._note_lost_background("w-c1", host._live["w-c1"])
-        host._live["w-c1"].background_agents.clear()
-        host.on_state_change("w-c1")
-    else:
+
+    async def start_helper():
+        host = deck.hosts[-1]
+        live = host._live["w-c1"]
+        live.background_agents["helper-1"] = time.time()
+        host._holders["w-c1"].background_agents["helper-1"] = time.time()
+        host._save_state()
+        if how == "made room":
+            host._note_lost_background("w-c1", live)
+            live.background_agents.clear()
+            host.on_state_change("w-c1")
+
+    asyncio.run_coroutine_threadsafe(start_helper(), deck._loop).result(10)
+    if how != "made room":
         if how == "died with no runner":
             deck.stop()
         deck.kill_programs()

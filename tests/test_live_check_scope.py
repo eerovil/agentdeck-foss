@@ -82,8 +82,6 @@ def test_the_deploys_own_patterns_are_the_ones_read(function, pattern):
 ALLOWED = {
     # A throwaway folder's files, which the check writes and has the CLI read.
     "scripts/check_locked_chat.py": {"CLAUDE.md"},
-    # Policy files an agent's approval is cached against; read from a worker's checkout.
-    "src/agentdeck/approval_cache.py": {"AGENTS.md", "CLAUDE.md"},
     # The list itself.
     "src/agentdeck/live_check_scope.py": {
         ".claude/",

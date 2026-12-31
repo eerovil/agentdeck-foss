@@ -1583,63 +1583,6 @@ def _reply_with_text(obj: dict) -> bool:
     )
 
 
-def first_prompt_seq(path: Path) -> int:
-    """The line of the chat's first prompt, which no rollback can go before (#3474); 0
-    when there is none yet. Reads only up to it."""
-    try:
-        with path.open("rb") as handle:
-            for seq, raw in enumerate(handle, 1):
-                try:
-                    obj = json.loads(raw)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and _prompt_line(obj):
-                    return seq
-    except OSError:
-        return 0
-    return 0
-
-
-def rewind_ref(path: Path, seq: int) -> str | None:
-    """The uuid a rollback to before the prompt on line ``seq`` resumes at (#3474).
-
-    That is the nearest message line the prompt hangs off, so the resumed CLI holds
-    the chat exactly as it was before the prompt was sent. None when line ``seq`` is
-    not a prompt, or nothing comes before it to resume at (the chat's first message).
-    """
-    try:
-        lines = path.read_bytes().splitlines()
-    except OSError:
-        return None
-    if not 1 <= seq <= len(lines):
-        return None
-    try:
-        chosen = json.loads(lines[seq - 1])
-    except ValueError:
-        return None
-    if not isinstance(chosen, dict) or not _prompt_line(chosen):
-        return None
-    earlier: dict[str, dict] = {}
-    for raw in lines[: seq - 1]:
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and isinstance(obj.get("uuid"), str):
-            earlier[obj["uuid"]] = obj
-    parent = chosen.get("parentUuid")
-    seen: set[str] = set()
-    while isinstance(parent, str) and parent and parent not in seen:
-        seen.add(parent)
-        obj = earlier.get(parent)
-        if obj is None:
-            return None
-        if obj.get("type") in ("user", "assistant"):
-            return parent
-        parent = obj.get("parentUuid")
-    return None
-
-
 def fork_copy_end(path: Path, cut: str) -> int:
     """The line of a side chat's own transcript where its copied history ends, or 0 (#4313).
 

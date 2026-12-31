@@ -55,8 +55,6 @@ START_GAP = timedelta(minutes=30)
 #: the chat is known, and ``START_GAP`` while it is not, when the start may still be on its way.
 #: Once it was seen working, the look is over as soon as it stops (#6898).
 SETTLING = timedelta(minutes=2)
-#: How long a send into the running conversation may take before it counts as unclear.
-SEND_TIMEOUT_S = 60.0
 #: Why a look counts as started when the running conversation took it.
 CONTINUED = "continued"
 #: The same when nobody knows whether that conversation got it.
@@ -685,7 +683,6 @@ async def continue_look(app: Any, usage_cache: Path | None, look: Look) -> str:
     provider = PROVIDERS[account.provider_id]
     if provider.user_message_refusal(look.more):
         return "Refused"
-    outcome: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     result = await injector.start(
         account,
         session,
@@ -693,14 +690,10 @@ async def continue_look(app: Any, usage_cache: Path | None, look: Look) -> str:
         look.more,
         client_action_id=look.token,
         allow_over_budget=True,
-        delivery_notice=lambda status: None if outcome.done() else outcome.set_result(status),
     )
     if not result.accepted:
         return "Refused" if refused_before_write(result) else "Uncertain"
-    try:
-        return await asyncio.wait_for(outcome, SEND_TIMEOUT_S)
-    except TimeoutError:
-        return "Uncertain"
+    return "Accepted"  # saved: the core brings it to the chat
 
 
 async def start_look(app: Any, usage_cache: Path | None, look: Look) -> tuple[bool, str]:

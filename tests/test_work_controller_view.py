@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from chat_rows import continue_chat
+from chat_rows import continue_chat, rests
 from test_work_actions import _client, _post, _route_app
 from test_work_attention import PR, WORK, _ask, _row
 
@@ -415,7 +415,7 @@ def test_an_idle_agents_wake_up_is_what_its_work_says():
             assert "workspace approval" in _page(replace(card, working_count=1))
     agent = _view("working", FAILED)
     for wait, said in (
-        (timed, f"{waiting_text(at, at)}: the first refresh after the deploy."),
+        (timed, f"{waiting_text(at, at - timedelta(days=1))}: the first refresh after the deploy."),
         (merge, "For pull request o/r#5."),
     ):
         status, row = shown(agent, wait)
@@ -642,6 +642,7 @@ async def test_a_stopped_agent_is_asked_once_before_its_work_reads_as_stopped(
     from agentdeck.deck_notices import STOPPED_PREFIX
 
     app, _chat, key, _new, _write = _switching_chat_app(tmp_path)
+    rests(app, key)
     state, db, service = app.state.app_state, app.state.budget_db, app.state.work_overview
     app.state.config.inject.enabled = True
     monkeypatch.setattr(cv, "managed", lambda config, repository: True)
@@ -799,6 +800,7 @@ async def test_a_stopped_agent_the_deck_is_about_to_start_again_asks_nothing(
     from agentdeck.scheduled_messages import ScheduledMessage
 
     app, _chat, key, _new, _write = _switching_chat_app(tmp_path)
+    rests(app, key)
     state, db, service = app.state.app_state, app.state.budget_db, app.state.work_overview
     settings = RestartNudgeConfig(file=str(tmp_path / "restart-nudge.json"))
     app.state.config = app.state.config.model_copy(update={"restart_nudge": settings})

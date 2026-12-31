@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -16,7 +19,7 @@ import pytest
 from agentdeck.agent_guide.publish import publish
 from agentdeck.core import records
 from agentdeck.core.door import Door
-from agentdeck.core.ownership import AgentsLock, Taken, own_agents, without_agents
+from agentdeck.core.ownership import AgentsLock, NotMoved, ready
 from agentdeck.providers import PROVIDER_IDS, PROVIDERS
 from agentdeck.providers.claude_code.held import HolderStore, kill_holder
 from agentdeck.saving import Statement, Step
@@ -28,7 +31,7 @@ SCRIPT = REPO / "scripts" / "runtime_paths.py"
 # means that an import grew: take the import away, or add the name with its reason in the
 # pull request. No guide for agents and nothing of the web may ever be here.
 REVIEWED = """
-__init__ approval_cache chat_cwd chat_scopes chat_use chats classifier_grants claude_env
+__init__ chat_cwd chat_scopes chat_use chats classifier_grants claude_env
 command_artifacts config containers core/__init__ core/answering core/asking
 core/codex_chats core/connect core/moves core/ownership core/reading core/records core/rules
 core/runner core/starting core/waking deck_notices default_db error_reporting gh_shim/__init__
@@ -147,7 +150,6 @@ def program(tmp_path, monkeypatch):
 
 def test_a14_a_real_runner_hands_over_a_message_with_only_those_files_loaded(program):
     door, start = program
-    door.saver.save(records.choose_mode(records.NEW))
     door.send("m1", chat="c1", sender="me", text="hello")
     running = start()
     try:
@@ -155,8 +157,8 @@ def test_a14_a_real_runner_hands_over_a_message_with_only_those_files_loaded(pro
         while door.fates({"m1": time.time()})["m1"].state != records.READ:
             assert time.monotonic() < end and running.poll() is None
             time.sleep(0.01)
-        with pytest.raises(Taken):
-            AgentsLock(door.database).take(wait=False)
+        with AgentsLock(door.database).path.open() as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         running.send_signal(signal.SIGTERM)
         output, _ = running.communicate(timeout=20)
     finally:
@@ -174,7 +176,6 @@ def test_with_sending_off_the_runner_joins_nobody_and_hands_over_nothing(program
     on, off = "[inject]\nenabled = true\n", "[inject]\nenabled = false\n"
     assert on in config.read_text()
     config.write_text(config.read_text().replace(on, off))
-    door.saver.save(records.choose_mode(records.NEW))
     door.send("m1", chat="c1", sender="me", text="hello")
     running = start()
     try:
@@ -192,47 +193,90 @@ def test_with_sending_off_the_runner_joins_nobody_and_hands_over_nothing(program
     assert not door.saver.read("SELECT account FROM core_joined", ())
 
 
-def test_a12_the_runner_ends_at_once_while_todays_core_is_chosen(program):
-    door, start = program
-    running = start()
-    running.communicate(timeout=20)
-    assert running.returncode == 0 and door.chat("c1").known == 0
+def test_a12_only_one_runner_has_the_agents_at_a_time(tmp_path):
+    first, second = AgentsLock(tmp_path / "deck.db"), AgentsLock(tmp_path / "deck.db")
+    first.take()
+    waiting = threading.Thread(target=second.take)
+    waiting.start()
+    waiting.join(0.1)
+    assert waiting.is_alive()
+    first.release()
+    waiting.join(10)
+    assert not waiting.is_alive()
+    second.release()
 
 
-def test_a12_only_the_chosen_core_gets_the_lock_and_only_one_at_a_time(tmp_path):
+def _old_deck(database: Path, *rows: str) -> bytes:
+    """A deck as an earlier version left it: the core's tables, and those of the old one."""
+    Door(database).saver.close()
+    conn = sqlite3.connect(database)
+    conn.execute("CREATE TABLE chat_legs (session_key TEXT)")
+    for row in rows:
+        conn.execute(row)
+    conn.commit()
+    conn.close()
+    return database.read_bytes()
+
+
+OLD_CHAT = "INSERT INTO chat_legs VALUES ('claude_code:test:s1')"
+
+
+@pytest.mark.parametrize("choice", [None, "old"])
+def test_r3_a_deck_that_was_not_moved_is_refused_and_left_as_it_was(tmp_path, choice):
     database = tmp_path / "deck.db"
-    lock = own_agents(database, records.OLD)
-    assert lock is not None, "no database yet: today's core"
-    door = Door(database)
-    assert own_agents(database, records.NEW) is None, "and it does not wait for the lock"
-    with pytest.raises(Taken):
-        AgentsLock(database).take(wait=False)
-    door.saver.save(records.choose_mode(records.NEW))
-    assert own_agents(database, records.OLD) is None
-    lock.release()
-    new = own_agents(database, records.NEW)
-    assert new is not None
-    new.release()
-    door.saver.save(
-        Step((Statement("UPDATE core_mode SET mode = 'something else'", (), 1),), durable=True)
-    )
-    for core in (records.OLD, records.NEW):
-        with pytest.raises(ValueError):
-            own_agents(database, core)
+    chosen = [f"INSERT INTO core_mode VALUES (0, '{choice}')"] if choice else []
+    before = _old_deck(database, OLD_CHAT, *chosen)
+    with pytest.raises(NotMoved, match="agentdeck-init"):
+        ready(database)
+    assert database.read_bytes() == before
 
 
-def test_a12_todays_core_without_agents_knows_no_account(tmp_path):
-    from agentdeck.config import AppConfig
+def test_r3_every_program_of_the_deck_refuses_it_before_it_does_anything(tmp_path):
+    """Each with the words that say what to do, and with an error for its service."""
+    database = tmp_path / "deck.db"
+    before = _old_deck(database, OLD_CHAT)
+    (tmp_path / "config.toml").write_text(CONFIG.format(folder=tmp_path))
+    env = os.environ | {
+        "HOME": str(tmp_path),
+        "AGENTDECK_CONFIG": str(tmp_path / "config.toml"),
+        "AGENTDECK_CODEX_SOCKET": str(tmp_path / "runtime.sock"),
+        "PYTHONPATH": str(REPO / "src"),
+    }
+    env.pop("AGENTDECK_SENTRY_DSN", None)
+    fds = ["--listener-fd=0", "--ready-fd=1", "--command-fd=0", "--acknowledgement-fd=1"]
+    programs = [
+        ["agentdeck.core.runner"],
+        ["agentdeck", "codex-runtime"],
+        ["agentdeck", "services"],
+        ["agentdeck", "core", "show"],
+        ["agentdeck.web_worker", *fds],
+        ["agentdeck.background", f"--socket={tmp_path / 'back.sock'}"],
+    ]
+    pipe = subprocess.PIPE
+    running = [
+        subprocess.Popen(
+            [sys.executable, "-m", *words], env=env, stdin=pipe, stdout=pipe, stderr=pipe, text=True
+        )
+        for words in programs
+    ]
+    for words, program in zip(programs, running, strict=True):
+        _, errors = program.communicate(timeout=60)
+        assert program.returncode == 1 and "still has its chats in the old core" in errors, words
+    assert database.read_bytes() == before
 
-    config = AppConfig.model_validate(
-        {
-            "accounts": [{"provider": "claude_code", "label": "a", "config_dir": str(tmp_path)}],
-            "claude_workers": {"enabled": True},
-            "containers": {"enabled": True},
-        }
-    )
-    bare = without_agents(config)
-    assert bare.restart_nudge.path != config.restart_nudge.path, "the runner wakes those chats"
-    assert not bare.build_accounts() and not bare.claude_workers.enabled
-    assert not bare.containers.enabled
-    assert config.build_accounts() and config.claude_workers.enabled, "the original is untouched"
+
+@pytest.mark.parametrize("kind", ["no database", "no chats", "moved"])
+def test_r2_a_new_deck_and_a_moved_one_start_and_an_earlier_version_can_have_them_back(
+    tmp_path, kind
+):
+    """R7: the version before this one runs the chats only of a deck whose choice says ``new``."""
+    database = tmp_path / "deck.db"
+    if kind == "no chats":
+        _old_deck(database)
+    elif kind == "moved":
+        _old_deck(database, OLD_CHAT, "INSERT INTO core_mode VALUES (0, 'new')")
+    ready(database)
+    ready(database)
+    conn = sqlite3.connect(database)
+    assert conn.execute("SELECT mode FROM core_mode").fetchall() == [("new",)]
+    conn.close()

@@ -1,0 +1,61 @@
+{# The Usage page's figures (#6996): ``d`` = routes_usage.figures. Without it, the words shown
+   while the chats are read, or once reading them ``failed``. #}
+{% if not d %}
+<div{% if not failed %} hx-get="/partials/usage?days={{ days }}&project={{ project | urlencode }}" hx-trigger="load" hx-swap="outerHTML"{% endif %} role="status">
+  {% if failed %}<p>The chats could not be read. <a href="/usage?days={{ days }}&project={{ project | urlencode }}">Try again</a></p>
+  {% else %}<p>Reading the week’s chats. This can take half a minute.</p>{% endif %}
+</div>
+{% else %}
+{% macro pc(v) %}{{ '%.0f' | format(v) if v >= 9.95 else '%.1f' | format(v) }}&nbsp;%{% endmacro %}
+{% macro title(ref) %}{{ titles.get(ref, ref) }}{% endmacro %}
+{% macro color(name) %}up-{{ d.named.index(name) + 1 if name in d.named else 4 }}{% endmacro %}
+{% macro legend(names) %}<p class="up-legend">{% for n in names %}<span><i class="up-{{ loop.index }}"></i>{{ n }}</span>{% endfor %}</p>{% endmacro %}
+{% macro bar(cls, width) %}<span class="up-bar" aria-hidden="true"><i class="{{ cls }}" style="width: {{ width | round(1) }}%"></i></span>{% endmacro %}
+<div>
+  {% if not d.everything %}<p class="up-big">Nothing was used.</p>
+  {% else %}
+  {% if project %}
+  <p class="up-big"><b>{{ project }}</b> took {{ pc(d.part) }} of all use.</p>
+  <p><a href="/usage?days={{ days }}">Show every project</a></p>
+  {% else %}
+  <p class="up-big">{% for name, share, _ in d.projects[:2] %}<b>{{ name }}</b> took {{ pc(share) }}{{ ' of all use' if loop.first }}{{ ', ' if not loop.last }}{% endfor %}.</p>
+  <p class="muted">All accounts together used {{ d.everything | round | int }}&nbsp;% of one account’s week. Even use would be {{ even | round | int }}&nbsp;%.</p>
+  <h2>By project</h2>
+  {{ legend(kinds) }}
+  {% for name, share, parts in d.projects %}
+  <a class="up-row" href="/usage?days={{ days }}&project={{ name | urlencode }}"><span>{{ name }} <b>{{ pc(share) }}</b></span>
+    <span class="up-bar" aria-hidden="true">{% for width in parts %}{% if width > 0.3 %}<i class="up-{{ loop.index }}" style="width: {{ width | round(1) }}%" title="{{ kinds[loop.index0] }}"></i>{% endif %}{% endfor %}</span></a>
+  {% endfor %}
+  {% endif %}
+  <h2>By kind of work</h2>
+  {% for name, share in d.kinds if share %}<div class="up-row"><span>{{ name }} <b>{{ pc(share) }}</b></span>{{ bar('up-%d' | format(kinds.index(name) + 1), share) }}</div>{% endfor %}
+  <h2>By Work</h2>
+  <p class="muted">Each box is an epic with its Works, or a Work of its own. A bigger box used more. Press one to see it in the list.</p>
+  {{ legend(d.named + ['Others']) }}
+  <div class="up-map">
+    {% macro place(box) %}left: {{ box[0] | round(2) }}%; top: {{ (box[1] / 1.3) | round(2) }}%; width: {{ box[2] | round(2) }}%; height: {{ (box[3] / 1.3) | round(2) }}%{% endmacro %}
+    {% for g, box in d.big %}<a class="{{ color(g.project) }}" style="{{ place(box) }}" title="{{ title(g.work) }}" aria-label="{{ title(g.work) }}: {{ pc(g.share) }}" href="#{{ g.anchor }}" onclick="document.getElementById('{{ g.anchor }}').open = true"><b>{{ pc(g.share) }}</b>{% if box[2] >= 20 and box[3] >= 13 %}{{ title(g.work) }}{% endif %}</a>{% endfor %}
+    {% for (share, name), box in d.grey %}<div style="{{ place(box) }}"><b>{{ pc(share) }}</b>{{ name }}</div>{% endfor %}
+  </div>
+  {% for g, _ in d.big %}
+  {% set width = g.share / d.big[0][0].share * 100 %}
+  {% if g.epic %}
+  <details id="{{ g.anchor }}">
+    <summary class="up-row"><span>{{ title(g.work) }} <b>{{ pc(g.share) }}</b></span><small class="muted">{{ g.project }}, epic, {{ g.works | length }} Work{{ '' if g.works | length == 1 else 's' }}</small>{{ bar(color(g.project), width) }}</summary>
+    {% for work, share in g.works[:12] %}<a class="up-row" href="/works/{{ work | replace('#', '/') }}"><span>{{ title(work) if work != g.work else 'The epic’s own chats' }} <b>{{ pc(share) }}</b></span></a>{% endfor %}
+    {% if g.works | length > 12 %}<p class="muted">{{ g.works | length - 12 }} smaller: {{ pc(g.works[12:] | sum(attribute=1)) }}</p>{% endif %}
+  </details>
+  {% else %}
+  <a class="up-row" id="{{ g.anchor }}" href="/works/{{ g.work | replace('#', '/') }}"><span>{{ title(g.work) }} <b>{{ pc(g.share) }}</b></span><small class="muted">{{ g.project }}</small>{{ bar(color(g.project), width) }}</a>
+  {% endif %}
+  {% endfor %}
+  {% for (share, name), _ in d.grey if not name.startswith('No Work') %}<div class="up-row"><span>{{ name }} <b>{{ pc(share) }}</b></span></div>{% endfor %}
+  {% for name, share in d.loose if share %}<div class="up-row"><span>No Work: {{ name }} <b>{{ pc(share) }}</b></span></div>{% endfor %}
+  <h2>What the tokens were</h2>
+  <p>{% for name, share in d.parts %}{{ name }} {{ pc(share) }}{{ ', ' if not loop.last }}{% endfor %}.</p>
+  <p class="muted">Writing is what the agents wrote and thought. Reading new is text sent for the first time, or again after a long pause. Rereading is the chat so far, sent again with every step.</p>
+  {% endif %}
+  {% if left_out %}<p>Not counted, because the week meter has not been read: {{ left_out | join(', ') }}.</p>{% endif %}
+  <p class="muted">Read at {{ at.strftime('%H:%M') }}. The totals are the accounts’ own meters. How they split is estimated from the tokens of every chat.</p>
+</div>
+{% endif %}

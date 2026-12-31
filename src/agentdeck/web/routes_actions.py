@@ -388,7 +388,6 @@ async def pending_message_image(
             queued
             for queued in status.items
             if queued.id == item_id
-            and queued.is_pending
         ),
         None,
     ) if status else None
@@ -822,9 +821,6 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     client_action_id = bind_action(
         request, session_key=session.key, provider=account.provider_id
     )
-    correction = getattr(request.state, "standin_delivery", None)
-    if correction:
-        client_action_id = correction[0]
     _person_message_arrived(request, session.key)
     config = get_config(request).inject
     injector = get_injector(request)
@@ -834,7 +830,7 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     ):
         # The deck's own chat whose runtime is restarting keeps the message and sends
         # it once the runtime is back (#2847); nothing else is fixed by waiting.
-        hold = not correction and config.enabled and provider.runtime_unreachable(account, session)
+        hold = config.enabled and provider.runtime_unreachable(account, session)
         if not hold:
             # A chat the deck does not run loses its send path with its directory; say
             # that rather than a bare "unavailable" (#2524).
@@ -860,8 +856,7 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     files = [upload.path for upload in uploads.files]
     secret_command = _secret_command_or_422(message, uploads.paths)
     issued = None
-    if not correction:
-        claim_page_send(request, session.key, uploads)
+    claim_page_send(request, session.key, uploads)
     if hold:
         return await _hold_for_runtime(
             request,
@@ -897,7 +892,7 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     if nowhere_to_run is not None:
         cleanup_uploaded_files(uploads.paths)
         raise nowhere_to_run
-    if not correction and secret_command is None:
+    if secret_command is None:
         fresh = await _deck_chat_fresh_leg(
             request, account, session, provider, message, images, files, effort,
             client_action_id,
@@ -919,7 +914,6 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
                 effort=effort,
                 client_action_id=client_action_id,
                 allow_over_budget=True,
-                **({"delivery_notice": correction[1]} if correction else {}),
             )
     except BaseException:
         cleanup_uploaded_files(uploads.paths)
@@ -1442,25 +1436,6 @@ async def _answer_interaction(
         and interaction_id.startswith(OPEN_QUESTIONS_PREFIX)
     ):
         raise HTTPException(status_code=409, detail="interaction changed")
-    # Codex logs raw answers. Only the new core (#6695) can substitute a one-use
-    # ticket. Refuse the whole box before claims, held answers or delivery.
-    if (
-        account.provider_id == "codex"
-        and any(q.secret for q in interaction.questions)
-        and not getattr(request.app.state.injector, "door", None)
-    ):
-        if decision in ("decline", "cancel") and decision in interaction.decisions:
-            # A form can submit typed fields even when the person declines.
-
-            def values(question_id):
-                return ()
-        else:
-            raise HTTPException(
-                422,
-                "Codex would write this into its log. Stop the chat first, "
-                "then send it with /secret NAME VALUE",
-            )
-
     given_for = (
         await _answering_for_owner(request, session, interaction, for_owner_by)
         if for_owner_by is not None
@@ -1511,9 +1486,7 @@ async def _answer_interaction(
         "".join(value for values in answers.values() for value in values)
     ):
         raise HTTPException(status_code=422, detail="answers are too long")
-    if getattr(request.app.state.injector, "door", None) and any(
-        q.secret for q in interaction.questions
-    ):
+    if any(q.secret for q in interaction.questions):
         # No claim, digest, held answer or transcript note, even for a mixed box.
         if restarting or standin or board_id or interaction.dismissible:
             raise HTTPException(409, "Answer this private question directly when connected.")
@@ -1672,7 +1645,7 @@ async def _answer_interaction(
                 get_state(request).sessions_changed((claimed_by,))
     finally:
         gate.done()
-    if answer_text and not board_id.startswith("wc-standin:auto:"):
+    if answer_text and not standin:
         _note_boss_turn(request, session.key, {}, answer_text)
     remaining = None
     if interaction.dismissible:

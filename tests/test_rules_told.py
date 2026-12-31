@@ -1,27 +1,29 @@
 """A Claude chat is told the rules it lacks (#6674): A1-A13 of the issue's Acceptance v1.
 The log lines have the shapes Claude Code 2.1.358 wrote in the trials there."""
 
-import asyncio
 import json
 import os
 import subprocess
 import sys
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_pending_events import Provider, deck, session
-from test_pending_events import send as send_message
 from worker_harness import claude_host as _host
 from worker_harness import settle as _settle
 
 from agentdeck import rule_shelf
 from agentdeck.agent_guide.composer import Composer
 from agentdeck.agent_guide.publish import publish
-from agentdeck.models import Account, InjectResult
+from agentdeck.config import AppConfig
+from agentdeck.core.records import FORMS
+from agentdeck.core.rules import Rules as RunnerRules
+from agentdeck.db import Db
 from agentdeck.providers.claude_code import locked, transcripts
-from agentdeck.providers.claude_code.rules_in_log import UNNAMED, read_rules
+from agentdeck.providers.claude_code.locked import LOCKED_ROLE
+from agentdeck.providers.claude_code.rules_in_log import UNNAMED
 from agentdeck.providers.session_roles import GUIDE_OPENING, LOCKED_SYSTEM_PROMPT
 from agentdeck.rule_shelf import (
     EMERGENCY,
@@ -31,7 +33,6 @@ from agentdeck.rule_shelf import (
     fingerprint,
     hook_texts,
 )
-from agentdeck.rule_teller import RuledChat, RuleTeller
 from agentdeck.rule_text import (
     ALL,
     CHANGED,
@@ -44,6 +45,7 @@ from agentdeck.rule_text import (
     told,
     without_rules,
 )
+from agentdeck.saving import Saver
 
 KEY = "codex:test:sid"
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,18 +93,6 @@ class Log:
         self.attachment(type="hook_additional_context", content=list(texts))
 
 
-class Claude(Provider):
-    def __init__(self, chat, *answers):
-        super().__init__(*answers)
-        self.chat = chat
-
-    def ruled_chat(self, account, session):
-        return self.chat.ruled
-
-    def user_message_refusal(self, text):
-        return "dropped by the CLI" if "Stuck?" in text else None
-
-
 @pytest.fixture
 def chat(tmp_path):
     """A general chat born with rules A and B, on a deck with its own shelf."""
@@ -110,25 +100,17 @@ def chat(tmp_path):
     class Chat:
         shelf = Shelf(tmp_path / "control.rules")
         log = Log(tmp_path / "sid.jsonl")
-        hidden = None
+        role = "primary"
 
         def __init__(self):
-            self.ruled = RuledChat(
-                "primary",
-                "claude_code",
-                rules=lambda: read_rules(self.log.path, self.hidden),
-                read_since=lambda at: bool(transcripts.read_messages(self.log.path, since=at)),
-            )
+            self.db = Db(tmp_path / "control.db")
+            config = AppConfig(history={"db_path": str(tmp_path / "control.db")})
             self.today(A, B)
             self.log.holds(self.start().text)
-            self.notes, self.service = deck(tmp_path)
-            self.teller = RuleTeller(
-                self.shelf,
-                self.notes.store,
-                token_of=lambda _key: "secret-token",
-                address=lambda: "https://deck.example",
-            )
-            self.service._rule_teller = self.teller
+            self.rules = RunnerRules(Saver(tmp_path / "control.db", FORMS), config)
+            self.teller, self.rows = self.rules._teller, self.rules._rows
+            self.teller.token_of = lambda _key: "secret-token"
+            self.teller.address = lambda: "https://deck.example"
 
         def today(self, *rules):
             assert publish(self.shelf.root, Rules(*rules))
@@ -138,16 +120,14 @@ def chat(tmp_path):
                 role, "claude_code", token="secret-token", address="https://deck.example"
             )
 
-        async def send(self, message, *answers, action=None, read=True):
-            """What the provider got; the chat then reads it, unless told otherwise."""
-            provider = Claude(self, *answers)
-            await send_message(self.service, provider, message, tmp_path=tmp_path, action=action)
-            while self.service.can_queue(KEY):
-                await asyncio.sleep(0.001)  # the rules are worked out in a thread
-            [sent] = provider.sent
-            if read and not answers:
-                self.log.read(sent)
-            return sent
+        def send(self, message, *, action=None, read=True):
+            """What the chat is given; it then reads it, unless told otherwise."""
+            chat = SimpleNamespace(account="codex:test", session="sid", role=self.role)
+            action = action or uuid.uuid4().hex
+            given = self.rules.ask(action, chat, self.log.path, message) + message
+            if read:
+                self.log.read(given)
+            return given
 
     return Chat()
 
@@ -157,55 +137,46 @@ def rules_in(sent):
     return body, message
 
 
-async def test_a2_a_changed_rule_goes_once_with_only_the_difference(chat, tmp_path):
-    assert await chat.send("Hello") == "Hello"
+def test_a2_a_changed_rule_goes_once_with_only_the_difference(chat, tmp_path):
+    assert chat.send("Hello") == "Hello"
     chat.today(B2, C)
-    body, message = rules_in(await chat.send("How is it going?"))
+    body, message = rules_in(chat.send("How is it going?"))
     assert body == f"{CHANGED}\n{GONE}[title]\n{B2}\n{C}" and message == "How is it going?"
-    assert await chat.send("And now?") == "And now?"
+    assert chat.send("And now?") == "And now?"
 
     chat.today(A, B2, C)
-    account, running = session(tmp_path)
-    provider = Claude(chat)
-    receipt = await chat.service.deliver_now(account, running, provider, "stop that")
-    assert rules_in(provider.steered[0]) == (f"{CHANGED}\n{A}", "stop that")
-    assert receipt.item.text == "stop that", "the deck's own row shows the person's words"
+    assert rules_in(chat.send("stop that")) == (f"{CHANGED}\n{A}", "stop that")
 
 
-async def test_a3_only_the_latest_of_several_changes_goes(chat):
+def test_a3_only_the_latest_of_several_changes_goes(chat):
     chat.today(A, B2)
     chat.today(A, B)
-    assert await chat.send("one") == "one", "changed back before anyone was told"
+    assert chat.send("one") == "one", "changed back before anyone was told"
     for rule in (B2, B, B2):
         chat.today(A, rule)
-        assert rule in await chat.send("go on")
-        assert await chat.send("go on") == "go on"
+        assert rule in chat.send("go on")
+        assert chat.send("go on") == "go on"
 
 
-async def test_a4_a_command_goes_unchanged_and_the_next_message_has_the_rules(chat):
+def test_a5_a_refused_message_leaves_its_rules_untold_and_a_retry_repeats_them(chat):
     chat.today(A, B2)
-    assert await chat.send("/cost") == "/cost"
-    assert B2 in await chat.send("and?")
-
-
-async def test_a5_a_refused_message_leaves_its_rules_untold_and_a_retry_repeats_them(chat):
-    chat.today(A, B2)
-    assert B2 in await chat.send("one", InjectResult(False, "busy"))
-    lost = await chat.send("two", RuntimeError("connection lost"), action="secret-action")
+    assert B2 in chat.send("one", action="refused", read=False)
+    chat.rules.refused("refused")
+    lost = chat.send("two", action="secret-action", read=False)
     assert B2 in lost and "secret-action" not in lost
     chat.today(A, B2, C)
-    assert await chat.send("two", action="secret-action", read=False) == lost, "the same text"
-    body, _ = rules_in(await chat.send("three", read=False))
+    assert chat.send("two", action="secret-action", read=False) == lost, "the same text"
+    body, _ = rules_in(chat.send("three", read=False))
     assert body == f"{CHANGED}\n{C}", "what is on its way counts as told"
 
 
-async def test_a5_rules_lost_with_their_message_are_told_again(chat):
+def test_a5_rules_lost_with_their_message_are_told_again(chat):
     chat.today(A, B2)
-    assert B2 in await chat.send("one", read=False)
-    assert await chat.send("two", read=False) == "two"
+    assert B2 in chat.send("one", read=False)
+    assert chat.send("two", read=False) == "two"
     later = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
     chat.log.row(type="user", message={"content": "two"}, timestamp=later)
-    assert B2 in await chat.send("three")
+    assert B2 in chat.send("three")
 
 
 def test_a5_of_two_messages_at_once_one_has_the_rules(chat):
@@ -213,23 +184,22 @@ def test_a5_of_two_messages_at_once_one_has_the_rules(chat):
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(4) as pool:
-        tell = chat.teller.rules_for
-        got = list(pool.map(lambda n: tell(f"m{n}", KEY, chat.ruled), range(4)))
-    assert sorted(map(bool, got)) == [False, False, False, True]
+        got = list(pool.map(lambda n: chat.send(f"m{n}", read=False), range(4)))
+    assert sorted(B2 in given for given in got) == [False, False, False, True]
 
 
-async def test_a5_rules_that_would_spoil_the_message_wait(chat):
+def test_a5_rules_that_would_spoil_the_message_wait(chat):
     chat.today(A, "[wait] Say so. Stuck?")
-    assert await chat.send("one") == "one"
-    chat.service.config.max_message_chars = 100
+    assert chat.send("one") == "one"
+    chat.rules._limits.max_message_chars = 100
     chat.today(A, B2)
-    assert await chat.send("two") == "two"
+    assert chat.send("two") == "two"
 
 
 @pytest.mark.parametrize(
     "what", ["missing", "empty", "cut", "compacted", "foreign", "role", "token", "db"]
 )
-async def test_a6_a_chat_whose_rules_are_not_known_gets_its_message_bare(chat, what, monkeypatch):
+def test_a6_a_chat_whose_rules_are_not_known_gets_its_message_bare(chat, what, monkeypatch):
     log = chat.log
     if what == "missing":
         log.path.unlink()
@@ -243,63 +213,63 @@ async def test_a6_a_chat_whose_rules_are_not_known_gets_its_message_bare(chat, w
         log.holds("Another program's prompt.")
         log.path.write_text(log.path.read_text().split("\n")[1] + "\n")
     elif what == "role":
-        chat.ruled = None
+        chat.role = LOCKED_ROLE
     elif what == "token":
         chat.teller.token_of = lambda _key: None
     else:
-        monkeypatch.setattr(chat.notes.store, "rules_sent", lambda *_: 1 / 0)
+        monkeypatch.setattr(chat.rows, "rules_sent", lambda *_: 1 / 0)
     chat.today(A, B2)
-    assert await chat.send("hello", read=False) == "hello"
+    assert chat.send("hello", read=False) == "hello"
 
 
-async def test_a6_a_missing_or_damaged_shelf_tells_nothing(chat):
+def test_a6_a_missing_or_damaged_shelf_tells_nothing(chat):
     chat.today(A, B2)
     path = Path(chat.start().path)
     path.write_text("[half] a")
-    assert await chat.send("one") == "one"
+    assert chat.send("one") == "one"
     path.unlink()
-    assert await chat.send("two") == "two"
+    assert chat.send("two") == "two"
 
 
-async def test_a7_after_a_compaction_the_text_in_force_counts(chat):
+def test_a7_after_a_compaction_the_text_in_force_counts(chat):
     """The start text of the process then replaces all that was told before."""
     chat.today(A, B2)
-    await chat.send("one")
+    chat.send("one")
     chat.log.compact()
     chat.log.holds(f"{YOU}\n{A}\n{B}")
-    assert B2 in await chat.send("no hook ran")
+    assert B2 in chat.send("no hook ran")
 
     chat.log.compact()
     given = entries(f"{YOU}\n{A}\n{B}")
     [told_by_hook] = lacking(given, entries(chat.start().text))
     chat.log.hook("another hook's words", marked("compaction", told_by_hook).strip())
     chat.log.holds(f"{YOU}\n{A}\n{B}")
-    assert await chat.send("the hook told it") == "the hook told it"
+    assert chat.send("the hook told it") == "the hook told it"
 
 
-async def test_a10_a_chat_from_before_the_switch_gets_all_its_rules_once(chat):
+def test_a10_a_chat_from_before_the_switch_gets_all_its_rules_once(chat):
     assert GUIDE_OPENING.startswith(UNNAMED)
     chat.log.compact()
     chat.log.holds(f"{GUIDE_OPENING}\n\nAgentDeck conventions:\n- Name this chat.")
-    body, _ = rules_in(await chat.send("one"))
+    body, _ = rules_in(chat.send("one"))
     assert body.startswith(f"{ALL}\n[you]") and A in body and B in body
-    assert await chat.send("two") == "two"
+    assert chat.send("two") == "two"
 
     chat.log.compact()
     chat.log.holds(EMERGENCY)
-    body, _ = rules_in(await chat.send("three"))
+    body, _ = rules_in(chat.send("three"))
     assert f"{GONE}[rules-missing]" in body and A in body
 
 
-async def test_a11_rules_in_a_rolled_back_part_are_told_again(chat):
+def test_a11_rules_in_a_rolled_back_part_are_told_again(chat):
     chat.today(A, B2)
-    await chat.send("one")
-    assert await chat.send("two") == "two"
-    chat.hidden = lambda line: line in (2, 3)
-    assert B2 in await chat.send("three")
+    chat.send("one")
+    assert chat.send("two") == "two"
+    chat.db.chats.hide_lines(KEY, 2, 3)
+    assert B2 in chat.send("three")
 
 
-async def test_a5_only_words_the_chat_read_count(chat):
+def test_a5_only_words_the_chat_read_count(chat):
     """A marked text in a tool's result, in a helper's part or further down is a quote."""
     telling = marked("x", f"{CHANGED}\n{B2}")
     chat.today(A, B2)
@@ -308,13 +278,13 @@ async def test_a5_only_words_the_chat_read_count(chat):
     chat.log.row(type="user", isSidechain=True, message={"content": telling})
     chat.log.row(type="queue-operation", operation="enqueue", content=telling)
     chat.log.read(f"What is this?\n{telling}")
-    assert B2 in await chat.send("one", read=False)
+    assert B2 in chat.send("one", read=False)
     # Read into a running turn, two messages in one line.
     chat.log.attachment(
         type="queued_command",
         prompt=[{"type": "text", "text": "hi"}, {"type": "text", "text": f"{telling}one"}],
     )
-    assert await chat.send("two") == "two"
+    assert chat.send("two") == "two"
 
 
 # --- the hook ---------------------------------------------------------------
@@ -540,33 +510,3 @@ def test_a13_what_decides_the_rules_loads_no_guide_text_and_no_page_code():
     assert loaded == {
         f"agentdeck.{name}" for name in ("public_origin", "rule_shelf", "rule_teller", "rule_text")
     }
-
-
-def test_a_chat_is_ruled_by_its_own_role_and_a_limited_one_never(tmp_path):
-    from agentdeck.providers.claude_code.provider import ClaudeCodeProvider
-
-    provider = ClaudeCodeProvider()
-    account = Account("claude_code:main", "claude_code", "main", tmp_path)
-    log = Log(tmp_path / "s.jsonl")
-    log.holds(A)
-    running = SimpleNamespace(session_id="s", key="claude_code:main:s")
-    owned = {}
-    client = SimpleNamespace(_owned=owned)
-    from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
-
-    client.told_role = lambda sid: ClaudeWorkerClient.told_role(client, sid)
-    provider._workers = {account.key: client}
-    provider._transcript_path = lambda *_args, **_kwargs: log.path
-    assert provider.ruled_chat(account, running) is None, "not this deck's chat"
-    for entry, role in (
-        ({"role": "work"}, "work"),
-        ({"role": None, "delegated": True}, "delegated"),
-        ({"delegated": False}, "primary"),
-        ({"role": "locked"}, None),
-        ({"role": "from-the-future"}, None),
-    ):
-        owned["s"] = entry
-        found = provider.ruled_chat(account, running)
-        assert (found and found.role) == role
-    owned["s"] = {"role": "work"}
-    assert provider.ruled_chat(account, running).rules().start == A

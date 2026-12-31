@@ -1,4 +1,4 @@
-"""The three commands of the stand-in that is a helper: list, answer, leave (#6595).
+"""The three commands of the stand-in: list, answer, leave (#6595).
 
 What it answers and how is in its own folder (``docs/helpers/stand-in``). Here is only what a
 text cannot do: which boxes it may see, one send to one exact box, and the mark that makes the
@@ -117,7 +117,6 @@ async def answer(request: Request, body: Reply) -> dict:
             note=note,
             why=why,
             asked_at=box.asked_at,
-            automatic=1,
             big=body.mark != "small",
             draft=body.mark == "draft",
         )
@@ -127,7 +126,6 @@ async def answer(request: Request, body: Reply) -> dict:
     except ValueError as exc:
         raise HTTPException(422, "A reply, the reason or the note is empty.") from exc
     await send(request, journal, op, whole, box, answers, note)
-    app.state.app_state.bus.publish("standin")
     return {"sent": True}
 
 

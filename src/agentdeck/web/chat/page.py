@@ -57,10 +57,9 @@ _NO_STORE = {"Cache-Control": "no-cache", "Vary": "X-AgentDeck-Session-Navigatio
 
 
 class ChatPages:
-    """What the page needs from this web program. Nothing is added to the database before the
-    new core or the new page is used."""
+    """What the page needs from this web program."""
 
-    def __init__(self, app: Any, door: Door | None) -> None:
+    def __init__(self, app: Any, door: Door) -> None:
         self._app = app
         self.door = door
         self._database = Path(app.state.config.history.db_path).expanduser()
@@ -78,18 +77,15 @@ class ChatPages:
         return Senders(Saver(self._database, (FORM,)))
 
     async def follow(self) -> None:
-        """From the core's switch on, until cancelled: who sent each message is kept, page or
+        """Until cancelled: who sent each message is kept, page or
         no page, and every open chat hears of what was saved."""
         cleaned, linked = 0.0, 0
         async for _ in rings(self._database, look_every_s=30.0):
             self.watches.saved()
             try:
                 await asyncio.to_thread(lambda: self.senders.copy())
-                if self.door:
-                    linked = await asyncio.to_thread(
-                        starts.reconcile, self.door, self.chats, linked
-                    )
-                if self.door and time.time() - cleaned > 3600:
+                linked = await asyncio.to_thread(starts.reconcile, self.door, self.chats, linked)
+                if time.time() - cleaned > 3600:
                     await asyncio.to_thread(attachments.clean, self.door, time.time())
                     cleaned = time.time()
 
@@ -140,7 +136,7 @@ class ChatPages:
             PROVIDERS,
             find,
             lambda: session_labels(self._app.state.accounts),
-            state.chat_rollover_reasons,
+            state.chat_fresh_starts,
         )
         return Watch(
             story,
@@ -154,8 +150,8 @@ class ChatPages:
                 ),
                 activity=activity,
                 cursor=cursor,
-                standing=lambda: sending.standing(door, chat) if door else None,
-                fates=lambda pressed: sending.fates(door, pressed) if door else {},
+                standing=lambda: sending.standing(door, chat),
+                fates=lambda pressed: sending.fates(door, pressed),
             ),
         )
 
@@ -205,7 +201,7 @@ async def chat_page(request: Request, session_key: str) -> HTMLResponse:
     matter = None if work_id or in_pane else chat_page_matter(request, session.key)
     config = get_config(request)
     controls = {}
-    if standing and standing.session and pages.door and config.inject.enabled:
+    if standing and standing.session and config.inject.enabled:
         controls = await asyncio.to_thread(starts.controls, request, pages, chat, standing.session)
         if key := controls.get("open_side"):
             pane = "?pane=extra" if in_pane else ""
@@ -248,8 +244,7 @@ async def chat_page(request: Request, session_key: str) -> HTMLResponse:
             "working": standing.working if standing else None,
             "no_contact": bool(standing and standing.session and standing.working is None),
             "stop_turn": standing.turn if standing else "",
-            "can_send": pages.door is not None
-            and config.inject.enabled
+            "can_send": config.inject.enabled
             and standing is not None
             and bool(standing.session),
             "work_id": work_id,
@@ -374,7 +369,7 @@ async def upload(request: Request, session_key: str, id: str, name: str):
 
     _require_same_origin(request)
     door, config = _pages(request).door, get_config(request)
-    if not door or not config.inject.enabled or not sending._ID.fullmatch(id):
+    if not config.inject.enabled or not sending._ID.fullmatch(id):
         raise HTTPException(422)
     if session_key != "deck":
         resolve_session(request, session_key)
@@ -395,8 +390,8 @@ async def message(request: Request, session_key: str) -> JSONResponse:
     ticket = None
     try:
         text, command = sending.split(text, request.url.path.endswith("/secret"))
-        if door is None or not config.inject.enabled:
-            raise sending.NotTaken("Sending from this page needs the new core.")
+        if not config.inject.enabled:
+            raise sending.NotTaken("Sending messages is switched off on this deck.")
         target = str(asked.get("chat", ""))
         signature = sending.signature(asked, text)
         present = await asyncio.to_thread(sending.earlier, door, id, signature)
@@ -519,7 +514,7 @@ async def stop(request: Request, session_key: str) -> JSONResponse:
 
     _require_same_origin(request)
     door, shown = _pages(request).door, str((await request.json()).get("turn", ""))
-    if door is None or not get_config(request).inject.enabled:
+    if not get_config(request).inject.enabled:
         raise HTTPException(503)
     record = await asyncio.to_thread(door.chat, _chat_of(request, session_key))
     if not shown or sending.turn_of(record) != shown or record.moving_to:
@@ -544,7 +539,7 @@ async def message_action(request: Request, session_key: str, operation: str) -> 
 
     _require_same_origin(request)
     door = _pages(request).door
-    if door is None or not get_config(request).inject.enabled:
+    if not get_config(request).inject.enabled:
         raise HTTPException(503)
     asked = await request.json()
     chat = "deck" if session_key == "deck" else _chat_of(request, session_key)

@@ -48,6 +48,16 @@ RESULT_OOM_KILL = "oom-kill"
 # through the worker snapshot so the chat can explain itself.
 EXIT_MEMORY_CAP = "memory_cap"
 
+# What a chat that is woken after that is told. The cap is not named: an account may set its own.
+MEMORY_STOP = (
+    "this chat used more memory than a chat may: the kernel killed its worker, and everything "
+    "it was running, background shells and their programs included, died with it."
+)
+MEMORY_ADVICE = (
+    "run the heavy work in a lighter way so it fits: one heavy run at a time instead of several "
+    "at once, queued as an `agentdeck job` where that applies, or on smaller inputs."
+)
+
 _PROBE_TIMEOUT_S = 10.0
 _QUERY_TIMEOUT_S = 5.0
 _UNIT_SAFE = re.compile(r"[^a-zA-Z0-9_.-]+")

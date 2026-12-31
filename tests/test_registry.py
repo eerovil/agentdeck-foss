@@ -161,18 +161,23 @@ def _process_file(sessions, pid, session_id, started="1"):
     return path
 
 
-@pytest.fixture
-def folder(tmp_path, monkeypatch, make_proc):
+@pytest.fixture(params=["each", "among"])
+def folder(tmp_path, monkeypatch, make_proc, request):
     """Files of ended processes and one that runs (4242), read until nothing is new."""
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     clock = [time.time() + 60]
     monkeypatch.setattr(registry.time, "time", lambda: clock[0])
     make_proc(4242, starttime="1")
+    monkeypatch.setattr(registry, "_FEW", 0)
 
     def alive():
         entries = registry.read_registry(tmp_path)
-        return {e.session_id for e in entries if registry.is_alive(e, make_proc.root)}
+        if request.param == "among":
+            running = registry.alive_among(entries, make_proc.root)
+        else:
+            running = [e for e in entries if registry.is_alive(e, make_proc.root)]
+        return {e.session_id for e in running}
 
     return SimpleNamespace(root=tmp_path, sessions=sessions, clock=clock, alive=alive)
 
@@ -191,6 +196,28 @@ def test_a_look_costs_the_same_however_many_processes_have_ended(folder, monkeyp
     assert looked == [str(folder.sessions), str(folder.sessions / "4242.json")] * 2
     looked.clear()
     assert len(registry.known_registry(folder.root)) == ended + 1 and looked == []
+
+
+def test_a_first_look_reads_no_process_that_has_ended(tmp_path, monkeypatch, make_proc):
+    """A start read ``/proc`` once per left-over file, 15,000 times (#6753)."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    make_proc(4242, starttime="1")
+    for pid in (4242, *range(100_000, 100_050)):
+        _process_file(sessions, pid, f"s{pid}")
+    read = []
+    real = registry.proc_starttime
+    monkeypatch.setattr(
+        registry, "proc_starttime", lambda pid, root: (read.append(pid), real(pid, root))[1]
+    )
+    running = registry.alive_among(registry.read_registry(tmp_path), make_proc.root)
+    assert [e.session_id for e in running] == ["s4242"] and read == [4242]
+
+    # Later looks have few left to ask about, and do not list every process for them.
+    monkeypatch.setattr(registry.os, "listdir", lambda *_a: pytest.fail("listed /proc"))
+    assert registry.alive_among([*running, registry.RegistryEntry(
+        100_051, "gone", None, None, "1", None, None, None
+    )], make_proc.root) == running
 
 
 def test_a_new_process_with_an_ended_ones_number_is_seen(folder, make_proc):

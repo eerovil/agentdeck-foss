@@ -36,13 +36,12 @@ from ..saving import ANY_NUMBER, NotKnown, Saver, Statement, Step, rings
 from . import answering, asking, moves, records, starting, waking
 from .codex_chats import CodexChats
 from .connect import ClaudeChats, claude_hosts, codex_hosts, scope_ledger
-from .ownership import own_agents
+from .ownership import AgentsLock, ready
 from .reading import LogReader, holds_words, what_became
 from .records import (
     CANCELLED,
     HANDING_OVER,
     MESSAGE,
-    NEW,
     NOT_KNOWN,
     NOT_SENT,
     READ,
@@ -67,7 +66,7 @@ READ_AFTER_ALL = "The first one was read after all."
 COMPUTER_STOPPED = "The computer stopped before the agent was seen to read it."
 NOTHING_TO_TELL = "There was nothing left to tell the chat."
 # Refusals that pass by themselves.
-FOR_NOW = {"at_capacity", "context_operation_pending", BUSY}
+FOR_NOW = {"at_capacity", BUSY}
 
 type Host = ClaudeChats | CodexChats
 
@@ -401,6 +400,12 @@ class Runner:
             return False
         if chat.worker_key in host.set_aside:
             return await self._not_sent(send, records.SET_ASIDE)
+        # Starting the chat hides an earlier cut, so that is saved first.
+        if host.is_ending(chat.worker_key):
+            return False
+        cut = host.cut_of(chat.worker_key)
+        if cut is not None and (chat_id, cut[0]) not in self._cuts_saved:
+            await self._write_chats(chat.account, host, {chat.worker_key})
         if send.kind == records.ANSWER:
             return await answering.hand_over(self, send, chat, host)
         if send.again_of is not None:
@@ -749,11 +754,14 @@ class Runner:
             keys = {key for of, key in self._chat_of if of == account}
         changes: list[Statement] = []
         cuts = set()
-        for key, row in host.snapshot_of(keys).items():
+        # Until it is known why a program ended, its chat stays as it was.
+        workers = host.snapshot_of([key for key in keys if not host.is_ending(key)])
+        ended = {key: host.cut_of(key) for key in workers}  # at one moment with its reason
+        for key, row in workers.items():
             chat_id = self._chat_of.get((account, key))
             if chat_id is None:
                 continue
-            cut = host.cut_of(key)
+            cut = ended[key]
             if cut is not None and (chat_id, cut[0]) not in self._cuts_saved:
                 told = await asyncio.to_thread(self._cut, chat_id, account, key, row, *cut)
                 changes += told
@@ -772,7 +780,8 @@ class Runner:
                 )
         owed = []
         for key, session, note in host.owed_lost_background():
-            if (chat_id := self._chat_of.get((account, key))) is not None:
+            chat_id = self._chat_of.get((account, key))
+            if chat_id is not None and not host.is_ending(key):
                 what = f"{session}:{note['at']}"
                 changes += waking.noticed(chat_id, waking.BACKGROUND, what, note["at"], note)
                 owed.append((key, note))
@@ -909,10 +918,9 @@ def main() -> int:
     initialize_error_reporting("runner")
     config = load_config(config_path())
     database = Path(config.history.db_path).expanduser()
-    lock = own_agents(database, NEW)
-    if lock is None:
-        log.info("today's core is the chosen one; there is nothing for the runner to do")
-        return 0
+    ready(database)
+    lock = AgentsLock(database)
+    lock.take()
     log.info("the runner owns the agents")
     connections: dict[str, Callable[[], Host]] = {}
     if config.inject.enabled:

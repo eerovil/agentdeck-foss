@@ -715,7 +715,7 @@ def test_a_rows_panel_draws_a_question_box_scoped_to_the_row(tmp_path, monkeypat
 
     html = _client(app).get(work_href(WORK.work_id) + "/inbox").text
 
-    assert "fr-panel-box" in html and 'name="box_scope" value="row"' in html
+    assert "chat-question fr-panel-box" in html
     assert 'id="pending-interaction"' not in html
     assert "data-fr-box" in html and 'class="fr-reply"' not in html
 
@@ -723,7 +723,7 @@ def test_a_rows_panel_draws_a_question_box_scoped_to_the_row(tmp_path, monkeypat
     page = _client(app).get(work_href(WORK.work_id)).text
     assert f'hx-get="{work_href(WORK.work_id)}/questions?chat=' in page
     boxes = _client(app).get(work_href(WORK.work_id) + "/questions").text
-    assert "fr-panel-box" in boxes and 'name="box_scope" value="row"' in boxes
+    assert "chat-question fr-panel-box" in boxes
     assert 'id="pending-interaction"' not in boxes
     # #5755: the question stands apart from the context asked with it, in both.
     for shown in (html, boxes):
@@ -764,161 +764,6 @@ def test_a_work_page_with_no_question_box_fetches_none(tmp_path):
     page = _client(app).get(work_href(WORK.work_id)).text
     assert f"{work_href(WORK.work_id)}/questions" not in page and "data-wd-questions" not in page
     assert _client(app).get(work_href(WORK.work_id) + "/questions").text.strip() == ""
-
-
-@pytest.mark.browser
-@pytest.mark.asyncio
-async def test_a_rows_question_box_is_locked_while_its_answer_goes(tmp_path, monkeypatch):
-    """#5341: no control of a box can change while its answer is on its way; a lost reply
-    and a refusal both unlock it, keep what was entered, and a refusal says why."""
-    from dataclasses import replace
-
-    from conftest import async_playwright
-    from test_web import _live_server
-
-    from agentdeck.models import InteractionOption, InteractionQuestion
-    from agentdeck.providers import PROVIDERS
-
-    _interaction(monkeypatch, "question")
-    real = PROVIDERS["claude_code"].pending_interaction
-
-    def with_picks(account, session):
-        pending = real(account, session)
-        if pending is None:
-            return None
-        checks = tuple(InteractionOption(name) for name in ("lint", "unit", "browser"))
-        picks = InteractionQuestion("q2", "Checks", "Which checks?", checks, multiselect=True)
-        # A secret asked as choices only: no password field marks it (#5341 review).
-        keys = tuple(InteractionOption(name) for name in ("key-a", "key-b"))
-        hush = InteractionQuestion("q3", "Key", "Which key?", keys, secret=True, multiselect=True)
-        return replace(pending, questions=(*pending.questions, picks, hush))
-
-    monkeypatch.setattr(PROVIDERS["claude_code"], "pending_interaction", with_picks)
-    app = _app(tmp_path)
-    app.state.assistant.config.enabled = True
-    app.state.assistant.view = _insight(cause=CAUSE_PENDING_INTERACTION)
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        gate = asyncio.Event()
-        tries: list[str] = []
-        template = app.state.templates.env.get_template("partials/pending_interaction.html")
-        receipt = template.render(
-            scoped=True, interaction=None, session_key="claude_code:test:worker", advice=None
-        )
-
-        async def held(route):
-            tries.append(route.request.url)
-            await gate.wait()
-            if len(tries) == 1:
-                await route.abort()  # no answer: the box must not stay locked
-                return
-            if len(tries) == 3:
-                await route.fulfill(status=200, content_type="text/html", body=receipt)
-                return
-            await route.fulfill(
-                status=422,
-                content_type="application/json",
-                body='{"detail": "pick a branch"}',
-            )
-
-        await page.route("**/interaction", held)
-        await page.goto(base + "/inbox")
-        row = page.locator(f'article[data-inbox][data-work-id="{WORK.work_id}"]').first
-        await row.locator("a.fr-body").click()
-        box = row.locator("[data-fr-panel] .fr-panel-box form")
-        await box.wait_for()
-        answer = box.locator("fieldset input:not([type=hidden])").first
-        await answer.fill("main")
-        submit = box.locator("button[name=decision][value=accept]")
-        busy = box.locator("xpath=self::*[contains(@class, 'htmx-request')]")
-        for ending in ("lost", "refused"):
-            gate.clear()
-            await submit.click()
-            await busy.wait_for()
-            fieldset = box.locator("fieldset").first
-            assert await fieldset.evaluate("el => el.disabled")
-            assert await box.locator("button:not([disabled])").count() == 0
-            gate.set()
-            if ending == "refused":
-                refusal = row.locator("[data-fr-box-refused]", has_text="pick a branch")
-                await refusal.wait_for()
-            else:
-                # No reply may hide a delivered answer: never "Not sent" (#5409 review).
-                unsure = row.locator("[data-fr-box-refused]", has_text="Delivery unknown")
-                await unsure.wait_for()
-            await busy.wait_for(state="detached")
-            assert not await fieldset.evaluate("el => el.disabled"), ending
-            assert await box.locator("[data-fr-locked]").count() == 0, ending
-            assert await submit.is_enabled(), ending
-            assert await answer.input_value() == "main", ending
-
-        # Corrected and sent again, it is answered: the earlier refusal goes with it.
-        await submit.click()
-        await row.locator("[data-fr-answered]").wait_for()
-        assert await row.locator("[data-fr-box-refused]").count() == 0
-        # An answered box leaves no saved answer behind.
-        stored = await page.evaluate(
-            "() => Object.keys(sessionStorage).filter(k => k.includes('draft'))"
-        )
-        assert stored == [], await page.evaluate("() => JSON.stringify(sessionStorage)")
-
-        # The Work page's own box (#5409 review), here a dismissible one like a Codex chat's:
-        # a refusal says why in the box, and dismissing one question keeps what was typed
-        # for the others.
-        def dismissible(account, session):
-            pending = with_picks(account, session)
-            return replace(pending, dismissible=True) if pending is not None else None
-
-        monkeypatch.setattr(PROVIDERS["claude_code"], "pending_interaction", dismissible)
-        worker = SimpleNamespace(key="claude_code:test:worker")
-        left = dismissible(None, worker)
-        left = replace(left, questions=left.questions[:2])
-        rest = template.render(
-            scoped=True, interaction=left, session_key=worker.key, advice=None
-        )
-
-        work_tries: list[str] = []
-
-        async def on_work(route):
-            if "dismiss" in (route.request.post_data or ""):
-                await route.fulfill(status=200, content_type="text/html", body=rest)
-                return
-            work_tries.append(route.request.url)
-            if len(work_tries) == 1:  # the route's answer that may have landed
-                await route.fulfill(
-                    status=504,
-                    content_type="application/json",
-                    body='{"detail": "Delivery unknown — check the chat before answering again"}',
-                )
-                return
-            await route.fulfill(
-                status=422, content_type="application/json", body='{"detail": "busy"}'
-            )
-
-        await page.unroute("**/interaction")
-        await page.route("**/interaction", on_work)
-        await page.goto(base + work_href(WORK.work_id) + "#work")
-        work_box = page.locator("[data-wd-questions] [data-fr-box] form")
-        await work_box.wait_for()
-        await work_box.locator('input[name="other__q1"]').fill("main")
-        await work_box.locator('input[value="unit"]').check()
-        await work_box.locator("button[name=decision][value=accept]").click()
-        notes = page.locator("[data-wd-questions] [data-fr-box-refused]")
-        await notes.filter(has_text="Delivery unknown").wait_for()
-        assert "Not sent" not in await notes.inner_text()
-        await work_box.locator("button[name=decision][value=accept]").click()
-        await notes.filter(has_text="busy").wait_for()
-        assert await work_box.locator("[data-fr-locked]").count() == 0
-        await work_box.locator('button[value="dismiss:q3"]').click()
-        await page.locator('[data-wd-questions] button[value="dismiss:q3"]').wait_for(
-            state="detached"
-        )
-        kept = await page.evaluate("() => JSON.stringify(sessionStorage)")
-        assert "main" in kept and "unit" in kept, kept
-        await browser.close()
 
 
 def _merged(number=2300, state="merged", hours=2):
@@ -1736,7 +1581,6 @@ async def test_a_maps_page_draws_held_reads_at_once_and_refreshes_behind_it():
     """#3739: a map's held rows are drawn even when out of date, so opening it never waits
     on GitHub; one re-read per Work runs behind the page and redraws open pages only when
     GitHub's answer moved. A read with nothing held still waits."""
-    import asyncio
     from types import SimpleNamespace
 
     from agentdeck import wayfinder_map as wm

@@ -94,6 +94,9 @@ class CodexChats:
     def settle_lost_background(self, key: str, note: dict[str, Any]) -> None:
         """There is none."""
 
+    def is_ending(self, _key: str) -> bool:
+        return False
+
     def has_place(self, _key: str, *, spare: bool) -> bool:
         return True
 
@@ -204,8 +207,6 @@ class CodexChats:
         """The service holds many chats, so only this one's turn ends, and nothing follows it."""
         done = await self._client.interrupt(key)
         return DeliverResult(done.accepted, "stopped" if done.accepted else "rejected", done.reason)
-
-    park_worker = stop_worker
 
     async def settings_now(self, key: str, switch: str) -> Any:
         """What switching ``switch`` off must put back, or None when Codex does not say."""

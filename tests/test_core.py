@@ -55,7 +55,6 @@ class Deck:
     def __init__(self, folder: Path, monkeypatch) -> None:
         self.folder = folder
         self.door = Door(folder / "deck.db")
-        self.door.saver.save(records.choose_mode(records.NEW))
         self.workers: list[dict] = []
         self.hosts: list[ClaudeChats] = []
         self._thread: threading.Thread | None = None
@@ -113,7 +112,7 @@ class Deck:
 
     def start(self) -> None:
         """Run a runner in a thread, as the program of its own that it is."""
-        runner = Runner(
+        runner = self.runner = Runner(
             self.folder / "deck.db",
             self.connections,
             rules=self.rules,
@@ -563,9 +562,6 @@ def test_the_door_refuses_what_the_new_core_cannot_do_and_saves_nothing(deck):
     for chat, text in (("x", "hi"), ("nobody", "hi"), *(("c1", text) for text in refused)):
         with pytest.raises(Refused):
             deck.send("m1", text, chat)
-    deck.door.saver.save(records.choose_mode(records.OLD))
-    with pytest.raises(Refused, match="not in use"):
-        deck.send("m1")
     assert records.sends(deck.door.saver, "1") == []
 
 

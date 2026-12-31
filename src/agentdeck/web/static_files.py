@@ -25,7 +25,7 @@ PAGE_SCOPES: dict[str, str] = {
     "account": '.account-settings[aria-labelledby="account-title"]',
     "settings": '.account-settings[aria-labelledby="settings-title"]',
     "helpers": ".hu",
-    "standin": "main:has(> #si-live)",
+    "usage": ".up",
     "browser": ".browser-signin",
     "inbox": ".ib-main",
     "works": ".works-page .work-main",

@@ -21,8 +21,8 @@ MAY_IMPORT = {
     "chat_table": {"chat_state", "chats", "core_says", "reading", "reading.facts", "saving"},
 }
 
-# The new core's one-time import only reads, and goes away once it has been done.
-NOT_YET = {"core/importing.py": {"chat_legs", "session_tokens"}}
+# Asks only whether a deck from before the new core has chats to move.
+NOT_YET = {"core/ownership.py": {"chat_legs"}}
 # The test deck's copies are emptied of these, never the live file (saved-state-tables.md). Stays.
 IN_COPIES = {"staging.py": {"session_tokens"}}
 OLD_STEPS = "db_migrations.py"  # what was once done to a table, also to one that is gone

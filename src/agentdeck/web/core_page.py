@@ -1,8 +1,5 @@
-"""The chat page on the new core (#6692), while the new core is the chosen one.
-
-Pages ask today's message queue and today's Claude client. The two classes here answer the same
-questions from the core's rows, through the door, so that the pages stay as they are. Later
-parts of #6661 take the old ones away, and these with them.
+"""What the pages and the providers read of the core (#6692): the chats' messages, and how each
+account's agents are doing, from the core's rows and through the door.
 """
 
 from __future__ import annotations
@@ -23,7 +20,6 @@ from typing import Any
 import httpx
 
 from ..action_context import current_client_action_id
-from ..config import AppConfig
 from ..core import records
 from ..core.door import (
     Door,
@@ -32,18 +28,15 @@ from ..core.door import (
     can_repeat,
     shown_words,
 )
-from ..core.ownership import saved_mode
 from ..inject import (
     InjectionService,
     InjectionStatus,
-    _ObservedMessage,
     cleanup_uploaded_files,
 )
 from ..models import (
     ROLE_CAPABILITIES,
     SNAPSHOT_FORK_V1,
     SNAPSHOT_MODEL_SWITCH_V1,
-    SNAPSHOT_REWIND_V1,
     SNAPSHOT_ROLE_V1,
     InjectResult,
 )
@@ -54,7 +47,6 @@ from ..saving import SaveError, rings
 
 log = logging.getLogger(__name__)
 
-NO_REWIND = "Taking a message back out of a chat does not work with the new core yet."
 NO_RUNNER = "The agents cannot be reached right now. Your answer was not sent: send it again soon."
 BEING_GIVEN = "It was still being given to the agent."
 NO_EFFORT = "A running Claude chat keeps its effort. Nothing was sent."
@@ -62,12 +54,14 @@ NO_EFFORT = "A running Claude chat keeps its effort. Nothing was sent."
 SETTLED_WITHIN_S = 10.0
 
 
-def open_door(config: AppConfig) -> Door | None:
-    """The door, or None while today's core is the chosen one. Asked once, at the start."""
-    database = Path(config.history.db_path).expanduser()
-    if saved_mode(database) != records.NEW:
-        return None
-    return Door(database)
+@dataclass(frozen=True)
+class ReadMessage:
+    """Which of the page's own rows a line of the log stands for. Claude Code writes messages
+    that waited behind a busy turn as one line, so ``also`` has the others (#3931)."""
+
+    id: int
+    client_action_id: str
+    also: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,9 +78,6 @@ class PageMessage:
     images: tuple = ()
     files: tuple = ()
     reason: str = ""
-    failed_repeat = False
-    is_pending = True
-    is_unacknowledged = False
 
 
 @dataclass(frozen=True)
@@ -122,9 +113,7 @@ async def watch_waits(door: Door, changed: Callable[[], None]) -> None:
 
 
 class CoreMessages(InjectionService):
-    """Today's queue as the pages know it, with the core's rows behind it."""
-
-    saves_at_once = True
+    """The messages of the chats that run, as the core's rows have them."""
 
     def __init__(self, door: Door, chat_of: Callable[[str], str], *args: Any, **also: Any) -> None:
         super().__init__(*args, **also)
@@ -183,7 +172,7 @@ class CoreMessages(InjectionService):
             self._settling = threading.Thread(target=settle, name="core-settle", daemon=True)
             self._settling.start()
 
-    def observe_transcript(self, session_key: str, events) -> dict[int, _ObservedMessage]:
+    def observe_transcript(self, session_key: str, events) -> dict[int, ReadMessage]:
         """Which sends each line proves to be read: by their ids, never by their words."""
         events = [event for event in events if event.message_ids]
         if not events:
@@ -196,7 +185,7 @@ class CoreMessages(InjectionService):
                 (sends[name].number, sends[name].id) for name in event.message_ids if name in sends
             ]
             if found:
-                links[event.seq] = _ObservedMessage(*found[0], event.ts, b"", also=tuple(found[1:]))
+                links[event.seq] = ReadMessage(*found[0], also=tuple(found[1:]))
         return links
 
     def turn_on_record(self, session_key: str) -> bool:
@@ -214,7 +203,7 @@ class CoreMessages(InjectionService):
 
     async def start(
         self, account, session, provider, message, images=None, *, files=None, effort=None,
-        client_action_id=None, dispatch=None, delivery_notice=None, **also,
+        client_action_id=None, **also,
     ) -> InjectResult:  # fmt: skip
         if not self.config.enabled:
             return InjectResult(False, "message injection is disabled")
@@ -240,7 +229,7 @@ class CoreMessages(InjectionService):
             notes = self.claim_notes(session.key, send_id, message, files or [])
             try:
                 self.door.send(
-                    send_id, chat=chat_id, sender="deck" if dispatch else "person", text=message,
+                    send_id, chat=chat_id, sender="person", text=message,
                     images=images or (), files=files or (), notes=notes,
                 )  # fmt: skip
             except Refused:
@@ -258,8 +247,6 @@ class CoreMessages(InjectionService):
             return InjectResult(False, reason, write_uncertain=True)
         cleanup_uploaded_files(images or ())  # the core has copies of its own
         self._on_change(session.key)
-        if delivery_notice:
-            delivery_notice("Accepted")  # today's queue's word: the core brings it on from here
         return InjectResult(True)
 
     def find_item(self, session_key: str, action_id: str) -> PageMessage | None:
@@ -287,9 +274,6 @@ class CoreMessages(InjectionService):
         async with asyncio.TaskGroup() as tasks:
             for row in rows:
                 tasks.create_task(self.door.settled(row.id, SETTLED_WITHIN_S))
-
-    async def confirm_from_transcript(self, account, session, provider, item) -> None:
-        """Nothing to look for: the runner proves the reading by the message's id."""
 
 
 class _ThroughTheDoor:
@@ -423,12 +407,6 @@ class _ThroughTheDoor:
         send = await asyncio.to_thread(self.door.send_of, delivery_id)
         return send.state if send is not None else None
 
-    async def delivery_absent(self, session_id: str, key: str, delivery_id: str) -> bool:
-        return await self._state_of(delivery_id) is None
-
-    async def delivery_spent(self, provider: str, session_id: str, delivery_id: str) -> bool:
-        return await self._state_of(delivery_id) not in (None, records.NOT_SENT)
-
     async def delivered(self, session_id: str, delivery_id: str) -> bool:
         return await self._state_of(delivery_id) in (records.TAKEN, records.READ)
 
@@ -436,8 +414,6 @@ class _ThroughTheDoor:
 class CoreClient(_ThroughTheDoor, ClaudeWorkerClient):
     """One account's Claude chats as the runner last saved them. Messages, starts and answers go
     through the door; what is done at once goes over the runner's private link."""
-
-    NO_REWIND = NO_REWIND
 
     def __init__(self, door: Door, account, **also: Any) -> None:
         super().__init__(account, **also)
@@ -484,8 +460,6 @@ class CoreClient(_ThroughTheDoor, ClaudeWorkerClient):
     async def _post(self, action: str, payload: dict, **also: Any) -> InjectResult:
         if action == "deliver":
             return await self._through_the_door(payload)
-        if action == "rewind":
-            return InjectResult(False, NO_REWIND)
         return await super()._post(action, payload, **also)
 
     async def _through_the_door(self, payload: dict) -> InjectResult:
@@ -615,7 +589,7 @@ class CoreCodex(_ThroughTheDoor, CodexRuntimeClient):
 
 
 def _thread(chat: records.Chat) -> dict[str, Any]:
-    """The chat as today's runtime describes a Codex thread."""
+    """The chat as ``CodexRuntimeClient`` keeps a thread."""
     view = json.loads(chat.view or "{}")
     boxes = [box for name in ("pending_interaction", "open_questions") if (box := view.get(name))]
     works = view.get("turn_active")
@@ -631,23 +605,23 @@ def _thread(chat: records.Chat) -> dict[str, Any]:
 
 
 def capabilities() -> list[str]:
-    """What today's connection can do, which is the runner's too, but for taking back."""
+    """What a chat's connection can do."""
     from ..providers.claude_code.worker import SNAPSHOT_CAPABILITIES
 
-    return [name for name in SNAPSHOT_CAPABILITIES if name != SNAPSHOT_REWIND_V1]
+    return [*SNAPSHOT_CAPABILITIES]
 
 
 class BothPrograms(httpx.AsyncBaseTransport):
-    """Today's program keeps the jobs, slots and secrets; the runner has what asks the agents."""
+    """The runtime keeps the jobs, slots and secrets; the runner has what asks the agents."""
 
     def __init__(self) -> None:
-        self._today = httpx.AsyncHTTPTransport(uds=str(runtime_socket_path()))
+        self._runtime = httpx.AsyncHTTPTransport(uds=str(runtime_socket_path()))
         self._runner = httpx.AsyncHTTPTransport(uds=str(runner_socket_path()))
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         at_runner = request.url.path.startswith(RUNNER_PATHS)
-        return await (self._runner if at_runner else self._today).handle_async_request(request)
+        return await (self._runner if at_runner else self._runtime).handle_async_request(request)
 
     async def aclose(self) -> None:
-        await self._today.aclose()
+        await self._runtime.aclose()
         await self._runner.aclose()

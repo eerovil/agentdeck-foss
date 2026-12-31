@@ -199,8 +199,8 @@
         press finished (its pass recorded). #}
     {%- if detail.standin_replies %}
     <div><dt>Stand-in</dt><dd><details><summary>Latest reply · {{ 'automatic' if detail.standin_replies[0][1]=='Automatic' else 'owner-approved' }}</summary>
-    {%- for turn, source, delivery in detail.standin_replies %}
-    <p><a href="/standin#turn-{{ turn }}">{{ 'Automatic' if source=='Automatic' else 'Owner-approved' }} · {{ 'Delivery uncertain' if delivery=='Sending' else delivery }}</a></p>
+    {%- for chat, source, delivery in detail.standin_replies %}
+    <p><a href="/chats/{{ chat }}">{{ 'Automatic' if source=='Automatic' else 'Owner-approved' }} · {{ 'Delivery uncertain' if delivery=='Sending' else delivery }}</a></p>
     {%- endfor %}</details></dd></div>
     {%- endif %}
     {%- for pull in detail.shipped %}<div data-work-shipped="{{ pull }}"><dt>Shipped</dt><dd>{{ pull }} with its review findings, fixed next in this Work</dd></div>{% endfor %}

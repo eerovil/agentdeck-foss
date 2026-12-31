@@ -27,7 +27,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from markupsafe import Markup, escape
 from pydantic import BaseModel, Field
@@ -1304,7 +1304,7 @@ async def work_questions(request: Request, work_id: str) -> HTMLResponse:
     for key, _title, _question, interaction in asks:
         if interaction is not None:
             chat_id = state.chat_identity_key(key)
-            advice = step_questions.advice_for(db, chat_id, interaction, leg=key) if db else {}
+            advice = step_questions.advice_for(db, chat_id, interaction) if db else {}
             boxes.append({"session_key": key, "interaction": interaction, "advice": advice})
     response = get_templates(request).TemplateResponse(
         request, "partials/work_questions.html", {"boxes": boxes}
@@ -1374,7 +1374,7 @@ async def work_inbox_panel(request: Request, work_id: str) -> HTMLResponse:
             continue
         chat_id = state.chat_identity_key(key)
         advice = (
-            step_questions.advice_for(db, chat_id, interaction, leg=key) if db is not None else {}
+            step_questions.advice_for(db, chat_id, interaction) if db is not None else {}
         )
         boxes.append({"session_key": key, "interaction": interaction, "advice": advice})
     target = detail.message_target
@@ -2037,30 +2037,6 @@ def _answers_shown_question(detail: Any, form: Any) -> bool:
     if shown.question_key != expect_question:
         return False
     return _same_chat(detail, shown.session_key, expect_chat)
-
-
-async def work_message(request: Request, work_id: str) -> Response:
-    """Send the request's message to this Work's chat, for the stand-in's correction (#2218).
-
-    The deck picks the chat when the message is sent (``work_story.message_target``), then the
-    send is the chat's own. The answer's state header says what became of it, and ``refused``
-    is said only when nothing was sent."""
-    from . import routes_actions
-
-    def answer(state: str, status: int) -> Response:
-        return Response(status_code=status, headers={"X-AgentDeck-Action-State": state})
-
-    ref, _ = _resolve(work_id)
-    detail = await load_work_detail(request.app, ref) if ref is not None else None
-    if detail is None or detail.message_target is None:
-        return answer("refused", 409)
-    try:
-        sent = await routes_actions.inject_message(request, detail.message_target.session_key)
-    except HTTPException as exc:
-        # A 504 may have arrived (#6688).
-        return answer("uncertain", 504) if exc.status_code == 504 else answer("refused", 409)
-    action = sent.headers.get("X-AgentDeck-Action-State", "")
-    return answer(action, 202) if sent.status_code == 202 and action else answer("refused", 409)
 
 
 # A press's client action id: what the page's action timing generates (``action_timing.js``).

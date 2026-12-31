@@ -1,9 +1,9 @@
 """The runner's private link, for what is done at once and is not worth a row: stop, permissions,
 programs kept ready, and stops of what chats left running.
 
-It speaks as today's runtime does, on a socket of its own beside it, so the callers stay as they
-are. Nothing here sends a message to a chat or starts one: those go through the door. A request
-that finds no runner was not done; one whose answer is lost may have been.
+It has a socket of its own beside the runtime's. Nothing here sends a message to a chat or starts
+one: those go through the door. A request that finds no runner was not done; one whose answer is
+lost may have been.
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ class _Server(uvicorn.Server):
 
 async def serve(runner: Runner, *, scopes: Path | None = None) -> None:
     """Answer until cancelled. ``scopes`` is the ledger of the programs that chats start; None
-    turns their stops off, as today's setting does."""
+    turns their stops off, as the setting does."""
     app = _app(runner, scopes)
     while True:
         try:

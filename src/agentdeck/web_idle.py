@@ -11,9 +11,10 @@ Idle here means two things at once, because either alone is unsafe:
 
 * nothing is being served — no open connection and no request in the window. An
   attached board holds an SSE stream open, so a watched deck never looks idle.
-* nothing would be lost — the runtime reports no active turn, no live owned
-  worker process and no unfinished job. The runtime unit follows the web unit
-  down through ``StopWhenUnneeded=``, which would kill those processes.
+* nothing would be lost — the runtime reports no unfinished job. The runtime unit
+  follows the web unit down through ``StopWhenUnneeded=``, which would kill it. The
+  staging runner has the agents and stops with the web unit in the same way, whatever
+  its chats are doing: they are not counted here.
 
 It is off unless ``AGENTDECK_WEB_IDLE_TIMEOUT_S`` is set, so the live deck, which
 is observed around the clock and must answer instantly, is unaffected.
@@ -38,7 +39,6 @@ IDLE_EXIT_CODE = 88
 _TIMEOUT_ENV = "AGENTDECK_WEB_IDLE_TIMEOUT_S"
 _DEFAULT_POLL_INTERVAL_S = 15.0
 _RUNTIME_PROBE_TIMEOUT_S = 5.0
-_BUSY_KEYS = ("live_worker_processes", "unfinished_jobs")
 
 
 def idle_timeout_s(environ: dict[str, str] | None = None) -> float:
@@ -77,7 +77,7 @@ async def runtime_is_busy(client) -> bool:
         return False
     except Exception:
         # A timeout/read failure is different: a runtime may be alive and busy,
-        # but we failed to learn its state. Stopping here could kill its workers.
+        # but we failed to learn its state. Stopping here could kill its jobs.
         _LOG.warning("idle watchdog could not read runtime activity; keeping web alive")
         return True
     try:
@@ -86,19 +86,11 @@ async def runtime_is_busy(client) -> bool:
     except Exception:
         _LOG.warning("idle watchdog received unreadable runtime activity; keeping web alive")
         return True
-    if not isinstance(payload, dict) or not isinstance(payload.get("active"), bool):
+    jobs = payload.get("unfinished_jobs") if isinstance(payload, dict) else None
+    if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 0:
         _LOG.warning("idle watchdog received malformed runtime activity; keeping web alive")
         return True
-    if payload["active"]:
-        return True
-    for key in _BUSY_KEYS:
-        value = payload.get(key, 0)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            _LOG.warning("idle watchdog received malformed runtime activity; keeping web alive")
-            return True
-        if value:
-            return True
-    return False
+    return jobs > 0
 
 
 class IdleWatchdog:

@@ -4,16 +4,14 @@
    named, because this row is often met while scrolling up, away from the badge
    that says which account the chat is on now (#1267).
 
-   A rollover is the other way a chat crosses a leg boundary: context management
-   replaced the provider session, often on the same account, so "continued on
-   another account" would be plainly wrong. It says what happened instead, with
-   the reason in the tooltip so the row stays one line on a phone (#1667). The deck
-   chat's fresh start after an idle hour is drawn the same way (#3403). #}
+   The deck chat's fresh start after an idle hour (#3403) crosses the same boundary, often on
+   the same account, so the row says that instead. #}
+{% set fresh_start_words = "fresh start — no message for an hour, so the deck chat continued in a fresh session with a clean context" %}
 <div id="{{ switch.anchor }}" class="ev leg-switch" role="separator"
-     aria-label="{{ switch.rollover_words if switch.is_rollover else 'this chat continued on another ' ~ ('provider' if switch.crosses_provider else 'account') }}">
+     aria-label="{{ fresh_start_words if switch.is_fresh_start else 'this chat continued on another ' ~ ('provider' if switch.crosses_provider else 'account') }}">
   <span class="leg-switch-line" aria-hidden="true"></span>
   <span class="leg-switch-text">
-    {% if switch.is_rollover %}<span class="leg-switch-reason" title="{{ switch.rollover_words }}">{{ switch.rollover_label }}</span>{% endif %}
+    {% if switch.is_fresh_start %}<span class="leg-switch-reason" title="{{ fresh_start_words }}">fresh start</span>{% endif %}
     {% if switch.from_account_label %}<span class="acct-badge acct-{{ switch.from_account_label }}">{{ switch.from_account_label }}</span>{% endif %}
     {% if switch.crosses_provider %}<span class="leg-switch-provider">{{ switch.from_provider_id | provider_word }}</span>{% endif %}
     <span class="leg-switch-arrow" aria-hidden="true">→</span>

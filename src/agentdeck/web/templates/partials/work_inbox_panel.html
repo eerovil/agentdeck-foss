@@ -1,6 +1,6 @@
 {#- A Needs you row opened in place (#5341, `routes_works.work_inbox_panel`, `inbox_rows.js`):
     fetched when the row opens, so the page carries no forms. Every send goes the existing way:
-    a box to `/sessions/<key>/interaction`, a reply to `/sessions/<key>/messages`, bound to the chat
+    a box to `/sessions/<key>/answers`, a reply to `/sessions/<key>/messages`, bound to the chat
     and question shown here so a changed question refuses rather than taking the answer. -#}
 {%- set card = detail.card -%}
 <div class="fr-panel-body" data-fr-panel-body>
@@ -13,7 +13,7 @@
   {%- for box in boxes %}
   <div class="fr-panel-box-wrap" data-fr-box>
   {%- with session_key = box.session_key, interaction = box.interaction, advice = box.advice, scoped = true %}
-  {% include "partials/chat_questions.html" if request is defined and request.app.state.chat_pages.door else "partials/pending_interaction.html" %}
+  {% include "partials/chat_questions.html" %}
   {%- endwith %}
   </div>
   {%- endfor %}

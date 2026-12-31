@@ -15,7 +15,7 @@ import logging
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 from ...images import SUPPORTED_IMAGE_MEDIA_TYPES
@@ -90,13 +90,6 @@ _DELEGATION_SESSION_RE = re.compile(
 )
 
 
-@dataclass(frozen=True)
-class ContextTokenObservation:
-    tokens: int
-    observed_at: datetime
-    source_version: int
-
-
 def _safe_int(value: object) -> int:
     if isinstance(value, bool):
         return 0
@@ -104,29 +97,6 @@ def _safe_int(value: object) -> int:
         return max(0, int(value))
     except (TypeError, ValueError, OverflowError):
         return 0
-
-
-def context_observation(path: Path) -> ContextTokenObservation | None:
-    """Newest timestamped context reading, with a stable monotonic version."""
-    for data in objects_backwards(path, prefilter=lambda raw: b'"token_count"' in raw):
-        payload = data.get("payload")
-        if not isinstance(payload, dict) or payload.get("type") != "token_count":
-            continue
-        info = payload.get("info")
-        latest = info.get("last_token_usage") if isinstance(info, dict) else None
-        observed_at = _parse_ts(data.get("timestamp"))
-        if not isinstance(latest, dict) or observed_at is None:
-            continue
-        tokens = _safe_int(latest.get("input_tokens"))
-        if not tokens:
-            continue
-        observed_at = observed_at.astimezone(UTC)
-        return ContextTokenObservation(
-            tokens=tokens,
-            observed_at=observed_at,
-            source_version=int(observed_at.timestamp() * 1_000_000),
-        )
-    return None
 
 
 def _usage_totals(usage: object) -> TokenTotals | None:
@@ -299,12 +269,11 @@ def _is_noise_user(text: str | None) -> bool:
         return False
     stripped = text.lstrip()
     folded = stripped.casefold()
-    if folded.startswith(
+    if _turn_aborted_detail(stripped) is not None or folded.startswith(
         (
             "<environment_context>",
             "<recommended_plugins>",
             "<subagent_notification>",
-            "<turn_aborted>",
             "# agents.md instructions for ",
             "# agents.md instructions\n",
             "<instructions>",
@@ -629,7 +598,7 @@ def _event_from_line(seq: int, data: dict) -> TranscriptEvent | None:
                 subagent_status=status,
                 subagent_id=agent_id,
             )
-        turn_aborted = _turn_aborted_detail(text) if native_role == "user" else None
+        turn_aborted = _turn_aborted_detail(text) if native_role in ("user", "developer") else None
         if turn_aborted is not None:
             return TranscriptEvent(
                 seq=seq,

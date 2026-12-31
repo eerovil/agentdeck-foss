@@ -15,7 +15,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
-from chat_rows import continue_chat, reserve_next
+from chat_rows import continue_chat, reserve_next, tie
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck import __main__ as cli
@@ -897,7 +897,7 @@ def test_continuing_a_leg_linked_before_2881_copies_the_chats_run(tmp_path):
     def continue_to(index: int) -> None:
         token = f"{index:032d}"
         assert reserve_next(db, token, f"codex:main:leg{index - 1}") == "new"
-        db.record_session_token(token, f"codex:main:leg{index}")
+        tie(db, token, f"codex:main:leg{index}")
 
     def forget_copies() -> None:  # what legs linked before #2881 look like
         db._write("DELETE FROM session_run_bindings WHERE session_key != 'codex:main:leg0'")

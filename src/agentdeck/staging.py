@@ -64,7 +64,7 @@ STAGING_WEB_UNIT = "agentdeck-staging.service"
 STAGING_RUNTIME_UNIT = "agentdeck-staging-codex.service"
 # The staging Work services twin (#4016, #4018): fenced like the web, started by hand.
 STAGING_SERVICES_UNIT = "agentdeck-staging-services.service"
-# The new core's hand-over of messages: it ends at once while today's core is the chosen one.
+# The hand-over of messages to the agents.
 STAGING_RUNNER_UNIT = "agentdeck-staging-runner.service"
 STAGING_UNITS = (
     STAGING_WEB_UNIT,
@@ -872,28 +872,8 @@ def _http_get(url: str, *, timeout: float = 30.0) -> Any:
     return response.json()
 
 
-def runtime_activity(socket_path: Path) -> dict | None:
-    """The staging runtime's ``/activity``, or None when it is not running."""
-    import httpx
-
-    if not socket_path.exists():
-        return None
-    try:
-        with httpx.Client(
-            transport=httpx.HTTPTransport(uds=str(socket_path)), timeout=5.0
-        ) as client:
-            response = client.get("http://runtime/activity")
-            response.raise_for_status()
-            return response.json()
-    except (httpx.HTTPError, ValueError):
-        return None
-
-
-def agents_at_work(db: Path, runtime: Path | None = RUNTIME_SOCKET) -> str | None:
+def agents_at_work(db: Path) -> str | None:
     """What a stop of a test deck's programs would cut, or None."""
-    activity = runtime_activity(runtime) if runtime else None
-    if activity and activity.get("active"):
-        return f"the staging runtime has an active turn ({activity.get('active_turns')})"
     with contextlib.suppress(sqlite3.Error):  # none yet, or from before the new core
         with contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
             # A runner that is gone, which says that it lives every minute, has none at work.

@@ -1,0 +1,29 @@
+/* The Usage page (#6996). Four colours told apart by colour-blind eyes too, on both themes. */
+:scope { --up-1: #338ced; --up-2: #e76624; --up-3: #00a888; --up-4: #d28e05; }
+@media (prefers-color-scheme: light) {
+  :scope { --up-1: #257de0; --up-2: #f47230; --up-3: #00b894; --up-4: #f2a600; }
+}
+.up-1 { --c: var(--up-1); } .up-2 { --c: var(--up-2); } .up-3 { --c: var(--up-3); } .up-4 { --c: var(--up-4); }
+:scope [id] { scroll-margin-top: 100px; }
+:scope :target { outline: 2px solid var(--up-1); outline-offset: 3px; }
+:scope nav { display: flex; gap: 6px; margin: 8px 0; }
+:scope nav a { flex: 1; padding: 11px 4px; border: 1px solid var(--line); border-radius: var(--radius);
+  font-size: 14px; text-align: center; text-decoration: none; }
+:scope nav a[aria-current] { border-color: var(--muted); background: var(--panel2); font-weight: 600; }
+:scope .up-big { margin: 14px 0 6px; font-size: 1.15rem; line-height: 1.4; }
+.up-row { display: block; padding: 8px 0; border-bottom: 1px solid var(--line); text-decoration: none; }
+.up-row > span:first-child { display: flex; justify-content: space-between; gap: 12px; }
+.up-row b, .up-map b { white-space: nowrap; }
+.up-bar { display: flex; gap: 2px; height: 10px; margin-top: 6px; }
+.up-bar i, .up-legend i { border-radius: 2px; background: var(--c); }
+.up-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 13px; }
+.up-legend i { display: inline-block; width: 10px; height: 10px; margin-right: 5px; }
+:scope summary small::before { content: "▸ "; }
+:scope details[open] summary small::before { content: "▾ "; }
+:scope details > :not(summary) { margin-left: 14px; font-size: 14px; }
+.up-map { position: relative; margin: 10px 0; padding-top: 130%; }
+.up-map > * { position: absolute; box-sizing: border-box; overflow: hidden; padding: 4px 5px;
+  border: 1px solid var(--bg); border-radius: 5px; background: var(--panel2);
+  font-size: 12px; line-height: 1.25; text-decoration: none; }
+.up-map a { border-top: 3px solid var(--c); background: color-mix(in srgb, var(--c) 30%, var(--panel)); }
+.up-map b { display: block; font-size: 13px; }

@@ -117,8 +117,8 @@ async def answer(request: Request, session_key: str):
     press = press_id(data)
     state = get_state(request)
     door = request.app.state.chat_pages.door
-    if not door or not request.app.state.config.inject.enabled:
-        raise HTTPException(409, "This page needs the new core to answer.")
+    if not request.app.state.config.inject.enabled:
+        raise HTTPException(409, "Sending messages is switched off on this deck.")
     target = tuple(data.getlist("step"))
     keys = sorted(set(data.getlist("key")))
     several = len(keys) > 1
@@ -369,8 +369,6 @@ async def lookup(request: Request):
     data = await request.form()
     press = press_id(data)
     door = request.app.state.chat_pages.door
-    if not door:
-        raise HTTPException(503, "Cannot check the answer now.")
     try:
         at = min(time.time(), float(data["at"]))
     except (ValueError, TypeError, KeyError) as exc:

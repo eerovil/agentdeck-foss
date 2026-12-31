@@ -1,17 +1,19 @@
 """Pending events (#4303): deck notes a chat gets with its next message, without being woken."""
 
 import asyncio
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 from chat_rows import give_chats
 from public_copy import shipped
 from told_texts import pages
 
-from agentdeck.action_context import current_client_action_id
 from agentdeck.agent_guide.pages import fingerprints
 from agentdeck.config import InjectConfig
+from agentdeck.core.door import Door
+from agentdeck.core.records import NOT_KNOWN, NOT_SENT
 from agentdeck.db import Db
-from agentdeck.inject import InjectionService
 from agentdeck.models import Account, Capability, InjectResult, Session, SessionStatus
 from agentdeck.pending_events import (
     GUIDE_NOTE_WINDOW,
@@ -22,50 +24,30 @@ from agentdeck.pending_events import (
     split_notes,
     with_notes,
 )
+from agentdeck.saving import ANY_NUMBER, Statement, Step
+from agentdeck.web.core_page import CoreMessages
 
 CHAT = "chat-a"
 
 
 class Provider:
-    """Takes every send, or answers each with the next of ``answers`` (an exception raises)."""
+    """Starts chats, or answers each start with the next of ``answers``."""
 
     def __init__(self, *answers):
         self.answers = list(answers)
-        self.sent: list[str] = []
-        self.steered: list[str] = []
         self.started: list[str] = []
-        #: The delivery id each steer ran under, which the runtime's fence keys on.
-        self.steer_ids: list[str | None] = []
-
-    def _answer(self):
-        answer = self.answers.pop(0) if self.answers else InjectResult(True)
-        if isinstance(answer, BaseException):
-            raise answer
-        return answer
-
-    async def inject(self, account, session, message, *, timeout_s, **_kwargs):
-        self.sent.append(message)
-        return self._answer()
-
-    async def transcript_cursor(self, account, session):
-        return 0, 0
-
-    async def steer(self, account, session, message, **_kwargs):
-        self.steered.append(message)
-        self.steer_ids.append(current_client_action_id())
-        return self._answer()
 
     def can_start_session(self, account):
         return True
 
     async def start_session(self, account, cwd, message, *, timeout_s, **_kwargs):
         self.started.append(message)
-        return self._answer()
+        return self.answers.pop(0) if self.answers else InjectResult(True)
 
 
-def deck(tmp_path, chats=None):
-    """The control database, its notes, and a delivery service over them, as the app wires
-    them; a second call on the same ``tmp_path`` is the deck after a restart."""
+def deck(tmp_path, chats=None, **limits):
+    """The notes and the messages over one database, as the app wires them; a second call on
+    the same ``tmp_path`` is the deck after a restart."""
     db = Db(tmp_path / "control.db")
     chats = chats or {"codex:test:sid": CHAT}
 
@@ -73,7 +55,17 @@ def deck(tmp_path, chats=None):
         return [chats[session_key], session_key] if session_key in chats else [session_key]
 
     notes = PendingEvents(db, chats_of)
-    return notes, InjectionService(InjectConfig(enabled=True), pending_events=notes)
+    door = Door(tmp_path / "control.db")
+    for session_key, chat_id in chats.items():
+        sid = session_key.rpartition(":")[2]
+        row = (chat_id, "codex:test", sid, sid)
+        columns = "(id, account, session, worker_key)"
+        insert = f"INSERT OR IGNORE INTO core_chats {columns} VALUES (?, ?, ?, ?)"
+        with ThreadPoolExecutor(1) as beside:  # a save may not run on a loop's own thread
+            step = Step((Statement(insert, row, ANY_NUMBER),))
+            beside.submit(door.saver.save, step).result()
+    config = InjectConfig(enabled=True, **limits)
+    return notes, CoreMessages(door, chats.__getitem__, config, pending_events=notes)
 
 
 def session(tmp_path, sid="sid"):
@@ -87,71 +79,31 @@ def session(tmp_path, sid="sid"):
     )
 
 
-async def send(service, provider, text, *, sid="sid", tmp_path, action=None):
+async def send(service, text, *, sid="sid", tmp_path, action=None, becomes=None):
+    """What the chat is given for this message, which then ends as ``becomes``."""
     account, chat = session(tmp_path, sid)
-    result = await service.start(account, chat, provider, text, client_action_id=action)
-    for _ in range(50):
-        await asyncio.sleep(0)
-        if not service.can_queue(chat.key):
-            break
-    return result
+    action = action or uuid.uuid4().hex
+    result = await service.start(account, chat, Provider(), text, client_action_id=action)
+    assert result.accepted, result.reason
+    if becomes:
+        end = Statement("UPDATE core_sends SET state = ? WHERE id = ?", (becomes, action), 1)
+        await asyncio.to_thread(service.door.saver.save, Step((end,)))
+    row = await asyncio.to_thread(service.door.send_of, action)
+    return with_notes(row.notes, row.text)
 
 
-async def test_a_persons_message_carries_two_notes_first_in_order_and_only_once(tmp_path):
+async def test_a_message_carries_two_notes_first_in_order_and_only_once(tmp_path):
     notes, service = deck(tmp_path)
     assert notes.add(CHAT, "n1", "Review passed at abc.")
     assert notes.add(CHAT, "n2", "Deploy landed.")
     assert notes.add(CHAT, "n1", "Review passed at abc."), "the same note twice is one"
-    provider = Provider()
 
-    await send(service, provider, "How is it going?", tmp_path=tmp_path)
-    await send(service, provider, "And now?", tmp_path=tmp_path)
-
-    first = provider.sent[0]
+    first = await send(service, "How is it going?", tmp_path=tmp_path)
     assert first == with_notes(["Review passed at abc.", "Deploy landed."], "How is it going?")
     assert first.startswith(NOTES_HEADING) and first.endswith(f"{NOTES_END}\n\nHow is it going?")
     assert first.index("1. Review passed") < first.index("2. Deploy landed")
-    assert provider.sent[1] == "And now?", "a note is sent once"
+    assert await send(service, "And now?", tmp_path=tmp_path) == "And now?", "a note is sent once"
     assert notes.waiting(CHAT) == []
-    # The optimistic row holds what the transcript will show, so the two match up.
-    assert service.status("codex:test:sid").items[0].text == first
-
-
-async def test_a_deck_message_carries_the_note_and_a_steer_does_too(tmp_path):
-    notes, service = deck(tmp_path)
-    notes.add(CHAT, "n1", "Review passed.")
-    provider = Provider()
-    await send(service, provider, "Merged; check it live.", tmp_path=tmp_path, action="wr:1")
-    assert provider.sent == [with_notes(["Review passed."], "Merged; check it live.")]
-
-    notes.add(CHAT, "n2", "Base merged in.")
-    account, chat = session(tmp_path)
-    receipt = await service.deliver_now(account, chat, provider, "stop that", client_action_id="s1")
-    assert receipt.result.accepted
-    assert provider.steered == [with_notes(["Base merged in."], "stop that")]
-    assert provider.steer_ids == ["s1"], "the steer runs under its delivery id"
-    assert notes.waiting(CHAT) == []
-
-
-async def test_an_uncertain_steer_retried_under_its_id_carries_the_same_notes(tmp_path):
-    """A steer cut after its handoff began may have landed: its notes stay taken, and the
-    retry under the same id carries them again, so the runtime fence replays it."""
-    notes, service = deck(tmp_path)
-    notes.add(CHAT, "n1", "Review passed.")
-    account, chat = session(tmp_path)
-    cut = Provider(RuntimeError("connection lost"))
-    try:
-        await service.deliver_now(account, chat, cut, "stop that", client_action_id="s1")
-    except RuntimeError:
-        pass
-    assert notes.waiting(CHAT) == []
-    notes.add(CHAT, "n2", "Deploy landed.")
-
-    retry = Provider()
-    await service.deliver_now(account, chat, retry, "stop that", client_action_id="s1")
-    assert retry.steered == cut.steered == [with_notes(["Review passed."], "stop that")]
-    assert retry.steer_ids == cut.steer_ids == ["s1"]
-    assert [note["id"] for note in notes.waiting(CHAT)] == ["n2"]
 
 
 async def test_a_continued_leg_of_the_chat_carries_its_notes(tmp_path):
@@ -207,51 +159,31 @@ async def test_a_continued_leg_of_the_chat_carries_its_notes(tmp_path):
     assert fresh.started == ["new work"]
 
 
-async def test_a_clean_refusal_puts_the_notes_back_and_a_slash_command_never_carries_them(
+async def test_a_message_that_was_not_sent_gives_its_notes_to_the_next_but_never_to_a_command(
     tmp_path,
 ):
     notes, service = deck(tmp_path)
     notes.add(CHAT, "n1", "Review passed.")
-    provider = Provider(InjectResult(False, "provider refused"))
-    await send(service, provider, "first", tmp_path=tmp_path)
-    assert provider.sent == [with_notes(["Review passed."], "first")]
-    assert [note["id"] for note in notes.waiting(CHAT)] == ["n1"], "refused: still waiting"
-    # The failed row shows the message as the person wrote it again.
-    assert service.status("codex:test:sid").items[0].text == "first"
-
+    told = with_notes(["Review passed."], "first")
+    assert await send(service, "first", tmp_path=tmp_path, becomes=NOT_SENT) == told
     # A slash command would stop being one with anything in front of it.
-    await send(service, Provider(), "/compact", tmp_path=tmp_path)
+    assert await send(service, "/compact", tmp_path=tmp_path) == "/compact"
     assert [note["id"] for note in notes.waiting(CHAT)] == ["n1"]
-
-    later = Provider()
-    await send(service, later, "second", tmp_path=tmp_path)
-    assert later.sent == [with_notes(["Review passed."], "second")]
+    told = with_notes(["Review passed."], "second")
+    assert await send(service, "second", tmp_path=tmp_path) == told
 
 
-async def test_a_refusal_that_may_have_written_keeps_the_notes_on_every_path(tmp_path):
-    """Only a refusal known to have written nothing gives the notes back: a runtime that
-    answered ``uncertain``, or a connection lost after the request left, may have delivered
-    them, and the next message must not repeat them."""
-    assert InjectResult.from_wire({"accepted": False, "action": "uncertain"}).write_uncertain
-    lost = InjectResult(
-        False, "runtime unavailable", runtime_unreachable=True, write_uncertain=True
-    )
+async def test_a_message_that_may_have_arrived_keeps_its_notes(tmp_path):
+    """Only what is known not to be sent gives its notes back: the next message must not
+    repeat what the chat may have read."""
     notes, service = deck(tmp_path)
     notes.add(CHAT, "n1", "Review passed.")
-    await send(service, Provider(lost), "first", tmp_path=tmp_path)
-    assert notes.waiting(CHAT) == []
-    later = Provider()
-    await send(service, later, "second", tmp_path=tmp_path)
-    assert later.sent == ["second"]
-
-    notes.add(CHAT, "n2", "Deploy landed.")
-    account, chat = session(tmp_path)
-    steer = Provider(lost)
-    await service.deliver_now(account, chat, steer, "stop", client_action_id="s1")
-    assert steer.steered == [with_notes(["Deploy landed."], "stop")]
+    await send(service, "first", tmp_path=tmp_path, becomes=NOT_KNOWN)
+    assert await send(service, "second", tmp_path=tmp_path) == "second"
     assert notes.waiting(CHAT) == []
 
     notes.add(CHAT, "n3", "Base merged.")
+    account, chat = session(tmp_path)
     start = Provider(InjectResult(False, "spawn failed", session_id="half-started"))
     await service.start_new(
         account, start, tmp_path, "go on", origin="continue", source_session_key=chat.key
@@ -261,72 +193,39 @@ async def test_a_refusal_that_may_have_written_keeps_the_notes_on_every_path(tmp
     assert notes.waiting(CHAT) == [], "a start that named a session may have written"
 
 
-async def test_a_restart_between_a_send_and_its_retry_never_sends_a_note_twice(tmp_path):
-    """A send whose outcome is unknown keeps its notes. The deck's durable retry after a
-    restart carries the same text under the same action id, which the delivery fence
-    replays rather than sends again; no other message takes those notes."""
+async def test_the_same_press_again_changes_nothing_about_its_notes(tmp_path):
+    """The deck asks again under the same id when it does not know whether a message was
+    saved. It is one message, with the notes that the first try took, or with none."""
     notes, service = deck(tmp_path)
+    assert await send(service, "bare", tmp_path=tmp_path, action="m0") == "bare"
     notes.add(CHAT, "n1", "Review passed.")
-    await send(
-        service, Provider(RuntimeError("cut")), "Deck says hi", tmp_path=tmp_path, action="m1"
-    )
-    assert notes.waiting(CHAT) == [], "an unknown outcome counts as sent"
+    told = with_notes(["Review passed."], "hi")
+    assert await send(service, "hi", tmp_path=tmp_path, action="m1") == told
+    notes.add(CHAT, "n2", "Deploy landed.")
 
     notes, service = deck(tmp_path)  # the web process restarted; the database stayed
-    notes.add(CHAT, "n2", "Deploy landed.")
-    retry = Provider()
-    await send(service, retry, "Deck says hi", tmp_path=tmp_path, action="m1")
-    assert retry.sent == [with_notes(["Review passed."], "Deck says hi")], "same text again"
-
-    other = Provider()
-    await send(service, other, "Next", tmp_path=tmp_path)
-    assert other.sent == [with_notes(["Deploy landed."], "Next")]
-
-
-async def test_a_retry_of_a_send_that_carried_no_notes_stays_bare(tmp_path):
-    """The snapshot is frozen at the first try, an empty one too: a note that came since
-    would change the retry's text, and the delivery fence would refuse it as a conflict
-    instead of replaying the first try's answer."""
-    notes, service = deck(tmp_path)
-    await send(service, Provider(RuntimeError("cut")), "hi", tmp_path=tmp_path, action="m1")
-    notes.add(CHAT, "n1", "Review passed.")
-
-    notes, service = deck(tmp_path)  # after a restart too
-    retry = Provider()
-    await send(service, retry, "hi", tmp_path=tmp_path, action="m1")
-    assert retry.sent == ["hi"]
-    assert [note["id"] for note in notes.waiting(CHAT)] == ["n1"]
-
-    account, chat = session(tmp_path)
-    steer = Provider()
-    await service.deliver_now(account, chat, steer, "stop", client_action_id="s1")
-    await service.deliver_now(account, chat, steer, "stop", client_action_id="s1")
-    assert steer.steered == [with_notes(["Review passed."], "stop")] * 2
+    assert await send(service, "bare", tmp_path=tmp_path, action="m0") == "bare"
+    assert await send(service, "hi", tmp_path=tmp_path, action="m1") == told
+    assert [note["id"] for note in notes.waiting(CHAT)] == ["n2"]
+    told = with_notes(["Deploy landed."], "Next")
+    assert await send(service, "Next", tmp_path=tmp_path) == told
     notes.prune(datetime.now(UTC) + timedelta(days=8))  # old snapshots are forgotten
 
 
 async def test_a_note_for_a_chat_that_gets_no_message_waits_and_reaches_no_other_chat(tmp_path):
     notes, service = deck(tmp_path, chats={"codex:test:sid": CHAT, "codex:test:sid2": "chat-b"})
     notes.add(CHAT, "n1", "Review passed.")
-    provider = Provider()
-    await send(service, provider, "hello b", sid="sid2", tmp_path=tmp_path)
-    assert provider.sent == ["hello b"]
+    assert await send(service, "hello b", sid="sid2", tmp_path=tmp_path) == "hello b"
     assert [note["text"] for note in notes.waiting(CHAT)] == ["Review passed."]
     notes.prune()  # pruning forgets delivered notes only
     assert [note["id"] for note in notes.waiting(CHAT)] == ["n1"]
 
 
 async def test_notes_that_would_make_the_message_too_long_wait_for_the_next_one(tmp_path):
-    db = Db(tmp_path / "control.db")
-    notes = PendingEvents(db, lambda key: [CHAT])
-    service = InjectionService(
-        InjectConfig(enabled=True, max_message_chars=400), pending_events=notes
-    )
+    notes, service = deck(tmp_path, max_message_chars=400)
     notes.add(CHAT, "n1", "short note")
     notes.add(CHAT, "n2", "x" * 300)
-    provider = Provider()
-    await send(service, provider, "hi", tmp_path=tmp_path)
-    assert provider.sent == [with_notes(["short note"], "hi")]
+    assert await send(service, "hi", tmp_path=tmp_path) == with_notes(["short note"], "hi")
     assert [note["id"] for note in notes.waiting(CHAT)] == ["n2"]
 
 
@@ -351,42 +250,38 @@ def guide_deck(tmp_path):
 
 async def test_a_changed_guide_is_told_once_with_the_next_message(tmp_path):
     notes, service, chat = guide_deck(tmp_path)
-    provider = Provider()
-    await send(service, provider, "first run", tmp_path=tmp_path)
+    assert await send(service, "first run", tmp_path=tmp_path) == "first run"
     notes.store.record_guide_texts({"epics": "e1", "waits": "w1"})
-    await send(service, provider, "nothing changed", tmp_path=tmp_path)
-    assert provider.sent == ["first run", "nothing changed"]
+    assert await send(service, "nothing changed", tmp_path=tmp_path) == "nothing changed"
 
     notes.store.record_guide_texts({"epics": "e2", "waits": "w1", "brand-new": "b1"})
-    assert provider.sent == ["first run", "nothing changed"], "a changed guide wakes nothing"
-    await send(service, provider, "hello", tmp_path=tmp_path)
-    assert provider.sent[-1] == with_notes([guide_note("epics")], "hello")
-    assert "GET $AGENTDECK_URL/api/guide/epics" in provider.sent[-1]
+    assert len(service.door.open_sends(chat)) == 2, "a changed guide wakes nothing"
+    told = await send(service, "hello", tmp_path=tmp_path)
+    assert told == with_notes([guide_note("epics")], "hello")
+    assert "GET $AGENTDECK_URL/api/guide/epics" in told
 
     # A restart on the same text, and the record's prune, do not tell it again.
     notes.store.record_guide_texts({"epics": "e2", "waits": "w1", "brand-new": "b1"})
     notes.prune(datetime.now(UTC) + timedelta(days=20))
-    await send(service, provider, "again", tmp_path=tmp_path)
-    assert provider.sent[-1] == "again"
+    assert await send(service, "again", tmp_path=tmp_path) == "again"
 
     # Going back to the old text is a change too.
     notes.store.record_guide_texts({"epics": "e1", "waits": "w1", "brand-new": "b1"})
-    await send(service, provider, "back", tmp_path=tmp_path)
-    assert provider.sent[-1] == with_notes([guide_note("epics")], "back")
+    told = await send(service, "back", tmp_path=tmp_path)
+    assert told == with_notes([guide_note("epics")], "back")
 
     notes.prune(datetime.now(UTC) + GUIDE_NOTE_WINDOW + timedelta(days=1))
     assert not notes.store._conn.execute("SELECT id FROM pending_events").fetchall()
 
 
 async def test_only_the_newest_note_per_guide_waits(tmp_path):
-    notes, service, chat = guide_deck(tmp_path)
-    refusing = Provider(InjectResult(False, reason="busy"), InjectResult(False, reason="busy"))
+    notes, service, _chat = guide_deck(tmp_path)
     notes.store.record_guide_texts({"epics": "e2", "waits": "w1"})
-    await send(service, refusing, "one", tmp_path=tmp_path)
-    assert [n["text"] for n in notes.waiting(chat)] == [guide_note("epics")]
+    told = await send(service, "one", tmp_path=tmp_path, becomes=NOT_SENT)
+    assert told == with_notes([guide_note("epics")], "one")
     notes.store.record_guide_texts({"epics": "e3", "waits": "w2"})
-    await send(service, refusing, "two", tmp_path=tmp_path)
-    assert [n["text"] for n in notes.waiting(chat)] == [guide_note("epics"), guide_note("waits")]
+    told = await send(service, "two", tmp_path=tmp_path)
+    assert told == with_notes([guide_note("epics"), guide_note("waits")], "two")
 
 
 async def test_a_chat_begun_after_the_change_gets_no_note(tmp_path):
@@ -404,9 +299,7 @@ async def test_a_chat_begun_after_the_change_gets_no_note(tmp_path):
 async def test_a_guide_note_that_cannot_be_made_never_stops_the_message(tmp_path):
     notes, service, _chat = guide_deck(tmp_path)
     notes.store._conn.execute("DROP TABLE guide_texts")
-    provider = Provider()
-    await send(service, provider, "hello", tmp_path=tmp_path)
-    assert provider.sent == ["hello"]
+    assert await send(service, "hello", tmp_path=tmp_path) == "hello"
 
 
 @shipped("src/agentdeck/agent_guide/rules/private/pages/messages.txt")

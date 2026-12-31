@@ -553,8 +553,6 @@ def busy_reason(
             return "a turn is running"
         if row.get("pending_interaction") or row.get("open_questions"):
             return "a question is waiting for a person"
-        if row.get("pending_context_delivery_id"):
-            return "a delivery is pending"
         if row.get("turn_open_at"):
             return "a turn is still owed an answer"
         if idle_after_s is not None:

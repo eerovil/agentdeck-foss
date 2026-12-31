@@ -109,9 +109,10 @@
   background: var(--panel2); font-size: 12px; line-height: 1.5; }
 .calm .ev.ev-folded, .calm .ev.ev-folded.tool-quiet:not(.ev-unfolded) { padding: 5px 0 5px 21px; }
 .calm .ev.ev-folded::before, .calm .ev.ev-folded.tool-quiet:not(.ev-unfolded)::before { left: 0; top: 11px; }
-.calm .ev.ev-folded:not(.ev-unfolded) > .ev-text { font-size: 13px; }
+.calm .ev.ev-folded:not(.ev-unfolded) > .ev-text { font-size: 13px; line-height: 1.45; }
 .calm details.ev.deck-notice > .ev-text, .calm details.deck-notes > .ev-text { padding: 8px 12px; border: 0;
-  border-radius: 8px; background: var(--panel2); line-height: 1.5; }
+  border-radius: 8px; background: var(--panel2); font-size: 13px; line-height: 1.5; }
+.calm details.ev.deck-notice { padding: 1px 2px; }
 
 /* working now: a plain line with a dot, not a floating card */
 .calm #tool-activity { right: 0; bottom: 4px; left: 0; max-width: none; }
@@ -174,6 +175,8 @@
   color: var(--bg); }
 
 @media (max-width: 999px) {
+  .session-detail.calm.keyboard-up .chat-writer { margin-top: 4px; }
+  .session-detail.calm.keyboard-up .chat-writer .composer-box textarea { padding-right: 50px; }
   .session-detail.calm.keyboard-up .chat-writer .composer-actions { margin: 0 4px 4px 0; padding: 0; }
 }
 @media (min-width: 1000px) {
@@ -200,6 +203,7 @@
 .chat-earlier { display: block; margin: 8px auto; padding: 8px 14px; border: 1px solid var(--line);
   border-radius: 8px; color: var(--fg); background: var(--panel2); font: inherit; font-size: 13px;
   cursor: pointer; }
+.chat-page.side-mode .chat-earlier { display: none; }
 .chat-earlier:disabled { color: var(--muted); }
 
 .chat-bubble .ev-text { white-space: pre-wrap; overflow-wrap: anywhere; }

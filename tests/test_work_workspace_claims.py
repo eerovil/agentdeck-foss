@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1003,20 +1005,14 @@ async def test_the_runtime_routes_ensure_list_and_release_one_claim(tmp_path, ch
 
 
 @pytest.mark.anyio
-async def test_the_release_waits_on_the_works_run_execution_not_on_a_cwd(tmp_path, checkout):
-    """#2159: whether a Work's workspace may be deleted is the Runtime's Run execution state.
-
-    The worker here runs somewhere else entirely — its cwd matches nothing — so the retired
-    cwd/`turn_active` reading would have deleted the worktree under it. Its Run is routed to
-    this Work, and that is what holds the release until the Run is over.
-    """
-    from datetime import UTC, datetime
-
+async def test_the_release_waits_for_the_chat_that_works_there(tmp_path, checkout):
+    """#2159: a workspace is not deleted under an agent at work in it. The core's rows say so."""
     from httpx import ASGITransport, AsyncClient
 
     from agentdeck.config import AppConfig
-    from agentdeck.db import DeliveryRoute
+    from agentdeck.core.door import Door
     from agentdeck.runtime import create_runtime_app
+    from agentdeck.saving import ANY_NUMBER, Statement, Step
 
     config = AppConfig.model_validate(
         {
@@ -1028,28 +1024,21 @@ async def test_the_release_waits_on_the_works_run_execution_not_on_a_cwd(tmp_pat
     )
     app = create_runtime_app(config)
     app.state.work_workspaces.host = CountingHost()
-    row = {
-        "cwd": "/somewhere/else",
-        "live": True,
-        "turn_active": True,
-        "effective_activity": True,
-        "last_delivery_at": datetime.now(UTC).timestamp(),
-        "last_activity_at": datetime.now(UTC).timestamp(),
-        "work_id": WORK,
-        "run_id": "gen-1",
-    }
+    door = Door(tmp_path / "control.db")
 
-    class Host:
-        def snapshot(self):
-            return {"workers": {"store#7": row}}
+    def works(since):
+        with ThreadPoolExecutor(1) as beside:
+            chat = "INSERT OR REPLACE INTO core_chats"
+            chat += " (id, account, worker_key, session, folder, role, known, working_since)"
+            chat += " VALUES ('c1', 'claude_code:main', 'w', 's', ?, 'primary', 1, ?)"
+            row = (str(checkout / ".worktrees" / "issue-7"), since)
+            joined = "INSERT OR REPLACE INTO core_joined (account, alive_at) VALUES (?, ?)"
+            alive = Statement(joined, ("claude_code:main", time.time()), ANY_NUMBER)
+            beside.submit(
+                door.saver.save, Step((alive, Statement(chat, row, ANY_NUMBER)))
+            ).result()
 
-    app.state.run_executions.hosts = lambda: {("claude_code", "main"): Host()}
-    assert app.state.budget_db.freeze_delivery_route(
-        DeliveryRoute(
-            "poller:d1", "f", WORK, "gen-1", "claude_code", "main", "store#7",
-            datetime.now(UTC).isoformat(),
-        )
-    )
+    works(time.time())
     body = {
         "work_id": WORK,
         "run_id": "gen-1",
@@ -1067,9 +1056,7 @@ async def test_the_release_waits_on_the_works_run_execution_not_on_a_cwd(tmp_pat
             await client.post(claims.RELEASE_PATH, json={"work_id": WORK, "paths": []})
         ).json()
         kept = Path(made["claim"]["path"]).exists()
-        row.update(turn_active=False, effective_activity=False, live=False)
-        # The Run is over: the host holds no process, so it died or was stopped.
-        row["last_delivery_at"] = 1.0
+        works(None)
         freed = (
             await client.post(claims.RELEASE_PATH, json={"work_id": WORK, "paths": []})
         ).json()
@@ -1079,57 +1066,5 @@ async def test_the_release_waits_on_the_works_run_execution_not_on_a_cwd(tmp_pat
     assert "live worker" in held["released"][0]["pending"]
     assert kept
     assert freed["released"][0]["released"] is True
-    app.state.work_workspaces.store.close()
-    app.state.budget_db.close()
-
-
-@pytest.mark.anyio
-async def test_without_execution_state_a_claimed_works_release_waits(
-    tmp_path, checkout, monkeypatch
-):
-    """Review of #2189, round 4: a claimed Work's release does not fall back to the
-    cwd/`turn_active` reading when Run execution state is unavailable. An idle-looking row
-    after a restart proves nothing, so the release answers unknown and stays pending."""
-    from httpx import ASGITransport, AsyncClient
-
-    from agentdeck import run_execution
-    from agentdeck.config import AppConfig
-    from agentdeck.runtime import create_runtime_app
-
-    def broken(*_args, **_kwargs):
-        raise OSError("outcome store could not open")
-
-    monkeypatch.setattr(run_execution, "OutcomeStore", broken)
-    config = AppConfig.model_validate(
-        {
-            "keyed_workers": {"state_dir": str(tmp_path)},
-            "restart_nudge": {"file": str(tmp_path / "restart-nudge.json")},
-            "history": {"db_path": str(tmp_path / "control.db")},
-            "accounts": [],
-        }
-    )
-    app = create_runtime_app(config)
-    assert app.state.run_executions is None
-    app.state.work_workspaces.host = CountingHost()
-    body = {
-        "work_id": WORK,
-        "run_id": "gen-1",
-        "repository": "example/store",
-        "purpose": "implementation",
-        "checkout": str(checkout),
-        "path": str(checkout / ".worktrees" / "issue-7"),
-        "branch": "agent/issue-7",
-        "base_ref": "master",
-        "legacy_paths": [],
-    }
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
-        made = (await client.post(claims.ENSURE_PATH, json=body)).json()
-        held = (
-            await client.post(claims.RELEASE_PATH, json={"work_id": WORK, "paths": []})
-        ).json()
-
-    assert held["released"][0]["released"] is False
-    assert "could not be read" in held["released"][0]["pending"]
-    assert Path(made["claim"]["path"]).exists()
     app.state.work_workspaces.store.close()
     app.state.budget_db.close()

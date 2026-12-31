@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 from agentdeck import step_questions
 from agentdeck.db import Db
-from agentdeck.inject import InjectionStatus, QueuedMessage
 from agentdeck.models import (
     Capability,
     InjectResult,
@@ -14,8 +13,6 @@ from agentdeck.models import (
 )
 from agentdeck.scheduled_messages import (
     HOLD_EXPIRED_REASON,
-    MEMORY_WAKE_MOVED,
-    MEMORY_WAKE_SOURCE_PREFIX,
     QUESTION_GONE_MID_SEND_REASON,
     QUESTION_GONE_REASON,
     RUNTIME_HOLD,
@@ -26,107 +23,8 @@ from agentdeck.scheduled_messages import (
 )
 
 
-async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path):
-    store = Db(tmp_path / "agentdeck.db")
-    now = datetime.now(UTC)
-    message = ScheduledMessage(
-        id="scheduled-action-789",
-        chat_id="chat-1",
-        text="Wake up now",
-        due_at=now - timedelta(seconds=1),
-        created_at=now - timedelta(minutes=5),
-    )
-    assert store.record_scheduled_message(message) == message
-    # This is the durable shape left when an earlier web process died after
-    # claiming the row but before it could record the provider receipt.
-    assert store.claim_scheduled_message(message.id) is True
-    # A memory wake left mid-send to a leg the chat has since moved off (#5204): the new
-    # leg's fence cannot tell whether the old one got it, so it is settled, not sent.
-    moved = replace(
-        message, id="memory-retry:w:d", chat_id="chat-2",
-        hold_reason=f"{MEMORY_WAKE_SOURCE_PREFIX}codex:test:old",
-    )
-    store.record_scheduled_message(moved)
-    assert store.claim_scheduled_message(moved.id) is True
-    # A spec approval left mid-send (#5383) is old Work progression: it stays as it is (#5829).
-    approval = replace(message, id="approve-spec:github_issue:o/r#1@30-ab:1", chat_id="chat-3")
-    store.record_scheduled_message(approval)
-    assert store.claim_scheduled_message(approval.id) is True
-    stale_prompt = replace(message, id="work-event:pre-review:o/r#1@head:old", chat_id="chat-4")
-    assert not stale_prompt.gatherable
-    store.record_scheduled_message(stale_prompt)
-    assert store.claim_scheduled_message(stale_prompt.id)
-    unsent = replace(stale_prompt, id="work-event:pre-review:o/r#1@head", chat_id="chat-5")
-    store.record_scheduled_message(unsent)
-
-    class Injector:
-        saves_at_once = False
-
-        def __init__(self):
-            self.ids = []
-
-        async def start(self, _account, _session, _provider, text, **kwargs):
-            assert text == "Wake up now"
-            self.ids.append(kwargs["client_action_id"])
-            return InjectResult(True)
-
-        def can_queue(self, _session_key):
-            return False
-
-        async def wait_for_delivery(self, _session_key):
-            return None
-
-        def status(self, _session_key):
-            return InjectionStatus(
-                "accepted",
-                items=(
-                    QueuedMessage(
-                        1,
-                        "Wake up now",
-                        client_action_id="scheduled-action-789",
-                        state="accepted",
-                    ),
-                ),
-            )
-
-    injector = Injector()
-    delivering = []
-    delivered = []
-    target = SimpleNamespace(
-        account=object(),
-        session=SimpleNamespace(key="codex:test:sid", capabilities=frozenset({Capability.INJECT})),
-        provider=object(),
-    )
-    service = ScheduledMessageService(
-        store,
-        injector,
-        lambda _chat_id: target,
-        on_delivering=lambda key: delivering.append(key),
-        on_delivered=lambda key, text: delivered.append((key, text)),
-        still_wanted=lambda message, _session: not message.id.startswith("approve-spec:"),
-    )
-
-    await service.dispatch_due(now)
-    await asyncio.gather(*service._chat_tasks.values())
-
-    assert injector.ids == ["scheduled-action-789"]
-    # Old Work approvals and notices stay as they were for migration (#5829): never
-    # claimed, settled or replayed, whatever their send state.
-    assert store.scheduled_message_state(stale_prompt.id) == "dispatching"
-    assert store.scheduled_message_state(unsent.id) == "scheduled"
-    stale = store.load_scheduled_message(approval.id)
-    assert (stale.state, stale.reason) == ("dispatching", None)
-    assert delivering == ["codex:test:sid"]
-    assert delivered == [("codex:test:sid", "Wake up now")]
-    assert store.load_visible_scheduled_messages("chat-1") == ()
-    settled = store.load_scheduled_message(moved.id)
-    assert (settled.state, settled.reason) == ("failed", MEMORY_WAKE_MOVED)
-
-
 class _HeldInjector:
     """Delivers at once and records what it was handed."""
-
-    saves_at_once = False
 
     def __init__(self):
         self.calls = []
@@ -148,19 +46,13 @@ class _HeldInjector:
     def can_queue(self, _session_key):
         return False
 
-    def status(self, _session_key):
-        return InjectionStatus(
-            "accepted",
-            items=tuple(
-                QueuedMessage(n, text, client_action_id=action, state="accepted")
-                for n, (text, _images, _files, action) in enumerate(self.calls, 1)
-            ),
-        )
+    def find_item(self, _session_key, action_id):
+        sent = any(action == action_id for *_, action in self.calls)
+        return SimpleNamespace(state="accepted", reason=None) if sent else None
 
 
 def _held_target(*, reachable):
     """A deck-owned chat whose runtime is down until ``reachable["up"]`` is set (#2847)."""
-    from agentdeck.models import Capability
 
     def session():
         capabilities = (
@@ -949,84 +841,8 @@ async def test_a_work_notice_wake_alone_keeps_its_leg_and_goes_only_while_wanted
     assert batch[0].startswith(f"{SCHEDULED_BATCH_PREFIX}codex:test:sid\n")
 
 
-async def test_a_batch_left_mid_send_goes_again_only_as_it_went_to_its_own_leg(tmp_path):
-    """A retry sends the same bytes, frozen voice line and all, under the same id; a chat
-    that moved leg meanwhile gets nothing, and the batch and its members say so (#5228).
-    A failed batch shows in the chat as one unsent message, with its reason, as a refused
-    one does: nothing else would show it (#5228 review)."""
-    from agentdeck.scheduled_messages import BATCH_MOVED
-
-    now = datetime.now(UTC)
-    for leg in ("codex:test:sid", "codex:test:other"):
-        store = Db(tmp_path / f"{leg.rsplit(':', 1)[1]}.db")
-        _deck_rows(store, now, 30, 20)
-        batch = ScheduledMessage(
-            id=f"{SCHEDULED_BATCH_PREFIX}{leg}", chat_id="chat-1", text="Two together",
-            due_at=now, created_at=now, state="dispatching",
-            hold_reason=f"{SCHEDULED_BATCH_PREFIX}{leg}\n(Voice mode: speak.)",
-        )
-        assert store.form_scheduled_batch(batch, ["wake-on:1", "wake-on:2"]) is True
-        # A member already gone stops a second batch from taking it.
-        assert store.form_scheduled_batch(replace(batch, id="batch:x"), ["wake-on:1"]) is False
-        injector = _HeldInjector()
-        service = ScheduledMessageService(
-            store, injector, _held_target(reachable={"up": True}),
-            gathers=lambda _chat_id: True, voice_line=lambda _message, _target: "",
-        )
-        await _sweep(service, now)
-        keys = ("wake-on:1", "wake-on:2", batch.id)
-        states = [store.scheduled_message_state(key) for key in keys]
-        if leg == "codex:test:sid":
-            assert injector.calls == [
-                ("Two together\n\n(Voice mode: speak.)", None, None, batch.id)
-            ]
-            assert states == ["delivered"] * 3
-            assert store.load_visible_scheduled_messages("chat-1") == ()
-        else:
-            assert injector.calls == []
-            assert states == ["failed"] * 3
-            assert {row.reason for row in store.scheduled_batch_members(batch.id)} == set()
-            assert store._query(
-                "SELECT DISTINCT reason FROM scheduled_messages WHERE state = 'failed'", ()
-            ) == [(BATCH_MOVED,)]
-            (shown,) = store.load_visible_scheduled_messages("chat-1")
-            assert (shown.id, shown.text, shown.reason) == (batch.id, "Two together", BATCH_MOVED)
-
-    class _Refusing(_HeldInjector):
-        async def start(self, *_args, **_kwargs):
-            return InjectResult(False, "sending is turned off")
-
-    store = Db(tmp_path / "refused.db")
-    _deck_rows(store, now, 30, 20)
-    await _sweep(_gathering(store, _Refusing()), now)
-    (shown,) = store.load_visible_scheduled_messages("chat-1")
-    assert shown.state == "failed" and shown.reason == "sending is turned off"
-    assert "Message 1 of 2:\nMerged #1" in shown.text and "Merged #2" in shown.text
-    assert [store.scheduled_message_state(f"wake-on:{n}") for n in (1, 2)] == ["failed"] * 2
-
-    # Taken by the queue and failed there: the queue's own "Not sent" row shows it and
-    # sends it again, so the batch row steps aside rather than show a second, stale one.
-    class _FailingLater(_HeldInjector):
-        def status(self, _session_key):
-            (_text, _images, _files, action), = self.calls
-            return InjectionStatus("failed", items=(
-                QueuedMessage(1, _text, client_action_id=action, state="failed",
-                              reason="the turn failed"),
-            ))
-
-    store = Db(tmp_path / "queued.db")
-    _deck_rows(store, now, 30, 20)
-    failing = _FailingLater()
-    await _sweep(_gathering(store, failing), now)
-    (_text, _images, _files, action), = failing.calls
-    assert store.scheduled_message_state(action) == "cancelled"
-    assert [store.scheduled_message_state(f"wake-on:{n}") for n in (1, 2)] == ["failed"] * 2
-    assert store.load_visible_scheduled_messages("chat-1") == ()
-
-
 async def test_a_held_message_waits_until_the_chat_can_take_it_again(tmp_path):
     """The runtime is back but the chat's controls are not projected yet (#2847)."""
-    from agentdeck.models import Capability
 
     store = Db(tmp_path / "agentdeck.db")
     now = datetime.now(UTC)

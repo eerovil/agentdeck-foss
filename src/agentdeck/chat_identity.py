@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import unquote, urlsplit
 
 from .chats import ChatIdentity as ChatIdentity
 
@@ -77,26 +76,3 @@ def working_leg(standings: Sequence[LegStanding]) -> LegStanding | None:
     if not candidates:
         return end
     return max(candidates, key=lambda pair: (pair[1].activity or _NEVER, pair[0]))[1]
-
-
-def published_chat_reference(url: object) -> tuple[str, str] | None:
-    """What a published deck URL names: ``("chat", id)`` or ``("session", key)``.
-
-    The poller, worker briefs and issue comments all carry a chat URL that some
-    earlier turn published, in whichever spelling was canonical when it was
-    written. Both spellings still address the same conversation, so a follow-up
-    that wants to know which chat it is continuing reads either one. Anything
-    else — a GitHub link, a bare word, a transcript URL for a path this does not
-    recognise — is ``None`` rather than a guess (#1267).
-    """
-    text = str(url or "").strip()
-    if not text:
-        return None
-    parts = [part for part in urlsplit(text).path.split("/") if part]
-    for segment, kind in (("chats", "chat"), ("sessions", "session")):
-        if segment not in parts:
-            continue
-        position = parts.index(segment)
-        if position + 1 < len(parts) and (value := unquote(parts[position + 1]).strip()):
-            return (kind, value)
-    return None

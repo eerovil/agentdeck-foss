@@ -88,30 +88,12 @@ def hook_script() -> Path:
     return Path(__file__).resolve().parents[2] / "scripts" / "command_output_hook.py"
 
 
-def approval_cache_hook_script() -> Path:
-    return Path(__file__).resolve().parents[2] / "scripts" / "approval_cache_hook.py"
-
-
 def hook_groups() -> dict[str, list[dict[str, Any]]]:
-    """Every generated hook AgentDeck installs, grouped by Codex event name.
-
-    ``PostToolUse`` carries two handlers: the capture hook that archives the
-    result, and the approval cache's observer, which is how a deferred approval
-    becomes reusable only once its tool has actually run (#1738). They are
-    independent — neither reads the other's output — and Codex runs both.
-    """
+    """Capture Bash command output when requested in Claude settings."""
     capture = {"type": "command", "command": str(hook_script()), "timeout": 120}
-    # Short timeout: this one only reads a small JSON file under a lock, and a
-    # slow hook would eat the guardian time the cache exists to save.
-    approvals = {
-        "type": "command",
-        "command": str(approval_cache_hook_script()),
-        "timeout": 20,
-    }
     return {
         "PreToolUse": [{"matcher": "Bash", "hooks": [dict(capture)]}],
-        "PostToolUse": [{"matcher": "Bash", "hooks": [dict(capture), dict(approvals)]}],
-        "PermissionRequest": [{"matcher": "Bash", "hooks": [dict(approvals)]}],
+        "PostToolUse": [{"matcher": "Bash", "hooks": [dict(capture)]}],
     }
 
 
@@ -373,23 +355,6 @@ class CaptureResult:
     event: str
 
 
-@dataclass(frozen=True)
-class ArtifactCoverage:
-    """One read of the artifact store, answered for any chat (#1553)."""
-
-    visible_bytes: dict[str, int]
-    uncovered: dict[str, list[dict[str, str]]]
-    ledger_unreadable: bool
-
-    def bytes_for(self, session_key: str) -> int:
-        return self.visible_bytes.get(session_key, 0)
-
-    def uncovered_for(self, session_key: str) -> list[dict[str, str]]:
-        if self.ledger_unreadable:
-            return [{"reason": "unreadable_coverage_ledger", "command_fingerprint": ""}]
-        return self.uncovered.get(session_key, [])[-UNCOVERED_SUMMARY_LIMIT:]
-
-
 class ArtifactError(ValueError):
     pass
 
@@ -642,63 +607,6 @@ class ArtifactStore:
             *(entry / "metadata.json" for entry in self.artifacts.iterdir() if entry.is_dir()),
             *self.events.glob("*.json"),
         ]
-
-    def coverage_index(self, *, since: datetime | None = None) -> ArtifactCoverage:
-        """Every chat's model-visible bytes and uncovered rows, in one pass (#1553).
-
-        ``workers_state`` asks both questions for every worker on an account, and the
-        account's worker registry is never pruned. Asked per chat, that made the cost
-        ``workers x artifacts``: at 643 workers and 382 artifacts one request parsed
-        245,626 files on the event loop, so the runtime stopped accepting connections
-        and its socket backlog grew without ever draining -- the whole deck looked dead
-        while it was merely busy. Reading the store once and answering each worker from
-        a dict keeps the request proportional to the store alone.
-        """
-        visible: dict[str, int] = {}
-        for path in self._metadata_paths():
-            try:
-                metadata = json.loads(path.read_text())
-                finished = datetime.fromisoformat(str(metadata["finished_at"]))
-            except (KeyError, TypeError, ValueError, OSError):
-                continue
-            chat = metadata.get("chat")
-            if (
-                not isinstance(chat, str)
-                or metadata.get("policy_mode") != "enforce"
-                or (since is not None and finished < since)
-            ):
-                continue
-            visible[chat] = visible.get(chat, 0) + len(
-                str(metadata.get("excerpt") or "").encode()
-            )
-
-        uncovered: dict[str, list[dict[str, str]]] = {}
-        unreadable = False
-        try:
-            rows = self.root.joinpath("uncovered.jsonl").read_text().splitlines()
-        except OSError:
-            rows = []
-        for raw in rows:
-            try:
-                row = json.loads(raw)
-                observed = datetime.fromisoformat(str(row["observed_at"]))
-            except (ValueError, TypeError, KeyError):
-                # One unparseable row condemns the whole ledger, exactly as the
-                # per-chat read does: coverage it cannot read is not coverage.
-                unreadable = True
-                break
-            chat = row.get("chat")
-            if not isinstance(chat, str) or (since is not None and observed < since):
-                continue
-            uncovered.setdefault(chat, []).append(
-                {
-                    "reason": str(row.get("reason") or "unknown"),
-                    "command_fingerprint": str(row.get("command_fingerprint") or ""),
-                }
-            )
-        return ArtifactCoverage(
-            visible_bytes=visible, uncovered=uncovered, ledger_unreadable=unreadable
-        )
 
     def model_visible_bytes(self, session_key: str, *, since: datetime | None = None) -> int:
         total = 0

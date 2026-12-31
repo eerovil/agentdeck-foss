@@ -88,4 +88,3 @@ def moved_on(
         " need its newer turns, read them with `~/agentdeck/.venv/bin/agentdeck chat-read"
         f" {main_key}{after}`.)\n\n"
     )
-

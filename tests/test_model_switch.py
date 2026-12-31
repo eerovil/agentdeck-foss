@@ -6,18 +6,14 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 from test_codex import _line, _message
 from test_codex_appserver import HANG_GUARD_S, _server
-from test_codex_runtime import _bypass_app
 from test_work_ui import NOW, OTHER, UNSTARTED, WORK, _add, _app, _client, _session
 
-from agentdeck.inject import QueuedMessage
 from agentdeck.models import (
-    SNAPSHOT_CAPABILITIES_KEY,
     SNAPSHOT_MODEL_SWITCH_V1,
     Account,
     Capability,
@@ -189,27 +185,6 @@ async def test_a_chat_the_deck_does_not_own_or_locked_to_the_web_is_refused(tmp_
 # --- the runtime and the provider --------------------------------------------------------
 
 
-async def test_the_runtime_switches_a_chat_but_not_a_managed_worker(tmp_path):
-    app, client, _previous = _bypass_app(tmp_path)
-    client.set_model = AsyncMock(return_value=InjectResult(True))
-    host = app.state.codex_workers.host("local")
-    body = {"thread_id": "thread-1", "model": SOL, "effort": "medium"}
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://runtime"
-    ) as web:
-        done = (await web.post("/accounts/local/model", json=body)).json()
-        host.find_key_by_session = lambda thread_id: "worker-1"
-        refused = (await web.post("/accounts/local/model", json=body)).json()
-
-    assert done["accepted"] is True
-    assert refused["accepted"] is False and "managed worker" in refused["reason"]
-    assert client.set_model.await_args_list == [
-        call("thread-1", model=SOL, effort="medium", expected_model=None)
-    ]
-    assert SNAPSHOT_MODEL_SWITCH_V1 in host.snapshot()[SNAPSHOT_CAPABILITIES_KEY]
-
-
 async def test_a_switch_is_offered_only_where_the_runtime_can_do_it(tmp_path):
     account = Account("codex:test", "codex", "test", tmp_path)
     provider = CodexProvider()
@@ -224,9 +199,6 @@ async def test_a_switch_is_offered_only_where_the_runtime_can_do_it(tmp_path):
         return Capability.MODEL_SWITCH in provider._runtime_capabilities(account, thread_id)
 
     assert offered() and not offered("other")
-    client.worker_key.return_value = "worker-1"
-    assert not offered()
-    client.worker_key.return_value = None
     client.supports.side_effect = lambda marker: marker != SNAPSHOT_MODEL_SWITCH_V1
     assert not offered()
 
@@ -334,42 +306,6 @@ def switches(monkeypatch):
     monkeypatch.setattr(PROVIDERS["claude_code"], "set_model", set_model)
     monkeypatch.setattr(PROVIDERS["claude_code"], "can_switch_models", True)
     return sent, set_model
-
-
-def test_the_route_switches_a_chat_and_checks_the_names_first(tmp_path, switches):
-    sent, set_model = switches
-    app = _app(tmp_path)
-    _add(app, KEY, capabilities=frozenset({Capability.MODEL_SWITCH}))
-    _add(app, "claude_code:test:fixed")
-    waiting = QueuedMessage(1, "later", effort="high")
-    under_way = QueuedMessage(2, "now", effort="high", state="running")
-    app.state.injector._items[KEY] = [waiting, under_way]
-    client = _client(app)
-
-    def post(body, key=KEY):
-        return client.post(f"/api/sessions/{key}/model", json=body)
-
-    for wrong in ({}, {"model": "nope"}, {"model": "opus", "effort": "nope"}):
-        assert post(wrong).status_code == 422
-    other = post({"model": "opus"}, "claude_code:test:fixed")
-    assert other.status_code == 409 and "cannot be switched" in other.json()["reason"]
-    assert sent == []
-
-    # A refused switch leaves the waiting message as it was sent.
-    set_model.answer = lambda _session: InjectResult(False, "Codex refused the switch: no")
-    refused = post({"model": "opus", "effort": "medium"})
-    assert refused.status_code == 409 and waiting.effort == "high"
-    # One that may have landed is newer than the waiting message's effort.
-    set_model.answer = lambda _session: InjectResult(False, "?", write_uncertain=True)
-    assert post({"model": "opus", "effort": "medium"}).status_code == 409
-    assert waiting.effort is None
-    waiting.effort = "high"
-
-    set_model.answer = lambda _session: InjectResult(True)
-    assert post({"model": "opus"}).json()["accepted"] is True and waiting.effort == "high"
-    assert post({"model": "opus", "effort": "medium"}).status_code == 200
-    assert (waiting.effort, under_way.effort) == (None, "high")
-    assert sent[-1] == (KEY, "opus", "medium", None)
 
 
 def _records(app, states):

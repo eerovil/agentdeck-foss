@@ -117,71 +117,6 @@ class HistoryConfig(BaseModel):  # used from v0.2
         return data
 
 
-class ContextManagementConfig(BaseModel):
-    """Policy limits for poller-owned context maintenance (#1471).
-
-    ``off`` is deliberately the code default.  The runtime capability is also
-    negotiated separately, so merely deploying this configuration cannot start
-    maintenance against an older runtime.
-    """
-
-    mode: str = "off"
-    compact_at_tokens: int = 90_000
-    rollover_at_tokens: int = 120_000
-    new_generation_rollover_at_tokens: int = 90_000
-    compact_rearm_below_tokens: int = 60_000
-    handoff_max_chars: int = 16_000
-    handoff_recent_messages: int = 8
-    max_previous_summary_chars: int = 6_000
-    retention_days: int = 30
-
-    @field_validator("mode")
-    @classmethod
-    def _valid_mode(cls, value: str) -> str:
-        if value not in {"off", "observe", "enforce"}:
-            raise ValueError("context_management.mode must be off, observe, or enforce")
-        return value
-
-    @field_validator(
-        "compact_at_tokens",
-        "rollover_at_tokens",
-        "new_generation_rollover_at_tokens",
-        "compact_rearm_below_tokens",
-        "handoff_max_chars",
-        "handoff_recent_messages",
-        "max_previous_summary_chars",
-        "retention_days",
-    )
-    @classmethod
-    def _positive_values(cls, value: int) -> int:
-        if value <= 0:
-            raise ValueError("context_management limits must be positive")
-        return value
-
-    @model_validator(mode="after")
-    def _ordered_limits(self) -> ContextManagementConfig:
-        if not (
-            self.compact_rearm_below_tokens
-            < self.compact_at_tokens
-            < self.rollover_at_tokens
-        ):
-            raise ValueError(
-                "context_management token limits must satisfy "
-                "compact_rearm_below_tokens < compact_at_tokens < rollover_at_tokens"
-            )
-        if self.handoff_max_chars > 32_000:
-            raise ValueError("context_management.handoff_max_chars must be <= 32000")
-        if self.handoff_max_chars < 512:
-            raise ValueError("context_management.handoff_max_chars must be >= 512")
-        if self.handoff_recent_messages > 20:
-            raise ValueError("context_management.handoff_recent_messages must be <= 20")
-        from .providers.delivery import DELIVERY_RECEIPT_TTL_S
-
-        if self.retention_days * 86_400 <= DELIVERY_RECEIPT_TTL_S:
-            raise ValueError("context_management.retention_days must exceed receipt TTL")
-        return self
-
-
 DEFAULT_DELEGATION_TIMEOUT_S = 14_400.0
 
 
@@ -341,7 +276,7 @@ class ClaudeWorkerRepository(BaseModel):
 
 
 class ClaudeWorkersConfig(BaseModel):
-    """Deck-owned Claude worker processes (spawn/steer/revive via the runtime API)."""
+    """Deck-owned Claude worker processes (started and steered by the runner)."""
 
     enabled: bool = False
     max_workers: int = 4  # per account; delivery to a live worker is exempt
@@ -480,13 +415,11 @@ class KeyedWorkersConfig(BaseModel):
 
 
 class RestartNudgeConfig(BaseModel):
-    """Registry of chats to nudge after the next persistent-runtime restart.
+    """Registry of chats to nudge after the next restart of the runner, which runs the agents.
 
-    A restart of the runtime tears down every owned agent process group, so a
-    chat that wants to keep working on the freshly deployed code registers
-    itself here first. The file is durable (it must survive the restart it is
-    about) and shared: agents write it through the web API or the
-    ``agentdeck nudge-on-restart`` CLI, and the runtime consumes it on boot.
+    A chat that wants to go on after a restart registers itself here first. The file is durable
+    (it must survive the restart it is about) and shared: agents write it through the web API or the
+    ``agentdeck nudge-on-restart`` CLI, and the runner consumes it when it starts.
     Give the canary its own path — it shares real agent account directories, and
     consuming the live registry would nudge live chats.
     """
@@ -1064,7 +997,6 @@ class AppConfig(BaseModel):
     polling: PollingConfig = PollingConfig()
     usage: UsageConfig = UsageConfig()
     history: HistoryConfig = Field(default_factory=HistoryConfig)
-    context_management: ContextManagementConfig = ContextManagementConfig()
     inject: InjectConfig = InjectConfig()
     assistant: AssistantConfig = AssistantConfig()
     claude_workers: ClaudeWorkersConfig = ClaudeWorkersConfig()

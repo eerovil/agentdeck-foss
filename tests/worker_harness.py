@@ -1,11 +1,7 @@
-"""Shared fixtures for the keyed-worker adapters.
+"""A `ClaudeWorkerHost` over a fake `claude` child process, for the worker tests.
 
-`ClaudeWorkerHost` and `CodexWorkerHost` implement the same `KeyedWorkerHost`
-seam over completely different machinery — a `claude` child process spoken to
-over stdin, and an app-server client. These fakes stand in for each, and
-`HARNESSES` wraps them behind one small vocabulary (write count, a hook that
-fires at the moment of the child write, reload-from-disk) so the shared
-contract suite can exercise every adapter without knowing which it is driving.
+`KeyedWorkerHarness` adds the write count, a hook that fires at the moment of the child
+write, and a reload from disk, which the receipt tests need.
 """
 
 from __future__ import annotations
@@ -18,14 +14,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 from told_texts import SHELF
 
-from agentdeck.models import Account, InjectResult
+from agentdeck.models import Account
 from agentdeck.providers.claude_code.worker import ClaudeWorkerHost
-from agentdeck.providers.codex.worker import CodexWorkerHost
-from agentdeck.providers.delivery import KeyedWorkerHost
+from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient, _entry
+from agentdeck.providers.codex.runtime_client import CodexRuntimeClient
 
 # --- Claude: a fake `claude` child process ---------------------------------
 
@@ -111,53 +106,29 @@ def leave_command_running(tmp_path: Path, session_id: str, *, started_ago: float
     path.write_text("".join(json.dumps(line) + "\n" for line in lines))
 
 
-# --- Codex: a fake app-server client ---------------------------------------
-
-
-def codex_account(tmp_path: Path) -> Account:
-    return Account("codex:codex", "codex", "codex", tmp_path / "account")
-
-
-def codex_client() -> MagicMock:
-    client = MagicMock()
-    client.owns.return_value = False
-    client.active_turn.return_value = None
-    client.interaction.return_value = None
-    client.last_result.return_value = None
-    client.create_thread = AsyncMock(return_value=InjectResult(True, session_id="thread-1"))
-    client.start_turn = AsyncMock(return_value=InjectResult(True))
-    client.queue_turn = AsyncMock(return_value=InjectResult(True))
-    client.interrupt = AsyncMock(return_value=InjectResult(True))
-    client.wait_for_thread = AsyncMock(return_value=InjectResult(False, "turn interrupted"))
-    client.compact = AsyncMock(return_value=InjectResult(True))
-    client.set_command_artifacts = AsyncMock(return_value=InjectResult(True))
-    return client
-
-
 async def settle() -> None:
     for _ in range(5):
         await asyncio.sleep(0)
 
 
-# --- the provider-neutral harness the contract suite drives ----------------
+# --- the harness the receipt tests drive -----------------------------------
 
 
 @dataclass
 class KeyedWorkerHarness:
-    """One adapter behind the vocabulary the shared contract suite needs."""
+    """One host behind the vocabulary the receipt tests need."""
 
-    provider: str
-    host: KeyedWorkerHost
+    host: ClaudeWorkerHost
     cwd: str
     #: Messages this host has actually written to its child, in order.
     writes: list[str]
     #: Callables invoked immediately before each write is recorded.
     write_hooks: list[Callable[[], None]] = field(default_factory=list)
     #: Rebuild the host from its persisted state, as a runtime restart would.
-    _reload: Callable[[], KeyedWorkerHost] = None  # type: ignore[assignment]
+    _reload: Callable[[], ClaudeWorkerHost] = None  # type: ignore[assignment]
 
     def record(self, key: str) -> Any:
-        """The durable worker record for ``key`` (both adapters name it the same)."""
+        """The durable worker record for ``key``."""
         return self.host._records[key]
 
     def receipts(self, key: str) -> dict[str, dict]:
@@ -171,15 +142,13 @@ class KeyedWorkerHarness:
                 return worker["deliveries"]
         return {}
 
-    def reload(self) -> KeyedWorkerHost:
+    def reload(self) -> ClaudeWorkerHost:
         self.host = self._reload()
         return self.host
 
     async def stop(self) -> None:
-        """Shut the host down as a runtime stop would. Codex owns no children."""
-        stop = getattr(self.host, "stop", None)
-        if stop is not None:
-            await stop()
+        """Shut the host down as a stop of its program would."""
+        await self.host.stop()
 
 
 def claude_harness(tmp_path: Path) -> KeyedWorkerHarness:
@@ -217,7 +186,6 @@ def claude_harness(tmp_path: Path) -> KeyedWorkerHarness:
         )
 
     return KeyedWorkerHarness(
-        provider="claude_code",
         host=make_host(),
         cwd=str(tmp_path),
         writes=writes,
@@ -226,38 +194,37 @@ def claude_harness(tmp_path: Path) -> KeyedWorkerHarness:
     )
 
 
-def codex_harness(tmp_path: Path) -> KeyedWorkerHarness:
-    writes: list[str] = []
-    hooks: list[Callable[[], None]] = []
-    client = codex_client()
+class SeenClaude(ClaudeWorkerClient):
+    """The web's Claude client, seeing ``workers`` as the runner last saved them."""
 
-    def written(_session_id: str, message: str, **_kwargs) -> InjectResult:
-        for hook in hooks:
-            hook()
-        writes.append(message)
-        return InjectResult(True)
+    def __init__(self, account, workers=None, *, can=(), **also):
+        super().__init__(account, **also)
+        self.workers, self.can = workers or {}, can
 
-    client.start_turn = AsyncMock(side_effect=written)
-    client.queue_turn = AsyncMock(side_effect=written)
-    client.steer = AsyncMock(side_effect=written)
-
-    def make_host() -> CodexWorkerHost:
-        return CodexWorkerHost(
-            codex_account(tmp_path), client, state_dir=tmp_path / "state"
-        )
-
-    return KeyedWorkerHarness(
-        provider="codex",
-        host=make_host(),
-        cwd=str(tmp_path),
-        writes=writes,
-        write_hooks=hooks,
-        _reload=make_host,
-    )
+    async def refresh(self) -> bool:
+        self._owned = {
+            worker["session_id"]: _entry(key, worker) for key, worker in self.workers.items()
+        }
+        self._live_workers = sum(bool(worker.get("live")) for worker in self.workers.values())
+        self._capabilities = frozenset(self.can)
+        self.available = self.answered = True
+        return True
 
 
-#: (id, builder) for every adapter the keyed-worker contract must hold for.
-HARNESSES = [
-    ("claude_code", claude_harness),
-    ("codex", codex_harness),
-]
+class SeenCodex(CodexRuntimeClient):
+    """The same for Codex: ``threads`` by their id."""
+
+    def __init__(self, account, threads=None, **also):
+        super().__init__(account, **also)
+        self.threads = threads or {}
+
+    @property
+    def _base(self) -> str:
+        return f"/codex/accounts/{self.account.label}"
+
+    async def refresh(self) -> set[str]:
+        before, self._state = self._state, {key: dict(row) for key, row in self.threads.items()}
+        changed = {k for k in before.keys() | self._state if before.get(k) != self._state.get(k)}
+        for thread in changed:
+            self._on_change(thread)
+        return changed

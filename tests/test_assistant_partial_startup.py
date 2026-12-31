@@ -105,9 +105,6 @@ class _State:
             display=lambda s: s,
         )
 
-    def session_awaiting_reply(self, session):
-        return False
-
     def attention_report_for(self, key, _snapshot=None):
         return None
 

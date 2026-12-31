@@ -1,5 +1,5 @@
 [Unit]
-Description=agentdeck runner: the new core's hand-over of messages to agents (#6692)
+Description=agentdeck runner: the hand-over of messages to agents (#6692)
 After=network-online.target
 
 [Service]
@@ -10,8 +10,7 @@ After=network-online.target
 UnsetEnvironment=SSH_ASKPASS SUDO_ASKPASS GIT_ASKPASS
 Environment=GIT_TERMINAL_PROMPT=0 SSH_ASKPASS_REQUIRE=never
 WorkingDirectory=%h/agentdeck
-# Not through the agentdeck command, which loads the whole deck. It ends at once, and stays
-# ended, while today's core is the chosen one (agentdeck core show).
+# Not through the agentdeck command, which loads the whole deck.
 ExecStart=%h/agentdeck/.venv/bin/python -m agentdeck.core.runner
 Restart=on-failure
 RestartSec=5

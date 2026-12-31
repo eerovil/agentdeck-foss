@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from types import TracebackType
 
 _SECRET_PATTERN = re.compile(
     r"(?P<authorization>\bauthorization\s*[=:]\s*(?:(?:Bearer|Basic)\s+)?)"
@@ -31,11 +30,3 @@ def redact_diagnostic(value: str) -> str:
         return f"{prefix}[redacted]"
 
     return _SECRET_PATTERN.sub(replacement, value)
-
-
-def redacted_exc_info(
-    exc: Exception,
-) -> tuple[type[RuntimeError], RuntimeError, TracebackType | None]:
-    """Preserve traceback frames while replacing arbitrary exception text."""
-    safe = RuntimeError(f"{type(exc).__name__}: {redact_diagnostic(str(exc))}")
-    return RuntimeError, safe, exc.__traceback__

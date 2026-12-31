@@ -1243,7 +1243,10 @@ def _release(s: Snapshot, answer: _Answer) -> str:
         if any(a.outcome is None for a in replies):
             gate.append(
                 Blocker(
-                    "stand-in delivery uncertain", s.work_id, "owner", "check delivery in Stand-in"
+                    "stand-in delivery uncertain",
+                    s.work_id,
+                    "owner",
+                    "check in its chat whether the answer arrived",
                 )
             )
         elif any(ready_seq <= a.result["ready_floor"] for a in replies):

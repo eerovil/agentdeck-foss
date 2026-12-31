@@ -37,7 +37,6 @@ from agentdeck.scheduled_messages import ScheduledMessageService
 from agentdeck.staging_deploys import StagingDeployService
 from agentdeck.usage_move import MovePlanner, UsageMoveService
 from agentdeck.wake_on import WakeOnService
-from agentdeck.web import standin
 from agentdeck.web.container_sweep import ContainerSweep
 from agentdeck.web.start_spares import StartSpares
 from agentdeck.web.work_view import WorkOverviewService
@@ -81,10 +80,6 @@ def deck(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(PushService, "seed", lambda _self: started.update(["open notes"]))
 
-    async def adviser(_app):
-        started["stand-in"] += 1
-
-    monkeypatch.setattr(standin, "run", adviser)
     config = AppConfig(
         accounts=[],
         history=HistoryConfig(db_path=str(tmp_path / "deck.db")),
@@ -102,7 +97,7 @@ def deck(tmp_path, monkeypatch):
     return SimpleNamespace(app=app, started=started, running=running, beside=beside)
 
 
-ALL_ONCE = dict.fromkeys([*ACTING, "catch-up", "open notes", "stand-in"], 1)
+ALL_ONCE = dict.fromkeys([*ACTING, "catch-up", "open notes"], 1)
 
 
 async def _look():
@@ -127,7 +122,7 @@ async def test_an_ordinary_update_starts_every_acting_job_once_and_only_after_th
         await asyncio.sleep(0.05)
         assert deck.started == {}
         deck.running["old"] = False  # and no command at all this time
-        await _until(lambda: "stand-in" in deck.started)
+        await _until(lambda: deck.started == ALL_ONCE)
         refresh_shared_files()
         await asyncio.sleep(0.02)
         assert deck.started == ALL_ONCE
@@ -259,8 +254,14 @@ async def test_not_ready_before_the_first_look_has_succeeded(deck, monkeypatch):
 async def test_what_the_runtime_tells_of_makes_the_deck_look(deck, tmp_path, monkeypatch):
     """#6721 V20: a program of an older version saves without ringing."""
     from agentdeck import app as app_module
-    from agentdeck import runtime_feed
+    from agentdeck import chat_facts, runtime_feed
 
+    async def silent(_database):
+        """No ring at all: the one at the start can come late on a slow machine."""
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(chat_facts, "rings", silent)
     monkeypatch.setattr(app_module, "UNRUNG_SAVES_LOOK_S", 60.0)
     state = deck.app.state.app_state
     async with deck.app.router.lifespan_context(deck.app):

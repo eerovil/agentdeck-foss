@@ -13,7 +13,6 @@ from test_scheduled_messages import _HeldInjector
 
 from agentdeck import scheduled_messages as scheduled
 from agentdeck.db import Db
-from agentdeck.inject import InjectionStatus, QueuedMessage
 from agentdeck.models import (
     Capability,
     InjectResult,
@@ -353,30 +352,6 @@ async def test_a_late_failure_changes_nothing_once_another_process_has_the_row(t
     assert process.service._fail_mid_send(stale, MAYBE_SENT_REASON) is False
     process.service._delivered(stale, (stale,))
     assert deck.row().state == "dispatching" and kept.is_file()
-
-
-async def test_a_failed_repeat_keeps_files_and_reports_uncertainty(tmp_path):
-    """A4: a repeat may have arrived, so its files must still be there."""
-    deck = _Deck(tmp_path)
-    kept = tmp_path / "1-a.upload"
-    for message_id, expected in (("m1", "the turn failed"), ("m2", MAYBE_SENT_REASON)):
-        kept.write_text("x")
-        fields = {"hold_reason": RUNTIME_HOLD, "attachments": (HeldAttachment(kept, "file"),)}
-        if message_id == "m1":
-            deck.save(message_id, **fields)
-        else:
-            deck.begun(NEW, message_id=message_id, **fields)
-        deck.exited.add("gone")
-        process = deck.process("two", NEW)
-        item = QueuedMessage(
-            1, "Text", client_action_id=message_id, state="failed", reason="the turn failed"
-        )
-        status = InjectionStatus("failed", items=(item,))
-        process.injector.status = lambda _key, status=status: status
-        await _pass(process)
-        row = deck.row(message_id)
-        assert (row.state, row.reason) == ("failed", expected)
-        assert kept.is_file()
 
 
 @pytest.mark.parametrize("loaded", [(), (OLD,)])

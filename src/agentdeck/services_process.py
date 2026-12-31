@@ -53,7 +53,6 @@ def create_services_app(
         db = open_db(
             config.history.db_path,
             config.history.usage_retention_days,
-            config.context_management.retention_days,
         )
         state = AppState(db=db, budget_db=db)
         app.state.services = None
@@ -237,6 +236,7 @@ def main(argv: list[str]) -> None:
     import uvicorn
 
     from .config import config_path, load_config
+    from .core.ownership import ready
     from .error_reporting import initialize_error_reporting
     from .services_link import services_socket_path
 
@@ -252,6 +252,7 @@ def main(argv: list[str]) -> None:
     initialize_error_reporting("services")
     path = config_path()
     config = load_config(path)
+    ready(Path(config.history.db_path).expanduser())
     socket = services_socket_path(config)
     socket.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # A second process would unlink the first one's socket and both would route, merge and run

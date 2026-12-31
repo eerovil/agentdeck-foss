@@ -274,53 +274,6 @@ def _usage(last: dict, total: dict) -> dict:
     )
 
 
-def test_context_observation_keeps_token_event_time_and_version(tmp_path):
-    path = tmp_path / "rollout.jsonl"
-    old = _usage({"input_tokens": 80_000}, {"input_tokens": 80_000})
-    old["timestamp"] = "2026-09-04T10:00:00Z"
-    current = _usage({"input_tokens": 55_000}, {"input_tokens": 135_000})
-    current["timestamp"] = "2026-09-04T10:01:00Z"
-    path.write_text("".join(json.dumps(line) + "\n" for line in (old, current)))
-
-    observed = transcripts.context_observation(path)
-
-    assert observed is not None
-    assert observed.tokens == 55_000
-    assert observed.observed_at == datetime(2026, 9, 4, 10, 1, tzinfo=UTC)
-    assert observed.source_version == 1_788_516_060_000_000
-
-
-async def test_context_observations_require_exact_current_worker_mapping(tmp_path):
-    path = tmp_path / "rollout.jsonl"
-    usage = _usage({"input_tokens": 55_000}, {"input_tokens": 55_000})
-    usage["timestamp"] = "2026-09-04T10:01:00Z"
-    path.write_text(json.dumps(usage) + "\n")
-    account = _account(tmp_path)
-    provider = CodexProvider()
-    client = MagicMock()
-    client.refresh = AsyncMock(return_value=set())
-    client.worker_key.side_effect = lambda session_id: (
-        "issue-1488" if session_id == "source" else None
-    )
-    provider._clients[account.key] = client
-    provider._refresh_ok[account.key] = True
-    provider._paths[(str(account.root), "source")] = path
-    source = Session(
-        f"{account.key}:source", account.key, "source", SessionStatus.IDLE,
-        context_tokens=55_000,
-    )
-    unmapped = Session(
-        f"{account.key}:other", account.key, "other", SessionStatus.IDLE,
-        context_tokens=55_000,
-    )
-
-    observations = await provider.context_observations(account, [source, unmapped])
-
-    assert len(observations) == 1
-    assert observations[0].worker_key == "issue-1488"
-    assert observations[0].source_session_id == "source"
-
-
 def test_recent_conversation_reads_bounded_tail_and_filters_tools(tmp_path):
     path = tmp_path / "rollout.jsonl"
     lines = [
@@ -879,27 +832,28 @@ def test_codex_compacts_subagent_notifications_without_clobbering_last_prompt(tm
     assert update.text == "Read-only audit complete.\n\nFound one parser gap."
 
 
-def test_codex_compacts_turn_aborted_without_clobbering_last_prompt(tmp_path):
+@pytest.mark.parametrize("role", ["user", "developer"])
+def test_codex_compacts_turn_aborted_without_clobbering_last_prompt(tmp_path, role):
+    prompt = "<turn_aborted> — what does this tag mean?"
     path = tmp_path / "rollout.jsonl"
     detail = (
-        "The user interrupted the previous turn on purpose. Any running commands "
-        "may have partially executed."
+        "The previous turn was interrupted on purpose. Any running unified exec processes "
+        "may still be running in the background. If any tools/commands were aborted, "
+        "they may have partially executed."
     )
     aborted = f"<turn_aborted>\n{detail}\n</turn_aborted>"
     path.write_text(
         "".join(
-            json.dumps(item) + "\n"
-            for item in [
-                _message("user", "Review the UX"),
-                _message("user", aborted),
-            ]
+            json.dumps(item) + "\n" for item in [_message("user", prompt), _message(role, aborted)]
         )
     )
 
     meta = transcripts.transcript_meta(path)
     events = transcripts.read_events(path).events
 
-    assert meta.last_prompt == "Review the UX"
+    assert meta.last_prompt == prompt
+    assert events[0].role == "user"
+    assert events[0].text == prompt
     assert len(events) == 2
     update = events[1]
     assert update.role == "system"

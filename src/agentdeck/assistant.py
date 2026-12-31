@@ -437,10 +437,7 @@ class AssistantService:
             root = self._attention_root(session.key, parents)
             if root not in owners:
                 continue
-            if (
-                session.key in effective_working
-                or self.state.session_awaiting_reply(session)
-            ):
+            if session.key in effective_working:
                 working.add(root)
         return working
 
@@ -613,11 +610,6 @@ class AssistantService:
         now = datetime.now(UTC)
 
         by_key = {session.key: session for session in sessions}
-        # Working is two facts, not one. The provider's own view — is a turn
-        # open — and the deck's: has it just handed this chat something that has
-        # not come back. The second is authoritative about the *start* of a turn
-        # in a way the first cannot be, because the deck caused it rather than
-        # read about it afterwards (#1450).
         working_now = self._working_owner_keys(
             parents=parents, owners=owner_keys, current_of=current_of, shown=shown, chats=chats
         ) & set(by_key)
@@ -641,7 +633,6 @@ class AssistantService:
             stopped_on_box = (
                 interaction is not None
                 and (not session.thinking or session.activity in BACKGROUND_ACTIVITIES)
-                and not self.state.session_awaiting_reply(session)
             )
             if key in working_now and not stopped_on_box:
                 continue
@@ -759,8 +750,8 @@ class AssistantService:
         """Retire the old turn's attention after an accepted boss write.
 
         The provider transcript lags behind the deck's accepted write, so clear
-        the old turn's report and open question synchronously. The chat is
-        working from here, which takes its card away on the next pass.
+        the old turn's report and open question synchronously. Its card goes
+        on the pass that sees the chat working.
         """
         self.state.clear_attention_report(session_key)
         self.state.drop_open_question(session_key)
@@ -922,9 +913,8 @@ class AssistantService:
         shown = self.state.shown_sessions(chats)
         self._checked = (self.state.sessions_revision, chats, shown)
         for session in shown.values():
-            awaiting_reply = self.state.session_awaiting_reply(session)
             has_job = session.key in job_working
-            working = session.at_work or awaiting_reply or has_job
+            working = session.at_work or has_job
             resting = (
                 (
                     session.title,
@@ -945,7 +935,6 @@ class AssistantService:
                     session.status,
                     session.at_work,
                     session.state_unknown,
-                    awaiting_reply,
                     has_job,
                     session.turn_failed,
                     session.cwd,

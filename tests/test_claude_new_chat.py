@@ -9,43 +9,23 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-import httpx
 import pytest
+from worker_harness import SeenClaude
 
-from agentdeck.config import AppConfig
 from agentdeck.models import (
     Account,
     Capability,
     Session,
     SessionStatus,
 )
-from agentdeck.providers.claude_code import worker_client
 from agentdeck.providers.claude_code.provider import ClaudeCodeProvider
-from agentdeck.providers.claude_code.worker import DeliverResult
 from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
 from agentdeck.providers.transcript_reader import TranscriptMeta
-from agentdeck.runtime import create_runtime_app
 from agentdeck.state import AppState
 
 
 def _account() -> Account:
     return Account("claude_code:main", "claude_code", "main", Path("/tmp/cfg"))
-
-
-def _runtime_app(**worker_cfg):
-    cfg = AppConfig.model_validate(
-        {
-            "claude_workers": {"enabled": True, **worker_cfg},
-            "accounts": [{"provider": "claude_code", "label": "main", "config_dir": "~/.claude"}],
-        }
-    )
-    return create_runtime_app(cfg)
-
-
-def _client_against(app) -> ClaudeWorkerClient:
-    return ClaudeWorkerClient(
-        _account(), transport=httpx.ASGITransport(app=app)
-    )
 
 
 def test_new_session_defaults_use_claude_settings_and_worker_override(tmp_path):
@@ -92,206 +72,6 @@ def test_new_session_defaults_use_claude_settings_and_worker_override(tmp_path):
     labels = {choice.value: choice.label for choice in provider.selectable_models}
     assert labels["fable"] == "Fable"
     assert not [value for value in labels if value.startswith("claude-")]
-
-
-async def test_probe_false_when_workers_disabled():
-    app = create_runtime_app(AppConfig())  # workers off → runtime returns 404
-    client = _client_against(app)
-    assert await client.probe() is False
-    await client.stop()
-
-
-async def test_client_maps_sessions_and_delivers():
-    from unittest.mock import AsyncMock, MagicMock
-
-    app = _runtime_app()
-    host = MagicMock()
-    host.snapshot = MagicMock(
-        return_value={
-            "workers": {
-                "chat-abc": {
-                    "session_id": "sid-1",
-                    "session_token": "token-1",
-                    "live": True,
-                    "turn_active": True,
-                    "stalled": False,
-                }
-            },
-            "live_count": 1,
-        }
-    )
-    host.deliver = AsyncMock(return_value=DeliverResult(True, "steered", session_id="sid-1"))
-    app.state.claude_workers.hosts["main"] = host
-
-    bound = {}
-    client = ClaudeWorkerClient(
-        _account(),
-        on_session_token=lambda token, session_id: bound.__setitem__(token, session_id),
-        transport=httpx.ASGITransport(app=app),
-    )
-    assert await client.probe() is True
-    assert bound == {"token-1": "sid-1"}
-    assert client.owns("sid-1") and client._key_for("sid-1") == "chat-abc"
-    assert client.turn_active("sid-1") is True
-
-    result = await client.deliver("chat-abc", "hi")
-    assert result.accepted
-    host.deliver.assert_awaited_with(
-        "chat-abc",
-        "hi",
-        cwd=None,
-        fresh=False,
-        images=[],
-        model=None,
-        effort=None,
-        permission_mode=None,
-        delivery_id=None,
-        allow_over_budget=False,
-        require_idle=False,
-        require_active=False,
-        context_maintenance=False,
-        context_rollover=False,
-        expected_session_id=None,
-        delegated=False,
-        role=None,
-        session_token=None,
-    )
-    await client.stop()
-
-
-async def test_client_waits_for_worker_turn_completion(monkeypatch):
-    """The wait returns accepted once a read shows the turn ended, and not before.
-
-    The turn ends on the runtime's second read rather than after a wall-clock delay,
-    and the deadline is generous: a 1 s deadline failed on a loaded test pod (#5524).
-    """
-    from unittest.mock import MagicMock
-
-    app = _runtime_app()
-    reads = 0
-    waiting = False
-
-    def snapshot():
-        nonlocal reads
-        if waiting:
-            reads += 1
-        return {
-            "workers": {
-                "chat-abc": {
-                    "session_id": "sid-1",
-                    "live": True,
-                    "turn_active": not waiting or reads < 2,
-                    "stalled": False,
-                }
-            }
-        }
-
-    host = MagicMock()
-    host.snapshot = snapshot
-    app.state.claude_workers.hosts["main"] = host
-    client = _client_against(app)
-    assert await client.probe()
-
-    monkeypatch.setattr(worker_client, "TURN_POLL_S", 0.01)
-    waiting = True
-    result = await client.wait_for_turn("sid-1", timeout_s=30)
-
-    assert result.accepted and result.session_id == "sid-1"
-    assert reads == 2
-    await client.stop()
-
-
-class _FlakyTransport(httpx.AsyncBaseTransport):
-    """Wraps a transport and drops the connection on chosen request numbers."""
-
-    def __init__(self, inner: httpx.AsyncBaseTransport, fail_until: int) -> None:
-        self._inner = inner
-        self._fail_until = fail_until
-        self.requests = 0
-
-    async def handle_async_request(self, request):
-        self.requests += 1
-        if self.requests <= self._fail_until:
-            raise httpx.ReadError("Server disconnected without sending a response.")
-        return await self._inner.handle_async_request(request)
-
-
-def _flaky_client(app, fail_until: int) -> tuple[ClaudeWorkerClient, _FlakyTransport]:
-    transport = _FlakyTransport(httpx.ASGITransport(app=app), fail_until)
-    return ClaudeWorkerClient(_account(), transport=transport), transport
-
-
-def _worker_snapshot(active_flag):
-    def snapshot():
-        return {
-            "workers": {
-                "chat-abc": {
-                    "session_id": "sid-1",
-                    "live": True,
-                    "turn_active": active_flag(),
-                    "stalled": False,
-                }
-            }
-        }
-
-    return snapshot
-
-
-async def test_transient_runtime_drop_does_not_fail_a_running_turn(monkeypatch):
-    """A dropped poll is not evidence the delegated turn failed.
-
-    A long cross-account delegation polls the runtime thousands of times, so one
-    `Server disconnected` is near-certain; it used to abort the wait and report
-    healthy, still-running work as a failed delegation.
-    """
-    from unittest.mock import MagicMock
-
-    app = _runtime_app()
-    active = True
-
-    host = MagicMock()
-    host.snapshot = _worker_snapshot(lambda: active)
-    app.state.claude_workers.hosts["main"] = host
-
-    # Fail the two polls after probe()'s successful one, then recover.
-    client, transport = _flaky_client(app, fail_until=0)
-    assert await client.probe()
-    transport._fail_until = transport.requests + 2
-    client._RETRY_INTERVAL_S = 0.01
-    monkeypatch.setattr(worker_client, "TURN_POLL_S", 0.01)
-
-    async def finish():
-        await asyncio.sleep(0.05)
-        nonlocal active
-        active = False
-
-    finishing = asyncio.create_task(finish())
-    result = await client.wait_for_turn("sid-1", timeout_s=5)
-    await finishing
-
-    assert result.accepted and result.session_id == "sid-1"
-    await client.stop()
-
-
-async def test_persistently_unreachable_runtime_still_fails_the_wait():
-    from unittest.mock import MagicMock
-
-    app = _runtime_app()
-    host = MagicMock()
-    host.snapshot = _worker_snapshot(lambda: True)
-    app.state.claude_workers.hosts["main"] = host
-
-    client, transport = _flaky_client(app, fail_until=0)
-    assert await client.probe()
-    transport._fail_until = 10**9  # runtime never comes back
-    client.RUNTIME_UNREACHABLE_GRACE_S = 0.05
-    client._RETRY_INTERVAL_S = 0.01
-
-    result = await client.wait_for_turn("sid-1", timeout_s=5)
-
-    assert not result.accepted
-    assert "runtime unavailable" in (result.reason or "")
-    await client.stop()
 
 
 class _FakeWorkerClient:
@@ -1484,11 +1264,9 @@ def test_runtime_availability_change_reprojects_cached_capabilities():
 async def test_client_write_methods_reject_an_unowned_session():
     # The client resolves session_id -> key internally; an unowned session gets
     # the standard miss result with no runtime round-trip (parity with Codex).
-    app = _runtime_app()
-    client = _client_against(app)
+    client = ClaudeWorkerClient(_account())
     miss = "this session is not a deck-owned worker"
     assert (await client.send("ghost", "hi")).reason == miss
-    assert (await client.interrupt("ghost")).reason == miss
     assert (await client.answer("ghost", "iid", answers={}, decision=None)).reason == miss
     await client.stop()
 
@@ -1618,61 +1396,18 @@ async def test_a_spawning_worker_is_kept_but_a_dead_one_with_no_transcript_is_no
     assert await provider.scan_sessions(account) == []
 
 
-async def _probed_client(handler) -> ClaudeWorkerClient:
-    client = ClaudeWorkerClient(_account(), transport=httpx.MockTransport(handler))
-    await client.probe()
-    return client
-
-
-async def test_a_runtime_that_cannot_be_reached_is_still_offered_in_the_new_chat_form():
-    """Offered while the runtime restarts, never started (#2975)."""
-
-    def down(request):
-        raise httpx.ConnectError("no socket", request=request)
-
-    provider = ClaudeCodeProvider()
-    assert provider.offers_new_session(_account()) is False
-    provider._workers[_account().key] = await _probed_client(down)
-    assert provider.can_start_session(_account()) is False
-    assert provider.offers_new_session(_account()) is True
-
-
-async def test_running_chats_are_counted_and_unknown_while_the_runtime_is_silent():
+async def test_running_chats_are_counted_and_unknown_until_the_runner_answered():
     """#5598: every process counts, one with no session id yet too; no answer is None, never 0."""
-    up = [True]
-
-    def runtime(request):
-        if not up[0]:
-            raise httpx.ConnectError("no socket", request=request)
-        chats = {
-            "k1": {"session_id": "s1", "live": True},
-            "k2": {"session_id": "s2", "live": False},
-            "k3": {"session_id": None, "live": True},  # still starting
-            "k4": {"session_id": None, "live": False},
-            "k5": {"session_id": "s1", "live": True},  # two processes on one chat
-        }
-        return httpx.Response(200, json={"workers": chats})
-
+    chats = {
+        "k1": {"session_id": "s1", "live": True},
+        "k2": {"session_id": "s2", "live": False},
+        "k3": {"session_id": None, "live": True},  # still starting
+        "k4": {"session_id": None, "live": False},
+        "k5": {"session_id": "s1", "live": True},  # two processes on one chat
+    }
     provider = ClaudeCodeProvider()
     assert provider.running_chats(_account()) is None
-    client = provider._workers[_account().key] = await _probed_client(runtime)
+    client = provider._workers[_account().key] = SeenClaude(_account(), chats)
+    assert provider.running_chats(_account()) is None
+    await client.refresh()
     assert provider.running_chats(_account()) == 3
-    up[0] = False
-    await client.refresh()
-    assert provider.running_chats(_account()) is None
-
-
-async def test_a_runtime_that_serves_no_claude_workers_is_not_offered():
-    """Workers switched off answer 404: never offered, so Start never says to retry (#2975)."""
-
-    def disabled(request):
-        return httpx.Response(404, json={"detail": "claude workers are disabled"})
-
-    provider = ClaudeCodeProvider()
-    client = await _probed_client(disabled)
-    provider._workers[_account().key] = client
-    assert provider.offers_new_session(_account()) is False
-    # Nor after a refresh, which reads the same refusal through raise_for_status.
-    await client.refresh()
-    assert client.unreachable is False
-    assert provider.offers_new_session(_account()) is False

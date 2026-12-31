@@ -13,6 +13,7 @@ import logging
 import pickle
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -290,7 +291,6 @@ class PageCopy:
             "usage": state.usage,
             "usage_credential_errors": state.usage_credential_errors,
             "mac_waiting": state.mac_waiting,
-            "session_sent_at": state.session_sent_at,
             "open_pages": state.open_pages,
         }
 
@@ -376,9 +376,7 @@ class CopiedAssistant(AssistantService):
                 [
                     card
                     for card in self.view.insights
-                    if (session := sessions.get(card.session_key))
-                    # Answered a moment ago: the card is older than the answer.
-                    and not self.state.session_awaiting_reply(session)
+                    if card.session_key in sessions
                 ]
             )
 
@@ -452,7 +450,9 @@ class CopiedWorks(WorkOverviewService):
         )
         if found is None:
             self._has_last = True
-            return self.overview
+            # Built and the same: as after any pass, a new object, which is how Mark all read,
+            # Later and a Work's date know that a pass was made for them.
+            return copy(self.overview)
         overview, let_go, points, dates = await asyncio.to_thread(pickle.loads, found)
         self._app.state.let_go_works = let_go
         if points is not None:

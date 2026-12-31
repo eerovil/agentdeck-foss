@@ -1,4 +1,4 @@
-"""What each helper and the stand-in used in the last day and week (#6496).
+"""What each helper used in the last day and week (#6496).
 
 Read when the owner opens ``/helpers``, never in the background: a helper's looks all run in its
 own folder, so their transcripts are the ones Claude Code keeps for that folder. The first read

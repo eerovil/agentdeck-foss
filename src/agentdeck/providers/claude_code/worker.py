@@ -58,13 +58,11 @@ from ...models import (
     RUNTIME_BOOTED_AT,
     SNAPSHOT_BOOTED_AT_KEY,
     SNAPSHOT_CAPABILITIES_KEY,
-    SNAPSHOT_CONTEXT_MANAGEMENT_V1,
     SNAPSHOT_DECK_ROLE_V1,
     SNAPSHOT_FORK_V1,
     SNAPSHOT_KEEP_WARM_V1,
     SNAPSHOT_RELOCATE_V1,
     SNAPSHOT_REVIEWER_ROLE_V1,
-    SNAPSHOT_REWIND_V1,
     SNAPSHOT_SPARE_V1,
     SNAPSHOT_VOICE_DENY_V1,
     SNAPSHOT_WAKE_V1,
@@ -529,9 +527,6 @@ class WorkerRecord:
     effort: str | None = None
     command_artifacts: dict[str, Any] | None = None
     deliveries: dict[str, dict[str, Any]] = field(default_factory=dict)
-    pending_context_delivery_id: str | None = None
-    pending_context_operation: str | None = None
-    pending_context_source_session_id: str | None = None
     # Why this chat's worker process last died, when the runtime could name it.
     # Only ``EXIT_MEMORY_CAP`` today (#1546): an ordinary exit says nothing here,
     # because "the process ended" is already what ``live: false`` reports. Durable
@@ -686,14 +681,12 @@ class _Spare:
 # What a snapshot's rows can be read for, and what a chat here can be asked to do.
 SNAPSHOT_CAPABILITIES = (
     *WORKER_SNAPSHOT_CAPABILITIES,
-    SNAPSHOT_CONTEXT_MANAGEMENT_V1,
     SNAPSHOT_DECK_ROLE_V1,
     SNAPSHOT_REVIEWER_ROLE_V1,
     SNAPSHOT_FORK_V1,
     SNAPSHOT_KEEP_WARM_V1,
     SNAPSHOT_VOICE_DENY_V1,
     SNAPSHOT_RELOCATE_V1,
-    SNAPSHOT_REWIND_V1,
     SNAPSHOT_SPARE_V1,
     SNAPSHOT_WAKE_V1,
 )
@@ -1046,6 +1039,8 @@ class ClaudeWorkerHost:
         # here instead of being ended (the new core, #6692).
         self._set_strays_aside = set_strays_aside
         self.set_aside: set[str] = set()
+        # Chats whose program ended by itself, until it is known why.
+        self.settling: set[str] = set()
         # Where each spawn's scope entry goes (#4926): which chat runs in which systemd
         # scope, so the programs it leaves behind can be stopped. None writes none.
         self._scope_ledger = scope_ledger
@@ -1356,14 +1351,9 @@ class ClaudeWorkerHost:
         disagree. A worker blocked on a pending interaction is waiting on the
         user, not hung; ``stall_after_s = 0`` disables the notion entirely.
         """
-        rec = self._records.get(key)
         return (
             live.turn_active
             and live.process.returncode is None
-            and not (
-                rec
-                and rec.pending_context_delivery_id
-            )
             and live.pending_interaction is None
             and not live.blocks
             and self.stall_after_s > 0
@@ -1402,14 +1392,9 @@ class ClaudeWorkerHost:
         )
 
     def _is_idle(self, key: str, live: _LiveWorker, now: float) -> bool:
-        rec = self._records.get(key)
         return (
             live.process.returncode is None
             and not live.turn_active
-            and not (
-                rec
-                and rec.pending_context_delivery_id
-            )
         )
 
     def _is_reclaimable_idle(self, key: str, live: _LiveWorker, now: float) -> bool:
@@ -1669,6 +1654,9 @@ class ClaudeWorkerHost:
                     if item.get("permission_prompts"):
                         item["permission_mode"] = before
                 item.pop("permission_prompts", None)
+                # The old core's moves to a fresh context, gone with it (#6849).
+                for name in ("delivery_id", "operation", "source_session_id"):
+                    item.pop(f"pending_context_{name}", None)
                 # A record from before #2285 never chose; it ran with the switch
                 # off, so the new default must not turn it on (#2319).
                 item.setdefault("bypass_permissions", False)
@@ -1975,13 +1963,6 @@ class ClaudeWorkerHost:
 
     # --- public API --------------------------------------------------------
 
-    def find_key_by_session(self, session_id: str) -> str | None:
-        """Return the worker key whose session lineage matches, if any."""
-        for key, rec in self._records.items():
-            if rec.session_id == session_id:
-                return key
-        return None
-
     def worker_role(self, key: str) -> SessionRole | None:
         record = self._records.get(key)
         return record.role if record is not None else None
@@ -1997,42 +1978,6 @@ class ClaudeWorkerHost:
         rec = self._records.get(key)
         receipt = rec.deliveries.get(delivery_id) if rec is not None else None
         return dict(receipt) if receipt is not None else None
-
-    async def resolve_context_delivery(
-        self, key: str, delivery_id: str, choice: str, rationale: str
-    ) -> DeliverResult:
-        async with self._key_lock(key):
-            rec = self._records.get(key)
-            if rec is None:
-                return DeliverResult(False, "rejected", reason="worker_not_found")
-            result = rec.receipts.resolve(
-                delivery_id, choice, rationale, session_id=rec.session_id
-            )
-            if not result.accepted:
-                return result
-            if rec.pending_context_delivery_id == delivery_id:
-                rec.pending_context_delivery_id = None
-                rec.pending_context_operation = None
-                rec.pending_context_source_session_id = None
-            self._save_state()
-            return result
-
-    def outstanding_background_tasks(self, key: str) -> frozenset[str]:
-        """Background shell task ids this key launched and never collected.
-
-        Deliberately not in ``snapshot()``: answering it reads the worker's
-        transcript from disk, and the snapshot is taken often enough that paying
-        for that every time would be absurd. The boot-time revival scan (#1547)
-        asks once per key, for the chats that ended a turn waiting on work the
-        dead runtime was going to report back.
-        """
-        rec = self._records.get(key)
-        if rec is None:
-            return frozenset()
-        live = self._live.get(key)
-        return self._background_shell_tasks(
-            rec, live if live is not None and live.process.returncode is None else None
-        )
 
     def unread_messages(self, key: str) -> list[dict[str, Any]]:
         """Messages written into a running turn that the chat never read (#2898).
@@ -2137,59 +2082,6 @@ class ClaudeWorkerHost:
         rec.unread_messages, rec.unread_dropped = before
         return True
 
-    def change_keys(self) -> list[str]:
-        """Every worker key, for the runtime's change feed (#2865)."""
-        return list(self._records)
-
-    def change_entry(self, key: str) -> dict[str, Any] | None:
-        """What the web reads of one worker, for the runtime's change feed (#2865).
-
-        ``last_activity_at`` moves with every line a working turn prints and nothing in
-        the web reads it, so it is left out: comparing it would turn every streamed
-        token into a snapshot fetch.
-        """
-        rec = self._records.get(key)
-        if rec is None:
-            return None
-        entry = self._snapshot_rows([(key, rec)])[key]
-        entry.pop("last_activity_at", None)
-        return entry
-
-    def next_change_at(self) -> float | None:
-        """When a snapshot row next changes with no event to say so (#2865).
-
-        Two clocks: ``stalled`` turns on ``stall_after_s`` after a working turn's last
-        event, and a background agent id with no stop notification is dropped after
-        ``BACKGROUND_AGENT_MAX_AGE_S``. The change feed sleeps until the earliest.
-        """
-        now = time.time()
-        due: list[float] = []
-        for key, live in self._live.items():
-            if live.process.returncode is not None:
-                continue
-            rec = self._records.get(key)
-            if self.stall_after_s > 0 and live.turn_active:
-                quiet_from = max(live.last_event_at, rec.last_delivery_at if rec else 0.0)
-                due.append(quiet_from + self.stall_after_s)
-            due.extend(
-                seen + BACKGROUND_AGENT_MAX_AGE_S for seen in live.background_agents.values()
-            )
-        future = [value for value in due if value > now]
-        return min(future) if future else None
-
-    def turns_a_restart_would_cut(self) -> int:
-        """Live workers with work in progress that a runtime restart would end (#3248).
-
-        A held worker outlives the restart, so only unheld ones count.
-        """
-        rows = self._snapshot_rows(self._records.items())
-        return sum(
-            1
-            for key, row in rows.items()
-            if row.get("effective_activity")
-            and not isinstance(getattr(self._live.get(key), "process", None), HeldProcess)
-        )
-
     def snapshot(self) -> dict[str, Any]:
         workers = self._snapshot_rows(self._records.items())
         return self._snapshot_envelope(workers)
@@ -2257,8 +2149,6 @@ class ClaudeWorkerHost:
                 # inside it (#3451). Apart from ``pending_interaction``, which says the
                 # CLI is blocked right now and pins the chat as working.
                 "open_questions": _open_questions_view(rec.open_questions, rec.session_id),
-                "pending_context_delivery_id": rec.pending_context_delivery_id,
-                "pending_context_operation": rec.pending_context_operation,
                 **DeliveryCorrelation.snapshot_fields(rec.receipts),
                 # Why the process died, when we could name it (#1546). A live
                 # worker never carries one: the reason belongs to a death, and a
@@ -2420,8 +2310,6 @@ class ClaudeWorkerHost:
         require_active: bool = False,
         expected_last_result_at: float | None = None,
         expected_session_id: str | None = None,
-        context_maintenance: bool = False,
-        context_rollover: bool = False,
         delegated: bool,
         role: SessionRole | None = None,
         session_token: str | None = None,
@@ -2443,7 +2331,7 @@ class ClaudeWorkerHost:
         never starts a new chat and never retries a resume. Decided here, under the
         worker's lock, because the caller's view of the process is seconds old.
 
-        ``delegated`` has no default here (see ``KeyedWorkerHost``): it decides the
+        ``delegated`` has no default here: it decides the
         session's trust level, so every caller must state it. ``automated`` says no
         person sent this message, so admission holds even a primary chat to the cap.
         ``past_cap`` is a Continue (#5598) or a New work press (#6022), admitted
@@ -2469,11 +2357,6 @@ class ClaudeWorkerHost:
             effort=effort,
             permission_mode=permission_mode,
             allow_over_budget=allow_over_budget,
-            operation=(
-                "context_rollover"
-                if context_rollover
-                else "context_maintenance" if context_maintenance else None
-            ),
             require_idle=require_idle,
             require_active=require_active,
             command_artifacts=command_artifacts,
@@ -2484,8 +2367,6 @@ class ClaudeWorkerHost:
             if keep_warm and (
                 fresh
                 or require_active
-                or context_maintenance
-                or context_rollover
                 or fork_from is not None
                 or images
                 or cwd is not None
@@ -2493,42 +2374,10 @@ class ClaudeWorkerHost:
                 or not expected_last_result_at
             ):
                 return DeliverResult(False, "rejected", reason="keep_warm_invalid")
-            if fork_from is not None and (
-                not fresh or require_idle or require_active or context_maintenance
-                or context_rollover
-            ):
+            if fork_from is not None and (not fresh or require_idle or require_active):
                 # A side chat is only ever a brand-new spawn (#2485).
                 return DeliverResult(False, "rejected", reason="fork_requires_fresh")
-            if (context_maintenance or context_rollover) and not delivery_id:
-                return DeliverResult(
-                    False, "rejected", reason="context_delivery_id_required"
-                )
-            if context_maintenance and (not require_idle or fresh or context_rollover):
-                return DeliverResult(
-                    False,
-                    "rejected",
-                    reason="context_maintenance_requires_idle",
-                )
-            if context_rollover and (
-                not require_idle or not fresh or require_active or context_maintenance
-            ):
-                return DeliverResult(False, "rejected", reason="context_rollover_invalid")
             rec = self._records.get(key)
-            context_operation = (
-                "rollover" if context_rollover else "compact" if context_maintenance else None
-            )
-            retrying_context = bool(
-                rec is not None
-                and delivery_id
-                and rec.pending_context_delivery_id == delivery_id
-                and rec.pending_context_operation == context_operation
-            )
-            pending_rollover_target = bool(
-                retrying_context
-                and context_rollover
-                and rec is not None
-                and rec.session_id != rec.pending_context_source_session_id
-            )
             if rec is not None and rec.receipts.adopt_correlation(
                 delivery_id, fingerprint, correlation
             ):
@@ -2547,26 +2396,12 @@ class ClaudeWorkerHost:
             )
             if cached is not None:
                 return cached
-            if rec is not None and rec.pending_context_delivery_id:
-                if not retrying_context:
-                    return DeliverResult(
-                        False, "rejected", reason="context_operation_pending"
-                    )
             if expected_session_id is not None and (
-                rec is None
-                or (
-                    rec.session_id != expected_session_id
-                    and not (
-                        retrying_context
-                        and rec.pending_context_source_session_id
-                        == expected_session_id
-                    )
-                )
+                rec is None or rec.session_id != expected_session_id
             ):
                 return DeliverResult(False, "rejected", reason="worker_changed")
             if (
                 expected_last_result_at is not None
-                and not pending_rollover_target
                 and (rec.last_result_at if rec is not None else 0.0)
                 != expected_last_result_at
             ):
@@ -2592,8 +2427,6 @@ class ClaudeWorkerHost:
                     return DeliverResult(False, "rejected", reason="active_turn")
                 background_tasks = self._background_shell_tasks(rec, live)
                 if background_tasks:
-                    if context_maintenance or context_rollover:
-                        return DeliverResult(False, "rejected", reason="active_turn")
                     message = (
                         f"{message}\n\n{self._background_task_brief(background_tasks)}"
                     )
@@ -2605,7 +2438,7 @@ class ClaudeWorkerHost:
             if (
                 rec is not None
                 and live is not None
-                and not (fresh or require_active or context_maintenance or context_rollover)
+                and not (fresh or require_active)
                 and self._guide_refresh_due(rec, live)
                 # The restarted process is a spawn and needs a slot; the running one
                 # was steered past the cap. Refused, it keeps its old guide for now.
@@ -2631,7 +2464,7 @@ class ClaudeWorkerHost:
             if (
                 live is not None
                 and live.process.returncode is None
-                and (not fresh or pending_rollover_target)
+                and not fresh
             ):
                 # Image loading above yields to the reader task. Re-check activity at the last
                 # point before the synchronous stdin write, so a result read in that gap cannot
@@ -2707,9 +2540,6 @@ class ClaudeWorkerHost:
                         "rejected",
                         reason=str(exc),
                         session_id=rec.session_id,
-                        successor_created=bool(context_rollover),
-                        retryable_same_delivery=bool(context_operation),
-                        context_rollover=context_rollover,
                     )
                 rec.last_delivery_at = time.time()
                 # Already open from the pre-write stamp above; only a turn that
@@ -2722,14 +2552,8 @@ class ClaudeWorkerHost:
                     action,
                     session_id=rec.session_id,
                     provider_write_state="started",
-                    successor_created=context_rollover,
-                    context_rollover=context_rollover,
                 )
                 rec.receipts.finalize(delivery_id, fingerprint, result)
-                if context_operation:
-                    rec.pending_context_delivery_id = None
-                    rec.pending_context_operation = None
-                    rec.pending_context_source_session_id = None
                 self._save_state()
                 return result
 
@@ -2763,62 +2587,35 @@ class ClaudeWorkerHost:
                     past_cap=past_cap,
                 ):
                     return DeliverResult(False, "rejected", reason="at_capacity")
-            source_record = rec
             if (
                 rec is None
-                or (fresh and not pending_rollover_target)
+                or fresh
                 or rec.cwd != (cwd or (rec.cwd if rec else None))
             ):
                 if cwd is None and rec is None:
                     return DeliverResult(False, "rejected", reason="cwd_required")
                 previous = rec
-                preserved = previous if context_rollover else None
                 rec = WorkerRecord(
                     key=key,
                     cwd=cwd or (previous.cwd if previous else ""),
-                    permission_mode=(preserved.permission_mode if preserved else None),
-                    bypass_permissions=(
-                        preserved.bypass_permissions
-                        if preserved
-                        else self._new_chat_bypass(permission_mode)
-                    ),
-                    delegated=(preserved.delegated if preserved else delegated),
-                    role=(preserved.role if preserved else role),
+                    bypass_permissions=self._new_chat_bypass(permission_mode),
+                    delegated=delegated,
+                    role=role,
                     # The web proxy always mints a token, but a caller reaching the
                     # runtime directly may omit one. Mint the fallback here (as the
                     # Codex host does) so every keyed worker gets the same
                     # self-identification contract, and persist it on the record so a
                     # revive hands the same token back to the same session lineage.
                     session_token=session_token or uuid.uuid4().hex,
-                    model=(
-                        model if model is not None else (preserved.model if preserved else None)
-                    ),
-                    effort=(
-                        effort if effort is not None else (preserved.effort if preserved else None)
-                    ),
+                    model=model,
+                    effort=effort,
                     command_artifacts=(
                         dict(command_artifacts)
                         if command_artifacts is not None
                         else None
                     ),
-                    deliveries=preserved.deliveries if preserved else {},
                 )
                 self._records[key] = rec
-
-            if context_operation and not retrying_context:
-                rec.pending_context_delivery_id = delivery_id
-                rec.pending_context_operation = context_operation
-                rec.pending_context_source_session_id = expected_session_id
-                self._save_state()
-
-            def restore_source_after_clean_rollover_failure() -> None:
-                if not context_rollover or source_record is None or rec.session_id:
-                    return
-                source_record.pending_context_delivery_id = delivery_id
-                source_record.pending_context_operation = "rollover"
-                source_record.pending_context_source_session_id = expected_session_id
-                self._records[key] = source_record
-                self._save_state()
 
             # Records written by older runtimes may predate the token fallback.
             # Repair them before any revive so the resumed process receives a
@@ -2826,15 +2623,9 @@ class ClaudeWorkerHost:
             if rec.session_token is None:
                 rec.session_token = session_token or uuid.uuid4().hex
 
-            resume_id = None if fresh and not pending_rollover_target else rec.session_id
+            resume_id = None if fresh else rec.session_id
             resumed = resume_id is not None
 
-            def successor_exists() -> bool:
-                return bool(
-                    context_rollover
-                    and rec.session_id
-                    and rec.session_id != expected_session_id
-                )
             # Reuse the spawn-time permission mode on a revive so a follow-up that
             # brings back a finished worker can't silently change policy (e.g.
             # escalate a manual "default" chat to bypassPermissions); a fresh spawn
@@ -2845,11 +2636,8 @@ class ClaudeWorkerHost:
                     rec, model
                 )
             else:
-                if context_rollover:
-                    spawn_permission_mode = rec.permission_mode
-                else:
-                    spawn_permission_mode = permission_mode
-                    rec.permission_mode = permission_mode
+                spawn_permission_mode = permission_mode
+                rec.permission_mode = permission_mode
                 if rec.bypass_permissions:
                     # The switch is on; the recorded mode is what switching off restores.
                     spawn_permission_mode = BYPASS_PERMISSIONS_MODE
@@ -2933,10 +2721,7 @@ class ClaudeWorkerHost:
                         "uncertain",
                         session_id=rec.session_id,
                         provider_write_state="unknown",
-                        successor_created=successor_exists(),
-                        context_rollover=context_rollover,
                     )
-                restore_source_after_clean_rollover_failure()
                 if keep_warm:
                     # A ping is worth one try: no second resume, and never a new chat.
                     close_unwritten_turn()
@@ -2947,19 +2732,6 @@ class ClaudeWorkerHost:
                         False, "rejected", reason="resume_failed", session_id=rec.session_id
                     )
                 if resume_id is not None:
-                    if retrying_context:
-                        close_unwritten_turn()
-                        if rec.receipts.forget(delivery_id, write_started=False):
-                            self._save_state()
-                        return DeliverResult(
-                            False,
-                            "rejected",
-                            reason=str(exc),
-                            session_id=rec.session_id,
-                            successor_created=successor_exists(),
-                            retryable_same_delivery=bool(context_operation),
-                            context_rollover=context_rollover,
-                        )
                     # Revive failed *before* the write → nothing was sent. A chat
                     # whose transcript is still there is tried once more and then
                     # refused: a fresh spawn would answer the message with no memory
@@ -2995,8 +2767,6 @@ class ClaudeWorkerHost:
                                 "uncertain",
                                 session_id=rec.session_id,
                                 provider_write_state="unknown",
-                                successor_created=successor_exists(),
-                                context_rollover=context_rollover,
                             )
                         close_unwritten_turn()
                         if rec.receipts.forget(
@@ -3016,9 +2786,6 @@ class ClaudeWorkerHost:
                             "rejected",
                             reason=reason,
                             session_id=rec.session_id,
-                            successor_created=successor_exists(),
-                            retryable_same_delivery=bool(context_operation),
-                            context_rollover=context_rollover,
                         )
                 else:
                     close_unwritten_turn()
@@ -3029,9 +2796,6 @@ class ClaudeWorkerHost:
                         "rejected",
                         reason=str(exc),
                         session_id=rec.session_id,
-                        successor_created=successor_exists(),
-                        retryable_same_delivery=bool(context_operation),
-                        context_rollover=context_rollover,
                     )
 
             rec.last_delivery_at = time.time()
@@ -3044,14 +2808,8 @@ class ClaudeWorkerHost:
                 action,
                 session_id=rec.session_id,
                 provider_write_state="started",
-                successor_created=successor_exists(),
-                context_rollover=context_rollover,
             )
             rec.receipts.finalize(delivery_id, fingerprint, result)
-            if context_operation:
-                rec.pending_context_delivery_id = None
-                rec.pending_context_operation = None
-                rec.pending_context_source_session_id = None
             self._save_state()
             return result
 
@@ -3597,94 +3355,10 @@ class ClaudeWorkerHost:
             self._close_turn_marker(rec)
             return DeliverResult(True, "stopped", session_id=rec.session_id if rec else None)
 
-    async def rewind_worker(
-        self, key: str, at: str, *, since: float | None = None
-    ) -> DeliverResult:
-        """Roll an idle chat back so its next turn continues from line ``at`` (#3474).
-
-        The process holds the conversation in memory, so it is ended; the record keeps
-        everything else, and the next spawn resumes the same session at ``at``. A chat
-        mid-turn is refused rather than stopped: the person stops it first. Questions
-        asked from ``since`` on are closed: the agent no longer remembers asking them.
-        """
-        async with self._key_lock(key):
-            rec = self._records.get(key)
-            if rec is None or not rec.session_id:
-                return DeliverResult(False, "rejected", reason="unknown_worker")
-            live = self._live.get(key)
-            if live is not None and live.process.returncode is None and (
-                live.turn_active or live.background_agents
-            ):
-                return DeliverResult(
-                    False, "rejected", reason="worker_busy", session_id=rec.session_id
-                )
-            if live is not None:
-                self._live.pop(key, None)
-                await self._terminate(live)
-            self._close_turn_marker(rec)
-            rec.resume_at, rec.resume_at_session = at, rec.session_id
-            if since is not None:
-                # A question recorded before asked_at was kept is left open: its time is
-                # unknown, and closing a question the agent still waits on strands it.
-                self._close_questions(
-                    rec,
-                    {
-                        item["id"]
-                        for item in rec.open_questions
-                        if item.get("asked_at", 0.0) >= since
-                    },
-                )
-            self._save_state()
-            return DeliverResult(True, "rewound", session_id=rec.session_id)
-
-    async def park_worker(self, key: str) -> DeliverResult:
-        """Terminate a process while retaining resumable session lineage.
-
-        Parking is idempotent: an already parked known key is accepted so callers
-        can safely retry after losing the response.
-        """
-        async with self._key_lock(key):
-            rec = self._records.get(key)
-            live = self._live.pop(key, None)
-            if live is not None:
-                await self._terminate(live)
-            self._close_turn_marker(rec)
-            # Unknown is already safely parked. Accept it so a caller that lost
-            # the original response (or survived state repair) never deadlocks
-            # its own durable lifecycle transition.
-            return DeliverResult(
-                True, "parked", session_id=rec.session_id if rec else None
-            )
-
-    async def release_worker(self, key: str) -> DeliverResult:
-        """Terminate and forget a key atomically; safe to retry after success."""
-        async with self._key_lock(key):
-            rec = self._records.get(key)
-            if rec is not None and rec.pending_context_delivery_id:
-                return DeliverResult(
-                    False, "rejected", reason="context_operation_pending"
-                )
-            live = self._live.pop(key, None)
-            if live is not None:
-                await self._terminate(live)
-            if rec is not None:
-                self._records.pop(key, None)
-                self._save_state()
-            return DeliverResult(
-                True, "released", session_id=rec.session_id if rec else None
-            )
-
     async def forget(self, key: str) -> DeliverResult:
         """Drop a finished key's record (its session lineage) from the registry."""
         async with self._key_lock(key):
             rec = self._records.get(key)
-            if rec and rec.pending_context_delivery_id:
-                return DeliverResult(
-                    False,
-                    "rejected",
-                    reason="context_operation_pending",
-                    session_id=rec.session_id,
-                )
             if key in self._live:
                 return DeliverResult(
                     False,
@@ -3779,8 +3453,6 @@ class ClaudeWorkerHost:
         if (
             rec.resume_at
             or rec.resume_at_session
-            or rec.pending_context_delivery_id
-            or rec.pending_context_operation
             or rec.turn_open_at
             or rec.unread_messages
             or self._relocation_target(rec, live, fresh=False, cwd=None) is not None
@@ -4011,6 +3683,8 @@ class ClaudeWorkerHost:
                 if rec is not None:
                     rec.last_exit_reason = EXIT_MEMORY_CAP
                     rec.last_exit_at = time.time()
+                    if rec.lost_background:
+                        rec.lost_background["why"] = EXIT_MEMORY_CAP
                     self._save_state()
                 log.warning(
                     "worker %s:%s killed by its %s memory cap",
@@ -4058,8 +3732,6 @@ class ClaudeWorkerHost:
         return not (
             rec.resume_at
             or rec.resume_at_session
-            or rec.pending_context_delivery_id
-            or rec.pending_context_operation
             or rec.turn_open_at
             or rec.unread_messages
             or not self._publish_artifact_context(rec)
@@ -4874,7 +4546,12 @@ class ClaudeWorkerHost:
             # Let go on the way down, not ended: the holder keeps the CLI running, with
             # its question, its grants and its scope, for the next runtime (#3248).
             if not live.detached:
-                await self._reader_ended(key, live)
+                try:
+                    await self._reader_ended(key, live)
+                finally:
+                    if key in self.settling:
+                        self.settling.discard(key)
+                        self.on_state_change(key)
 
     async def _reader_ended(self, key: str, live: _LiveWorker) -> None:
         """Tidy up after a worker whose output ended: its process is gone or going."""
@@ -4893,6 +4570,7 @@ class ClaudeWorkerHost:
         live.pending_control_requests.clear()
         if self._live.get(key) is live:
             del self._live[key]
+            self.settling.add(key)
             self._program_died(key, live)
             live.turn_active = False
             # The reader is tearing down while still the registered worker.

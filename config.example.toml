@@ -26,19 +26,6 @@ shared_cache_dir = ""
 db_path = "~/.local/share/agentdeck/agentdeck.db"
 usage_retention_days = 30
 
-# Observe records proposed context maintenance while still executing ordinary
-# delivery. This PR proposes enabling `enforce` for negotiated poller workers.
-[context_management]
-mode = "observe"                    # off | observe | enforce
-compact_at_tokens = 90000
-rollover_at_tokens = 120000
-new_generation_rollover_at_tokens = 90000
-compact_rearm_below_tokens = 60000
-handoff_max_chars = 16000
-handoff_recent_messages = 8
-max_previous_summary_chars = 6000
-retention_days = 30
-
 # Chats that keep investigating one subject each while token pressure is low (#6270). They spend
 # the accounts' budget. How to make one: GET /api/guide/helpers.
 [helpers]
@@ -129,9 +116,9 @@ enabled = false
 #persistent_backend = true
 #state_dir = "~/.local/share/agentdeck/keyed-workers"
 
-# Chats to nudge after the next persistent-runtime restart. Agents register
+# Chats to nudge after the next restart of the runner. Agents register
 # themselves (PUT /api/sessions/<key>/restart-nudge, or `agentdeck
-# nudge-on-restart`); the fresh runtime nudges them once on boot and clears the
+# nudge-on-restart`); the fresh runner nudges them once and clears the
 # file. Give a second deployment on this host its own path.
 #[restart_nudge]
 #file = "~/.local/share/agentdeck/restart-nudge.json"

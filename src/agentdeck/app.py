@@ -9,7 +9,6 @@ import secrets
 import subprocess
 import time
 import uuid
-from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
@@ -57,6 +56,7 @@ from .chat_start import session_start_choice, work_accounts
 from .chats import Refused
 from .collector import Collector
 from .config import AppConfig, owned_session_base_url
+from .core.door import Door
 from .db import open_db
 from .deployment import current_deployment_status, skills_sha
 from .epic_preview import EpicPreviewService
@@ -64,7 +64,6 @@ from .epic_preview import layout as epic_preview_layout
 from .github_webhook_log import WebhookLog
 from .helper_use import HelperUseMeter
 from .helpers import service_for as helper_service
-from .inject import InjectionService
 from .issue_context import IssueResolver
 from .issue_latest_comment import LatestCommentService
 from .issue_marks import IssueMarksService
@@ -79,26 +78,24 @@ from .page_copy import CopiedAssistant, CopiedCollector, CopiedWorks, PageCopy
 from .pair_link import NotLive
 from .pending_events import PendingEvents
 from .providers import PROVIDERS, chat_target_for, delivery_target_for
-from .providers.codex.runtime_client import runtime_socket_path
 from .providers.usage import read_shared_cache, shared_cache_dir, warm_usage_state
 from .public_origin import record_public_origin
 from .push import PushService
 from .quota_retry import QuotaRetryService
 from .restart_nudge import session_key_parts
-from .rule_shelf import Shelf
-from .rule_teller import RuleTeller
 from .run_execution import MAX_CONTINUATIONS
 from .scheduled_messages import ScheduledMessage, ScheduledMessageService
 from .staging_deploys import StagingDeployService
 from .state import AppState
 from .usage_move import TOPIC as USAGE_MOVES_TOPIC
 from .usage_move import Move, MovePlanner, UsageMoveService, start_moved_leg
+from .usage_split import UsageSplit
 from .view_commands import ViewCommands
 from .voice_lines import deck_line
 from .wake_on import WakeOnService, check_account_env, read_live
 from .wayfinder_map import TOPIC as MAP_TOPIC
 from .web import render as render_mod
-from .web import standin, standin_helper
+from .web import standin_helper
 from .web.account_settings import saved_chat_defaults
 from .web.action_ids import action_id
 from .web.action_timing import ActionTiming, identify_action
@@ -106,7 +103,7 @@ from .web.chat.page import ChatPages
 from .web.chat.page import router as chat_page_router
 from .web.compression import RangeSafeGZipMiddleware
 from .web.container_sweep import ContainerSweep
-from .web.core_page import BothPrograms, CoreClient, CoreCodex, CoreMessages, open_door, watch_waits
+from .web.core_page import BothPrograms, CoreClient, CoreCodex, CoreMessages, watch_waits
 from .web.routes_actions import router as actions_router
 from .web.routes_api import router as api_router
 from .web.routes_auth import router as auth_router
@@ -130,6 +127,7 @@ from .web.routes_pwa import router as pwa_router
 from .web.routes_speech import router as speech_router
 from .web.routes_sse import router as sse_router
 from .web.routes_trial_chats import router as trial_chats_router
+from .web.routes_usage import router as usage_router
 from .web.routes_voice import router as voice_router
 from .web.routes_webhook import router as webhook_router
 from .web.routes_work_threads import router as work_threads_router
@@ -263,7 +261,6 @@ def create_app(
     db = open_db(
         config.history.db_path,
         config.history.usage_retention_days,
-        config.context_management.retention_days,
     )
     state = AppState(db=db, budget_db=db)
     chat_door = ChatDoor(state, config)
@@ -331,40 +328,23 @@ def create_app(
         db.record_guide_texts(page_fingerprints())
         # The start texts for whoever starts a chat, and what running chats lack of them (#6674).
         publish(config.history.rules_path)
-    rule_teller = RuleTeller(
-        Shelf(config.history.rules_path),
-        db,
-        token_of=db.chats.token_of,
-        mac_on=mac_runner.switched_on,
-    )
-    if part != BACKGROUND:
-        rule_teller.prune()
-    core_door = open_door(config)
-    make_injector: Callable[..., InjectionService] = InjectionService
-    if core_door is not None:
-        make_injector = partial(CoreMessages, core_door, state.chat_identity_key)
-        PROVIDERS["claude_code"].make_client = partial(CoreClient, core_door)
-        PROVIDERS["codex"].make_client = partial(CoreCodex, core_door)
-    injector = make_injector(
+    core_door = Door(Path(config.history.db_path).expanduser())
+    PROVIDERS["claude_code"].make_client = partial(CoreClient, core_door)
+    PROVIDERS["codex"].make_client = partial(CoreCodex, core_door)
+    injector = CoreMessages(
+        core_door,
+        state.chat_identity_key,
         config.inject,
         on_change=lambda session_key: state.sessions_changed((session_key,)),
-        on_sent=state.note_session_sent,
-        on_send_failed=state.clear_session_sent,
-        on_handover=lambda session_key, action_id: mac_runner.note_handover(
-            db, session_key, action_id
-        ),
         on_delegation_started=state.mark_delegated_session,
         delegation_ready=state.delegation_cutover_ready,
         on_session_token=state.bind_session_token,
         on_new_session_dispatch=state.hand_over_start,
         on_new_session_refused=lambda token: state.let_go_start(token, handed_over=True),
         session_busy=state.session_has_a_turn_running,
-        on_dismissed=db.record_dismissed_delivery,
-        was_dismissed=db.delivery_was_dismissed,
         delegation_store=db,
         session_key_for_token=state.session_key_for_token,
         pending_events=pending_events,
-        rule_teller=rule_teller,
     )
     # Web Push keys, subscriptions and mode are operational configuration, not history.
     push = PushService(config.push, db)
@@ -810,14 +790,10 @@ def create_app(
         ]
 
     def runtime_client() -> httpx.AsyncClient:
-        # Proxy channel to the long-lived runtime service (deck-owned Claude
-        # workers). Lazy per-request use; unreachable → the route returns 503.
+        # To the runtime service and the runner. Lazy per-request use; unreachable → the
+        # route returns 503.
         return httpx.AsyncClient(
-            transport=(
-                BothPrograms()
-                if core_door is not None
-                else httpx.AsyncHTTPTransport(uds=str(runtime_socket_path()))
-            ),
+            transport=BothPrograms(),
             base_url="http://agentdeck-runtime",
             timeout=httpx.Timeout(30.0, read=None),
         )
@@ -882,10 +858,9 @@ def create_app(
             # Before the saves are followed: the chats' table is the copy, and none starts here.
             chat_door.table = app.state.page_copy.table
         followers = await follow_saves()
-        if core_door is not None:
-            wait_follower = asyncio.create_task(
-                watch_waits(core_door, lambda: state.bus.publish(WORK_INPUTS_TOPIC))
-            )
+        wait_follower = asyncio.create_task(
+            watch_waits(core_door, lambda: state.bus.publish(WORK_INPUTS_TOPIC))
+        )
         upload_sweeper = asyncio.create_task(
             sweep_abandoned_uploads_periodically(), name="upload-ttl-sweeper"
         )
@@ -915,12 +890,6 @@ def create_app(
         app.state.work_overview.start()
         # When the deck started, for drafts that wait until the owner has been away.
         app.state.draft_start = asyncio.get_running_loop().time()
-        app.state.draft_wake = None
-        adviser: asyncio.Task | None = None
-
-        def start_adviser() -> None:
-            nonlocal adviser
-            adviser = asyncio.create_task(standin.run(app), name="standin")
 
         # Every job that sends or starts something goes here, never above: an update runs
         # the old version beside this one, still doing the same jobs (#6659).
@@ -932,7 +901,6 @@ def create_app(
             wake_on.start,
             push.seed,
             app.state.work_overview.old_version_gone,
-            start_adviser,
         ]
         if config.auto_dream.enabled:
             acting.append(auto_dream.start)
@@ -947,8 +915,7 @@ def create_app(
             await check_new_chat_cwds(app.state.accounts, state)
 
         waiting.append(asyncio.create_task(check_cwds(), name="new-chat-cwds"))
-        if core_door is not None:
-            waiting.append(asyncio.create_task(app.state.chat_pages.follow(), name="chat-pages"))
+        waiting.append(asyncio.create_task(app.state.chat_pages.follow(), name="chat-pages"))
         try:
             yield
         finally:
@@ -962,18 +929,13 @@ def create_app(
             upload_sweeper.cancel()
             with suppress(asyncio.CancelledError):
                 await upload_sweeper
-            if adviser is not None:
-                adviser.cancel()
-                with suppress(asyncio.CancelledError):
-                    await adviser
             for follower in followers:
                 follower.cancel()
             await asyncio.gather(*followers, return_exceptions=True)
             await chat_door.close()
-            if core_door is not None:
-                wait_follower.cancel()
-                with suppress(asyncio.CancelledError):
-                    await wait_follower
+            wait_follower.cancel()
+            with suppress(asyncio.CancelledError):
+                await wait_follower
             await stop_noting(noted)
             await auto_dream.stop()
             if app.state.helpers is not None:
@@ -992,10 +954,7 @@ def create_app(
             if state.observe_questions is not None:
                 changes, state.observe_questions = state.observe_questions, None
                 await changes.stop()
-            # The coordinator owns the delivery-specific stop protocol: refuse anything new,
-            # drain already-started writes, then close the runtime channel they were using.
-            # Ordinary SSE/HTTP connections still get uvicorn's short grace independently.
-            await shutdown.drain_then_close(app.state.runtime_http.aclose)
+            await app.state.runtime_http.aclose()
             await asyncio.to_thread(db.close)  # after what is still to be saved about chats
 
     app = FastAPI(
@@ -1093,8 +1052,10 @@ def create_app(
         if config.helpers.enabled
         else None
     )
-    # What they and the stand-in used, read when its page is opened (#6496).
+    # What they used, read when its page is opened (#6496).
     app.state.helper_use = HelperUseMeter()
+    # What used every account's week, read when the Usage page is opened (#6996).
+    app.state.usage_split = UsageSplit({a.key: a.root for a in app.state.accounts})
     app.state.control_db = db
     app.state.budget_db = db
     # One render of a shared fragment per event, however many boards are
@@ -1259,12 +1220,12 @@ def create_app(
     app.include_router(live_prototype_router)
     app.include_router(guide_router)
     app.include_router(helpers_router)
+    app.include_router(usage_router)
     app.include_router(browser_router)
     # Deliberately last: the local-file route is a catch-all for absolute paths
     # such as /tmp/report.md:12 and must never shadow AgentDeck's own routes.
     if config.server.trial_chats:
         app.include_router(trial_chats_router)
-    app.include_router(standin.router)
     app.include_router(standin_helper.router)
     app.include_router(files_router)
     return app

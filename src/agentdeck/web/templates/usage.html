@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{# What used the accounts' weeks (#6996). The figures are in partials/usage_figures.html. #}
+{% block title %}Usage · agentdeck{% endblock %}
+{% block body_class %}settings-page{% endblock %}
+{% block topbar_nav %}<a class="back" href="/accounts" aria-label="back">←</a>{% endblock %}
+{% block content %}
+<section class="si up">
+  <h1>Usage</h1>
+  <nav aria-label="Period">
+    {% for n, name in ((1, 'Last 24 hours'), (7, 'Last 7 days')) %}<a href="/usage?days={{ n }}{% if project %}&project={{ project | urlencode }}{% endif %}"{% if n == days %} aria-current="page"{% endif %}>{{ name }}</a>{% endfor %}
+  </nav>
+  {% include "partials/usage_figures.html" %}
+</section>
+{% endblock %}

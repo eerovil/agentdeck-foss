@@ -27,7 +27,6 @@ from test_codex_guide_context import (
 )
 from test_rules_told import B2, A, B, C, Rules
 from told_texts import pages
-from worker_harness import codex_account, codex_client
 
 from agentdeck.agent_guide import first_message as folder
 from agentdeck.agent_guide.composer import Composer
@@ -38,7 +37,6 @@ from agentdeck.providers.codex.appserver import AppServerError
 from agentdeck.providers.codex.rules_in_log import read_rules, role_in_log
 from agentdeck.providers.codex.transcripts import _is_internal_system
 from agentdeck.providers.codex.web_only import WEB_ONLY_INSTRUCTIONS
-from agentdeck.providers.codex.worker import CodexWorkerHost
 from agentdeck.rule_shelf import EMERGENCY, Shelf
 from agentdeck.rule_text import ALL, CHANGED, COPIED, GONE, split_rules, start_block
 from agentdeck.work_controller import first_message
@@ -356,20 +354,6 @@ async def test_c6_a_side_chat_holds_its_own_rules_again_after_a_compaction(deck)
     deck.writes(_compacted(own, OLD_IN_A_MESSAGE))
     assert await deck.turn() == "\n".join([COPIED, ALL, primary, A, B])
     assert await deck.turn() is None
-
-
-async def test_c2_c11_a_managed_worker_is_told_by_the_client_and_its_record_says_nothing(
-    tmp_path,
-):
-    client = codex_client()
-    host = CodexWorkerHost(codex_account(tmp_path), client, state_dir=tmp_path / "state")
-    task = {"cwd": "/work", "delegated": True, "role": "delegated"}
-    await host.deliver("owner/repo#12", "first", delivery_id="one", **task)
-    client.owns.return_value = True
-    await host.deliver("owner/repo#12", "second", delivery_id="two", **task)
-    assert client.queue_turn.await_args.args[1] == "second"
-    [record] = host._records.values()
-    assert not hasattr(record, "guide_fingerprint")
 
 
 def test_a_log_that_shows_nothing_is_not_an_empty_one(tmp_path):

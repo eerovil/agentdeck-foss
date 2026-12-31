@@ -17,7 +17,8 @@ from .deps import (
 from .render import (
     render_limit_bars,
 )
-from .routes_helpers import STANDIN, helper_of_chat
+from .routes_helpers import helper_of_chat
+from .standin import HELPER_SLUG
 
 router = APIRouter(prefix="/partials", dependencies=[Depends(require_access)])
 
@@ -57,7 +58,7 @@ async def chat_choice_list(request: Request, session_key: str) -> HTMLResponse:
     """The questions asked in the chat and what was chosen, read when the panel opens (#6604).
     In the stand-in's own chat, what it answered or left in every Work."""
     resolve_session(request, session_key)
-    everywhere = helper_of_chat(request, session_key) == STANDIN
+    everywhere = helper_of_chat(request, session_key) == HELPER_SLUG
     app = request.app
     rows = await (standin_choices(app) if everywhere else chat_choices(app, session_key))
     return get_templates(request).TemplateResponse(

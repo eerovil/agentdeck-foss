@@ -83,24 +83,6 @@ def test_lookup_finalized_replays_original_result():
     )
 
 
-def test_context_metadata_round_trips_without_changing_legacy_receipts():
-    store: dict = {}
-    receipts = DeliveryReceipts(store)
-    result = DeliverResult(
-        False,
-        "rejected",
-        reason="busy",
-        session_id="sid-1",
-        provider_write_state="not_started",
-        successor_created=True,
-        retryable_same_delivery=True,
-        context_maintenance_status="succeeded",
-        context_rollover=True,
-    )
-    receipts.finalize("d1", "fp", result)
-    assert receipts.lookup("d1", "fp", live_session_id=None) == result
-
-
 def test_lookup_prepared_only_is_uncertain_and_prefers_live_session():
     r = DeliveryReceipts({})
     r.prepare("d1", "fp", session_id=None)  # frozen None (fresh spawn)

@@ -449,10 +449,12 @@ def _mac_runs(app: Any, now: datetime) -> dict[str, datetime]:
         return {}
 
 
-def core_waits(door: Any, work: Work | None) -> list[Wait]:
+def _direct_chats(work: Work | None) -> set[str]:
+    return {m.chat_id for m in work.memberships if m.direct} if work is not None else set()
+
+
+def core_waits(told: Mapping[str, list], work: Work | None) -> list[Wait]:
     """Both pages need to show messages that only the person can settle (#6695)."""
-    if door is None or work is None:
-        return []
 
     def instant(at: float | None) -> datetime | None:
         return datetime.fromtimestamp(at, UTC) if at is not None else None
@@ -465,8 +467,8 @@ def core_waits(door: Any, work: Work | None) -> list[Wait]:
             instant(wait.since),
             instant(wait.until),
         )
-        for chat in {m.chat_id for m in work.memberships if m.direct}
-        for wait in _per_pass(("core_waits", chat), lambda chat=chat: door.waits(chat))
+        for chat in _direct_chats(work)
+        for wait in told[chat]
     ]
 
 
@@ -1940,6 +1942,8 @@ def gather_facts(
         chats=getattr(snapshot, "chats", READ),
     )
     mac_runs = _mac_runs(app, now)
+    works = [getattr(item, "work", None) for item in candidates]
+    told = app.state.injector.door.waits(set().union(*map(_direct_chats, works)))
     found = {}
     for (ref, open_pulls, registered), item in zip(inputs, candidates, strict=True):
         facts = work_facts(
@@ -1976,8 +1980,7 @@ def gather_facts(
             facts = replace(facts, start_label=labels[0])
         work = getattr(item, "work", None)
         waits = background_waits(app, snapshot, work, now, mac_runs)
-        door = getattr(getattr(app.state, "injector", None), "door", None)
-        waits.extend(core_waits(door, work))
+        waits.extend(core_waits(told, work))
         if (wait := chat_waits.get(ref.work_id)) is not None:
             waits.append(work_waits.of_wake_on(wait))
         if waits:
@@ -5435,7 +5438,7 @@ async def _work_detail(
         read_s=part.began_s,
         last_action=_this_round(presses[0], card.round_started_at) if presses else None,
         standin_replies=tuple(control._query(
-            "SELECT t.id,t.status,s.status FROM standin_turns t JOIN standin_sends s"
+            "SELECT t.chat,t.status,s.status FROM standin_turns t JOIN standin_sends s"
             " ON s.previous=t.id WHERE t.work_id=? ORDER BY s.rowid DESC", (ref.work_id,)
         )) if control is not None else (),
         date_by=_date_by(state, card.date),

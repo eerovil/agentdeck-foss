@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from chat_rows import with_box
+from chat_rows import tie, with_box
 from deck_chat_guide import CALLS, GUIDE, SHAPES, guide_holds, shape_holds
 from httpx import ASGITransport, AsyncClient
 from public_copy import shipped
@@ -51,7 +51,7 @@ def _app(tmp_path, *, idle_minutes: float, deck_chat: bool = True, cwd=None):
     )
     if deck_chat:
         app.state.db.record_deck_chat_start("first-token", meta_chat.FIRST)
-        app.state.app_state.budget_db.record_session_token("first-token", KEY)
+        tie(app.state.app_state.budget_db, "first-token", KEY)
     starts, sends = [], []
     injector = app.state.injector
 
@@ -309,8 +309,8 @@ async def test_an_idle_deck_chat_starts_a_fresh_leg_of_the_same_chat(tmp_path):
     ]
     assert resets == [start["session_token"]]
     # The new leg's seam reads as a fresh start once its token resolves.
-    app.state.app_state.budget_db.record_session_token(resets[0], "claude_code:main:sid2")
-    assert app.state.app_state.chat_rollover_reasons(KEY)["claude_code:main:sid2"] == (
+    tie(app.state.app_state.budget_db, resets[0], "claude_code:main:sid2")
+    assert app.state.app_state.chat_fresh_starts(KEY)["claude_code:main:sid2"] == (
         meta_chat.IDLE_RESET
     )
 
@@ -390,7 +390,7 @@ async def test_meta_redirects_to_the_deck_chat_once_it_has_started(tmp_path):
 
         state = app.state.app_state
         app.state.db.record_deck_chat_start("first-start", meta_chat.FIRST)
-        state.budget_db.record_session_token("first-start", KEY)
+        tie(state.budget_db, "first-start", KEY)
         # The start's "Open it" link lands on the chat itself, which names it, over the
         # chat's own self-chosen title.
         state.set_generated_title(KEY, "Agent's own name", "sig", source="agent")
@@ -439,7 +439,7 @@ async def test_a_chat_moves_only_its_own_pages_to_another_chat(tmp_path):
     work = replace(state.sessions[KEY], key="claude_code:main:sid3", session_id="sid3")
     state.update_session(other)
     state.update_session(work)
-    state.budget_db.record_session_token("work-token", work.key)
+    tie(state.budget_db, "work-token", work.key)
     state.set_generated_title(other.key, "The login bug", "sig", source="agent")
 
     app.state.chat_pages = SimpleNamespace(chats=SimpleNamespace(chat=lambda _chat: None))

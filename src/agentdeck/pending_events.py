@@ -19,7 +19,7 @@ again as new ones, since the agent has forgotten them (#4618).
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
@@ -28,7 +28,6 @@ from .note_text import NOTES_HEADING as NOTES_HEADING
 from .note_text import split_notes as split_notes
 from .note_text import with_notes as with_notes
 from .note_text import without_notes as without_notes
-from .providers.delivery import delivery_participated
 
 log = logging.getLogger(__name__)
 
@@ -58,18 +57,9 @@ def refused_before_write(outcome: object) -> bool:
     """Is ``outcome`` a delivery known to have written nothing, so its notes may go back?
 
     The one rule every send path asks (#4303). An ``InjectResult`` counts when refused
-    without ``write_uncertain``; a runtime delivery answer (a mapping) when the runtime
-    answered and its own participation rule says the write never began. A refusal that
-    names a session may have written to it. Anything else —
-    an exception, an unknown shape, an uncertain or possibly started write — keeps the
-    notes claimed: at most once, as for the message itself."""
-    if isinstance(outcome, Mapping):
-        return (
-            bool(outcome.get("action"))
-            and outcome.get("action") != "uncertain"
-            and not outcome.get("accepted")
-            and not delivery_participated(outcome)
-        )
+    without ``write_uncertain``. Anything else — an exception, an unknown shape, an
+    uncertain or possibly started write — keeps the notes claimed: at most once, as for the
+    message itself."""
     accepted = getattr(outcome, "accepted", None)
     return (
         accepted is False
@@ -129,19 +119,10 @@ class PendingEvents:
         session_key: str,
         action_id: str,
         fits: Callable[[list[str]], bool],
-        *,
-        retry_only: bool = False,
     ) -> list[str]:
-        """The notes the delivery ``action_id`` to ``session_key`` carries, oldest first.
-
-        ``retry_only`` takes no new notes: only those this delivery already took, which its
-        retry must carry again, even when the retry can no longer bind to the chat."""
+        """The notes the delivery ``action_id`` to ``session_key`` carries, oldest first."""
         try:
-            chats = (
-                []
-                if retry_only
-                else [chat for chat in dict.fromkeys(self.chats_of(session_key)) if chat]
-            )
+            chats = [chat for chat in dict.fromkeys(self.chats_of(session_key)) if chat]
         except Exception:  # noqa: BLE001 - unread: the message goes out bare
             log.warning("pending events: no chat for %s", session_key, exc_info=True)
             chats = []

@@ -21,13 +21,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ... import gh_shim, github_identity, heavy_shim, mac_runner
-from ...approval_cache import LEDGER_PATH_ENV
 from ...chat_cwd import continued_chat_cwd, cwd_exists
-from ...command_artifacts import (
-    ACCOUNT_KEY_ENV,
-    CONTEXT_DIR_ENV,
-    hook_groups,
-)
+from ...command_artifacts import ACCOUNT_KEY_ENV, CONTEXT_DIR_ENV
 from ...job_scratch import point_chat_temp_files
 from ...models import (
     OPEN_QUESTIONS_PREFIX,
@@ -115,39 +110,6 @@ APP_SERVER_NOFILE = 65536
 # What a desktop session hands the user manager; no deck process may keep one (#4340).
 ASKPASS_VARIABLES = frozenset({"SSH_ASKPASS", "SUDO_ASKPASS", "GIT_ASKPASS"})
 _PROC_ROOT = Path("/proc")
-COMMAND_ARTIFACT_HOOK_VERSION_ENV = "AGENTDECK_CODEX_COMMAND_HOOK_VERSION"
-COMMAND_ARTIFACT_HOOK_VERSION = "command-result-v1"
-
-
-def _hook_handler_toml(handler: Mapping[str, Any]) -> str:
-    return (
-        f"{{ type = {json.dumps(handler['type'])}, "
-        f"command = {json.dumps(handler['command'])}, "
-        f"timeout = {int(handler['timeout'])} }}"
-    )
-
-
-def _hook_group_toml(group: Mapping[str, Any]) -> str:
-    handlers = ", ".join(_hook_handler_toml(handler) for handler in group["hooks"])
-    return f"{{ matcher = {json.dumps(group['matcher'])}, hooks = [{handlers}] }}"
-
-
-def _hook_config_overrides(states: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    # Rendered from hook_groups() rather than from one hardcoded handler, because
-    # PostToolUse now carries both the capture hook and the approval cache's
-    # observer (#1738) and a second `-c` for the same key would replace the first.
-    events = tuple(
-        f"hooks.{event}=[" + ", ".join(_hook_group_toml(group) for group in groups) + "]"
-        for event, groups in hook_groups().items()
-    )
-    if not states:
-        return events
-    state_entries = ", ".join(
-        f"{json.dumps(key)} = {{ trusted_hash = {json.dumps(value)} }}"
-        for key, value in sorted(states.items())
-    )
-    return (*events, f"hooks.state={{ {state_entries} }}")
-
 
 #: An answer the deck queued for Codex is tried again after this, doubling up to the
 #: most, and never sent once this old (#5400). Well inside the delivery fence's
@@ -567,9 +529,6 @@ class CodexAppServer:
         self._answer_tasks: dict[str, asyncio.Task] = {}
         self._backend_env_stale = False
         self._reconnect_task: asyncio.Task | None = None
-        self._artifact_hooks_trusted = False
-        self._artifact_hooks_requested = False
-        self._artifact_hook_states: dict[str, str] = {}
 
     async def start(self) -> None:
         async with self._start_lock:
@@ -593,14 +552,6 @@ class CodexAppServer:
             if self._artifact_root is not None:
                 env[CONTEXT_DIR_ENV] = str(self._artifact_root)
                 env[ACCOUNT_KEY_ENV] = self.account.key
-                if self._artifact_hooks_requested:
-                    env[COMMAND_ARTIFACT_HOOK_VERSION_ENV] = COMMAND_ARTIFACT_HOOK_VERSION
-                    # One ledger per account: a grant is already keyed to a single
-                    # thread, so sharing the file across an account's threads
-                    # cannot let one worker reuse another's approval (#1738).
-                    env[LEDGER_PATH_ENV] = str(
-                        self._artifact_root / "approval-cache" / f"{self.account.key}.json"
-                    )
             # Same caching, rate-limited `gh` the Claude workers get (#814):
             # every owned agent reads GitHub through one shared budget.
             env["PATH"] = gh_shim.worker_path(env)
@@ -634,17 +585,6 @@ class CodexAppServer:
                     raise AppServerError("the Codex service did not answer") from exc
             else:
                 await self._stop_leftover_service()
-                hook_config_args = (
-                    sum(
-                        (
-                            ("--config", value)
-                            for value in _hook_config_overrides(self._artifact_hook_states)
-                        ),
-                        (),
-                    )
-                    if self._artifact_root is not None and self._artifact_hooks_requested
-                    else ()
-                )
                 command = (
                     "codex",
                     "app-server",
@@ -658,7 +598,6 @@ class CodexAppServer:
                     APPROVALS_REVIEWER_CONFIG_OVERRIDE,
                     "--config",
                     LOGIN_SHELL_CONFIG_OVERRIDE,
-                    *hook_config_args,
                     "--stdio",
                 )
                 try:
@@ -750,17 +689,6 @@ class CodexAppServer:
             command.extend(
                 f"--setenv={name}" for name in sorted(self._service_values(env))
             )
-            hook_config_args = (
-                sum(
-                    (
-                        ("--config", value)
-                        for value in _hook_config_overrides(self._artifact_hook_states)
-                    ),
-                    (),
-                )
-                if self._artifact_root is not None and self._artifact_hooks_requested
-                else ()
-            )
             command.extend(
                 [
                     codex,
@@ -775,7 +703,6 @@ class CodexAppServer:
                     APPROVALS_REVIEWER_CONFIG_OVERRIDE,
                     "--config",
                     LOGIN_SHELL_CONFIG_OVERRIDE,
-                    *hook_config_args,
                     "--listen",
                     f"unix://{socket_path}",
                 ]
@@ -944,7 +871,6 @@ class CodexAppServer:
             if self._reconnect_task is not asyncio.current_task():
                 self._reconnect_task.cancel()
             self._reconnect_task = None
-        self._artifact_hooks_trusted = False
         process = self._process
         self._process = None
         if process is not None and process.stdin is not None:
@@ -1607,16 +1533,6 @@ class CodexAppServer:
                 self._owned.add(thread_id)
                 self._threads.setdefault(thread_id, thread)
 
-    def turns_a_restart_would_cut(self) -> int:
-        """Running turns that would not go on: all of them without the service, and a
-        web-only one in any case, as its lock is never loaded again (#4381)."""
-        return sum(
-            self.blocking_interaction(thread_id) is None
-            and (not self._persistent_backend or self._is_web_only(thread_id))
-            for thread_id in self._active_turn
-            if thread_id in self._owned
-        )
-
     def _note_turn(self, thread_id: str, turn_id: str) -> None:
         self._started_here.add(thread_id)
         self._active_turn[thread_id] = turn_id
@@ -1626,57 +1542,6 @@ class CodexAppServer:
     def _save_drained(self) -> None:
         if self._shutdown_eof and self._on_drained is not None:
             self._on_drained()
-
-    def capture_shutdown(self, on_drained: Callable[[], None] | None = None) -> None:
-        # Called from the first stop signal, before uvicorn drains requests.
-        if self._shutdown is None and not self._persistent_backend:
-            self._on_drained = on_drained
-            self._shutdown = self._active_turn.copy()
-            for request in tuple(self._interactions.values()):
-                self._shutdown.pop(request.interaction.thread_id, None)
-
-    def shutdown_turns(self) -> dict[str, str]:
-        return {
-            thread: turn
-            for thread, turn in (self._shutdown or {}).items()
-            if thread in self._owned
-            and thread not in self._starting
-            and self._stop_requested.get(thread) != turn
-            and not self.blocking_interaction(thread)
-            and not self._is_web_only(thread)
-        }
-
-    def shutdown_abort(self, thread_id: str, turn_id: str, ttl_s: float) -> bool:
-        """Only an exact, recent terminal abort counts. Never skip a torn tail."""
-        if (
-            self._persistent_backend
-            or thread_id in self._started_here
-            or thread_id in self._last_results
-            or self.blocking_interaction(thread_id)
-        ):
-            return False
-        thread = self._threads.get(thread_id, {})
-        if not self._was_started_by_agentdeck(thread):
-            return False
-        try:
-            with Path(thread["path"]).open("rb") as stream:
-                stream.seek(max(0, stream.seek(0, 2) - 4096))
-                tail = stream.read()
-            if not tail.endswith(b"\n"):
-                return False
-            event = json.loads(tail.splitlines()[-1])
-            payload = event["payload"]
-            at = datetime.fromisoformat(event["timestamp"])
-            return (
-                event["type"] == "event_msg"
-                and payload["type"] == "turn_aborted"
-                and payload["reason"] == "interrupted"
-                and payload["turn_id"] == turn_id
-                and at.tzinfo is not None
-                and 0 <= time.time() - at.timestamp() < ttl_s
-            )
-        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
-            return False
 
     @property
     def connected(self) -> bool:
@@ -2239,133 +2104,6 @@ class CodexAppServer:
         self._on_change(thread_id)
         return InjectResult(True)
 
-    async def set_command_artifacts(
-        self,
-        thread_id: str,
-        *,
-        worker_key: str,
-        session_token: str,
-        artifact_root: Path,
-        artifact_policy: dict[str, Any],
-    ) -> InjectResult:
-        """Trust only AgentDeck's process-level generated hooks before the next turn."""
-        if thread_id not in self._owned:
-            return InjectResult(False, "agentdeck does not own this Codex thread")
-        if str(artifact_policy.get("mode") or "off") == "off":
-            return InjectResult(True, session_id=thread_id)
-        if self._artifact_root is None:
-            return InjectResult(False, "command artifact storage is unavailable")
-        if artifact_root.resolve() != self._artifact_root.resolve():
-            return InjectResult(False, "command artifact storage identity changed")
-        prepared = await self._ensure_command_artifact_hooks()
-        if not prepared.accepted:
-            return prepared
-        return InjectResult(True, session_id=thread_id)
-
-    @staticmethod
-    def _expected_generated_hooks() -> frozenset[tuple[str, str]]:
-        """The (event, command) pairs AgentDeck asked Codex to generate.
-
-        Derived from ``hook_groups()`` so the handshake can never drift from what
-        was actually installed. Event names come back from Codex camel-cased.
-        """
-        return frozenset(
-            (f"{event[0].lower()}{event[1:]}", str(handler["command"]))
-            for event, groups in hook_groups().items()
-            for group in groups
-            for handler in group["hooks"]
-        )
-
-    @classmethod
-    def _generated_artifact_hooks(cls, payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        """Index the generated hooks Codex reports, keyed by event *and* command.
-
-        Keyed by both because one event now carries two distinct handlers, and
-        keying on the event alone would let one of them stand in for the other.
-        """
-        expected = cls._expected_generated_hooks()
-        found: dict[str, dict[str, Any]] = {}
-        for entry in payload.get("data", []):
-            if not isinstance(entry, dict):
-                continue
-            for hook in entry.get("hooks", []):
-                if not isinstance(hook, dict):
-                    continue
-                identity = (str(hook.get("eventName")), str(hook.get("command")))
-                if (
-                    identity in expected
-                    and hook.get("source") == "sessionFlags"
-                    and hook.get("handlerType") == "command"
-                    and hook.get("matcher") == "Bash"
-                    and hook.get("enabled") is True
-                ):
-                    found[f"{identity[0]}:{identity[1]}"] = hook
-        return found
-
-    async def _ensure_command_artifact_hooks(self) -> InjectResult:
-        if self._artifact_root is None:
-            return InjectResult(False, "command artifact storage is unavailable")
-        async with self._backend_lifecycle_lock:
-            if self._artifact_hooks_trusted:
-                return InjectResult(True)
-            if any(self.thread_status(thread_id) == "active" for thread_id in self._owned):
-                return InjectResult(
-                    False,
-                    "generated Codex capture hooks require all account threads to be idle",
-                )
-            if not self._artifact_hooks_requested:
-                self._artifact_hooks_requested = True
-                if self._process is not None and self._process.returncode is None:
-                    if self._persistent_backend:
-                        self._backend_env_stale = True
-                        if not await self._refresh_persistent_backend_if_idle():
-                            self._artifact_hooks_requested = False
-                            return InjectResult(
-                                False,
-                                "generated Codex capture hooks require all account "
-                                "threads to be idle",
-                            )
-                    else:
-                        await self.stop()
-                        await self.start()
-            await self.start()
-            hooks = self._generated_artifact_hooks(
-                await self._request("hooks/list", {"cwds": []})
-            )
-            if set(hooks) != {
-                f"{event}:{command}" for event, command in self._expected_generated_hooks()
-            }:
-                return InjectResult(False, "generated Codex capture hooks are unavailable")
-            states = {
-                str(hook["key"]): str(hook["currentHash"])
-                for hook in hooks.values()
-                if hook.get("key") and hook.get("currentHash")
-            }
-            if len(states) != len(hooks):
-                return InjectResult(False, "generated Codex capture hooks are invalid")
-            self._artifact_hook_states = states
-            if self._persistent_backend:
-                self._backend_env_stale = True
-                if not await self._refresh_persistent_backend_if_idle():
-                    return InjectResult(
-                        False,
-                        "generated Codex capture hooks require all account threads to be idle",
-                    )
-            else:
-                await self.stop()
-                await self.start()
-            trusted = self._generated_artifact_hooks(
-                await self._request("hooks/list", {"cwds": []})
-            )
-            if set(trusted) != set(hooks) or any(
-                hook.get("trustStatus") != "trusted"
-                or states.get(str(hook.get("key"))) != hook.get("currentHash")
-                for hook in trusted.values()
-            ):
-                return InjectResult(False, "generated Codex capture hooks are not trusted")
-            self._artifact_hooks_trusted = True
-            return InjectResult(True)
-
     def _thread_operation_lock(self, thread_id: str) -> asyncio.Lock:
         return self._thread_operation_locks.setdefault(thread_id, asyncio.Lock())
 
@@ -2379,7 +2117,6 @@ class CodexAppServer:
         effort_switches: int | None = None,
         wait: bool = True,
         on_started: Callable[[str], None] | None = None,
-        still_current: Callable[[], bool] | None = None,
         client_id: str | None = None,
         before_write: Callable[[], None] | None = None,
     ) -> InjectResult:
@@ -2415,8 +2152,6 @@ class CodexAppServer:
                 or effort_switches >= self._effort_switches[thread_id]
             ):
                 params["effort"] = effort
-            if still_current is not None and not still_current():
-                return InjectResult(False, "shutdown turn superseded")
             self._opened_with[thread_id] = client_id
             if client_id is not None:
                 params["clientUserMessageId"] = client_id
@@ -2500,18 +2235,15 @@ class CodexAppServer:
         *,
         images: list[Path] | None = None,
         effort: str | None = None,
-        maintain_context: bool = False,
-        after_maintenance: Callable[[str, str | None], None] | None = None,
         before_start: Callable[[], None] | None = None,
         on_started: Callable[[str], None] | None = None,
         require_idle: bool = False,
-        still_current: Callable[[], bool] | None = None,
     ) -> InjectResult:
         """Send a message: into the running turn, or as a turn of its own.
 
         The agent reads a steered message at its next step instead of after its whole
-        answer, and a burst together (#6026). A message that sets the effort, compacts
-        first or meets a turn being stopped waits for this one to end.
+        answer, and a burst together (#6026). A message that sets the effort
+        or meets a turn being stopped waits for this one to end.
         """
         await self.start()
         if self._is_web_only(thread_id):
@@ -2524,7 +2256,7 @@ class CodexAppServer:
                     return InjectResult(False, "active_turn")
                 refused = False
                 stopping = self._stop_requested.get(thread_id) == active
-                if effort is None and not maintain_context and not stopping:
+                if effort is None and not stopping:
                     if before_start is not None:
                         before_start()
                         before_start = None
@@ -2542,13 +2274,6 @@ class CodexAppServer:
                         if not refused:
                             raise
                         return InjectResult(False, str(exc))  # nothing was written
-            if maintain_context:
-                maintained = await self._compact_unlocked(thread_id)
-                if after_maintenance is not None:
-                    after_maintenance(
-                        "succeeded" if maintained.accepted else "failed",
-                        maintained.reason,
-                    )
             if before_start is not None:
                 before_start()
             # The message is sent once turn/start is accepted. Do not make the web
@@ -2560,7 +2285,6 @@ class CodexAppServer:
                 effort=effort,
                 effort_switches=effort_switches,
                 wait=False,
-                still_current=still_current,
                 on_started=on_started,
             )
 
@@ -2842,11 +2566,6 @@ class CodexAppServer:
         if pending is not None:
             self._send_pending_answer(thread_id, pending)
         return InjectResult(True)
-
-    def resume_answers(self) -> None:
-        """Send again every answer a stopped runtime left pending (#5400)."""
-        for thread_id, entry in self._open_questions.pending():
-            self._send_pending_answer(thread_id, entry)
 
     async def cancel_answers(self) -> None:
         """Stop the answer sends; each stays pending on disk for ``resume_answers``.

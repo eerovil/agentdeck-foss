@@ -26,15 +26,14 @@ from uvicorn.logging import AccessFormatter
 
 from agentdeck import shutdown, web_idle, web_supervisor, web_worker
 from agentdeck.app import hold_templates
+from agentdeck.config import AppConfig
 from agentdeck.error_reporting import redact
 
 # What the code allows an old worker: its graceful window, which the test's open SSE stream
-# always uses up, then a delivery drain in app teardown, then some room. Ten seconds left five
+# always uses up, then half a minute for app teardown, then some room. Ten seconds left five
 # for teardown, less than the code permits, and failed one nightly (#4160). A worker that never
 # exits still fails here, and requests are checked for the whole wait.
-_OLD_WORKER_EXIT_S = (
-    web_worker._GRACEFUL_SHUTDOWN_TIMEOUT_S + shutdown.DELIVERY_DRAIN_TIMEOUT_S + 10
-)
+_OLD_WORKER_EXIT_S = web_worker._GRACEFUL_SHUTDOWN_TIMEOUT_S + 40
 
 
 def _unused_port() -> int:
@@ -572,7 +571,8 @@ def in_process_workers(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(web_worker, "initialize_error_reporting", lambda _name: None)
     monkeypatch.setattr(web_worker, "check_at_start", lambda _name: None)
     monkeypatch.setattr(web_worker, "config_path", lambda: None)
-    monkeypatch.setattr(web_worker, "load_config", lambda _path: None)
+    monkeypatch.setattr(web_worker, "load_config", lambda _path: AppConfig())
+    monkeypatch.setattr(web_worker, "ready", lambda _database: None)
     monkeypatch.setattr(web_worker, "create_app", lambda _config, *_part: app)
     record_factory = logging.getLogRecordFactory()
     yield app
@@ -920,11 +920,8 @@ async def test_the_worker_stays_up_while_the_runtime_still_holds_work() -> None:
 @pytest.mark.parametrize(
     ("payload", "busy"),
     [
-        ({"active": True, "live_worker_processes": 0, "unfinished_jobs": 0}, True),
-        ({"active": False, "live_worker_processes": 1, "unfinished_jobs": 0}, True),
-        ({"active": False, "live_worker_processes": 0, "unfinished_jobs": 1}, True),
-        ({"active": False, "live_worker_processes": 0, "unfinished_jobs": 0}, False),
-        ({"active": False, "active_turns": {"codex": 0}}, False),
+        ({"unfinished_jobs": 1}, True),
+        ({"unfinished_jobs": 0}, False),
     ],
 )
 async def test_runtime_activity_decides_whether_stopping_would_lose_work(

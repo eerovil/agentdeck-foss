@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 from test_chat_table import ACCOUNT, DONE, A, B, Deck, following, user
 
-from agentdeck.chat_door import _new_table, drawn
+from agentdeck.chat_door import drawn
 from agentdeck.chat_state import Why, Word
 from agentdeck.chat_table import ChatTable
 from agentdeck.chats import Kind
@@ -91,8 +91,7 @@ def config(deck):
     return SimpleNamespace(history=SimpleNamespace(db_path=str(deck.database)), accounts=[])
 
 
-def test_without_the_new_core_its_records_change_no_answer(deck):
-    """Also those it left behind when the choice went back to today's."""
+def test_a_table_that_does_not_ask_the_core_is_not_moved_by_its_records(deck):
     quiet = deck.chat(A, user("go"), ago=11)
     works = deck.chat(B, user("go"), ago=2)
     deck.look()
@@ -106,14 +105,6 @@ def test_without_the_new_core_its_records_change_no_answer(deck):
     deck.runs(works, B)
     assert deck.moved(marks) == set()
     assert (deck.state(quiet), deck.state(works)) == before
-
-    for mode, asked in ((None, False), (records.OLD, False), (records.NEW, True)):
-        if mode:
-            deck.runner.save(records.choose_mode(mode))
-        table = _new_table(config(deck))
-        assert (table._core is not None) is asked
-        table.close()
-
 
 def test_a_silent_tool_goes_on_for_as_long_as_the_core_says_so(deck):
     a = deck.chat(A, user("go"), ago=30)

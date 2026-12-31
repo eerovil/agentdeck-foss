@@ -1,23 +1,19 @@
-"""Web-process facade over the runtime service's deck-owned Claude workers.
+"""What the web knows and asks of one account's deck-owned Claude chats.
 
-The worker *processes* live in the long-lived runtime service; this client
-reaches them over the same Unix socket the Codex runtime client uses. It keeps
-a session-id → worker-key map (refreshed from the worker snapshot) so the
-provider can light up inject/steer/interrupt for the sessions the deck owns.
+Their processes live in the runner. ``CoreClient`` (web/core_page.py) keeps the map of
+sessions here current from what the runner saved, so the provider can light up
+inject/steer/interrupt for the sessions the deck owns.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 
 import httpx
 
-from ... import runtime_feed
 from ...models import (
-    SNAPSHOT_CAPABILITIES_KEY,
     SNAPSHOT_KEEP_WARM_V1,
     SNAPSHOT_VOICE_DENY_V1,
     Account,
@@ -26,26 +22,17 @@ from ...models import (
     open_questions_id,
 )
 from ..runtime_socket_client import RuntimeSocketClient
-from ..session_roles import SESSION_ROLES, SessionRole
+from ..session_roles import SessionRole
 
 log = logging.getLogger(__name__)
 
-# How often a turn wait re-reads the snapshot when the runtime cannot say it moved (#2865).
-TURN_POLL_S = 0.2
 # A voice-mode wake waits at most this long for the runtime (#4360): the launch it
 # asks for goes on there either way, and nothing waits on the answer.
 WAKE_TIMEOUT_S = 10.0
 
 
 class ClaudeWorkerClient(RuntimeSocketClient):
-    _runtime_label = "claude worker runtime"
-    # Why a chat cannot be rolled back, while its program does not offer it.
-    NO_REWIND = "The deck's runtime is too old to roll chats back; it needs a restart."
-    # How long the runtime may stay continuously unreachable during a turn wait
-    # before the wait gives up. A long delegation polls thousands of times, so a
-    # single dropped connection must not be mistaken for a failed turn.
-    RUNTIME_UNREACHABLE_GRACE_S = 30.0
-    _RETRY_INTERVAL_S = 1.0
+    _runtime_label = "the Claude runner"
 
     def __init__(
         self,
@@ -56,131 +43,20 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         super().__init__(account, transport=transport)
-        # The change feed rides the runtime socket; a client given its own transport
-        # (a test's in-process runtime) has none and waits on the old cadence.
-        self._use_feed = transport is None
         self._on_change = on_change or (lambda *_: None)
         self._on_session_token = on_session_token or (lambda _token, _session_id: None)
         # session_id -> worker snapshot fields used by provider capabilities.
         self._owned: dict[str, dict] = {}
         # Live workers in the last snapshot, one still waiting for its session id included.
         self._live_workers = 0
-        # Which cut-off chats the runtime still owes a revival (#3008); None from a runtime
-        # that does not say, which promises none.
-        self._revival: dict | None = None
-        # The exact bytes the owned map was last built from. The watcher re-reads
-        # this snapshot every second forever, and it is byte-identical whenever no
-        # worker moved — a quarter of a megabyte across two accounts here. Parsing
-        # it only to discover the map did not change is pure waste, so the bytes
-        # are compared first (#1362). Cleared whenever the runtime goes away, so a
-        # reconnect always re-ingests rather than trusting a pre-restart body.
-        self._snapshot: bytes | None = None
         self._capabilities: frozenset[str] = frozenset()
         self.available = False
-        # True while the last read failed without an answer — the runtime socket is
-        # down, as while it restarts. An answer that refuses (workers switched off,
-        # unknown account) clears it, so only a reachable-again runtime is offered
-        # in the new-chat forms while unavailable (#2975).
-        self.unreachable = False
-        # Whether the last read got a real answer: the snapshot, or a deliberate refusal
-        # (workers off, unknown account). No socket or a 5xx is not one (#3487).
+        # Whether the chats were read at all since this process started (#3487).
         self.answered = False
 
     @property
     def _base(self) -> str:
         return f"/claude/accounts/{self.account.label}"
-
-    async def probe(self) -> bool:
-        """Return True iff the runtime serves Claude workers for this account
-        (workers enabled + account known); populates the owned map on success."""
-        try:
-            response = await self._client().get(f"{self._base}/workers")
-        except httpx.HTTPError:
-            self.unreachable = True
-            self._snapshot = None
-            if self.available:
-                self.available = False
-                self._on_change()
-            return False
-        self.unreachable = False
-        self.answered = response.status_code < 500
-        available = response.status_code == 200
-        changed = available != self.available
-        self.available = available
-        if self.available:
-            self._ingest(response.json())
-            self._snapshot = response.content
-        else:
-            self._snapshot = None
-        if changed:
-            self._on_change()
-        return self.available
-
-    async def refresh(self) -> bool:
-        """Re-read the worker snapshot; return True if the owned map changed."""
-        try:
-            response = await self._client().get(f"{self._base}/workers")
-            response.raise_for_status()
-        except httpx.HTTPError as exc:
-            self.unreachable = not isinstance(exc, httpx.HTTPStatusError)
-            self.answered = (
-                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500
-            )
-            self._snapshot = None
-            if self.available:
-                self.available = False
-                self._on_change()
-            return False
-        self.unreachable = False
-        self.answered = True
-        availability_changed = not self.available
-        self.available = True
-        body = response.content
-        # Ingesting bytes identical to the last ingested ones can only rebuild
-        # the map already held and re-bind tokens already bound, both of which
-        # are no-ops. Skipping the decode is therefore the same answer (#1362).
-        if body == self._snapshot and not availability_changed:
-            return False
-        changed = self._ingest(response.json())
-        self._snapshot = body
-        if availability_changed:
-            self._on_change()
-        return changed or availability_changed
-
-    def _ingest(self, data: object) -> bool:
-        owned: dict[str, dict] = {}
-        live_workers = 0
-        workers = data.get("workers", {}) if isinstance(data, dict) else {}
-        raw_capabilities = (
-            data.get(SNAPSHOT_CAPABILITIES_KEY, []) if isinstance(data, dict) else []
-        )
-        capabilities = frozenset(
-            value for value in raw_capabilities if isinstance(value, str)
-        )
-        if isinstance(workers, dict):
-            for key, worker in workers.items():
-                if not isinstance(worker, dict):
-                    continue
-                live_workers += bool(worker.get("live"))
-                session_id = worker.get("session_id")
-                if isinstance(session_id, str):
-                    session_token = worker.get("session_token")
-                    if isinstance(session_token, str) and session_token:
-                        self._on_session_token(session_token, session_id)
-                    owned[session_id] = _entry(key, worker)
-        revival = data.get("revival") if isinstance(data, dict) else None
-        changed = (
-            owned != self._owned
-            or capabilities != self._capabilities
-            or revival != self._revival
-        )
-        self._owned = owned
-        self._live_workers = live_workers
-        self._capabilities = capabilities
-        self._revival = revival if isinstance(revival, dict) else None
-        if changed:
-            self._on_change()
-        return changed
 
     def owns(self, session_id: str) -> bool:
         return session_id in self._owned
@@ -244,12 +120,10 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         return self._live_workers
 
     def turn_cut_off(self, session_id: str) -> bool:
-        """The chat's process is gone with a turn still owed: a runtime death cut it off.
+        """The chat's process is gone with a turn still owed: something cut it off.
 
-        The same reading revival makes from the durable marker (``revival._survivor``):
-        a turn opened and never answered, not ended on purpose since (#3008). Until the
-        revival brings it back, or when the revival is refused, the chat has not ended
-        its turn; nothing it did can be judged as an ending.
+        A turn opened and never answered, not ended on purpose since (#3008). The chat has
+        not ended its turn; nothing it did can be judged as an ending.
         """
         entry = self._owned.get(session_id)
         if not entry or entry["live"] or entry["turn_open_at"] <= 0.0:
@@ -260,41 +134,17 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         )
 
     def turn_cut_off_at(self, session_id: str) -> float:
-        """When the cut-off turn was last fed, the stamp revival's own staleness window runs
-        from (``revival._survivor``); ``0.0`` when the chat is not cut off (#3008)."""
+        """When the cut-off turn was last fed; ``0.0`` when the chat is not cut off (#3008)."""
         if not self.turn_cut_off(session_id):
             return 0.0
         entry = self._owned[session_id]
         return max(entry["turn_open_at"], entry["last_delivery_at"])
-
-    def revival_due(self, session_id: str) -> bool:
-        """Will the runtime still revive this cut-off chat by itself (#3008)?
-
-        Only at its own boot: every cut-off chat until that boot's scan has run, then only
-        the ones a full account turned away, which it keeps trying. A worker that died on its
-        own while the runtime stayed up, or one the loop guard stopped, is owed nothing.
-        """
-        if not self.turn_cut_off(session_id) or self._revival is None:
-            return False
-        if not self._revival.get("scanned"):
-            return True
-        due = self._revival.get("due")
-        return isinstance(due, list) and f"{self.account.key}:{session_id}" in due
 
     def role(self, session_id: str) -> str | None:
         """The role this chat's worker was started with, or None."""
         entry = self._owned.get(session_id)
         role = entry.get("role") if entry else None
         return role if isinstance(role, str) and role else None
-
-    def told_role(self, session_id: str) -> str | None:
-        """The role whose rules this chat gets, as its next start would settle it; None for
-        a chat this account does not own or whose record names an unknown role."""
-        entry = self._owned.get(session_id)
-        if not entry:
-            return None
-        role = entry.get("role") or ("delegated" if entry.get("delegated") else "primary")
-        return role if role in SESSION_ROLES else None
 
     def exit_reason(self, session_id: str) -> str:
         """Why this chat's worker process last died, or "" when unremarkable."""
@@ -368,7 +218,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         if past_cap:
             # A runtime from before #5598 ignores it and keeps the role's own rule.
             payload["past_cap"] = True
-        return await self._post("deliver", payload, fence="delivery_id")
+        return await self._post("deliver", payload)
 
     async def send(
         self,
@@ -470,11 +320,9 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         return asked
 
     def forget_interaction(self, session_id: str, question_ids: Iterable[str]) -> None:
-        """Take an answer held for the runtime out of the copy kept here (#4106).
+        """Take an answer held for the runner out of the copy kept here (#4106).
 
-        The other open questions stay, under the id the runtime would give them. The
-        snapshot bytes go too, so the runtime's next read replaces this copy even if it
-        says exactly what the last one said.
+        The other open questions stay, under the id the runner would give them.
         """
         entry = self._owned.get(session_id)
         if not entry:
@@ -486,7 +334,6 @@ class ClaudeWorkerClient(RuntimeSocketClient):
             entry["open_questions"] = _without_questions(
                 entry.get("open_questions"), set(question_ids)
             )
-        self._snapshot = None
         self._on_change()
 
     async def prepare_spare(
@@ -557,32 +404,9 @@ class ClaudeWorkerClient(RuntimeSocketClient):
             return ""
         return state if isinstance(state, str) else ""
 
-    async def interrupt(self, session_id: str) -> InjectResult:
-        key = self._key_for(session_id)
-        if key is None:
-            return InjectResult(False, "this session is not a deck-owned worker")
-        return await self._post("interrupt", {"key": key})
-
     async def interrupt_key(self, key: str) -> InjectResult:
         """Interrupt the worker started under ``key``, before its session id is known."""
         return await self._post("interrupt", {"key": key})
-
-    async def rewind(
-        self,
-        session_id: str,
-        at: str,
-        *,
-        chat_keys: Iterable[str] = (),
-        since: float | None = None,
-    ) -> InjectResult:
-        """Roll the chat back so its next turn continues from line ``at`` (#3474), and
-        cancel quietly the jobs ``chat_keys`` submitted from ``since`` on."""
-        key = self._key_for(session_id)
-        if key is None:
-            return InjectResult(False, "this session is not a deck-owned worker")
-        return await self._post(
-            "rewind", {"key": key, "at": at, "session_keys": list(chat_keys), "since": since}
-        )
 
     def bypass_permissions_on(self, session_id: str) -> bool:
         entry = self._owned.get(session_id)
@@ -620,76 +444,6 @@ class ClaudeWorkerClient(RuntimeSocketClient):
                 "decision": decision,
             },
         )
-
-    async def wait_for_turn(self, session_id: str, *, timeout_s: float) -> InjectResult:
-        """Wait until the owned worker's current turn finishes or exits.
-
-        A poll error is not evidence that the turn failed. This loop polls the
-        runtime for the whole of a delegation's lifetime, so over a long turn a
-        single dropped keep-alive is close to certain; failing on the first one
-        reported healthy, still-running work as a failed delegation. Tolerate
-        errors for ``RUNTIME_UNREACHABLE_GRACE_S`` of *continuous* failure --
-        long enough to ride out a blip, short enough that a genuinely dead
-        runtime still surfaces quickly -- and reset the moment a poll succeeds.
-
-        Between reads it waits for the runtime's change feed to say this account's
-        workers moved (#2865), not 0.2 s; subscribed before the first read, so a turn
-        ending during that read is still seen.
-        """
-        if not self._use_feed:
-            return await self._wait_for_turn(session_id, timeout_s, None)
-        item = runtime_feed.workers_item(self.account.provider_id, self.account.label)
-        with runtime_feed.shared().subscribe(item) as changes:
-            return await self._wait_for_turn(session_id, timeout_s, changes)
-
-    async def _wait_for_turn(
-        self,
-        session_id: str,
-        timeout_s: float,
-        changes: runtime_feed.FeedSubscription | None,
-    ) -> InjectResult:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_s
-        unreachable_since: float | None = None
-        while True:
-            try:
-                response = await self._client().get(f"{self._base}/workers")
-                response.raise_for_status()
-            except httpx.HTTPError as exc:
-                now = loop.time()
-                if unreachable_since is None:
-                    unreachable_since = now
-                    log.warning(
-                        "claude worker runtime poll failed for %s, retrying: %s",
-                        session_id,
-                        exc,
-                    )
-                if now - unreachable_since >= self.RUNTIME_UNREACHABLE_GRACE_S:
-                    return InjectResult(
-                        False, f"claude worker runtime unavailable: {exc}"
-                    )
-                remaining = deadline - now
-                if remaining <= 0:
-                    return InjectResult(
-                        False, "Claude turn timed out", session_id=session_id
-                    )
-                await asyncio.sleep(min(self._RETRY_INTERVAL_S, remaining))
-                continue
-            unreachable_since = None
-            self._ingest(response.json())
-            entry = self._owned.get(session_id)
-            if entry is None:
-                return InjectResult(False, "claude worker session is no longer registered")
-            if not entry["turn_active"]:
-                return InjectResult(True, session_id=session_id)
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return InjectResult(False, "Claude turn timed out", session_id=session_id)
-            if changes is None:
-                await asyncio.sleep(min(TURN_POLL_S, remaining))
-            else:
-                await changes.wait(TURN_POLL_S, timeout=remaining)
-
 
 def _without_questions(box: object, closed: set[str]) -> dict | None:
     """A chat's open-questions box without ``closed``, or None when none are left."""

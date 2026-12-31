@@ -2,14 +2,12 @@
 
 import json
 import logging
-import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 from told_texts import SHELF, told
 
-from agentdeck.db import Db
 from agentdeck.models import Account
 from agentdeck.providers.base import ForkFrom
 from agentdeck.providers.codex.appserver import AppServerError, CodexAppServer
@@ -19,7 +17,6 @@ from agentdeck.providers.session_roles import (
     relocation_notice,
     wrap_session_guide,
 )
-from agentdeck.rule_shelf import Shelf
 from agentdeck.rule_text import start_block
 
 TOKEN = "0123456789abcdef0123456789abcdef"
@@ -205,49 +202,3 @@ async def test_an_unreadable_identity_sends_the_turn_and_logs_no_token(tmp_path,
         assert await _turn(server, calls, "go on") == "go on"
     assert "developerInstructions" not in calls[0][1]
     assert THREAD in caplog.text and TOKEN not in caplog.text
-
-
-async def test_an_epic_moved_to_codex_is_resumed_with_the_new_chats_token(tmp_path, monkeypatch):
-    """The runtime reads the identity of the Codex leg, not the Claude chat it continues."""
-    from agentdeck import runtime as runtime_module
-
-    made = {}
-
-    class Client:
-        def __init__(self, account, **kwargs):
-            self.account = account
-            made.update(kwargs)
-
-        async def start(self):
-            pass
-
-        def resume_answers(self):
-            pass
-
-    monkeypatch.setattr(runtime_module, "CodexAppServer", Client)
-    db = Db(tmp_path / "deck.db")
-    db.record_session_token("claude-token", "claude_code:main:source")
-    db.record_session_token(TOKEN, f"codex:codex:{THREAD}")
-    db.record_session_token("bound-later", f"codex:codex:{THREAD}")
-    db.set_session_role(f"codex:codex:{THREAD}", "work")
-    runtime = runtime_module.CodexRuntime.__new__(runtime_module.CodexRuntime)
-    runtime.accounts = {"codex": Account("codex:codex", "codex", "codex", tmp_path)}
-    runtime.clients = {}
-    runtime._budget_db = db
-    runtime._base_url = runtime._backend_scope = ""
-    runtime._usage_cache_dir = tmp_path / "usage"
-    runtime._persistent_backend = False
-    runtime._shelf = Shelf(tmp_path / "deck.rules")
-    runtime._artifact_root = runtime._open_questions_root = tmp_path
-    runtime._unload_task = object()
-    await runtime.start()
-
-    assert made["identity"](THREAD) == (TOKEN, "work")
-    assert made["shelf"] is runtime._shelf, "its chats are told the rules they lack (#6675)"
-    assert made["identity"]("unknown") == (None, None)
-    # A role that cannot be read is not "no role", which would read as a primary chat.
-    with db._lock, db._conn:
-        db._conn.execute("DROP TABLE session_roles")
-    with pytest.raises(sqlite3.Error):
-        made["identity"](THREAD)
-    db.close()

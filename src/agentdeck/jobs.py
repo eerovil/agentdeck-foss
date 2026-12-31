@@ -67,7 +67,6 @@ from pathlib import Path
 from typing import Any
 
 from . import deck_notices, gh_shim, github_identity, job_durations, pid_watch, worker_limits
-from .context_delivery import RE_DECIDED_REFUSALS
 from .flaky_quarantine import Quarantine
 from .host_slots import (
     HEAVY_SLOT_HELD_ENV,
@@ -504,16 +503,6 @@ NOTIFY_RETRY_S = 60.0
 # retried forever and can never be pruned. Generous enough to cover a runtime
 # restart plus an evicted worker being revived.
 NOTIFY_GIVE_UP_S = 3600.0
-# The deadline above only judges refusals about the *chat*. A refusal that
-# describes the host at the moment of asking -- every worker slot taken, above
-# all -- says nothing about whether the chat can be reached, and waking an idle
-# chat needs a free slot: a busy deck can refuse `at_capacity` for hours on end
-# (#1560 watched four). Spending the deadline on that throws away a finished
-# suite's result and leaves the chat waiting for a message that will now never
-# come (#1610). So those refusals get their own, far longer ceiling, which
-# exists only so a row cannot be retried for the life of the runtime -- the leak
-# #1299 closed.
-NOTIFY_HOST_BUSY_GIVE_UP_S = 24 * 3600.0
 # Environment the child must not inherit: it would make a test suite act as the
 # chat that submitted it, and several tests assert these are absent from a spawn.
 _STRIPPED_ENV = ("AGENTDECK_SESSION_KEY", "AGENTDECK_URL", PUBLIC_URL_ENV, JOB_SCRATCH_ENV)
@@ -556,11 +545,9 @@ class Job:
     exit_code: int | None = None
     note: str = ""
     notified: bool = False
-    # A stopwatch for how long this completion has been refused for reasons
-    # about the *chat* rather than about the host (#1610): seconds already on the
-    # clock, and when it was last running -- `None` while it is paused, which is
-    # what a host-state refusal does to it. Durable, because the deadline they
-    # measure has to survive the runtime restart it exists to outlast.
+    # A stopwatch for how long the chat has refused this completion: seconds already on the
+    # clock, and when it was last read. Durable, because the deadline it measures has to
+    # survive a restart of the runtime (#1610).
     chat_refused_for: float = 0.0
     chat_refused_at: float | None = None
     # What the job is for, and which Work/Run it is evidence for (#2154). Only ``verification``
@@ -818,7 +805,6 @@ class JobQueue:
         poll_s: float = 1.0,
         notify_retry_s: float = NOTIFY_RETRY_S,
         notify_give_up_s: float = NOTIFY_GIVE_UP_S,
-        notify_host_busy_give_up_s: float = NOTIFY_HOST_BUSY_GIVE_UP_S,
         notify_progress: ProgressNotifier | None = None,
         progress_interval_s: float = PROGRESS_INTERVAL_S,
         kill_grace_s: float = KILL_GRACE_S,
@@ -882,7 +868,6 @@ class JobQueue:
         self._poll_s = poll_s
         self._notify_retry_s = notify_retry_s
         self._notify_give_up_s = notify_give_up_s
-        self._notify_host_busy_give_up_s = notify_host_busy_give_up_s
         self._clock = clock
         self._jobs: dict[str, Job] = {}
         self._running: dict[str, _Running] = {}
@@ -2645,11 +2630,7 @@ class JobQueue:
                         return
             outcome = _notify_outcome(await self._notify(current, message))
             if not outcome.delivered:
-                self._defer_or_give_up(
-                    job.id,
-                    outcome.reason or "the chat did not accept it",
-                    host_busy=outcome.reason in RE_DECIDED_REFUSALS,
-                )
+                self._defer_or_give_up(job.id, outcome.reason or "the chat did not accept it")
                 return
             current = self._jobs.get(job.id)
             if current is not None and not current.notified:
@@ -2658,7 +2639,7 @@ class JobQueue:
             self._notify_after.pop(job.id, None)
         except Exception:  # noqa: BLE001 -- a refusing chat must not break the queue
             log.exception("jobs: could not tell %s about job %s", job.session_key, job.id)
-            self._defer_or_give_up(job.id, "the delivery raised", host_busy=False)
+            self._defer_or_give_up(job.id, "the delivery raised")
         finally:
             self._announcing.discard(job.id)
 
@@ -2774,7 +2755,7 @@ class JobQueue:
         except Exception:  # noqa: BLE001 - a note lost is the silence of before
             log.warning("jobs: could not keep a note for job %s", job.id, exc_info=True)
 
-    def _defer_or_give_up(self, job_id: str, why: str, *, host_busy: bool) -> None:
+    def _defer_or_give_up(self, job_id: str, why: str) -> None:
         """Retry a refused completion for a while, then stop for good.
 
         A refusal does not say whether it is transient. "That worker is
@@ -2792,61 +2773,22 @@ class JobQueue:
         an evicted worker being revived — and then mark it notified with the
         reason. Notified here means "done trying", not "the chat read it": the
         job's own state and log still say what happened, and the row prunes.
-
-        ``host_busy`` names the one refusal that deadline must not judge
-        (#1610). A chat with no live worker is woken by starting one, and
-        starting one needs a free slot, so a full pool refuses ``at_capacity``
-        however reachable the chat is. An hour of that is an ordinary busy
-        afternoon; spending the deadline on it throws away a finished suite's
-        result and leaves the chat waiting for a message that will now never
-        come. Those refusals answer to ``NOTIFY_HOST_BUSY_GIVE_UP_S`` instead,
-        which is a backstop against an immortal row rather than a verdict on
-        whether the chat still exists.
         """
         job = self._jobs.get(job_id)
         if job is None:
             return
         now = self._clock()
         age = now - (job.finished_at or job.submitted_at)
-        if host_busy:
-            # Measured from the job, because this one is only a backstop against a
-            # row outliving the runtime.
-            spent = age >= self._notify_host_busy_give_up_s
-            # ...and it pauses the chat's stopwatch, so the hours a full pool can
-            # last are not later counted as time spent failing to reach the chat.
-            # Pausing banks the interval the clock was running rather than
-            # dropping it: the chat really was being refused for that stretch,
-            # and forgetting it would hand the chat a fresh budget every time the
-            # host got busy.
-            if job.chat_refused_at is not None:
-                self._jobs[job_id] = replace(
-                    job,
-                    chat_refused_for=job.chat_refused_for + (now - job.chat_refused_at),
-                    chat_refused_at=None,
-                )
-                self._save()
-        else:
-            # The chat's budget counts only the time between consecutive refusals
-            # that were actually about the chat. Anything simpler hands the busy
-            # host the very budget this split exists to protect: measured from
-            # the job, five hours of `at_capacity` leave the first chat-scoped
-            # refusal already past the deadline; measured from a fixed start, an
-            # hour of `at_capacity` in the middle does the same. Neither hour
-            # carries one word about whether the chat is reachable.
-            #
-            # The stopwatch lives on the row rather than in memory, because a
-            # restart reloads the row: held in memory it would hand every restart
-            # a fresh full deadline, and on a host that redeploys through the day
-            # a chat that is gone for good would never age out. That is #1299's
-            # leak, and it must not come back through this door.
-            elapsed = job.chat_refused_for
-            if job.chat_refused_at is not None:
-                elapsed += now - job.chat_refused_at
-            self._jobs[job_id] = replace(
-                job, chat_refused_for=elapsed, chat_refused_at=now
-            )
-            self._save()
-            spent = elapsed >= self._notify_give_up_s
+        # The stopwatch lives on the row rather than in memory, because a restart reloads
+        # the row: held in memory it would hand every restart a fresh full deadline, and on
+        # a host that redeploys through the day a chat that is gone for good would never age
+        # out. That is #1299's leak, and it must not come back through this door.
+        elapsed = job.chat_refused_for
+        if job.chat_refused_at is not None:
+            elapsed += now - job.chat_refused_at
+        self._jobs[job_id] = replace(job, chat_refused_for=elapsed, chat_refused_at=now)
+        self._save()
+        spent = elapsed >= self._notify_give_up_s
         if not spent:
             log.info("jobs: completion delivery for %s is still pending", job_id)
             self._notify_after[job_id] = now + self._notify_retry_s
@@ -2858,16 +2800,11 @@ class JobQueue:
             age,
             why,
         )
-        lost = (
-            "the host never had room to wake its chat"
-            if host_busy
-            else "its chat was never reachable"
-        )
         self._jobs[job_id] = replace(
             job,
             notified=True,
             note=(f"{job.note}; " if job.note else "")
-            + f"{lost}, so this completion was not delivered ({why})",
+            + f"its chat was never reachable, so this completion was not delivered ({why})",
         )
         self._notify_after.pop(job_id, None)
         self._save()

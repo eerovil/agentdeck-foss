@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
 import pytest
 from chat_rows import with_box
@@ -65,31 +64,6 @@ def _scanned(app, session_id: str, cwd=None) -> str:
         )
     )
     return key
-
-
-def test_the_new_chat_form_keeps_an_account_whose_runtime_is_restarting(tmp_path, monkeypatch):
-    from fastapi.testclient import TestClient
-
-    from agentdeck.providers import PROVIDERS
-
-    app = _app(tmp_path, monkeypatch)
-    provider = PROVIDERS["claude_code"]
-    worker = SimpleNamespace(unreachable=True, available=False)
-    monkeypatch.setitem(provider._workers, ACCOUNT, worker)
-    monkeypatch.setattr(provider, "can_start_session", lambda account: False)
-    client = TestClient(app)
-
-    form = client.get("/chats").text.split('class="new-chat"', 1)[1].split("</details>", 1)[0]
-    assert f'value="{ACCOUNT}"' in form
-
-    response = client.post(
-        "/sessions/new",
-        data={"account_key": ACCOUNT, "cwd": str(tmp_path), "message": "hello"},
-        headers={"origin": "http://testserver"},
-    )
-    assert response.status_code == 422
-    assert "try again in a minute" in response.text
-
 
 
 def _parts(app, *numbers, epic="OPEN", fresh=True, read=True):

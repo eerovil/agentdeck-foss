@@ -86,6 +86,7 @@ from agentdeck.deck_notices import without_routine  # noqa: E402
 from agentdeck.models import IssueRef  # noqa: E402
 from agentdeck.note_text import split_notes, without_notes  # noqa: E402
 from agentdeck.rule_text import without_rules  # noqa: E402
+from agentdeck.usage_split import reviewed_work  # noqa: E402
 
 ACCOUNTS = {"main": ("~/.claude", 1), "alt": ("~/.claude2", 2)}
 DB = "~/.local/share/agentdeck/agentdeck.db"
@@ -263,24 +264,12 @@ SHELL_KINDS = (
 )
 
 
-REVIEWED_WORK = re.compile(
-    r"^You are AgentDeck's \w+ (?:fallback )?reviewer\..{0,400}?"
-    r"(?:for the Work|asks for a review of|review the design of the Work)"
-    r" ([\w.-]+/[\w.-]+#\d+)",
-    re.S,
-)
 # A chat continued from another (an account move, a handoff, the cold-chat bar) names the
 # earlier one by its key in a link or a ``chat-read`` command; a written handoff names only
 # its issue.
 CONTINUED = re.compile(r"Continue the work from")
 EARLIER_CHAT = re.compile(r"\b[a-z_]+:[\w.-]+:([0-9a-f]{8}-[0-9a-f-]{27})\b")
 ISSUE_REF = re.compile(r"\b([\w.-]+/[\w.-]+#\d+)\b")
-
-
-def reviewed_work(text: str) -> str:
-    """The Work a reviewer's brief names, lowercased, or "" for any other message."""
-    found = REVIEWED_WORK.match(text)
-    return found.group(1).lower() if found else ""
 
 
 def prompt_work(text: str) -> str:

@@ -272,7 +272,6 @@ class Collector:
                         sessions = await self._full_scan(provider, account)
                     else:
                         await self._merge_changed(provider, account, sessions)
-                await self._record_context_observations(provider, account, sessions)
                 scan_ok = True
                 self._initial_scan_successes.add(account.key)
                 self._settle_delegated_work()
@@ -318,34 +317,6 @@ class Collector:
                     account.key in self._force_full_scans or not pending_changes
                 )
                 self._force_full_scans.discard(account.key)
-
-    async def _record_context_observations(
-        self,
-        provider: SessionProvider,
-        account: Account,
-        sessions: list[Session],
-    ) -> None:
-        """Persist current exact-leg readings only while maintenance is enforced."""
-        if (
-            self.config.context_management.mode != "enforce"
-            or not self.state.session_scan_is_current(account.key)
-        ):
-            return
-        observe = getattr(provider, "context_observations", None)
-        if observe is None:
-            return
-        threshold = self.config.context_management.compact_rearm_below_tokens
-        for observation in await observe(account, sessions):
-            self.state.budget_db.record_context_observation(
-                account.provider_id,
-                account.key,
-                observation.worker_key,
-                observation.source_session_id,
-                observation.tokens,
-                observed_at=observation.observed_at,
-                source_version=observation.source_version,
-                rearm_below_tokens=threshold,
-            )
 
     async def _watch_loop(
         self,

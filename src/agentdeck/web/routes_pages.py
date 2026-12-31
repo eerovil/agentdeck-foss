@@ -458,7 +458,6 @@ async def dashboard(request: Request) -> Response:
     state = get_state(request)
     from .render import _usage_rows
     from .routes_helpers import render_row
-    from .standin import render_card
 
     # The snapshot is the refresher's, so a page load costs no Run-trace reads unless nothing
     # has been built yet or it is stale — and nothing here builds the chat list or its
@@ -484,7 +483,6 @@ async def dashboard(request: Request) -> Response:
                 templates, chats_starred(work_overview), "starred", renders=renders
             ),
             "chat_more": render_chats_more(templates, work_overview) if work_overview else "",
-            "standin_card": render_card(request, work_overview),
             "helpers_row": render_row(request),
             "messages_tab": bool(request.app.state.config.messages.socket),
             "rows": rows,
@@ -983,7 +981,7 @@ def _start_under_way(request: Request, token: str, context: dict) -> tuple[bool,
     if not token.startswith(prefix):
         # The new chat page starts its chats in the core, which alone knows of them until then.
         door = request.app.state.chat_pages.door
-        start = door.send_of(token) if door and not under_way else None
+        start = door.send_of(token) if not under_way else None
         going_on = (WAITING, HANDING_OVER, TAKEN, READ)
         return under_way or bool(start and start.state in going_on), "/"
     found = controller_store(request).new_work(token.removeprefix(prefix))

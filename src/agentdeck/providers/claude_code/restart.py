@@ -1,15 +1,9 @@
 """Agent-triggered runtime restart from inside an agent turn (issue #20).
 
-The persistent runtime unit uses ``KillMode=control-group``. An agent worker and
-the bash it spawns both live in that cgroup, so a plain ``systemctl restart`` of
-the runtime tears the agent down mid-turn — its own restart command is killed
-before it returns. :func:`trigger_detached_restart` runs the restart from a
+A service's restart kills everything in its cgroup, the command that asked for it
+included if that runs there. :func:`trigger_detached_restart` runs the restart from a
 *transient* systemd scope (its own cgroup) via ``systemd-run``, so the runtime's
 cgroup teardown does not kill the restart job.
-
-Continuing afterwards is a separate concern and lives in
-``agentdeck.restart_nudge``: an agent registers its session key there before
-triggering, and the fresh runtime nudges every registered chat on boot.
 """
 
 from __future__ import annotations

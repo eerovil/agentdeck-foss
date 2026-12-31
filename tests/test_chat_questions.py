@@ -49,8 +49,7 @@ def test_q2_changed_request_or_options(page, monkeypatch):  # noqa: F811
     assert len(set(keys)) == 3
 
 
-@pytest.mark.parametrize("new_core", [True, False])
-def test_q3_work_and_front_row_use_a_working_form(page, monkeypatch, new_core):  # noqa: F811
+def test_q3_work_and_front_row_use_a_working_form(page, monkeypatch):  # noqa: F811
     from types import SimpleNamespace
 
     from agentdeck.web import routes_works
@@ -65,8 +64,6 @@ def test_q3_work_and_front_row_use_a_working_form(page, monkeypatch, new_core): 
         )
 
     show(page, monkeypatch, BOX)
-    if not new_core:
-        monkeypatch.setattr(page.pages, "door", None)
     monkeypatch.setattr(routes_works, "load_held_detail", detail)
     monkeypatch.setattr(routes_works, "load_work_detail", detail)
     monkeypatch.setattr(routes_works, "_open_asks", lambda *_: [(A, "title", "prompt", BOX)])
@@ -75,8 +72,8 @@ def test_q3_work_and_front_row_use_a_working_form(page, monkeypatch, new_core): 
     for part in ("questions", "inbox"):
         reply = page.ask("GET", f"/works/github_issue:o/r%231/{part}")
         assert reply.status_code == 200
-        assert ("data-answer-key=" in reply.text) == new_core
-        assert (f'/sessions/{A}/interaction"' in reply.text) != new_core
+        assert "data-answer-key=" in reply.text
+        assert f'data-give-url="/sessions/{A}/answers"' in reply.text
 
 
 def test_q2_same_asking_follows_the_chat(page):  # noqa: F811
@@ -92,7 +89,6 @@ def test_q2_same_asking_follows_the_chat(page):  # noqa: F811
     ("who", "option", "shown"),
     [
         ("standin-left", "", "The stand-in left this to you."),
-        ("standin", "Red", "Stand-in suggests</a> Red"),
         ("epic", "Red", "The epic recommends: Red"),
     ],
 )

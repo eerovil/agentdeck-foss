@@ -96,8 +96,6 @@ def runner_job(repo: Path, home: Path) -> dict:
     program = [str(repo / ".venv" / "bin" / "python"), "-m", "agentdeck.core.runner"]
     job = _service(RUNNER, program, repo, home, "runner")
     job["EnvironmentVariables"].update(GIT_TERMINAL_PROMPT="0", SSH_ASKPASS_REQUIRE="never")
-    # It ends well when the old core is the chosen one, and must then stay ended.
-    job["KeepAlive"] = {"SuccessfulExit": False}
     # Without holders the agents' programs end with it, one after another.
     job["ExitTimeOut"] = 90
     return job

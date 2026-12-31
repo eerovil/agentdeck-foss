@@ -11,7 +11,6 @@ from watchfiles import Change
 from agentdeck import collector as collector_module
 from agentdeck.collector import Collector
 from agentdeck.config import AccountConfig, AppConfig, PollingConfig
-from agentdeck.context_delivery import ContextDelivery
 from agentdeck.db import Db
 from agentdeck.models import (
     Account,
@@ -20,7 +19,6 @@ from agentdeck.models import (
     SessionStatus,
     TranscriptEvent,
 )
-from agentdeck.providers.base import ContextObservation
 from agentdeck.providers.claude_code.provider import ClaudeCodeProvider
 from agentdeck.providers.codex.provider import CodexProvider
 from agentdeck.questions import OpenQuestion
@@ -54,74 +52,6 @@ async def test_failed_initial_scan_still_completes_collector_readiness(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-
-
-@pytest.mark.parametrize("mode", ["off", "observe", "enforce"])
-async def test_collector_records_compact_observations_only_while_enforced(tmp_path, mode):
-    db = Db(tmp_path / f"{mode}.db")
-    try:
-        state = AppState(db=db)
-        config = AppConfig.model_validate(
-            {
-                "accounts": [
-                    {"provider": "codex", "label": "main", "config_dir": str(tmp_path)}
-                ],
-                "context_management": {"mode": mode},
-            }
-        )
-        collector = Collector(config, state)
-        account = collector.accounts[0]
-        state.sessions_scanned(account.key)
-        row = db.reserve_context_delivery(
-            ContextDelivery(
-                action_id="compact-1",
-                attempt=1,
-                provider_id="codex",
-                account_key=account.key,
-                worker_key="issue-1488",
-                delivery_id="delivery-1",
-                request_sha256="a" * 64,
-                chat_id="chat-1",
-                source_session_key=f"{account.key}:source",
-                source_session_id="source",
-                mode="enforce",
-                proposed_action="compact",
-                executed_action="compact",
-                reason="threshold",
-            )
-        )
-        assert row is not None
-        assert db.mark_completed(
-            row.action_id,
-            maintenance_result="succeeded",
-            provider_write_state="started",
-        )
-        completed = db.get_context_delivery(
-            "codex", account.key, "issue-1488", "delivery-1"
-        )
-        assert completed is not None and completed.maintenance_completed_at
-        observed_at = datetime.fromisoformat(
-            completed.maintenance_completed_at
-        ) + timedelta(seconds=1)
-
-        class Provider:
-            async def context_observations(self, _account, _sessions):
-                return (
-                    ContextObservation(
-                        "issue-1488", "source", 55_000, observed_at, 1
-                    ),
-                )
-
-        await collector._record_context_observations(Provider(), account, [])
-
-        stored = db.get_context_delivery(
-            "codex", account.key, "issue-1488", "delivery-1"
-        )
-        assert stored is not None
-        assert stored.rearmed is (mode == "enforce")
-        assert stored.after_tokens == (55_000 if mode == "enforce" else None)
-    finally:
-        db.close()
 
 
 async def test_watched_scan_waits_for_a_source_change(tmp_path, monkeypatch):

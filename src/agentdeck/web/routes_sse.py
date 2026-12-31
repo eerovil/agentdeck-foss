@@ -63,7 +63,6 @@ from .routes_works import (
     render_works_index,
     works_index_context,
 )
-from .standin import render_card
 from .work_view import (
     NEEDS_YOU_TOPIC,
     WORK_INPUTS_TOPIC,
@@ -339,8 +338,6 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                 return ""
             sent[("messages", "")] = mark
             return format_sse("front-messages", mark)
-        if topic == "standin":
-            return format_sse("standin-card", render_card(request))
         if topic == HELPERS_TOPIC:
             return format_sse("helpers-row", render_row(request))
         if topic == "works":
@@ -402,7 +399,6 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                     lambda: render_work_front(templates, overview, "board"),
                 ),
             )
-            parts += render("standin")
             return (
                 parts
                 + format_sse(
@@ -434,7 +430,7 @@ async def _stream(request: Request) -> AsyncIterator[str]:
     if view in WORKS_VIEWS:
         topics.append("works")
     if view == WORKS_CHATS_VIEW:
-        topics += ["standin", HELPERS_TOPIC, WORK_INPUTS_TOPIC, MESSAGES]
+        topics += [HELPERS_TOPIC, WORK_INPUTS_TOPIC, MESSAGES]
     if view == WORKS_INDEX_VIEW:
         # Its rows read chats and the board the overview may not list (#3228).
         topics.extend(t for t in WORKS_INDEX_TOPICS if t not in topics)
@@ -522,10 +518,8 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                 dirty.add("works")
                 await read_index()
                 index_read_at = loop.time()
-            if "works" in dirty:  # Its render carries the stand-in's card.
-                dirty.discard("standin")
             for t in (
-                "usage", "jobs", "works", "standin", HELPERS_TOPIC, "deployment", "mac_runner",
+                "usage", "jobs", "works", HELPERS_TOPIC, "deployment", "mac_runner",
                 NEEDS_YOU_TOPIC, WORK_INPUTS_TOPIC, MESSAGES,
             ):  # fmt: skip
                 if t in dirty and (fragment := render(t)):
@@ -686,8 +680,8 @@ async def _catch_up_to_leg(
     accounts = get_accounts(request)
     accounts_by_key = {account.key: account for account in accounts}
     account_labels = session_labels(accounts)
-    rollover_reasons = (
-        state.chat_rollover_reasons(chat_keys[0]) if chat_keys else {}
+    fresh_starts = (
+        state.chat_fresh_starts(chat_keys[0]) if chat_keys else {}
     )
     parts: list[str] = []
     result = _CatchUp(html="", events=[], offset=0, seq=0)
@@ -736,7 +730,7 @@ async def _catch_up_to_leg(
                         # from; forwards, the chain neighbour is the leg the
                         # reader has just watched end.
                         from_leg_index=from_leg if to_leg < from_leg else None,
-                        rollover_reasons=rollover_reasons,
+                        fresh_starts=fresh_starts,
                     ),
                 )
             )

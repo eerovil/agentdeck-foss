@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import httpx
 import pytest
-from chat_rows import with_box
+from chat_rows import tie, with_box
 from public_copy import shipped
 
 # How long a test waits on a thread it started. A passing run never waits this long; a
@@ -1674,7 +1674,7 @@ async def test_speech_adds_to_the_draft_never_sends_and_stops_on_send(tmp_path):
 
         # In the deck chat 🎧 joins the row, and the crowded row still fits.
         app.state.db.record_deck_chat_start("first", meta_chat.FIRST)
-        app.state.app_state.budget_db.record_session_token("first", "codex:test:sid")
+        tie(app.state.app_state.budget_db, "first", "codex:test:sid")
         app.state.templates.env.globals["host_speech"] = True
         hosted = await browser.new_context(viewport={"width": 320, "height": 780},
                                            service_workers="block")
@@ -2502,7 +2502,7 @@ async def test_the_deck_chat_loads_and_listens_with_the_browsers_own_speech_api(
 
     app = with_box(_web_app(tmp_path), "codex:test:sid")
     app.state.db.record_deck_chat_start("first", meta_chat.FIRST)
-    app.state.app_state.budget_db.record_session_token("first", "codex:test:sid")
+    tie(app.state.app_state.budget_db, "first", "codex:test:sid")
     async with _live_server(app) as base_url, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         context = await browser.new_context(service_workers="block")

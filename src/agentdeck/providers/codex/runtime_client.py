@@ -1,4 +1,4 @@
-"""Reconnectable client for the separate AgentDeck Codex runtime service."""
+"""What the web knows and asks of one account's Codex chats."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from typing import Any
 import httpx
 
 from ...models import (
-    SNAPSHOT_CAPABILITIES_KEY,
     Account,
     ForkFrom,
     InjectResult,
@@ -48,9 +47,9 @@ def _interaction(raw: object) -> PendingInteraction | None:
 
 
 class CodexRuntimeClient(RuntimeSocketClient):
-    """Provider-side facade over the long-lived runtime's Unix socket."""
+    """``CoreCodex`` (web/core_page.py) fills ``_state`` from what the runner saved."""
 
-    _runtime_label = "Codex runtime"
+    _runtime_label = "the Codex runner"
 
     def __init__(
         self,
@@ -63,59 +62,10 @@ class CodexRuntimeClient(RuntimeSocketClient):
         self._on_change = on_change or (lambda _thread_id: None)
         self._refresh_lock = asyncio.Lock()
         self._state: dict[str, dict[str, Any]] = {}
-        self._workers: dict[str, dict[str, Any]] = {}
         self._capabilities: frozenset[str] = frozenset()
-        # The exact bytes ``_state`` was built from, so a watcher re-reading this
-        # snapshot every second can tell "nothing moved" without decoding it. See
-        # the same guard in the Claude worker client (#1362).
-        self._snapshot: bytes | None = None
-
-    @property
-    def _base(self) -> str:
-        return f"/accounts/{self.account.label}"
-
-    async def start(self) -> None:
-        response = await self._client().get("/healthz")
-        response.raise_for_status()
-        await self.refresh()
-
-    async def refresh(self) -> set[str]:
-        async with self._refresh_lock:
-            response = await self._client().get(f"{self._base}/state")
-            response.raise_for_status()
-            body = response.content
-            if body == self._snapshot:
-                return set()
-            payload = response.json()
-            raw = payload.get("threads", {})
-            state = raw if isinstance(raw, dict) else {}
-            raw_workers = payload.get("workers", {})
-            workers = raw_workers if isinstance(raw_workers, dict) else {}
-            raw_capabilities = payload.get(SNAPSHOT_CAPABILITIES_KEY, [])
-            capabilities = frozenset(
-                value for value in raw_capabilities if isinstance(value, str)
-            )
-            changed = {
-                thread_id
-                for thread_id in set(self._state) | set(state)
-                if self._state.get(thread_id) != state.get(thread_id)
-            }
-            self._state = state
-            self._workers = workers
-            self._capabilities = capabilities
-            self._snapshot = body
-        for thread_id in changed:
-            self._on_change(thread_id)
-        return changed
 
     def owns(self, thread_id: str) -> bool:
         return thread_id in self._state
-
-    def worker_key(self, thread_id: str) -> str | None:
-        for key, worker in self._workers.items():
-            if isinstance(worker, dict) and worker.get("session_id") == thread_id:
-                return key
-        return None
 
     def supports(self, capability: str) -> bool:
         return capability in self._capabilities
@@ -144,8 +94,6 @@ class CodexRuntimeClient(RuntimeSocketClient):
 
         A box of open async questions (#5400) loses only the questions the answer
         closed, under the id the runtime would give the rest; any other box goes whole.
-        The snapshot bytes go too, so the runtime's next read replaces this copy even
-        if it says exactly what the last one said.
         """
         thread = self._state.get(thread_id)
         if thread is None:
@@ -153,7 +101,6 @@ class CodexRuntimeClient(RuntimeSocketClient):
         thread["interaction"] = _without_questions(
             _interaction(thread.get("interaction")), set(question_ids)
         )
-        self._snapshot = None
         self._on_change(thread_id)
 
     def permission_prompts_allowed(self, thread_id: str) -> bool:
@@ -236,7 +183,7 @@ class CodexRuntimeClient(RuntimeSocketClient):
             "images": [str(path) for path in images or []],
             "effort": effort,
         }
-        return await self._post("queue", payload, fence="client_action_id")
+        return await self._post("queue", payload)
 
     async def wait_for_thread(self, thread_id: str) -> InjectResult:
         return await self._post("wait", {"thread_id": thread_id})
@@ -284,7 +231,6 @@ class CodexRuntimeClient(RuntimeSocketClient):
                 "message": message,
                 "images": [str(path) for path in images or []],
             },
-            fence="client_action_id",
         )
 
     async def interrupt(self, thread_id: str) -> InjectResult:

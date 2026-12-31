@@ -200,15 +200,12 @@ async def test_a_message_is_delivered_to_the_other_chat_and_leaves_its_owner_que
     from datetime import UTC, datetime
 
     from agentdeck.db import Db
-    from agentdeck.inject import InjectionStatus, QueuedMessage
     from agentdeck.models import Capability, InjectResult
     from agentdeck.scheduled_messages import ScheduledMessage, ScheduledMessageService
     from agentdeck.work import WorkRef
     from agentdeck.work_message import on_delivered, send
 
     class Injector:
-        saves_at_once = False
-
         def __init__(self):
             self.calls = []
 
@@ -222,14 +219,9 @@ async def test_a_message_is_delivered_to_the_other_chat_and_leaves_its_owner_que
         def can_queue(self, _session_key):
             return False
 
-        def status(self, _session_key):
-            return InjectionStatus(
-                "accepted",
-                items=tuple(
-                    QueuedMessage(n, text, client_action_id=action, state="accepted")
-                    for n, (_key, text, action) in enumerate(self.calls, 1)
-                ),
-            )
+        def find_item(self, _session_key, action_id):
+            sent = any(action == action_id for *_, action in self.calls)
+            return SimpleNamespace(state="accepted", reason=None) if sent else None
 
     state = State()
     boss_turns = []
@@ -930,7 +922,6 @@ async def test_notices_reach_the_deck_chat_through_the_real_queue_and_notes(tmp_
 
     from agentdeck import scheduled_messages
     from agentdeck.db import Db
-    from agentdeck.inject import InjectionStatus, QueuedMessage
     from agentdeck.models import Capability, InjectResult
     from agentdeck.pending_events import PendingEvents, with_notes
     from agentdeck.scheduled_messages import ScheduledMessageService
@@ -943,8 +934,6 @@ async def test_notices_reach_the_deck_chat_through_the_real_queue_and_notes(tmp_
     cap = {"notes": 9}
 
     class Injector:
-        saves_at_once = False
-
         def __init__(self):
             self.calls = []
 
@@ -966,14 +955,9 @@ async def test_notices_reach_the_deck_chat_through_the_real_queue_and_notes(tmp_
         def can_queue(self, _key):
             return False
 
-        def status(self, _key):
-            return InjectionStatus(
-                "accepted",
-                items=tuple(
-                    QueuedMessage(n, text, client_action_id=action, state="accepted")
-                    for n, (text, action) in enumerate(self.calls, 1)
-                ),
-            )
+        def find_item(self, _key, action_id):
+            sent = any(action == action_id for *_, action in self.calls)
+            return SimpleNamespace(state="accepted", reason=None) if sent else None
 
     injector = Injector()
     deck = SimpleNamespace(key="deck-leg", capabilities=frozenset({Capability.INJECT}))

@@ -6,8 +6,9 @@ fails `test_every_page_is_opened`, which runs for each change."""
 
 import json
 import os
+import time
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,6 @@ from test_helpers import Deck, _circle, write
 from test_matters import _asked, asked  # noqa: F401
 from test_messages_tab import LUNCH
 from test_poller_ops_web import _seed
-from test_standin import example
 from test_web import _live_server
 from test_work_drafts import deck, program  # noqa: F401
 from test_work_threads import OWNER
@@ -26,7 +26,9 @@ from agentdeck import voice_log
 from agentdeck.assistant import AssistantInsight, AssistantView
 from agentdeck.containers import UNOWNED, Container, Owner, Verdict
 from agentdeck.host_stats import HostStats
-from agentdeck.web import routes_works, standin
+from agentdeck.models import UsageSnapshot
+from agentdeck.usage_split import Split
+from agentdeck.web import routes_works
 from agentdeck.web.container_sweep import Report
 from agentdeck.work import WorkRef
 from agentdeck.work_facts import OutputFact, WorkFacts
@@ -72,7 +74,7 @@ PAGES = {
     "pollers.html": "/pollers",
     "processes.html": "/processes",
     "settings.html": "/settings",
-    "standin.html": "/standin",
+    "usage.html": "/usage",
     "voice.html": "/voice",
     "voice_log.html": f"/sessions/{CHAT}/voice-log",
     "work.html": work_href(WORK.work_id) + "#page",  # not its chat, which chat_page.html is
@@ -212,6 +214,14 @@ async def _full_app(tmp_path, monkeypatch):
     )
     loose = Container("a" * 64, WORD, True, datetime.now(UTC), mounts=(f"/srv/{WORD}",))
     state.container_report = Report(datetime.now(UTC), (Verdict(loose, Owner(UNOWNED)),), (loose,))
+    long = f"{WORD}/{WORD}#1".lower()
+    split = Split("claude_code:test", 0, WORD, "Building", long, (1.0, 1.0, 1.0))
+    app.state.usage_split._kept = (time.time(), [split])
+    now = datetime.now(UTC)
+    for ago, pct in ((60, 1.0), (30, 9.0)):
+        app.state.control_db.record_usage(
+            UsageSnapshot("claude_code:test", 1.0, None, pct, None, now - timedelta(minutes=ago))
+        )
     app.state.config.voice.state_dir = str(tmp_path / "voice")
     voice_log.save(app.state.config.voice.state_path, CHAT, {"heard": SAID, "reply": SAID})
     own = Path(app.state.control_db.path).parent / "helpers"
@@ -260,12 +270,6 @@ async def test_nothing_runs_off_a_narrow_phone(tmp_path, monkeypatch, talk, temp
     path = PAGES[template]
     if path == "messages":
         app, path = talk
-    elif path == "/standin":
-        app, journal, boxes, _, _ = example(tmp_path, monkeypatch)
-        ask = boxes[0].questions[0]
-        boxes[0] = replace(boxes[0], questions=(replace(ask, prompt=SAID, header=WORD),))
-        journal.toggle(0, app.state.accounts[0].key)
-        await standin.scan(app, journal)
     else:
         app = await _full_app(tmp_path, monkeypatch)
     if path == "file":

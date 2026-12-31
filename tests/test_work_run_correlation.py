@@ -8,18 +8,11 @@ Poller's half (its durable dispatch and worker dispatcher) went with its cards (
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
-from httpx import ASGITransport, AsyncClient
-from pydantic import ValidationError
-from worker_harness import HARNESSES, settle
+from worker_harness import claude_harness, settle
 
-from agentdeck.app import create_app
-from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, InjectConfig
 from agentdeck.db import Db
 from agentdeck.models import SNAPSHOT_RUN_CORRELATION
 from agentdeck.providers.delivery import (
@@ -28,19 +21,13 @@ from agentdeck.providers.delivery import (
     DeliveryReceipts,
     delivery_participated,
 )
-from agentdeck.runtime import create_runtime_app
 from agentdeck.state import AppState
-from agentdeck.web.routes_api import WorkerDeliverRequest
 
 pytestmark = pytest.mark.anyio
 
 WORK = "github_issue:eerovil/agentdeck#2142"
 KEY = "eerovil/agentdeck#2142"
 NOW = datetime(2026, 9, 23, 12, 0, tzinfo=UTC)
-
-adapters = pytest.mark.parametrize(
-    "build_harness", [h for _, h in HARNESSES], ids=[name for name, _ in HARNESSES]
-)
 
 
 # --- the receipt: frozen before the write, never in the fingerprint ---------
@@ -133,9 +120,8 @@ def test_half_a_correlation_is_no_correlation():
 # --- every provider host keeps the same contract -----------------------------
 
 
-@adapters
-async def test_the_correlation_is_durable_before_the_provider_write(build_harness, tmp_path):
-    harness = build_harness(tmp_path)
+async def test_the_correlation_is_durable_before_the_provider_write(tmp_path):
+    harness = claude_harness(tmp_path)
     on_disk_at_write: list[dict] = []
     harness.write_hooks.append(
         lambda: on_disk_at_write.append(dict(harness.persisted_receipts(KEY).get("d1", {})))
@@ -152,9 +138,8 @@ async def test_the_correlation_is_durable_before_the_provider_write(build_harnes
     await harness.stop()
 
 
-@adapters
-async def test_a_restarted_runtime_replays_the_original_correlation(build_harness, tmp_path):
-    harness = build_harness(tmp_path)
+async def test_a_restarted_runtime_replays_the_original_correlation(tmp_path):
+    harness = claude_harness(tmp_path)
     await harness.host.deliver(
         KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False, correlation=RUN_1
     )
@@ -178,9 +163,8 @@ async def test_a_restarted_runtime_replays_the_original_correlation(build_harnes
     await harness.stop()
 
 
-@adapters
-async def test_a_conflicting_run_is_refused_before_any_provider_write(build_harness, tmp_path):
-    harness = build_harness(tmp_path)
+async def test_a_conflicting_run_is_refused_before_any_provider_write(tmp_path):
+    harness = claude_harness(tmp_path)
     await harness.host.deliver(
         KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False, correlation=RUN_1
     )
@@ -196,9 +180,8 @@ async def test_a_conflicting_run_is_refused_before_any_provider_write(build_harn
     await harness.stop()
 
 
-@adapters
-async def test_an_uncertain_delivery_keeps_its_correlation(build_harness, tmp_path):
-    harness = build_harness(tmp_path)
+async def test_an_uncertain_delivery_keeps_its_correlation(tmp_path):
+    harness = claude_harness(tmp_path)
     await harness.host.deliver(
         KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False, correlation=RUN_1
     )
@@ -215,9 +198,8 @@ async def test_an_uncertain_delivery_keeps_its_correlation(build_harness, tmp_pa
     await harness.stop()
 
 
-@adapters
-async def test_an_adopted_correlation_survives_a_runtime_restart(build_harness, tmp_path):
-    harness = build_harness(tmp_path)
+async def test_an_adopted_correlation_survives_a_runtime_restart(tmp_path):
+    harness = claude_harness(tmp_path)
     await harness.host.deliver(KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False)
     await settle()
     assert "work_id" not in harness.persisted_receipts(KEY)["d1"]  # a pre-#2142 receipt
@@ -238,13 +220,12 @@ async def test_an_adopted_correlation_survives_a_runtime_restart(build_harness, 
     await harness.stop()
 
 
-@adapters
 async def test_a_delivery_that_never_began_its_write_names_no_run_after_a_crash(
-    build_harness, tmp_path
+    tmp_path
 ):
     """A crash after `prepare()` is saved but before `begin_write()`: nothing reached the
     provider, so the restarted runtime must not report — and boot must not bind — that Run."""
-    harness = build_harness(tmp_path)
+    harness = claude_harness(tmp_path)
     await harness.host.deliver(
         KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False, correlation=RUN_1
     )
@@ -265,9 +246,8 @@ async def test_a_delivery_that_never_began_its_write_names_no_run_after_a_crash(
     await harness.stop()
 
 
-@adapters
-async def test_an_uncertain_write_still_names_its_run(build_harness, tmp_path):
-    harness = build_harness(tmp_path)
+async def test_an_uncertain_write_still_names_its_run(tmp_path):
+    harness = claude_harness(tmp_path)
     await harness.host.deliver(
         KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False, correlation=RUN_1
     )
@@ -280,10 +260,9 @@ async def test_an_uncertain_write_still_names_its_run(build_harness, tmp_path):
     await harness.stop()
 
 
-@adapters
-async def test_a_clean_pre_write_rejection_proves_no_participation(build_harness, tmp_path):
+async def test_a_clean_pre_write_rejection_proves_no_participation(tmp_path):
     """One rule decides participation for every provider (#2142 review round 3)."""
-    harness = build_harness(tmp_path)
+    harness = claude_harness(tmp_path)
     await harness.host.deliver(KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False)
     await settle()
 
@@ -309,9 +288,8 @@ async def test_a_clean_pre_write_rejection_proves_no_participation(build_harness
     await harness.stop()
 
 
-@adapters
-async def test_an_uncertain_write_proves_participation_by_the_same_rule(build_harness, tmp_path):
-    harness = build_harness(tmp_path)
+async def test_an_uncertain_write_proves_participation_by_the_same_rule(tmp_path):
+    harness = claude_harness(tmp_path)
     await harness.host.deliver(
         KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False, correlation=RUN_1
     )
@@ -342,9 +320,8 @@ def test_the_one_participation_rule(outcome, participated):
     assert delivery_participated(outcome) is participated
 
 
-@adapters
-async def test_an_uncorrelated_delivery_is_unchanged(build_harness, tmp_path):
-    harness = build_harness(tmp_path)
+async def test_an_uncorrelated_delivery_is_unchanged(tmp_path):
+    harness = claude_harness(tmp_path)
 
     result = await harness.host.deliver(
         KEY, "go", cwd=harness.cwd, delivery_id="d1", delegated=False
@@ -360,381 +337,7 @@ async def test_an_uncorrelated_delivery_is_unchanged(build_harness, tmp_path):
 # --- the runtime: accepts it as metadata and answers with the receipt's ------
 
 
-def _runtime_config(tmp_path) -> AppConfig:
-    return AppConfig.model_validate(
-        {
-            "claude_workers": {"enabled": True, "state_dir": str(tmp_path)},
-            "keyed_workers": {"state_dir": str(tmp_path)},
-            "restart_nudge": {"file": str(tmp_path / "restart-nudge.json")},
-            "history": {"db_path": str(tmp_path / "budgets.db")},
-            "accounts": [
-                AccountConfig(
-                    provider="claude_code", label="main", config_dir=str(tmp_path)
-                ).model_dump()
-            ],
-        }
-    )
-
-
-async def test_the_runtime_hands_the_correlation_to_the_host_and_reports_the_receipt(tmp_path):
-    app = create_runtime_app(_runtime_config(tmp_path))
-    host = MagicMock()
-    host.deliver = AsyncMock(return_value=DeliverResult(True, "spawned", session_id="s1"))
-    host.delivery_receipt = MagicMock(return_value={"work_id": WORK, "run_id": "gen-1"})
-    app.state.claude_workers.hosts["main"] = host
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://rt") as client:
-        response = await client.post(
-            "/workers/accounts/claude_code/main/deliver",
-            json={
-                "key": KEY,
-                "message": "go",
-                "delivery_id": "poller:d1",
-                "work_id": WORK,
-                "run_id": "gen-1",
-            },
-        )
-
-    body = response.json()
-    assert (body["work_id"], body["run_id"]) == (WORK, "gen-1")
-    assert body["run_participation"] is True
-    kwargs = host.deliver.await_args.kwargs
-    assert kwargs["correlation"] == RUN_1
-    # Metadata, not prompt: the message the host writes is exactly the caller's.
-    assert host.deliver.await_args.args[1] == "go"
-
-
-async def test_the_runtime_reports_no_participation_when_no_receipt_survives(tmp_path):
-    """A clean pre-write failure forgets its receipt; the session id alone proves nothing."""
-    app = create_runtime_app(_runtime_config(tmp_path))
-    host = MagicMock()
-    host.deliver = AsyncMock(
-        return_value=DeliverResult(False, "rejected", reason="write failed", session_id="s1")
-    )
-    host.delivery_receipt = MagicMock(return_value=None)
-    app.state.claude_workers.hosts["main"] = host
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://rt") as client:
-        response = await client.post(
-            "/workers/accounts/claude_code/main/deliver",
-            json={
-                "key": KEY,
-                "message": "go",
-                "delivery_id": "poller:d1",
-                "work_id": WORK,
-                "run_id": "gen-1",
-            },
-        )
-
-    body = response.json()
-    assert body["run_participation"] is False
-    assert "work_id" not in body
-
-
-async def test_the_runtime_sends_no_correlation_for_an_uncorrelated_delivery(tmp_path):
-    app = create_runtime_app(_runtime_config(tmp_path))
-    host = MagicMock()
-    host.deliver = AsyncMock(return_value=DeliverResult(True, "spawned", session_id="s1"))
-    app.state.claude_workers.hosts["main"] = host
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://rt") as client:
-        response = await client.post(
-            "/workers/accounts/claude_code/main/deliver",
-            json={"key": KEY, "message": "go", "delivery_id": "poller:d1"},
-        )
-
-    assert "work_id" not in response.json()
-    assert "correlation" not in host.deliver.await_args.kwargs
-
-
-async def test_boot_restores_a_binding_the_death_kept_from_being_written(tmp_path):
-    state = create_runtime_app(_runtime_config(tmp_path)).state
-    host = MagicMock()
-    host.snapshot = MagicMock(
-        return_value={
-            "workers": {
-                KEY: {
-                    "session_id": "s2",  # moved on since, uncorrelated
-                    "work_id": WORK,
-                    "run_id": "gen-1",
-                    "run_session_id": "s1",
-                    "run_delivery_id": "poller:d1",
-                },
-                "other": {"session_id": "s9", "work_id": None, "run_id": None},
-            }
-        }
-    )
-    state.claude_workers.hosts["main"] = host
-    nudges = state.restart_nudges
-
-    nudges.reconcile_run_bindings()
-    nudges.reconcile_run_bindings()  # a second boot changes nothing
-
-    bindings = nudges._budget_db.session_run_bindings()
-    assert [(b.session_key, b.work_id, b.run_id, b.first_delivery_id) for b in bindings] == [
-        ("claude_code:main:s1", WORK, "gen-1", "poller:d1")
-    ]
-
-
 # --- the deck: validated, ledgered, bound ------------------------------------
-
-
-def test_the_deck_refuses_half_a_correlation():
-    with pytest.raises(ValidationError):
-        WorkerDeliverRequest(key=KEY, message="m", work_id=WORK)
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        {"dispatch_generation": "gen-1"},
-        {"phase_delivery_id": "poller:d1:phase:execute:1"},
-        {"expected_source_session_id": "s0"},
-        {"expected_source_version": "1:2:3"},
-    ],
-)
-def test_the_deck_refuses_a_field_retired_with_phase_delivery(field):
-    """#2194: a caller relying on a removed guard is told so, not silently ignored."""
-    with pytest.raises(ValidationError, match="no longer accepted"):
-        WorkerDeliverRequest(key=KEY, message="m", **field)
-
-
-def test_the_deck_refuses_a_work_that_is_not_the_cards():
-    with pytest.raises(ValidationError, match="canonical"):
-        WorkerDeliverRequest(
-            key=KEY,
-            message="m",
-            work_id="github_issue:eerovil/agentdeck#1",
-            run_id="gen-1",
-            issue_ref=KEY,
-        )
-
-
-@pytest.mark.parametrize(
-    "work_id",
-    [
-        "github_issue:Eerovil/agentdeck#2142",  # another spelling of the same Work
-        "github_issue:agentdeck#2142",  # no owner
-        "gitlab_issue:eerovil/agentdeck#2142",  # no such source kind
-        "github_issue:eerovil/agentdeck#0x10",
-    ],
-)
-def test_the_deck_refuses_a_work_id_that_is_not_canonical(work_id):
-    with pytest.raises(ValidationError, match="canonical"):
-        WorkerDeliverRequest(key=KEY, message="m", work_id=work_id, run_id="gen-1")
-
-
-def test_blank_correlation_fields_are_no_correlation():
-    body = WorkerDeliverRequest(
-        key=KEY, message="m", delivery_id="poller:d1", work_id=" ", run_id=""
-    )
-
-    assert body.correlation is None
-
-
-def test_the_deck_accepts_any_spelling_of_the_cards_issue():
-    body = WorkerDeliverRequest(
-        key=KEY,
-        message="m",
-        delivery_id="poller:d1",
-        work_id=WORK,
-        run_id="gen-1",
-        issue_ref="https://github.com/EEROVIL/agentdeck/issues/2142",
-    )
-
-    assert body.correlation == RUN_1
-
-
-def _deck(tmp_path, handle):
-    config = AppConfig(
-        history=HistoryConfig(db_path=str(tmp_path / "budgets.db")),
-        inject=InjectConfig(enabled=True, max_message_chars=2000),
-        accounts=[
-            AccountConfig(
-                provider="claude_code", label="main", config_dir=str(tmp_path / "main")
-            ),
-            AccountConfig(provider="codex", label="alt", config_dir=str(tmp_path / "alt")),
-        ],
-    )
-    app = create_app(config)
-    app.state.runtime_http = httpx.AsyncClient(
-        transport=httpx.MockTransport(handle), base_url="http://runtime"
-    )
-    return app
-
-
-def _runtime_answering(session_id: str, seen: list[dict], *, echo: bool = True):
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json={"workers": {}})
-        body = json.loads(request.content)
-        seen.append(body)
-        answer = {"accepted": True, "action": "spawned", "session_id": session_id}
-        if echo and body.get("work_id"):
-            answer.update(work_id=body["work_id"], run_id=body["run_id"])
-        return httpx.Response(200, json=answer)
-
-    return handle
-
-
-def _poller_body(run_id: str = "gen-1", delivery_id: str = "poller:d1", **extra) -> dict:
-    return {
-        "key": KEY,
-        "message": "carry on",
-        "delivery_id": delivery_id,
-        "role": "delegated",
-        "context_policy": "auto",
-        "issue_ref": KEY,
-        "work_id": WORK,
-        "run_id": run_id,
-        **extra,
-    }
-
-
-async def _post(app, path: str, body: dict) -> httpx.Response:
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
-        return await client.post(f"/api/workers/accounts/{path}/deliver", json=body)
-
-
-async def test_one_delivery_is_followable_from_work_to_session(tmp_path):
-    seen: list[dict] = []
-    app = _deck(tmp_path, _runtime_answering("s1", seen))
-
-    response = await _post(app, "claude_code/main", _poller_body())
-
-    assert response.json()["accepted"]
-    # The runtime got the correlation as fields, never inside the message.
-    assert (seen[0]["work_id"], seen[0]["run_id"]) == (WORK, "gen-1")
-    assert "github_issue" not in seen[0]["message"]
-    bindings = app.state.budget_db.session_run_bindings(work_id=WORK, run_id="gen-1")
-    assert [(b.session_key, b.first_delivery_id) for b in bindings] == [
-        ("claude_code:main:s1", "poller:d1")
-    ]
-    row = app.state.budget_db.get_context_delivery(
-        "claude_code", "claude_code:main", KEY, "poller:d1"
-    )
-    assert (row.work_id, row.run_id) == (WORK, "gen-1")
-
-
-async def test_a_replayed_delivery_answers_with_its_original_correlation(tmp_path):
-    seen: list[dict] = []
-    app = _deck(tmp_path, _runtime_answering("s1", seen))
-    await _post(app, "claude_code/main", _poller_body())
-
-    replay = await _post(app, "claude_code/main", _poller_body())
-
-    assert len(seen) == 1  # answered from the ledger: nothing reached the runtime again
-    assert (replay.json()["work_id"], replay.json()["run_id"]) == (WORK, "gen-1")
-
-
-async def test_a_conflicting_work_under_one_delivery_id_never_reaches_the_runtime(tmp_path):
-    seen: list[dict] = []
-    app = _deck(tmp_path, _runtime_answering("s1", seen))
-    await _post(app, "claude_code/main", _poller_body())
-    other = "github_issue:eerovil/agentdeck#9"
-
-    refused = await _post(
-        app, "claude_code/main", {**_poller_body(), "work_id": other, "issue_ref": None}
-    )
-
-    assert refused.json()["reason"] == "delivery_correlation_conflict"
-    assert len(seen) == 1
-
-
-async def test_a_ledger_row_from_before_correlation_adopts_it(tmp_path):
-    seen: list[dict] = []
-    app = _deck(tmp_path, _runtime_answering("s1", seen))
-    legacy = {k: v for k, v in _poller_body().items() if k not in {"work_id", "run_id"}}
-    await _post(app, "claude_code/main", legacy)
-
-    replay = await _post(app, "claude_code/main", _poller_body())
-
-    assert len(seen) == 1
-    assert replay.json()["run_id"] == "gen-1"
-    row = app.state.budget_db.get_context_delivery(
-        "claude_code", "claude_code:main", KEY, "poller:d1"
-    )
-    assert (row.work_id, row.run_id) == (WORK, "gen-1")
-
-
-async def test_moving_account_or_provider_does_not_move_the_work_or_run(tmp_path):
-    seen: list[dict] = []
-    answers = iter(["s1", "t1"])
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json={"workers": {}})
-        seen.append(json.loads(request.content))
-        return httpx.Response(
-            200, json={"accepted": True, "action": "spawned", "session_id": next(answers)}
-        )
-
-    app = _deck(tmp_path, handle)
-    await _post(app, "claude_code/main", _poller_body())
-    # The same Run lands on another provider's account (a headroom move).
-    await _post(app, "codex/alt", _poller_body())
-
-    bindings = app.state.budget_db.session_run_bindings(work_id=WORK, run_id="gen-1")
-    assert sorted(b.session_key for b in bindings) == ["claude_code:main:s1", "codex:alt:t1"]
-
-
-def _runtime_returning(answer: dict):
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json={"workers": {}})
-        return httpx.Response(200, json=answer)
-
-    return handle
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        # The runtime says the receipt proves nothing, though a session id came back.
-        {"accepted": False, "action": "rejected", "session_id": "s1", "run_participation": False},
-        # An older runtime: a plain rejection with a session id is no participation either.
-        {"accepted": False, "action": "rejected", "session_id": "s1"},
-    ],
-)
-async def test_a_clean_rejection_binds_no_session_to_the_run(tmp_path, answer):
-    app = _deck(tmp_path, _runtime_returning(answer))
-
-    await _post(app, "claude_code/main", _poller_body())
-
-    assert app.state.budget_db.session_run_bindings() == []
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        {
-            "accepted": True,
-            "action": "uncertain",
-            "session_id": "s1",
-            "work_id": WORK,
-            "run_id": "gen-1",
-            "run_participation": True,
-        },
-        {"accepted": True, "action": "uncertain", "session_id": "s1"},  # an older runtime
-    ],
-)
-async def test_an_uncertain_write_binds_its_session(tmp_path, answer):
-    app = _deck(tmp_path, _runtime_returning(answer))
-
-    await _post(app, "claude_code/main", _poller_body())
-
-    assert [(b.session_key, b.run_id) for b in app.state.budget_db.session_run_bindings()] == [
-        ("claude_code:main:s1", "gen-1")
-    ]
-
-
-async def test_an_old_runtime_that_echoes_nothing_still_binds_the_requested_run(tmp_path):
-    seen: list[dict] = []
-    app = _deck(tmp_path, _runtime_answering("s1", seen, echo=False))
-
-    await _post(app, "claude_code/main", _poller_body())
-
-    assert [b.run_id for b in app.state.budget_db.session_run_bindings()] == ["gen-1"]
 
 
 # --- the binding: participation, many to many -------------------------------

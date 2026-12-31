@@ -13,6 +13,7 @@ from agentdeck.jobs import DONE, FAILED, Job, job_message, progress_message
 from agentdeck.models import Account, CacheCall, Session, SessionStatus
 from agentdeck.note_text import with_notes
 from agentdeck.providers.claude_code import provider as provider_mod
+from agentdeck.providers.claude_code import registry as registry_mod
 from agentdeck.providers.claude_code import transcripts
 from agentdeck.providers.claude_code.provider import ClaudeCodeProvider
 from agentdeck.state import AppState
@@ -1254,6 +1255,36 @@ async def test_the_sweep_does_not_re_walk_projects_for_a_missing_transcript(
     assert walks == first  # every later sweep is free
 
 
+async def test_a_sweep_after_a_start_searches_no_project_folder_per_chat(tmp_path, monkeypatch):
+    """On 30 Dec 2026 the sweep held the event loop for 4-8 s after 13 of 42 starts: no path is
+    known yet, and it searched every project folder once per running chat (#6753)."""
+    root = tmp_path / "cfg"
+    old, new = root / "projects" / "-old", root / "projects" / "-new"
+    old.mkdir(parents=True)
+    new.mkdir()
+    (root / "projects" / "a-file").write_text("not a folder")
+    (root / "sessions").mkdir()
+    provider = ClaudeCodeProvider()
+    account = Account("claude_code:test", "claude_code", "test", root)
+    sids = [f"{index}{index}{index}{index}-running" for index in range(4)]
+    pid = os.getpid()
+    for index, sid in enumerate(sids):
+        entry = {"pid": pid, "sessionId": sid, "procStart": registry_mod.proc_starttime(pid)}
+        (root / "sessions" / f"{index}.json").write_text(json.dumps(entry))
+        if index < 3:  # the last chat has no transcript yet
+            _write(new / f"{sid}.jsonl", [USER, ASSISTANT])
+    _write(old / f"{sids[0]}.jsonl", [USER])  # a moved chat has two: the newest counts
+    os.utime(old / f"{sids[0]}.jsonl", (1, 1))
+
+    await provider.prepare_sweep(account)
+
+    monkeypatch.setattr(Path, "glob", lambda *_a, **_k: pytest.fail("searched the folders"))
+    for index, sid in enumerate(sids):
+        session = Session(f"{account.key}:{sid}", account.key, sid, SessionStatus.LIVE)
+        path = provider._transcript_path(account, session, tolerate_stale_miss=True)
+        assert path == (new / f"{sid}.jsonl" if index < 3 else None)
+
+
 async def test_a_user_facing_read_never_reuses_a_remembered_miss(tmp_path):
     """The sweep tolerates a stale miss; opening a chat must not. A transcript
     that appears right after a failed sweep resolve has to be visible at once,
@@ -2216,6 +2247,7 @@ async def test_an_abandoned_background_command_stops_at_the_stall_window(tmp_pat
     """A command whose notification never comes is bounded, like an uncollected
     subagent: the chat rests at the stall window instead of working forever."""
     monkeypatch.setattr(provider_mod.registry_mod, "is_alive", lambda entry: True)
+    monkeypatch.setattr(provider_mod.registry_mod, "alive_among", list)
     now = datetime.now(UTC)
     dead = now - timedelta(minutes=30)
     root = _waiting_chat(tmp_path, when=dead, lines=[_background_launch("borphan")])
@@ -2302,6 +2334,7 @@ def test_the_buffered_api_retry_lines_stay_out_of_the_transcript(tmp_path):
 async def _api_error_chat(tmp_path, monkeypatch, *, lines):
     """One live CLI chat whose transcript is exactly ``lines``."""
     monkeypatch.setattr(provider_mod.registry_mod, "is_alive", lambda entry: True)
+    monkeypatch.setattr(provider_mod.registry_mod, "alive_among", list)
     root = _waiting_chat(tmp_path, when=datetime.now(UTC), lines=[])
     _write(root / "projects" / "-tmp" / "chat-uuid.jsonl", lines)
     provider = ClaudeCodeProvider()

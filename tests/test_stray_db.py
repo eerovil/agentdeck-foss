@@ -75,26 +75,6 @@ def _rows(path: Path, sql: str) -> list[tuple]:
         conn.close()
 
 
-def test_the_stores_and_readers_open_the_expanded_path(home, cwd, monkeypatch):
-    monkeypatch.chdir(cwd)
-    store = claims.ClaimStore(RAW)
-    outcomes = run_execution.OutcomeStore(RAW)
-    try:
-        assert store.path == home / ".local/share/agentdeck/agentdeck.db"
-        assert outcomes.path == store.path
-    finally:
-        store.close()
-        outcomes.close()
-    conn = _open(store.path)
-    _claim(conn, "w1", "/wt/1")
-    _outcome(conn, "w1", "r1", "running", 5.0)
-    conn.close()
-
-    assert [c.path for c in claims.read_claims_of(RAW, ["w1"])["w1"]] == ["/wt/1"]
-    assert [o.run_id for o in run_execution.read_outcomes(RAW, "w1")] == ["r1"]
-    assert not (cwd / "~").exists()
-
-
 def test_the_stray_file_is_merged_verified_and_moved_aside(home, cwd):
     stray = cwd / RAW
     _open(stray).close()
@@ -200,11 +180,11 @@ def test_no_stray_file_is_nothing_to_merge(home, cwd):
 
 
 @pytest.mark.anyio
-async def test_the_runtime_keeps_both_stores_closed_while_the_stray_file_is_unmerged(
+async def test_the_runtime_keeps_the_claims_closed_while_the_stray_file_is_unmerged(
     home, cwd, monkeypatch
 ):
     """A stray file that did not merge still holds active claims: run without them and a
-    conflicting claim could be written, so both services answer unavailable instead."""
+    conflicting claim could be written, so the service answers unavailable instead."""
     from httpx import ASGITransport, AsyncClient
 
     from agentdeck.config import AppConfig
@@ -225,7 +205,7 @@ async def test_the_runtime_keeps_both_stores_closed_while_the_stray_file_is_unme
     )
     app = create_runtime_app(config)
     try:
-        assert app.state.work_workspaces is None and app.state.run_executions is None
+        assert app.state.work_workspaces is None
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://runtime"
         ) as client:

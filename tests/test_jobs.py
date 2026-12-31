@@ -14,13 +14,13 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import conftest as harness
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from agentdeck import deck_notices, job_scratch
+from agentdeck import deck_notices, job_scratch, runtime
 from agentdeck import jobs as jobs_module
 from agentdeck.config import AppConfig, HistoryConfig, JobsConfig
 from agentdeck.host_slots import (
@@ -54,7 +54,6 @@ from agentdeck.jobs import (
     KUBE_PROFILE_ENV,
     LOCAL,
     NOTIFY_GIVE_UP_S,
-    NOTIFY_HOST_BUSY_GIVE_UP_S,
     QUEUED,
     QUEUED_TTL_S,
     REMOTE_LANES,
@@ -75,9 +74,7 @@ from agentdeck.jobs import (
     spill_back_note,
     spilled_note,
 )
-from agentdeck.models import InjectResult
 from agentdeck.poller_engine import flaky
-from agentdeck.providers.delivery import DeliverResult, SessionDeliveryFence
 from agentdeck.runtime import create_runtime_app
 from agentdeck.slot_leases import SlotLeases
 
@@ -92,7 +89,6 @@ def _queue(
     desktop_slots: int = 1,
     notify=None,
     give_up_s: float = NOTIFY_GIVE_UP_S,
-    host_busy_give_up_s: float = NOTIFY_HOST_BUSY_GIVE_UP_S,
     clock=time.time,
     survive_restart: bool = False,
     memory_gate=None,
@@ -113,7 +109,6 @@ def _queue(
         poll_s=0.02,
         notify_retry_s=0.02,
         notify_give_up_s=give_up_s,
-        notify_host_busy_give_up_s=host_busy_give_up_s,
         clock=clock,
         survive_restart=survive_restart,
         memory_gate=memory_gate,
@@ -285,144 +280,6 @@ async def test_a_transient_refusal_is_still_retried_to_success(tmp_path):
     assert "not delivered" not in queue.get(job.id).note
 
 
-async def test_a_full_worker_pool_does_not_spend_the_give_up_deadline(tmp_path):
-    """A busy host is not an unreachable chat (#1610).
-
-    Waking an idle chat means starting a worker for it, and starting one needs a
-    free slot, so a full pool refuses `at_capacity` however reachable the chat
-    is. Counting that against the deadline throws away a finished suite's result
-    and leaves the chat waiting for a message that will never come — which is
-    exactly what a `pytest -q` run did while every slot was taken.
-    """
-    attempts = 0
-
-    async def at_capacity_then_room(job: Job, message: str) -> NotifyOutcome:
-        nonlocal attempts
-        attempts += 1
-        if attempts > 2:
-            return NotifyOutcome(True)
-        return NotifyOutcome(False, "at_capacity")
-
-    # A deadline of zero: any refusal about the chat itself gives up at once.
-    queue = _queue(tmp_path, notify=at_capacity_then_room, give_up_s=0.0)
-    await queue.start()
-    job = queue.submit(
-        command=[sys.executable, "-c", "print('done')"],
-        cwd=str(tmp_path),
-        session_key="claude_code:alt:waiting-behind-a-full-pool",
-    )
-    await _wait_for(
-        lambda: queue.get(job.id).notified, what="the pool to free a slot"
-    )
-    await queue.stop()
-
-    assert attempts == 3
-    assert "not delivered" not in queue.get(job.id).note
-
-
-def test_a_long_busy_spell_does_not_spend_the_chat_deadline(tmp_path):
-    """The two deadlines must not share one clock.
-
-    Both were once compared against the job's own age, so five hours of
-    `at_capacity` left the *first* genuinely chat-scoped refusal already past
-    `NOTIFY_GIVE_UP_S`: the queue gave up on the spot, having never once waited
-    for the chat. That hands the busy host the very budget the split exists to
-    protect.
-
-    Driven a refusal at a time rather than through the dispatch loop, because
-    the point is five hours of wall clock and what the queue makes of them.
-    """
-    clock = _Clock()
-    _write_jobs(
-        tmp_path,
-        [_row(id="waited-out", state=DONE, finished_at=clock.now, notified=False)],
-    )
-    queue = _queue(tmp_path, give_up_s=3600.0, clock=clock)
-    queue.load()
-
-    for _ in range(5):  # five hours of a full worker pool
-        queue._defer_or_give_up("waited-out", "at_capacity", host_busy=True)
-        clock.now += 3600.0
-    assert not queue.get("waited-out").notified
-
-    # The first refusal that is actually about the chat must still defer: the
-    # chat has not had its hour yet, however old the job is by now.
-    queue._defer_or_give_up("waited-out", "no worker record", host_busy=False)
-    assert not queue.get("waited-out").notified
-
-    # ...and it gives up once that hour — its own, not the job's — has passed.
-    clock.now += 3601.0
-    queue._defer_or_give_up("waited-out", "no worker record", host_busy=False)
-    assert queue.get("waited-out").notified
-    assert "its chat was never reachable" in queue.get("waited-out").note
-
-
-def test_pausing_the_chat_stopwatch_banks_the_time_it_was_running(tmp_path):
-    """A pause keeps the time already on the clock; it does not reset it.
-
-    Clearing the running timestamp without first adding the interval it had been
-    running threw away real chat-refusal time — half an hour of being told the
-    chat was gone, wiped by the next `at_capacity`. A host that got busy every so
-    often would hand such a chat an unspendable budget, which is the same leak
-    from the other side.
-    """
-    clock = _Clock()
-    _write_jobs(
-        tmp_path,
-        [_row(id="half-spent", state=DONE, finished_at=clock.now, notified=False)],
-    )
-    queue = _queue(tmp_path, give_up_s=3600.0, clock=clock)
-    queue.load()
-
-    queue._defer_or_give_up("half-spent", "no worker record", host_busy=False)
-    clock.now += 1800.0  # half an hour of being refused about the chat...
-    queue._defer_or_give_up("half-spent", "at_capacity", host_busy=True)  # ...paused
-    assert queue.get("half-spent").chat_refused_for == pytest.approx(1800.0, abs=1.0)
-
-    # That half hour is still on the clock, so only the other half is owed.
-    clock.now += 7200.0  # a long busy spell, which counts for nothing
-    queue._defer_or_give_up("half-spent", "no worker record", host_busy=False)
-    assert not queue.get("half-spent").notified
-    clock.now += 1800.0
-    queue._defer_or_give_up("half-spent", "no worker record", host_busy=False)
-    assert queue.get("half-spent").notified
-    assert "its chat was never reachable" in queue.get("half-spent").note
-
-
-def test_a_busy_spell_in_the_middle_does_not_spend_the_chat_deadline(tmp_path):
-    """Pausing matters as much as starting late.
-
-    A fixed start still let the host run the chat's clock: one chat-scoped
-    refusal opened the budget, the pool then said `at_capacity` for an hour, and
-    the next chat-scoped refusal was already past the deadline — on the strength
-    of an hour that carried not one word about whether the chat was reachable.
-    """
-    clock = _Clock()
-    _write_jobs(
-        tmp_path,
-        [_row(id="one-strike", state=DONE, finished_at=clock.now, notified=False)],
-    )
-    queue = _queue(tmp_path, give_up_s=3600.0, clock=clock)
-    queue.load()
-
-    # Attempts a minute apart, as the retry loop actually makes them.
-    queue._defer_or_give_up("one-strike", "no worker record", host_busy=False)
-    for _ in range(120):  # two hours in which the host said nothing about the chat
-        clock.now += 60.0
-        queue._defer_or_give_up("one-strike", "at_capacity", host_busy=True)
-    clock.now += 60.0
-    queue._defer_or_give_up("one-strike", "no worker record", host_busy=False)
-    assert not queue.get("one-strike").notified
-    # Only the one minute the clock was actually running is on it.
-    assert queue.get("one-strike").chat_refused_for == pytest.approx(60.0, abs=1.0)
-
-    # The rest of the hour still has to be spent being refused about the chat.
-    clock.now += 3600.0
-    queue._defer_or_give_up("one-strike", "no worker record", host_busy=False)
-    assert queue.get("one-strike").notified
-    assert "its chat was never reachable" in queue.get("one-strike").note
-
-
 def test_the_chat_deadline_is_not_reset_by_a_restart(tmp_path):
     """A restart must not hand an unreachable chat a fresh hour.
 
@@ -442,59 +299,22 @@ def test_the_chat_deadline_is_not_reset_by_a_restart(tmp_path):
     )
     queue = _queue(tmp_path, give_up_s=3600.0, clock=clock)
     queue.load()
-    queue._defer_or_give_up("gone-for-good", "no worker record", host_busy=False)
+    queue._defer_or_give_up("gone-for-good", "no worker record")
     assert not queue.get("gone-for-good").notified
 
     # Half an hour in, the runtime restarts and a fresh queue reads the file.
     clock.now += 1800.0
     revived = _queue(tmp_path, give_up_s=3600.0, clock=clock)
     revived.load()
-    revived._defer_or_give_up("gone-for-good", "no worker record", host_busy=False)
+    revived._defer_or_give_up("gone-for-good", "no worker record")
     assert not revived.get("gone-for-good").notified
 
     # The deadline is the original one, so it falls due half an hour later —
     # not a whole hour after the restart.
     clock.now += 1801.0
-    revived._defer_or_give_up("gone-for-good", "no worker record", host_busy=False)
+    revived._defer_or_give_up("gone-for-good", "no worker record")
     assert revived.get("gone-for-good").notified
     assert "its chat was never reachable" in revived.get("gone-for-good").note
-
-
-async def test_a_pool_that_never_frees_a_slot_still_stops_eventually(tmp_path):
-    """The longer ceiling is a backstop, not a licence to retry forever.
-
-    Without one, a refusal that happens to be spelled `at_capacity` would leave
-    a row that `_prune` keeps and the dispatch loop retries for the life of the
-    runtime — the leak #1299 closed.
-    """
-    attempts = 0
-
-    async def always_at_capacity(job: Job, message: str) -> NotifyOutcome:
-        nonlocal attempts
-        attempts += 1
-        return NotifyOutcome(False, "at_capacity")
-
-    queue = _queue(
-        tmp_path,
-        notify=always_at_capacity,
-        give_up_s=3600.0,
-        host_busy_give_up_s=0.0,
-    )
-    await queue.start()
-    job = queue.submit(
-        command=[sys.executable, "-c", "print('done')"],
-        cwd=str(tmp_path),
-        session_key="claude_code:alt:never-any-room",
-    )
-    await _wait_for(lambda: queue.get(job.id).notified, what="the queue to give up")
-    settled = attempts
-    await asyncio.sleep(0.2)
-    await queue.stop()
-
-    assert attempts == settled == 1
-    # And it says which of the two happened, so nobody reads a busy deck as a
-    # chat that no longer exists.
-    assert "the host never had room to wake its chat" in queue.get(job.id).note
 
 
 async def test_a_failing_command_is_failed_and_keeps_its_exit_code(tmp_path):
@@ -2560,96 +2380,29 @@ def test_a_job_that_never_started_still_did_not_run():
     assert job_message(job).startswith("Your queued job job-1 did not run.")
 
 
-async def test_an_unavailable_completion_retries_after_restart_exactly_once(tmp_path):
+async def test_an_unavailable_completion_retries_after_restart_exactly_once(tmp_path, monkeypatch):
     _write_jobs(tmp_path, [_row(state=DONE, finished_at=time.time(), exit_code=0)])
 
-    unavailable = _runtime_app(tmp_path)
-    await unavailable.state.jobs.start()
-    await unavailable.state.jobs.stop()
+    told: list[tuple[str, str, str]] = []
 
-    assert unavailable.state.jobs.get("job-1").notified is False
-    unavailable.state.budget_db.close()
+    async def run_the_queue(outcome):
+        def tell(_door, session_key, message, delivery_id):
+            told.append((session_key, message, delivery_id))
+            return outcome
 
-    retry = _runtime_app(tmp_path)
-    retry.state.restart_nudges.deliver_to_session = AsyncMock(
-        return_value=DeliverResult(True, "queued", session_id="sid")
-    )
-    await retry.state.jobs.start()
-    await retry.state.jobs.stop()
+        monkeypatch.setattr(runtime, "_tell_chat", tell)
+        app = _runtime_app(tmp_path)
+        await app.state.jobs.start()
+        await app.state.jobs.stop()
+        app.state.budget_db.close()
+        return app.state.jobs.get("job-1").notified
 
-    assert retry.state.jobs.get("job-1").notified is True
-    retry.state.restart_nudges.deliver_to_session.assert_awaited_once()
-    assert retry.state.restart_nudges.deliver_to_session.await_args.kwargs[
-        "delivery_id"
-    ] == "job-finished:job-1"
-    retry.state.budget_db.close()
-
-    already_delivered = _runtime_app(tmp_path)
-    already_delivered.state.restart_nudges.deliver_to_session = AsyncMock()
-    await already_delivered.state.jobs.start()
-    await already_delivered.state.jobs.stop()
-
-    already_delivered.state.restart_nudges.deliver_to_session.assert_not_awaited()
-    already_delivered.state.budget_db.close()
-
-
-@pytest.mark.parametrize("failed", [False, True])
-async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(
-    tmp_path, monkeypatch, failed
-):
-    row = _row(state=DONE, finished_at=time.time(), exit_code=0)
-    if failed:
-        row = _failed_verification_row(tmp_path)
-    _write_jobs(tmp_path, [row])
-    writes: list[str] = []
-    fence_path = tmp_path / "session-deliveries.json"
-
-    def notifier(fence: SessionDeliveryFence):
-        async def notify(job: Job, message: str) -> bool:
-            async def send() -> InjectResult:
-                writes.append(message)
-                return InjectResult(True, session_id="sid")
-
-            result = await fence.deliver(
-                "main",
-                "sid",
-                message,
-                images=[],
-                operation="queue",
-                delivery_id=f"job-finished:{job.id}",
-                send=send,
-            )
-            return result.accepted
-
-        return notify
-
-    first_fence = SessionDeliveryFence(
-        fence_path, budget_exhausted=lambda _label, _session_id: False
-    )
-    first = _queue(tmp_path, notify=notifier(first_fence))
-    pending = first.load()
-    save = first._save
-    if failed:
-        first._save = MagicMock(return_value=False)
-        await first._announce(pending[0])
-        assert not writes  # never write before the text is durable
-    first._save = lambda: False if writes else save()  # crash before notified=true reaches disk
-    await first._announce(pending[0])
-    if failed:
-        # The notice would be worded anew after the crash: the saved text is sent again.
-        assert writes == [job_message(pending[0])]
-        monkeypatch.setattr(jobs_module, "job_message", lambda *_args, **_kwargs: "reworded")
-
-    retry_fence = SessionDeliveryFence(
-        fence_path, budget_exhausted=lambda _label, _session_id: False
-    )
-    retry = _queue(tmp_path, notify=notifier(retry_fence))
-    await retry.start()
-    await retry.stop()
-
-    assert retry.get("job-1").notified is True
-    assert len(writes) == 1
-    assert "pending_message" not in retry._read()[0]
+    assert await run_the_queue(NotifyOutcome(False, "no answer")) is False
+    assert await run_the_queue(NotifyOutcome(True)) is True
+    assert len(told) == 2 and {sent[2] for sent in told} == {"job-finished:job-1"}
+    # Told already: a third start says nothing.
+    assert await run_the_queue(NotifyOutcome(True)) is True
+    assert len(told) == 2
 
 
 @pytest.mark.parametrize(
@@ -4015,16 +3768,15 @@ def _failed_verification_row(tmp_path):
     )
 
 
-async def test_runtime_sends_one_notice_of_a_failed_run(tmp_path):
+async def test_runtime_sends_one_notice_of_a_failed_run(tmp_path, monkeypatch):
     """#6764: the notice says what the run did, and no longer looks for review findings."""
     row = _failed_verification_row(tmp_path)
     _write_jobs(tmp_path, [row])
+    tell = MagicMock(return_value=NotifyOutcome(True))
+    monkeypatch.setattr(runtime, "_tell_chat", tell)
     app = _runtime_app(tmp_path)
-    capture = AsyncMock(return_value=DeliverResult(True, "queued", session_id="sid"))
-    app.state.restart_nudges.deliver_to_session = capture
     await app.state.jobs.start()
     await app.state.jobs.stop()
-    capture.assert_awaited_once()
-    assert capture.await_args.kwargs["delivery_id"] == "job-finished:job-1"
-    assert capture.await_args.kwargs["message"] == job_message(Job.from_dict(row))
+    tell.assert_called_once()
+    assert tell.call_args.args[2:] == (job_message(Job.from_dict(row)), "job-finished:job-1")
     app.state.budget_db.close()

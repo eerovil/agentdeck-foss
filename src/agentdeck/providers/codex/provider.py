@@ -17,7 +17,7 @@ from watchfiles import Change
 
 from ... import images as images_mod
 from ... import kanban as kanban_mod
-from ... import live_window, runtime_feed
+from ... import live_window
 from ... import models as models_mod
 from ...attachments import display_message
 from ...models import (
@@ -49,7 +49,6 @@ from .. import transcript_reader as transcript_reader_mod
 from .._filecache import FileCache, SharedFileCache, size_mtime_sig
 from .._tailcache import TranscriptTailCache
 from ..base import (
-    ContextObservation,
     EffortChoice,
     ModelChoice,
     NewSessionDefaults,
@@ -75,9 +74,6 @@ if TYPE_CHECKING:
 DETAIL_WINDOW = 400
 MAX_SESSIONS = 200
 LIVE_WINDOW_S = 30.0
-# How often the runtime's state is read when it cannot say it moved: a runtime from
-# before its change feed, or none reachable (#2865).
-RUNTIME_FALLBACK_S = 1.0
 SUBAGENT_QUIET_S = 300.0
 SUBAGENT_STALL_S = STALL_S
 RECENT_SUBAGENT_S = 30 * 60.0
@@ -469,32 +465,9 @@ class CodexProvider(SessionProvider):
         await client.start()
         self._refresh_ok[account.key] = True
         self._runtime_tasks[account.key] = asyncio.create_task(
-            self._watch_runtime(account, state, client),
+            client.watch(),
             name=f"codex-runtime:{account.key}",
         )
-
-    async def _watch_runtime(self, account, state, client: CodexRuntimeClient) -> None:
-        """Re-read the account's runtime state when the runtime says it moved (#2865).
-
-        A runtime from before the change feed, or one that cannot be reached, is read
-        on the old one-second cadence instead.
-        """
-        if (watch := getattr(client, "watch", None)) is not None:
-            return await watch()
-        item = runtime_feed.workers_item(account.provider_id, account.label)
-        with runtime_feed.shared().subscribe(item) as changes:
-            failed = False
-            while True:
-                # A failed read is tried again on the fallback cadence (#2865).
-                await changes.wait(RUNTIME_FALLBACK_S, retry=failed)
-                try:
-                    await client.refresh()
-                except Exception as exc:  # noqa: BLE001 -- retried on the fallback cadence
-                    failed = True
-                    self._refresh_result(account, client, exc)
-                else:
-                    failed = False
-                    self._refresh_result(account, client, None)
 
     def _refresh_result(self, account, client, exc: Exception | None, *, scan=False) -> None:
         """The one place a refresh outcome changes account health (#5362).
@@ -794,22 +767,11 @@ class CodexProvider(SessionProvider):
                 # The app-server resumes this thread in its repository once its own
                 # directory is gone (#2524).
                 capabilities |= {Capability.RESUME_ELSEWHERE}
-            if (
-                client.supports(models_mod.SNAPSHOT_CONTEXT_MANAGEMENT_V1)
-                and client.worker_key(thread_id) is not None
-            ):
-                capabilities |= {
-                    Capability.CONTEXT_COMPACT,
-                    Capability.CONTEXT_ROLLOVER,
-                }
             if client.permission_prompts_available(thread_id):
                 capabilities |= {Capability.PERMISSION_PROMPTS}
             if client.bypass_permissions_available(thread_id):
                 capabilities |= {Capability.BYPASS_PERMISSIONS}
-            if (
-                client.supports(models_mod.SNAPSHOT_MODEL_SWITCH_V1)
-                and client.worker_key(thread_id) is None
-            ):
+            if client.supports(models_mod.SNAPSHOT_MODEL_SWITCH_V1):
                 capabilities |= {Capability.MODEL_SWITCH}
         return capabilities
 
@@ -1480,38 +1442,6 @@ class CodexProvider(SessionProvider):
             for path in paths
         }
 
-    async def context_observations(
-        self, account: Account, sessions: list[Session]
-    ) -> tuple[ContextObservation, ...]:
-        """Return only transcript readings with an exact current worker mapping."""
-        client = self._clients.get(account.key)
-        if client is None:
-            return ()
-        try:
-            await client.refresh()
-        except Exception as exc:  # noqa: BLE001 — stale mappings must not rearm
-            log.debug("Codex context observation refresh failed for %s: %s", account.key, exc)
-            return ()
-        observations = []
-        for session in sessions:
-            worker_key = client.worker_key(session.session_id)
-            path = self._paths.get((str(account.root), session.session_id))
-            if worker_key is None or path is None:
-                continue
-            observed = transcripts_mod.context_observation(path)
-            if observed is None or observed.tokens != session.context_tokens:
-                continue
-            observations.append(
-                ContextObservation(
-                    worker_key=worker_key,
-                    source_session_id=session.session_id,
-                    tokens=observed.tokens,
-                    observed_at=observed.observed_at,
-                    source_version=observed.source_version,
-                )
-            )
-        return tuple(observations)
-
     def _refresh_known_rollout(
         self,
         account: Account,
@@ -1718,22 +1648,6 @@ class CodexProvider(SessionProvider):
 
     def delivery_client(self, account: Account):
         return self._clients.get(account.key)
-
-    async def delivery_spent(
-        self, account: Account, session: Session, delivery_id: str
-    ) -> bool:
-        """Whether the runtime already holds a durable receipt for this delivery.
-
-        Asked of the persistent runtime because that is where the fence lives and
-        where it is written to disk, so the answer outlives a web process that was
-        cancelled mid-send by a frontend deploy (#2003). Read-only.
-        """
-        client = self._clients.get(account.key)
-        return (
-            await client.delivery_spent("codex", session.session_id, delivery_id)
-            if client is not None
-            else False
-        )
 
     async def start_session(
         self,

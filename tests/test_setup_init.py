@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
+import sqlite3
 import urllib.request
 from pathlib import Path
 
@@ -11,7 +13,7 @@ import pytest
 
 from agentdeck import setup_init
 from agentdeck.config import load_config
-from agentdeck.core.ownership import AgentsLock, saved_mode
+from agentdeck.core.ownership import moved
 from agentdeck.db import Db
 from agentdeck.poller_engine import config as poller_config
 from agentdeck.poller_engine import github_authority
@@ -209,8 +211,7 @@ def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
     assert len(failures) == 1 and "agentdeck.services" in failures[0]
     runner = plistlib.loads((agents / "com.agentdeck.runner.plist").read_bytes())
     assert runner["ProgramArguments"][1:] == ["-m", "agentdeck.core.runner"]
-    # On the old core it ends well, and launchd must not start it for ever.
-    assert runner["KeepAlive"] == {"SuccessfulExit": False} and runner["RunAtLoad"] is True
+    assert runner["KeepAlive"] is True and runner["RunAtLoad"] is True
 
     # A Mac set up before the services job: only that one is installed, nothing is unloaded.
     (agents / "com.agentdeck.services.plist").unlink()
@@ -514,22 +515,22 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.platform", "linux")
     monkeypatch.setattr(setup_init.poller_host, "DEFAULT_UNIT_DIR", str(units))
     monkeypatch.setattr(setup_init, "step_linger", lambda then: None)
-    orders: list[tuple[str, str]] = []
+    orders: list[tuple[str, bool]] = []
 
     def run(command, **_):
         if command[0] == "systemctl" and command[2] != "show-environment":
-            orders.append((command[2], saved_mode(database)))
+            orders.append((command[2], moved(database)))
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(setup_init.subprocess, "run", run)
     return SimpleNamespace(database=database, units=units, orders=orders, config=config)
 
 
-NEW_DECK = [("daemon-reload", "old"), ("stop", "old"), ("try-restart", "new"), ("enable", "new")]
+ORDERS = [("daemon-reload", True), ("try-restart", True), ("enable", True)]
 
 
-def test_setup_puts_a_new_deck_on_the_new_core_and_a_rerun_stops_nothing(host):
-    """A1, A4, A7 (#6849): chosen while all is stopped; the runner gets the runtime's settings."""
+def test_setup_starts_a_new_deck_and_a_rerun_stops_nothing(host):
+    """A1, A4, A7 (#6849): the runner gets the runtime's settings."""
     runtime = host.units / "agentdeck-codex.service.d"
     runtime.mkdir(parents=True)
     (runtime / "address.conf").write_text("[Service]")
@@ -539,104 +540,43 @@ def test_setup_puts_a_new_deck_on_the_new_core_and_a_rerun_stops_nothing(host):
     (runner / "own.conf").write_text("the runner's own")
     for _ in range(2):
         setup_init.step_services("again")
-    assert host.orders == [*NEW_DECK, *[(name, "new") for name, _ in NEW_DECK if name != "stop"]]
+    assert host.orders == [*ORDERS, *ORDERS]
+    with contextlib.closing(sqlite3.connect(host.database)) as conn:
+        # The runner prunes these as it starts, maybe before the web has made its tables.
+        assert conn.execute("SELECT count(*) FROM rule_messages").fetchone() == (0,)
     assert (host.units / "agentdeck-runner.service").is_symlink()
     assert (runner / "address.conf").resolve() == runtime / "address.conf"
     assert (runner / "own.conf").read_text() == "the runner's own"
     assert not (runner / setup_init.PATH_DROPIN).is_symlink()
 
 
-def test_setup_moves_an_old_deck_with_its_chats(host, capsys):
-    """A3 (#6849): the chat and the message that was under way are the new core's."""
-    import contextlib
-    import sqlite3
-
-    claude = host.config.parent / "claude"
-    claude.mkdir()
-    state = host.config.parent / "workers"
-    state.mkdir()
-    host.config.write_text(
-        host.config.read_text()
-        + f'[claude_workers]\nstate_dir = "{state}"\n[[accounts]]\nprovider = "claude_code"\n'
-        f'label = "main"\nconfig_dir = "{claude}"\n'
-    )
-    worker = {"key": "w1", "cwd": "/x", "session_id": "s1", "session_token": "t", "role": "primary"}
-    (state / "main.json").write_text(json.dumps({"workers": [worker]}))
-    Db(host.database).close()
-    with contextlib.closing(sqlite3.connect(host.database)) as conn, conn:
-        conn.execute("INSERT INTO chats VALUES ('c1', '2026-12-30')")
-        conn.execute("INSERT INTO chat_legs VALUES ('c1', 0, 'claude_code:main:s1', '2026-12-30')")
-    setup_init.step_services("again")
-    assert host.orders == NEW_DECK
-    with contextlib.closing(sqlite3.connect(host.database)) as conn:
-        assert conn.execute("SELECT id, worker_key FROM core_chats").fetchall() == [("c1", "w1")]
-
-
-@pytest.mark.parametrize("why", ["a core runs", "unreadable", "a stop that fails"])
-def test_a_deck_that_cannot_move_is_started_again_on_the_core_that_was(host, monkeypatch, why):
-    """A5 (#6849)."""
-    if why == "a core runs":
-        lock = AgentsLock(host.database)
-        lock.take(wait=False)
-    elif why == "unreadable":
-        monkeypatch.setattr("agentdeck.core.importing.gather", lambda config: 1 / 0)
-    else:
-        order = setup_init._systemctl
-
-        def refused(*words):
-            order(*words)
-            if words[0] == "stop":
-                raise setup_init.SetupError("no stop")
-
-        monkeypatch.setattr(setup_init, "_systemctl", refused)
-    with pytest.raises(setup_init.SetupError, match="not moved|no stop"):
-        setup_init.step_services("again")
-    assert host.orders == [(name, "old") for name, _ in NEW_DECK]
-
-
 def test_setup_in_a_chat_of_the_deck_stops_nothing(host, monkeypatch):
-    """A6 (#6849): it would stop the program it runs under. On the new core it may run there,
-    but not on a Mac, where every run stops them all."""
-    with monkeypatch.context() as chat:
-        chat.setenv("AGENTDECK_GH_CONSUMER", "codex:main")
-        with pytest.raises(setup_init.SetupError, match="outside the deck"):
-            setup_init.step_services("again")
-        assert host.orders == [] and not host.units.exists()
-    setup_init.step_services("again")
-    monkeypatch.setenv("AGENTDECK_SESSION_TOKEN", "x")
-    setup_init.step_services("again")
+    """A6 (#6849): it may run there, but not on a Mac, where every run stops the deck and with
+    it the chat."""
     from agentdeck import launchd
 
+    monkeypatch.setenv("AGENTDECK_GH_CONSUMER", "codex:main")
+    setup_init.step_services("again")
+    assert host.orders == ORDERS
     monkeypatch.setattr("sys.platform", "darwin")
-    for name in ("stop", "install"):
-        monkeypatch.setattr(launchd, name, lambda *_a, **_k: pytest.fail("a job was stopped"))
+    monkeypatch.setattr(launchd, "install", lambda *_a, **_k: pytest.fail("a job was stopped"))
     with pytest.raises(setup_init.SetupError, match="outside the deck"):
         setup_init.step_services("again")
 
 
-def test_a_mac_chooses_the_core_when_launchd_has_let_the_old_programs_go(host, monkeypatch):
-    """A2 (#6849): ``bootout`` answers before the program has ended."""
-    import subprocess
-
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_r3_setup_refuses_a_deck_that_was_never_moved_and_changes_nothing(
+    host, monkeypatch, platform
+):
+    """#6849: this version has no old core, and no import of one."""
     from agentdeck import launchd
 
-    monkeypatch.setattr("sys.platform", "darwin")
-    monkeypatch.setattr(launchd.time, "sleep", lambda _s: None)
-    calls, alive = [], {"runtime": 2}
-
-    def run(command):
-        name = command[-1].removesuffix(".plist").rpartition(".")[2]
-        calls.append((command[1], name, saved_mode(host.database)))
-        if command[1] != "print":
-            return subprocess.CompletedProcess(command, 0, "", "")
-        alive[name] = alive.get(name, 0) - 1
-        return subprocess.CompletedProcess(command, 0 if alive[name] >= 0 else 113, "", "")
-
-    for name in ("stop", "install"):
-        plain = getattr(launchd, name)
-        monkeypatch.setattr(launchd, name, lambda *a, plain=plain, **_: plain(*a, run=run))
-    setup_init.step_services("again")
-    jobs = ["runtime", "runner", "services", "web"]
-    assert calls[:4] == [("bootout", name, "old") for name in jobs]
-    assert calls.count(("print", "runtime", "old")) == 3
-    assert [c for c in calls if c[0] == "bootstrap"] == [("bootstrap", n, "new") for n in jobs]
+    Db(host.database).close()
+    with contextlib.closing(sqlite3.connect(host.database)) as conn, conn:
+        conn.execute("INSERT INTO chats VALUES ('c1', '2026-12-30')")
+        conn.execute("INSERT INTO chat_legs VALUES ('c1', 0, 'claude_code:main:s1', '2026-12-30')")
+    monkeypatch.setattr("sys.platform", platform)
+    monkeypatch.setattr(launchd, "install", lambda *_a, **_k: pytest.fail("a job was stopped"))
+    with pytest.raises(setup_init.SetupError, match="install this version again"):
+        setup_init.step_services("again")
+    assert host.orders == [] and not host.units.exists()

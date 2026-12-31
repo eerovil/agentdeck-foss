@@ -3,7 +3,6 @@
     ~/agentdeck/.venv/bin/python scripts/trial_copy.py start <name> [--checkout DIR] [--empty]
     .venv/bin/python scripts/trial_copy.py start <name> --core    # from the checkout to try
     .venv/bin/python scripts/trial_copy.py runner-stop|runner-start <name>
-    .venv/bin/python scripts/trial_copy.py use-old|use-new <name>    # change the core
     ~/agentdeck/.venv/bin/python scripts/trial_copy.py stop <name>    # and delete its folder
     ~/agentdeck/.venv/bin/python scripts/trial_copy.py list           # what there is, and till when
     ~/agentdeck/.venv/bin/python scripts/trial_copy.py keep <name>    # do not end it by itself
@@ -15,10 +14,9 @@ the live deck), the rest of the disk is read-only, ``/run/user`` with the live d
 podman's sockets is hidden, and the only programs it finds are git and a ``gh`` that refuses.
 A Send is refused.
 
-With ``--core`` (#6692) it runs the new core instead, with a few chats of its own that can be
-written to: the real Claude and Codex programs with their homes in the copy's folder, no login,
-and a stand-in for the model on this computer (``trial_model.py``), so nothing is spent and
-nothing is sent out.
+With ``--core`` (#6692) it has a few chats of its own instead, that can be written to: the real
+Claude and Codex programs with their homes in the copy's folder, no login, and a stand-in for the
+model on this computer (``trial_model.py``), so nothing is spent and nothing is sent out.
 A copy older than two days ends by itself, unless it is in use or kept (#6843).
 To check every Work on production's state, use ``scripts/staging.sh``.
 """
@@ -48,6 +46,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 from agentdeck import staging  # noqa: E402
 from agentdeck.config import AppConfig, load_config  # noqa: E402
+from agentdeck.core.ownership import ready  # noqa: E402
 from agentdeck.db import Db  # noqa: E402
 from agentdeck.providers.claude_code.held import HolderStore, kill_holder  # noqa: E402
 
@@ -70,13 +69,17 @@ SERVE = FENCED + (
 )
 
 RUNNER = FENCED + " from agentdeck.core.runner import main; sys.exit(main())"
-#: Today's core. With the new one chosen it still runs, for all that is not agents.
+#: The runtime, for all that is not agents.
 TODAY = FENCED + (
     " from agentdeck.__main__ import main; sys.argv = ['agentdeck', 'codex-runtime']; main()"
 )
 CORE_ACCOUNT = "trial"
 #: A second Claude account without chats, for moving a chat to (#6738).
 SPARE_ACCOUNT = "spare"
+CORE_CHAT = (
+    "INSERT INTO core_chats (id, account, worker_key, session, token, folder, model, role)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, 'primary')"
+)
 CORE_CHATS = {"first": "The first chat", "second": "The second chat", "third": "The third chat"}
 #: Codex chats, whose thread ids are Codex's own to give.
 CODEX_CHATS = {"codex": "The first Codex chat", "codex-two": "The second Codex chat"}
@@ -170,7 +173,7 @@ def environment(folder: Path, checkout: Path, port: int) -> dict[str, str]:
 
 
 def core_environment(folder: Path, model_port: int) -> dict[str, str]:
-    """What the new core's trial is told besides: another home, and a model on this computer."""
+    """What a trial with chats is told besides: another home, and a model on this computer."""
     return {
         "HOME": str(folder / "home"),
         "CLAUDE_CONFIG_DIR": str(folder / "claude"),
@@ -239,8 +242,8 @@ def free_port() -> int:
 
 
 def prepare_core(folder: Path, claude: Path, codex: Path) -> None:
-    """Turn a prepared empty copy into one for the new core: accounts of its own that
-    may start agents' programs, with nothing of the live deck's accounts."""
+    """Turn a prepared empty copy into one with chats: accounts of its own that may
+    start agents' programs, with nothing of the live deck's accounts."""
     settings = tomllib.loads((folder / "config.toml").read_text())
     settings["accounts"] = [
         {"provider": provider, "label": label, "config_dir": str(folder / home)}
@@ -269,11 +272,12 @@ def prepare_core(folder: Path, claude: Path, codex: Path) -> None:
 
 
 def core_chats(folder: Path) -> list[dict]:
-    """The chats' records as today's core keeps them, for ``agentdeck core use`` to take over."""
+    """The Claude chats, and their records as the runner keeps them."""
     settings = load_config(folder / "config.toml")
     now = datetime.now(UTC).isoformat()
     workers = []
     Db(Path(settings.history.db_path)).close()  # makes the tables
+    ready(Path(settings.history.db_path))  # and the core's
     with contextlib.closing(sqlite3.connect(settings.history.db_path)) as conn, conn:
         for name in CORE_CHATS:
             session, cwd = str(uuid.uuid4()), folder / "home" / name
@@ -284,6 +288,11 @@ def core_chats(folder: Path) -> list[dict]:
             workers.append(
                 {"key": name, "cwd": str(cwd), "session_id": session, "role": "primary"}
                 | {"model": "claude-haiku-5-5", "session_token": uuid.uuid4().hex}
+            )
+            conn.execute(
+                CORE_CHAT,
+                (name, f"claude_code:{CORE_ACCOUNT}", name, session, workers[-1]["session_token"])
+                + (str(cwd), workers[-1]["model"]),
             )
     state = settings.claude_workers.state_path
     state.mkdir(parents=True, exist_ok=True)
@@ -302,12 +311,17 @@ def codex_chats(folder: Path, threads: list[str]) -> None:
             # Without these two a chat is never told the rules it lacks.
             conn.execute("INSERT INTO session_tokens VALUES (?, ?, ?)", (f"trial-{name}", key, now))
             conn.execute("INSERT INTO session_roles VALUES (?, 'primary')", (key,))
+            conn.execute(
+                CORE_CHAT,
+                (name, f"codex:{CORE_ACCOUNT}", thread, thread, f"trial-{name}")
+                + (str(folder / "home" / name), None),
+            )
 
 
 def start_core(
     name: str, folder: Path, checkout: Path, port: int, claude: Path, codex: Path
 ) -> dict[str, str]:
-    """Everything of the new core's trial but its web part. Returns what that is told too."""
+    """Everything of a trial with chats but its web part. Returns what that is told too."""
     prepare_core(folder, claude, codex)
     model_port = free_port()
     (folder / "codex/config.toml").write_text(CODEX_CONFIG.format(port=model_port))
@@ -348,9 +362,6 @@ def start_core(
     )
     threads = subprocess.run(made, check=True, capture_output=True, text=True).stdout.split()
     codex_chats(folder, threads)
-    chosen = run("choice", sys.executable, "-m", "agentdeck", "core", "use", "new", options=waits)
-    if chosen.wait():
-        raise SystemExit("the new core could not be chosen")
     # Its agents' programs go on while it is stopped, as they would in scopes of their own.
     options = ("KillMode=process", "Restart=on-failure", "RestartSec=3")
     options = tuple(f"--property={option}" for option in options)
@@ -358,9 +369,6 @@ def start_core(
     (folder / "runner.json").write_text(json.dumps(runner))
     today = line("today", sys.executable, "-c", TODAY, options=options)
     (folder / "today.json").write_text(json.dumps(today))
-    use = (sys.executable, "-m", "agentdeck", "core", "use")
-    (folder / "use.json").write_text(json.dumps(line("use", *use, options=waits)))
-    (folder / "web.json").write_text(json.dumps(command(name, folder, checkout, port, also=also)))
     start_runner(folder)
     start_runner(folder, "today")
     return also
@@ -385,21 +393,6 @@ def start_runner(folder: Path, part: str = "runner") -> None:
 def stop_runner(folder: Path, part: str = "runner") -> None:
     unit = (folder / f"{part}.unit").read_text()
     subprocess.run(["systemctl", "--user", "stop", unit], check=False)
-
-
-def use(folder: Path, core: str) -> None:
-    """The steps of ``docs/staging.md``: stop all three, choose, start them again."""
-    web = json.loads((folder / "web.json").read_text())
-    subprocess.run(["systemctl", "--user", "stop", f"agentdeck-trial-{folder.name}"], check=False)
-    stop_runner(folder)
-    stop_runner(folder, "today")
-    try:
-        subprocess.run([*json.loads((folder / "use.json").read_text()), core], check=True)
-    finally:  # whichever core is chosen now
-        start_runner(folder)  # it ends at once while today's core is the chosen one
-        start_runner(folder, "today")
-        subprocess.run(web, check=True)
-    wait_for(f"http://127.0.0.1:{load_config(folder / 'config.toml').server.port}/healthz")
 
 
 def wait_for(address: str, unit: str = "") -> bool:
@@ -501,7 +494,7 @@ def in_use(folder: Path) -> str | None:
         if db.exists():  # `agents_at_work` takes a damaged or locked one for nobody at work
             with contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
                 conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-        working = staging.agents_at_work(db, None)
+        working = staging.agents_at_work(db)
     except Exception as exc:  # noqa: BLE001 - whatever it is, it is not known to be idle
         return f"its state cannot be read: {exc}"
     return working
@@ -546,7 +539,7 @@ def look_hourly() -> None:
     )
 
 
-ACTIONS = ("start", "stop", "runner-stop", "runner-start", "use-old", "use-new", "keep")
+ACTIONS = ("start", "stop", "runner-stop", "runner-start", "keep")
 ALL = ("list", "sweep")
 
 
@@ -557,7 +550,7 @@ def main() -> None:
     parser.add_argument("--checkout", type=Path, default=REPO)
     parser.add_argument("--port", type=int, default=0, help="default: a free one")
     parser.add_argument("--empty", action="store_true", help="no copy of the live database")
-    parser.add_argument("--core", action="store_true", help="the new core, with its own chats")
+    parser.add_argument("--core", action="store_true", help="with chats of its own")
     args = parser.parse_args()
     if args.action in ALL:
         return show() if args.action == "list" else sweep()
@@ -574,8 +567,6 @@ def main() -> None:
         stop_runner(TRIALS / args.name)
     elif args.action == "runner-start":
         start_runner(TRIALS / args.name)
-    elif args.action.startswith("use-"):
-        use(TRIALS / args.name, args.action.removeprefix("use-"))
     else:
         port, checkout = args.port or free_port(), args.checkout.resolve()
         start(args.name, checkout, port, empty=args.empty, core=args.core)

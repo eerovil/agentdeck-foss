@@ -6,7 +6,7 @@ import contextlib
 import json
 
 import pytest
-from chat_rows import with_box
+from chat_rows import tie, with_box
 from test_composer_speech import _FAKE_MICROPHONE, _host_voice_app, _silent_wav, _until, _voice_page
 from test_voice import voice_deck  # noqa: F401 - a fixture
 
@@ -217,7 +217,7 @@ def _deck_app(tmp_path):
         replace(state.sessions["codex:test:sid"], key="codex:test:other", session_id="other")
     )
     app.state.db.record_deck_chat_start("deck-token", meta_chat.FIRST)
-    state.budget_db.record_session_token("deck-token", "codex:test:sid")
+    tie(state.budget_db, "deck-token", "codex:test:sid")
     return with_box(app, "codex:test:other")
 
 

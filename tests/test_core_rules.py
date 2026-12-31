@@ -49,8 +49,6 @@ def test_a_message_carries_what_the_chat_lacks_and_todays_core_knows_it(tmp_path
     assert ask("m5") == first.replace(_name(first), _name(ask("m5")))
     log.read(ask("m5") + "hello")
     assert ask("m6") == ""
-    # Today's core reads the same rows after a switch back.
-    assert [text for text, _at in db.rules_sent(KEY, 0)] == [ask("m5")]
     # Lines that a person took out of the chat tell it nothing.
     db.chats.hide_lines(KEY, 2, 2)
     assert C in ask("m7")

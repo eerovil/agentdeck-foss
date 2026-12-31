@@ -29,16 +29,9 @@ async def switch_model(
     """Switch one chat. The chat's saved wish for its *next* leg is not touched."""
     if Capability.MODEL_SWITCH not in session.capabilities:
         return InjectResult(False, "this chat's model cannot be switched here")
-    # Taken first, so a message sent while the switch is on its way cannot undo it.
-    efforts = injector.take_queued_efforts(session.key) if effort else []
-    result = await provider.set_model(
+    return await provider.set_model(
         account, session, model=model, effort=effort, expected_model=expected_model
     )
-    # One that may have landed stays the newest choice.
-    if not result.accepted and not result.write_uncertain:
-        for item, queued_effort in efforts:
-            item.effort = queued_effort
-    return result
 
 
 @dataclass(frozen=True)

@@ -10,12 +10,13 @@ from unittest.mock import AsyncMock
 import httpx
 from fastapi import HTTPException
 from told_texts import SHELF
-from worker_harness import FakeProcess
+from worker_harness import FakeProcess, SeenClaude
 from worker_harness import claude_host as _host
 from worker_harness import settle as _settle
 
 from agentdeck.app import create_app
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig
+from agentdeck.core import asking
 from agentdeck.models import Account, Capability, Session, SessionStatus
 from agentdeck.providers import PROVIDERS
 from agentdeck.providers.claude_code import locked
@@ -26,8 +27,6 @@ from agentdeck.providers.claude_code.worker import (
     VOICE_HOLD_S,
     ClaudeWorkerHost,
 )
-from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
-from agentdeck.runtime import create_runtime_app
 from agentdeck.web import routes_speech
 
 
@@ -117,8 +116,6 @@ async def test_a_wake_answers_what_it_did_and_starts_nothing_it_should_not(tmp_p
 
     cases = {
         "rewound": lambda rec: setattr(rec, "resume_at", "uuid-1"),
-        "rolling": lambda rec: setattr(rec, "pending_context_operation", "rollover"),
-        "rolling-id": lambda rec: setattr(rec, "pending_context_delivery_id", "d-1"),
         "cut-off": lambda rec: setattr(rec, "turn_open_at", 1.0),
         "no-mode": lambda rec: setattr(rec, "permission_mode", None),
         "no-token": lambda rec: setattr(rec, "session_token", None),
@@ -387,8 +384,8 @@ async def test_a_kiosk_locked_chat_woken_by_a_talk_steers_its_phrase_into_one_lo
     tmp_path, monkeypatch
 ):
     """The whole way (#4360 review): a talk's head start on the deck, its own
-    session resolution, the Claude provider, the runtime client and route, and the
-    worker host, for a chat the kiosk made locked; then the phrase sent the same way."""
+    session resolution, the Claude provider, its client, the runner's route and the
+    worker host, for a chat the kiosk made locked; then the phrase."""
     folder = tmp_path / "kitchen"
     folder.mkdir()
     (folder / ".mcp.json").write_text(json.dumps({"mcpServers": {"keep": {"command": "true"}}}))
@@ -410,21 +407,16 @@ async def test_a_kiosk_locked_chat_woken_by_a_talk_steers_its_phrase_into_one_lo
         process_factory=factory,
         shelf=SHELF,
     )
-    runtime = create_runtime_app(
-        AppConfig.model_validate(
-            {
-                "claude_workers": {"enabled": True},
-                "accounts": [
-                    {"provider": "claude_code", "label": "main", "config_dir": "~/.claude"}
-                ],
-            }
-        )
+    runner = asking._app(SimpleNamespace(hosts={account.key: host}), None)
+    client = SeenClaude(
+        account,
+        {"kitchen": {"session_id": "sid-k", "live": False}},
+        can=("wake_v1",),
+        transport=httpx.ASGITransport(app=runner),
     )
-    runtime.state.claude_workers.hosts["main"] = host
-    client = ClaudeWorkerClient(account, transport=httpx.ASGITransport(app=runtime))
 
     # Made as the kiosk makes it: locked, a token and a model, no permission mode.
-    made = await client.deliver(
+    made = await host.deliver(
         "kitchen",
         "hello",
         cwd=str(folder),
@@ -432,6 +424,7 @@ async def test_a_kiosk_locked_chat_woken_by_a_talk_steers_its_phrase_into_one_lo
         session_token="tok-k",
         role=locked.LOCKED_ROLE,
         model="haiku",
+        delegated=False,
     )
     assert made.accepted, made
     await _settle()
@@ -477,7 +470,7 @@ async def test_a_kiosk_locked_chat_woken_by_a_talk_steers_its_phrase_into_one_lo
     assert spawned[1]["process"].stdin.lines == []
     assert (rec.last_delivery_at, rec.last_result_at, rec.permission_mode) == before
 
-    sent = await provider.inject(account, session, "what's for dinner", timeout_s=5)
+    sent = await host.deliver("kitchen", "what's for dinner", cwd=str(folder), delegated=False)
     await _settle()
     assert sent.accepted, sent
     assert len(spawned) == 2

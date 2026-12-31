@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..saving import ANY_NUMBER, Saver, Statement
+from ..worker_limits import EXIT_MEMORY_CAP, MEMORY_ADVICE, MEMORY_STOP
 from . import records
 from .records import CANCELLED, FORMAT, NOT_KNOWN, NOT_SENT, READ, TAKEN, WAITING, WAKE_UP, Send
 
@@ -225,6 +226,8 @@ def words(reasons: Sequence[Reason], quoted: Sequence[Send], not_quoted: int, *,
     lost = [reason for reason in reasons if reason.kind == BACKGROUND]
     if lost:
         parts.append(_background_words(lost))
+    if any(reason.detail.get("why") == EXIT_MEMORY_CAP for reason in reasons):
+        parts.append(f"It stopped because {MEMORY_STOP} From now on, {MEMORY_ADVICE}")
     if quoted or not_quoted:
         parts.append(_quotes(quoted, not_quoted))
     return "\n\n".join(parts)
@@ -246,8 +249,6 @@ def _cut_words(cut: Reason, *, late: bool) -> str:
         )
     else:
         opening = f"{at} your program stopped by itself while you were working."
-        if why := cut.detail.get("why"):
-            opening += f" The reason given: {why}."
     truth = (
         " Your turn was cut off by that, and the owner did not do it: an interruption, a"
         " rejected tool use, or a question that looks answered from that time is this cut and"

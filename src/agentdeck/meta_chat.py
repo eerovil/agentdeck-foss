@@ -29,7 +29,7 @@ RESET = "reset"
 # What a question box's ``answer_body`` holds where the owner's answer goes; the answer
 # route refuses it, so a body posted unchanged never answers for the owner (#4830).
 ANSWER_PLACEHOLDER = "<the owner's answer>"
-#: The reason a fresh-start seam carries, beside context management's rollover reasons.
+#: The reason that the seam of a fresh start carries.
 IDLE_RESET = "idle_reset"
 
 WORK_START_CHECK = (

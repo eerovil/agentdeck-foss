@@ -1,8 +1,25 @@
 === waits
 why: Wait recipes are long and needed by few chats at a time.
-issue: #4459, #6308
-asked: unknown
+issue: #4459, #6308, #6995
+asked: owner
 when: Before this chat's first wait for an event, a time or a long command.
+
+First see whether you need to wait at all. Before you wait for a time or a day:
+
+- Ask what the wait would tell you, and what you would do differently for each answer. If
+  nothing, do not wait. If data already in, a replay of old data or a test tells it now, go
+  on now and say what is missing.
+- If only one part needs the wait, finish and deliver the rest.
+- When a change is easy to undo, ship it by its normal route and watch it, instead of
+  holding it for days. Old code stays in git, so removing it needs no trial period.
+- Once the changed path has run live and worked, record the live check. Do not keep the Work
+  open for a day or a week of numbers, unless the person asked for them first.
+- When you do need the wait, wait for the event and not for a guessed time, make it as short
+  as will do, and say what it is for.
+
+These waits stay: the person's answer or approval, a day the person set, tests, review, the
+merge and the deploy, a usage limit, and any wait that protects data or stops a message being
+sent twice. Never replace a wait with polling.
 
 How to wait in an AgentDeck chat. Never poll: register the wait, make one read,
 and end the turn. Each wait below is a body for
@@ -46,8 +63,8 @@ names another call.
   the job then waits for it without holding a slot. Otherwise register a time wait on the
   same path: `{"at": "11:30"}` (this host's clock, or an ISO time) or
   `{"after_minutes": 90}`, plus `"waiting_for": "<what, in a few words>"`. The
-  deck wakes this chat once at that time, up to 14 days ahead (a check a week
-  after a change ships, say), and the Work shows as waiting until then. When a shell command
+  deck wakes this chat once at that time, up to 14 days ahead, and the Work shows as
+  waiting until then. When a shell command
   can tell whether the thing happened (a log or Sentry search, a database
   read, `curl` to a live site), add `"check": {"command": "<shell>",
   "every_minutes": 60}` (optional `"cwd"`): the deck runs it until that time and

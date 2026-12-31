@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from .chat_facts import SaveLine
 from .chats import By, ChatIdentity, ChatReads, Chats, ChatSnapshot, Kind, Refused
 from .composer_phrases import ComposerPhrase
-from .context_delivery import ContextDelivery
 from .db_migrations import apply_ordered_migrations
 from .epic_preview_store import SCHEMA as _EPIC_PREVIEW_SCHEMA
 from .epic_preview_store import EpicPreviewStore
@@ -1512,15 +1511,6 @@ CREATE TABLE IF NOT EXISTS work_review_notice(
 HOST_MEMORY_KEEP_DAYS = 30
 
 
-class MacDispatch(NamedTuple):
-    destination: str | None
-    worker: str | None
-    sent_at: str | None
-    payload: str | None
-    digest: str | None
-    replayed: int
-
-
 class Db(
     WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationStore, WorkThreadStore,
     DraftStore, MatterStore,
@@ -1529,11 +1519,9 @@ class Db(
         self,
         path: Path,
         retention_days: int = 30,
-        context_retention_days: int = 30,
     ):
         self.path = path
         self.retention_days = retention_days
-        self.context_retention_days = context_retention_days
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(path), timeout=OPEN_LOCK_WAIT_S, check_same_thread=False)
@@ -1572,487 +1560,6 @@ class Db(
             # creates any missing table directly in its current shape.
             ensure_deck_schema(self._conn)
         self._prune_usage_history()
-        self.prune_context_deliveries(self.context_retention_days)
-
-    # --- context delivery ledger (#1471) -------------------------------
-
-    _CONTEXT_FIELDS = tuple(ContextDelivery.__dataclass_fields__)
-
-    def _context_row(self, values: tuple | None) -> ContextDelivery | None:
-        if values is None:
-            return None
-        data = dict(zip(self._CONTEXT_FIELDS, values, strict=True))
-        for name in (
-            "effective_delegated",
-            "rearmed",
-            "successor_created",
-            "retryable_same_delivery",
-        ):
-            data[name] = bool(data[name])
-        if data["final_accepted"] is not None:
-            data["final_accepted"] = bool(data["final_accepted"])
-        return ContextDelivery(**data)
-
-    def reserve_context_delivery(self, row: ContextDelivery) -> ContextDelivery | None:
-        """Transactionally reserve or reload one worker/delivery identity."""
-        now = datetime.now(UTC).isoformat()
-        values = [getattr(row, name) for name in self._CONTEXT_FIELDS]
-        values[self._CONTEXT_FIELDS.index("created_at")] = row.created_at or now
-        values[self._CONTEXT_FIELDS.index("updated_at")] = row.updated_at or now
-        columns = ", ".join(self._CONTEXT_FIELDS)
-        placeholders = ", ".join("?" for _ in self._CONTEXT_FIELDS)
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    f"INSERT OR IGNORE INTO context_deliveries ({columns}) VALUES ({placeholders})",
-                    values,
-                )
-                found = self._conn.execute(
-                    f"SELECT {columns} FROM context_deliveries"
-                    " WHERE provider_id=? AND account_key=?"
-                    " AND worker_key=? AND delivery_id=?",
-                    (row.provider_id, row.account_key, row.worker_key, row.delivery_id),
-                ).fetchone()
-            return self._context_row(found)
-        except sqlite3.Error as exc:
-            self._log_failure("context delivery reserve", exc)
-            return None
-
-    def get_context_delivery(
-        self, provider_id: str, account_key: str, worker_key: str, delivery_id: str
-    ) -> ContextDelivery | None:
-        columns = ", ".join(self._CONTEXT_FIELDS)
-        rows = self._query(
-            f"SELECT {columns} FROM context_deliveries"
-            " WHERE provider_id=? AND account_key=?"
-            " AND worker_key=? AND delivery_id=?",
-            (provider_id, account_key, worker_key, delivery_id),
-        )
-        return self._context_row(rows[0]) if rows else None
-
-    def rearm_cancelled_context_delivery(self, action_id: str) -> bool:
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    "UPDATE context_deliveries SET status='reserved', attempt=attempt+1,"
-                    " error=NULL, updated_at=? WHERE action_id=? AND status='cancelled'"
-                    " AND error='worker_changed' AND provider_write_state='not_started'"
-                    " AND successor_created=0 AND target_session_key IS NULL",
-                    (datetime.now(UTC).isoformat(), action_id),
-                )
-            return cursor.rowcount == 1
-        except sqlite3.Error as exc:
-            self._log_failure("context delivery rearm", exc)
-            return False
-
-    def rearm_clean_failed_context_delivery(self, action_id: str) -> bool:
-        """Re-arm a delivery whose refusal provably wrote nothing (#1491).
-
-        ``clean_failed`` is the ledger's own word for a delivery the runtime
-        rejected *before* touching the provider: no write started, no successor,
-        no target session. Every later ``mark_*`` transition already accepts it
-        as a retryable predecessor. The one thing it could not survive was a
-        retry that re-rendered its request — the frozen hash refused that as a
-        ``delivery_id_conflict``, so an ordinary ``at_capacity`` refusal made the
-        delivery ID permanently undeliverable. Re-arming here is what lets the
-        request hash be replaced; the guards below are what keep at-most-once,
-        because a delivery that may have written is never ``clean_failed``.
-
-        ``retryable_same_delivery`` is excluded because that row is a clean failure
-        the provider asked to be resumed under this exact delivery, with context
-        maintenance still standing behind it (#1493); re-rendering would drop it.
-        """
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    "UPDATE context_deliveries SET status='reserved', attempt=attempt+1,"
-                    " error=NULL, final_accepted=NULL, final_action=NULL,"
-                    " final_reason=NULL, final_session_id=NULL, updated_at=?"
-                    " WHERE action_id=? AND status='clean_failed'"
-                    " AND provider_write_state='not_started'"
-                    " AND successor_created=0 AND target_session_key IS NULL"
-                    " AND retryable_same_delivery=0"
-                    " AND COALESCE(final_accepted, 0)=0",
-                    (datetime.now(UTC).isoformat(), action_id),
-                )
-            return cursor.rowcount == 1
-        except sqlite3.Error as exc:
-            self._log_failure("context delivery clean rearm", exc)
-            return False
-
-    def refresh_rearmed_context_delivery(
-        self, action_id: str, row: ContextDelivery, *, request_hash: bool = False
-    ) -> bool:
-        """Replace frozen pre-I/O evidence after a clean rearm.
-
-        ``request_hash`` is replaced only for a clean-failure rearm: that retry is
-        by definition a *re-rendered* request, so keeping the old hash would leave
-        the row disagreeing with the payload it is about to fence. A worker-change
-        rearm re-decides the same request and keeps its hash immutable.
-        """
-        immutable = {
-            "action_id",
-            "attempt",
-            "provider_id",
-            "account_key",
-            "worker_key",
-            "delivery_id",
-            "created_at",
-        }
-        if not request_hash:
-            immutable.add("request_sha256")
-        changes = {
-            name: getattr(row, name) for name in self._CONTEXT_FIELDS if name not in immutable
-        }
-        return self._context_transition(
-            action_id,
-            {"reserved"},
-            **changes,
-        )
-
-    def adopt_context_correlation(self, action_id: str, work_id: str, run_id: str) -> bool:
-        """Give a row frozen before #2142 its correlation, once and only if it has none."""
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    "UPDATE context_deliveries SET work_id=?, run_id=?, updated_at=?"
-                    " WHERE action_id=? AND work_id IS NULL AND run_id IS NULL",
-                    (work_id, run_id, datetime.now(UTC).isoformat(), action_id),
-                )
-            return cursor.rowcount == 1
-        except sqlite3.Error as exc:
-            self._log_failure("context delivery correlation", exc)
-            return False
-
-    def _context_transition(
-        self,
-        action_id: str,
-        allowed: set[str],
-        *,
-        attempt_sql: str | None = None,
-        **changes: object,
-    ) -> bool:
-        changes["updated_at"] = datetime.now(UTC).isoformat()
-        assignments = [f"{name} = ?" for name in changes]
-        values = list(changes.values())
-        if attempt_sql:
-            assignments.append(f"attempt = {attempt_sql}")
-        marks = ", ".join("?" for _ in allowed)
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    f"UPDATE context_deliveries SET {', '.join(assignments)}"
-                    f" WHERE action_id=? AND status IN ({marks})",
-                    (*values, action_id, *sorted(allowed)),
-                )
-            return cursor.rowcount == 1
-        except sqlite3.Error as exc:
-            self._log_failure("context delivery transition", exc)
-            return False
-
-    def mark_context_pending(self, action_id: str) -> bool:
-        return self._context_transition(
-            action_id,
-            {"reserved", "clean_failed"},
-            attempt_sql="CASE WHEN status='clean_failed' THEN attempt + 1 ELSE attempt END",
-            status="context_pending",
-            error=None,
-        )
-
-    def mark_successor_created(self, action_id: str, target_session_key: str) -> bool:
-        return self._context_transition(
-            action_id,
-            {"reserved", "context_pending", "uncertain"},
-            status="successor_created",
-            target_session_key=target_session_key,
-            successor_created=True,
-        )
-
-    def mark_message_pending(self, action_id: str) -> bool:
-        return self._context_transition(
-            action_id,
-            {"context_pending", "successor_created", "clean_failed"},
-            status="message_pending",
-        )
-
-    def mark_completed(self, action_id: str, **result: object) -> bool:
-        if result.get("maintenance_result") == "succeeded":
-            result.setdefault("maintenance_completed_at", datetime.now(UTC).isoformat())
-        return self._context_transition(
-            action_id,
-            {
-                "reserved",
-                "context_pending",
-                "successor_created",
-                "message_pending",
-                "clean_failed",
-                "uncertain",
-            },
-            status="completed",
-            **result,
-        )
-
-    def mark_clean_failed(self, action_id: str, **result: object) -> bool:
-        return self._context_transition(
-            action_id,
-            {
-                "reserved",
-                "context_pending",
-                "successor_created",
-                "message_pending",
-                "uncertain",
-            },
-            status="clean_failed",
-            **result,
-        )
-
-    def mark_uncertain(self, action_id: str, **result: object) -> bool:
-        return self._context_transition(
-            action_id,
-            {"reserved", "context_pending", "successor_created", "message_pending"},
-            status="uncertain",
-            **result,
-        )
-
-    def record_context_evidence(self, action_id: str, **evidence: object) -> bool:
-        """Persist monotonic reconciliation evidence without settling the fence."""
-        return self._context_transition(
-            action_id,
-            {
-                "reserved",
-                "context_pending",
-                "successor_created",
-                "message_pending",
-                "uncertain",
-            },
-            **evidence,
-        )
-
-    def resolve_context_delivery(
-        self, action_id: str, delivery_id: str, choice: str, rationale: str
-    ) -> ContextDelivery | None:
-        """Apply one explicit, audited resolution; exact retries replay idempotently."""
-        if choice not in {"accepted", "not_written", "abandoned"} or not rationale.strip():
-            return None
-        now = datetime.now(UTC).isoformat()
-        try:
-            with self._lock, self._conn:
-                current = self._conn.execute(
-                    f"SELECT {', '.join(self._CONTEXT_FIELDS)} FROM context_deliveries"
-                    " WHERE action_id=? AND delivery_id=?",
-                    (action_id, delivery_id),
-                ).fetchone()
-                row = self._context_row(current)
-                if row is None:
-                    return None
-                if row.resolution_choice is not None:
-                    return (
-                        row
-                        if (
-                            row.resolution_choice == choice
-                            and row.resolution_rationale == rationale.strip()
-                        )
-                        else None
-                    )
-                if row.status != "uncertain":
-                    return None
-                if choice == "not_written":
-                    status = "clean_failed"
-                    accepted = 0
-                    action = "rejected"
-                    reason = "operator_proved_not_written"
-                    write_state = "not_started"
-                    retryable = 1
-                    stage = "prepared_before_write"
-                else:
-                    status = "completed"
-                    accepted = 1 if choice == "accepted" else 0
-                    action = "accepted" if choice == "accepted" else "rejected"
-                    reason = (
-                        "operator_confirmed_accepted"
-                        if choice == "accepted"
-                        else "operator_abandoned"
-                    )
-                    write_state = "started" if choice == "accepted" else "unknown"
-                    retryable = 0
-                    stage = (
-                        "provider_turn_identified"
-                        if choice == "accepted"
-                        else "irreducibly_uncertain"
-                    )
-                self._conn.execute(
-                    "UPDATE context_deliveries SET status=?, final_accepted=?, final_action=?,"
-                    " final_reason=?, provider_write_state=?, retryable_same_delivery=?,"
-                    " delivery_stage=?, resolution_choice=?, resolution_rationale=?,"
-                    " resolved_at=?, updated_at=? WHERE action_id=? AND delivery_id=?"
-                    " AND status='uncertain' AND resolution_choice IS NULL",
-                    (
-                        status,
-                        accepted,
-                        action,
-                        reason,
-                        write_state,
-                        retryable,
-                        stage,
-                        choice,
-                        rationale.strip(),
-                        now,
-                        now,
-                        action_id,
-                        delivery_id,
-                    ),
-                )
-                found = self._conn.execute(
-                    f"SELECT {', '.join(self._CONTEXT_FIELDS)} FROM context_deliveries"
-                    " WHERE action_id=? AND delivery_id=?",
-                    (action_id, delivery_id),
-                ).fetchone()
-            return self._context_row(found)
-        except sqlite3.Error as exc:
-            self._log_failure("context delivery resolution", exc)
-            return None
-
-    def mark_cancelled(self, action_id: str, error: str | None = None) -> bool:
-        return self._context_transition(
-            action_id,
-            {"reserved", "context_pending"},
-            status="cancelled",
-            error=error,
-        )
-
-    def link_target(self, action_id: str, target_session_key: str) -> bool:
-        return self._context_transition(
-            action_id,
-            {"reserved", "context_pending", "successor_created", "message_pending"},
-            target_session_key=target_session_key,
-        )
-
-    def record_context_observation(
-        self,
-        provider_id: str,
-        account_key: str,
-        worker_key: str,
-        source_session_id: str,
-        after_tokens: int | None,
-        *,
-        observed_at: datetime,
-        source_version: int,
-        rearm_below_tokens: int,
-    ) -> bool:
-        """CAS the latest real post-compact reading for one physical worker leg."""
-        if after_tokens is None:
-            return False
-        observed = observed_at.astimezone(UTC).isoformat()
-        now = datetime.now(UTC).isoformat()
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    "UPDATE context_deliveries SET"
-                    " maintenance_completed_at=COALESCE(maintenance_completed_at, updated_at),"
-                    " after_tokens=?, after_observed_at=?,"
-                    " after_observation_version=?,"
-                    " rearmed=CASE WHEN rearmed=1 OR ? < ? THEN 1 ELSE 0 END,"
-                    " updated_at=? WHERE action_id=("
-                    " SELECT action_id FROM context_deliveries"
-                    " WHERE provider_id=? AND account_key=? AND worker_key=?"
-                    " AND source_session_id=? AND executed_action='compact'"
-                    " AND status='completed' AND maintenance_result='succeeded'"
-                    " ORDER BY created_at DESC LIMIT 1)"
-                    " AND COALESCE(maintenance_completed_at, updated_at) < ?"
-                    " AND (after_observation_version IS NULL"
-                    " OR after_observation_version < ?)",
-                    (
-                        after_tokens,
-                        observed,
-                        source_version,
-                        after_tokens,
-                        rearm_below_tokens,
-                        now,
-                        provider_id,
-                        account_key,
-                        worker_key,
-                        source_session_id,
-                        observed,
-                        source_version,
-                    ),
-                )
-            return cursor.rowcount == 1
-        except sqlite3.Error as exc:
-            self._log_failure("context observation", exc)
-            return False
-
-    def latest_executed_context_cycle(
-        self, provider_id: str, account_key: str, worker_key: str, source_session_id: str
-    ) -> ContextDelivery | None:
-        columns = ", ".join(self._CONTEXT_FIELDS)
-        rows = self._query(
-            f"SELECT {columns} FROM context_deliveries"
-            " WHERE provider_id=? AND account_key=? AND worker_key=?"
-            " AND source_session_id=? AND executed_action != 'none'"
-            " AND status IN ('completed', 'clean_failed', 'uncertain')"
-            " AND (maintenance_result IS NOT NULL OR successor_created=1"
-            " OR provider_write_state!='not_started')"
-            " ORDER BY created_at DESC LIMIT 1",
-            (provider_id, account_key, worker_key, source_session_id),
-        )
-        return self._context_row(rows[0]) if rows else None
-
-    def latest_context_delivery(
-        self, provider_id: str, account_key: str, worker_key: str, source_session_id: str
-    ) -> ContextDelivery | None:
-        columns = ", ".join(self._CONTEXT_FIELDS)
-        rows = self._query(
-            f"SELECT {columns} FROM context_deliveries"
-            " WHERE provider_id=? AND account_key=? AND worker_key=?"
-            " AND source_session_id=?"
-            " ORDER BY created_at DESC LIMIT 1",
-            (provider_id, account_key, worker_key, source_session_id),
-        )
-        return self._context_row(rows[0]) if rows else None
-
-    def pending_context_delivery(
-        self, provider_id: str, account_key: str, worker_key: str
-    ) -> ContextDelivery | None:
-        """Return the unresolved context operation fencing this worker, if any."""
-        columns = ", ".join(self._CONTEXT_FIELDS)
-        rows = self._query(
-            f"SELECT {columns} FROM context_deliveries"
-            " WHERE provider_id=? AND account_key=? AND worker_key=?"
-            " AND executed_action != 'none'"
-            " AND (status IN ('context_pending', 'successor_created',"
-            " 'message_pending', 'uncertain')"
-            " OR (status='clean_failed' AND retryable_same_delivery=1))"
-            " ORDER BY created_at DESC LIMIT 1",
-            (provider_id, account_key, worker_key),
-        )
-        return self._context_row(rows[0]) if rows else None
-
-    def list_chat_context_deliveries(self, chat_id: str) -> tuple[ContextDelivery, ...]:
-        columns = ", ".join(self._CONTEXT_FIELDS)
-        return tuple(
-            self._context_row(row)
-            for row in self._query(
-                f"SELECT {columns} FROM context_deliveries WHERE chat_id=? ORDER BY created_at",
-                (chat_id,),
-            )
-        )  # type: ignore[misc]
-
-    def prune_context_deliveries(self, retention_days: int) -> int:
-        if retention_days <= 0:
-            return 0
-        cutoff = (datetime.now(UTC) - timedelta(days=retention_days)).isoformat()
-        try:
-            with self._lock, self._conn:
-                cursor = self._conn.execute(
-                    "DELETE FROM context_deliveries WHERE updated_at < ?"
-                    " AND (status IN ('completed', 'cancelled')"
-                    " OR (status='clean_failed' AND retryable_same_delivery=0))",
-                    (cutoff,),
-                )
-            return cursor.rowcount
-        except sqlite3.Error as exc:
-            self._log_failure("context delivery prune", exc)
-            return 0
 
     # --- durability seam ------------------------------------------------
     # Every persisting method funnels through these, so the lock, the transaction,
@@ -2366,10 +1873,6 @@ class Db(
         """Take it once for a pass over many sessions."""
         return self.chats.members()
 
-    def record_session_token(self, token: str, session_key: str) -> None:
-        """``tie_session``, for one that goes on without waiting: the agent runs already."""
-        self.saves.later((), lambda _: self.tie_session(token, session_key))
-
     def settled_session_tokens(self) -> dict[str, str]:
         """For a worker program's start, which nothing here may stop: empty when unread."""
         try:
@@ -2522,128 +2025,6 @@ class Db(
             (action_id,),
         )
         return (str(rows[0][0]), str(rows[0][1])) if rows else None
-
-    # --- per-session permission prompts -------------------------------
-
-    def permission_prompts_allowed(self, session_key: str) -> bool:
-        return bool(
-            self._query(
-                "SELECT 1 FROM session_permission_prompts WHERE session_key = ?",
-                (session_key,),
-            )
-        )
-
-    def permission_prompts_previous_policy(
-        self, session_key: str
-    ) -> str | dict[str, object] | None:
-        rows = self._query(
-            "SELECT previous_policy_json FROM session_permission_prompts WHERE session_key = ?",
-            (session_key,),
-        )
-        if not rows:
-            return None
-        policy = json.loads(str(rows[0][0]))
-        return policy if isinstance(policy, (str, dict)) else None
-
-    def set_permission_prompts(
-        self,
-        session_key: str,
-        enabled: bool,
-        previous_policy: str | dict[str, object] | None = None,
-    ) -> bool:
-        if enabled:
-            if previous_policy is None:
-                raise ValueError("previous approval policy is required when enabling prompts")
-            return self._write(
-                "INSERT INTO session_permission_prompts"
-                "(session_key, previous_policy_json, enabled_at) VALUES (?, ?, ?)"
-                " ON CONFLICT(session_key) DO NOTHING",
-                (
-                    session_key,
-                    json.dumps(previous_policy, separators=(",", ":"), sort_keys=True),
-                    datetime.now(UTC).isoformat(),
-                ),
-            )
-        return self._write(
-            "DELETE FROM session_permission_prompts WHERE session_key = ?",
-            (session_key,),
-        )
-
-    # --- per-session permission bypass (#4092) --------------------------
-
-    def bypass_permissions_on(self, session_key: str) -> bool:
-        return bool(
-            self._query(
-                "SELECT 1 FROM session_bypass_permissions WHERE session_key = ?",
-                (session_key,),
-            )
-        )
-
-    def bypass_permissions_previous(self, session_key: str) -> dict[str, object] | None:
-        rows = self._query(
-            "SELECT previous_settings_json FROM session_bypass_permissions WHERE session_key = ?",
-            (session_key,),
-        )
-        if not rows:
-            return None
-        settings = json.loads(str(rows[0][0]))
-        return settings if isinstance(settings, dict) else None
-
-    def set_bypass_permissions(
-        self,
-        session_key: str,
-        enabled: bool,
-        previous_settings: dict[str, object] | None = None,
-    ) -> bool:
-        if enabled:
-            if previous_settings is None:
-                raise ValueError("the settings to restore are required when bypassing")
-            return self._write(
-                "INSERT INTO session_bypass_permissions"
-                "(session_key, previous_settings_json, enabled_at) VALUES (?, ?, ?)"
-                " ON CONFLICT(session_key) DO NOTHING",
-                (
-                    session_key,
-                    json.dumps(previous_settings, separators=(",", ":"), sort_keys=True),
-                    datetime.now(UTC).isoformat(),
-                ),
-            )
-        return self._write(
-            "DELETE FROM session_bypass_permissions WHERE session_key = ?",
-            (session_key,),
-        )
-
-    # --- the role a Codex chat started with (#4092) ---------------------
-
-    def session_role(self, session_key: str, *, strict: bool = False) -> str | None:
-        """The saved role; ``strict`` raises when it cannot be read, so no caller guesses one."""
-        query = self._query_or_raise if strict else self._query
-        rows = query("SELECT role FROM session_roles WHERE session_key = ?", (session_key,))
-        return str(rows[0][0]) if rows else None
-
-    def set_session_role(self, session_key: str, role: str) -> bool:
-        return self._write(
-            "INSERT INTO session_roles(session_key, role) VALUES (?, ?)"
-            " ON CONFLICT(session_key) DO UPDATE SET role = excluded.role",
-            (session_key, role),
-        )
-
-    # --- Codex chats locked to web search (#4381) -----------------------
-
-    def web_only(self, session_key: str) -> bool:
-        """Whether this chat is web-only; raises when the read fails, so callers fail closed."""
-        return bool(
-            self._query_or_raise(
-                "SELECT 1 FROM session_web_only WHERE session_key = ?", (session_key,)
-            )
-        )
-
-    def set_web_only(self, session_key: str) -> bool:
-        return self._write(
-            "INSERT INTO session_web_only(session_key, started_at) VALUES (?, ?)"
-            " ON CONFLICT(session_key) DO NOTHING",
-            (session_key, datetime.now(UTC).isoformat()),
-        )
 
     # --- work inventory (#2140) ---------------------------------------
     # One row per Work, keyed by its source-derived work_id. Inserts are
@@ -3565,36 +2946,6 @@ class Db(
         )
         return {str(key): datetime.fromisoformat(at) for key, at in rows}
 
-    def mac_runner_callback_handed_over(self, run_id: str) -> bool:
-        """Whether a send under this run's action id has reached the provider.
-
-        True means the runtime's delivery fence is armed, so the next attempt
-        will be collapsed into that first message and gives the chat nothing new.
-        Read from disk rather than from the web process's own queue, because the
-        fence outlives a web restart and this answer has to as well (#2003).
-        """
-        rows = self._query_or_raise(
-            "SELECT handed_over_at FROM mac_runner_callbacks WHERE run_id = ?", (run_id,)
-        )
-        return bool(rows and rows[0][0])
-
-    def mark_mac_runner_callback_handed_over(self, run_id: str) -> None:
-        """Record that a send under this run's action id reached the provider.
-
-        Never unset, and untouched by ``reserve``: a fence once armed stays
-        armed, so a later retry is a repair however many times the program comes
-        back and whatever restarts happen in between.
-        """
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "UPDATE mac_runner_callbacks SET handed_over_at = ?"
-                    " WHERE run_id = ? AND handed_over_at IS NULL",
-                    (datetime.now(UTC).isoformat(), run_id),
-                )
-        except sqlite3.Error as exc:
-            self._log_failure("mac_runner_callbacks write", exc)
-
     def reserve_mac_runner_callback(
         self, run_id: str, session_key: str, outcome: str
     ) -> bool | None:
@@ -3619,6 +2970,7 @@ class Db(
                     (run_id, session_key, outcome, datetime.now(UTC).isoformat()),
                 )
                 if cursor.rowcount == 1:
+                    # Only an earlier version reads it, should the deck go back to one.
                     self._conn.execute("INSERT INTO mac_dispatches(run_id) VALUES (?)", (run_id,))
                     return True
                 retried = self._conn.execute(
@@ -3632,74 +2984,8 @@ class Db(
             self._log_failure("mac_runner_callbacks write", exc)
             return None
 
-    def mac_dispatch(self, run_id: str) -> MacDispatch | None:
-        rows = self._query_or_raise(
-            "SELECT destination, worker, sent_at, payload, digest, replayed FROM mac_dispatches"
-            " WHERE run_id = ?",
-            (run_id,),
-        )
-        return MacDispatch(*rows[0]) if rows else None
-
-    def claim_mac_replay(self, run_id: str, payload: str, generation: int) -> bool:
-        # A late refusal from the first request can no longer release this
-        # destination once a second copy may be waiting under its runtime lock.
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
-                "UPDATE mac_dispatches SET replayed=replayed+1"
-                " WHERE run_id=? AND payload=? AND replayed=?"
-                " AND EXISTS (SELECT 1 FROM mac_runner_callbacks WHERE run_id=?"
-                " AND state IS NOT 'delivered' AND handed_over_at IS NULL)",
-                (run_id, payload, generation, run_id),
-            )
-            return cursor.rowcount == 1
-
-    def prepare_mac_dispatch(
-        self, run_id, destination, worker, sent_at, payload, digest, action_id, notes, chats
-    ):
-        with self._lock, self._conn:
-            # A crash saving the payload may leave an unbound claim from another leg.
-            # Never release a winner's notes or bind a stale copy after their release.
-            self._conn.execute("BEGIN IMMEDIATE")
-            if not self._conn.execute(
-                "SELECT 1 FROM mac_dispatches WHERE run_id=? AND payload IS NULL", (run_id,)
-            ).fetchone():
-                return False
-            claimed = self._conn.execute(
-                "SELECT chat_id, text FROM pending_events WHERE action_id=? ORDER BY seq",
-                (action_id,),
-            ).fetchall()
-            if [text for _, text in claimed] != notes:
-                return False
-            if any(chat not in chats for chat, _ in claimed):
-                self._release_pending_events(action_id)
-                return False
-            cursor = self._conn.execute(
-                "UPDATE mac_dispatches SET destination=?, worker=?, sent_at=?, payload=?, digest=?"
-                " WHERE run_id=? AND EXISTS"
-                " (SELECT 1 FROM mac_runner_callbacks WHERE run_id=? AND state IS NOT 'delivered')",
-                (destination, worker, sent_at, payload, digest, run_id, run_id),
-            )
-            return cursor.rowcount == 1
-
-    def refuse_mac_dispatch(
-        self, run_id: str, payload: str, action_id: str, generation: int = 0
-    ) -> bool:
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
-                "UPDATE mac_dispatches SET destination=NULL, worker=NULL, sent_at=NULL,"
-                " payload=NULL, digest=NULL, replayed=0"
-                " WHERE run_id=? AND payload=? AND replayed=? AND EXISTS"
-                " (SELECT 1 FROM mac_runner_callbacks WHERE run_id=? AND state IS NOT 'delivered'"
-                " AND handed_over_at IS NULL)",
-                (run_id, payload, generation, run_id),
-            )
-            if cursor.rowcount != 1:
-                return False
-            self._release_pending_events(action_id)
-            return True
-
     def settle_mac_runner_callback(
-        self, run_id: str, state: str, detail: str = "", *, payload: str | None = None
+        self, run_id: str, state: str, detail: str = ""
     ) -> None:
         """Record whether the reserved outcome reached the chat."""
         try:
@@ -3707,58 +2993,11 @@ class Db(
                 self._conn.execute(
                     "UPDATE mac_runner_callbacks"
                     " SET settled_at = ?, state = ?, detail = ?"
-                    " WHERE run_id = ? AND (state IS NULL OR (state='failed' AND ?='delivered'))"
-                    " AND (? IS NULL OR EXISTS (SELECT 1 FROM mac_dispatches"
-                    " WHERE run_id=? AND payload=?))",
-                    (
-                        datetime.now(UTC).isoformat(),
-                        state,
-                        detail[:2000],
-                        run_id,
-                        state,
-                        payload,
-                        run_id,
-                        payload,
-                    ),
+                    " WHERE run_id = ? AND (state IS NULL OR (state='failed' AND ?='delivered'))",
+                    (datetime.now(UTC).isoformat(), state, detail[:2000], run_id, state),
                 )
         except sqlite3.Error as exc:
             self._log_failure("mac_runner_callbacks write", exc)
-
-    # --- rules told with messages (#6674) ------------------------------
-    # These raise: the caller sends the message without rules when a row cannot be kept.
-
-    def rule_message(self, message_id: str) -> str | None:
-        """The rules this message carried, "" for none; None when it never asked."""
-        with self._reading() as conn:
-            row = conn.execute(
-                "SELECT rules FROM rule_messages WHERE message_id = ?", (message_id,)
-            ).fetchone()
-        return None if row is None else str(row[0])
-
-    def add_rule_message(self, message_id: str, session_key: str, rules: str, at: float) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO rule_messages VALUES (?, ?, ?, ?)",
-                (message_id, session_key, rules, at),
-            )
-
-    def forget_rule_message(self, message_id: str) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("DELETE FROM rule_messages WHERE message_id = ?", (message_id,))
-
-    def rules_sent(self, session_key: str, since: float) -> list[tuple[str, float]]:
-        """The rules sent to a chat after ``since`` with when, oldest first."""
-        with self._reading() as conn:
-            rows = conn.execute(
-                "SELECT rules, at FROM rule_messages WHERE session_key = ? AND at > ?"
-                " AND rules != '' ORDER BY at",
-                (session_key, since),
-            ).fetchall()
-        return [(str(rules), float(at)) for rules, at in rows]
-
-    def prune_rule_messages(self, before: float) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("DELETE FROM rule_messages WHERE at < ?", (before,))
 
     # --- pending events (#4303) ----------------------------------------
 
@@ -4016,42 +3255,6 @@ class Db(
                 )
         except sqlite3.Error as exc:
             self._log_failure("pending_events write", exc)
-
-    def record_dismissed_delivery(self, action_id: str, session_key: str) -> None:
-        """Remember that a person threw this action's optimistic row away (#2031).
-
-        ``session_key`` is where they were looking when they did it, kept for the
-        record and deliberately not part of the key — see the table's comment.
-        """
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO dismissed_deliveries"
-                    " (action_id, session_key, dismissed_at) VALUES (?, ?, ?)",
-                    (action_id, session_key, datetime.now(UTC).isoformat()),
-                )
-        except sqlite3.Error as exc:
-            self._log_failure("dismissed_deliveries write", exc)
-
-    def delivery_was_dismissed(self, action_id: str, *, strict: bool = False) -> bool:
-        """Whether that decision is on record. False on any doubt.
-
-        Answering False merely puts the caller back where it was before #2031 —
-        the retry draws a row again — so a database that cannot be read must not
-        take the rest of the delivery down with it.
-        """
-        try:
-            with self._reading() as conn:
-                row = conn.execute(
-                    "SELECT 1 FROM dismissed_deliveries WHERE action_id = ?",
-                    (action_id,),
-                ).fetchone()
-        except sqlite3.Error as exc:
-            if strict:
-                raise
-            log.debug("dismissed delivery lookup failed: %s", exc)
-            return False
-        return row is not None
 
     # --- delegations that outlive the web process (#2582) --------------
 
@@ -5385,15 +4588,6 @@ class Db(
                     (account_key, at.astimezone(UTC).isoformat()),
                 )
 
-    # --- per-chat model preference (#1665) ----------------------------
-
-    def chat_model_preference(self, chat_id: str) -> str:
-        """The model this chat's next leg should start on, or ``""`` for none."""
-        if not chat_id:
-            return ""
-        rows = self._query("SELECT model FROM chat_model_preferences WHERE chat_id = ?", (chat_id,))
-        return str(rows[0][0]) if rows else ""
-
     def load_assistant_checkpoint(self) -> dict[str, Any] | None:
         rows = self._query("SELECT payload FROM assistant_checkpoint WHERE singleton = 1")
         if not rows:
@@ -6148,9 +5342,9 @@ def _status_point(row: Sequence[Any]) -> WorkStatusPoint | None:
     )
 
 
-def open_db(db_path: str, retention_days: int, context_retention_days: int = 30) -> Db:
+def open_db(db_path: str, retention_days: int) -> Db:
     """Open the required store shared by the web process and the runtime."""
     try:
-        return Db(Path(db_path).expanduser(), retention_days, context_retention_days)
+        return Db(Path(db_path).expanduser(), retention_days)
     except sqlite3.Error as exc:
         raise RuntimeError("control-plane storage unavailable") from exc

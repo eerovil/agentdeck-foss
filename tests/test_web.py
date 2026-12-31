@@ -13,7 +13,6 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import httpx
 import pytest
 import uvicorn
 from chat_rows import continue_chat, give_chats, with_box
@@ -27,12 +26,10 @@ from agentdeck import mac_runner
 from agentdeck.app import create_app
 from agentdeck.assistant import AssistantInsight, AssistantView
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, PollerConfig
-from agentdeck.context_delivery import ContextDelivery
-from agentdeck.db import ChatNote, Db
+from agentdeck.db import ChatNote
 from agentdeck.deployment import refresh_deployment_status
 from agentdeck.git_context import GitContext, PullRequestContext
 from agentdeck.host_stats import DiskUsage, HostStats
-from agentdeck.inject import InjectionStatus
 from agentdeck.models import (
     Account,
     Capability,
@@ -46,7 +43,6 @@ from agentdeck.models import (
     UsageSnapshot,
 )
 from agentdeck.providers.claude_code.provider import worker_type
-from agentdeck.providers.delivery import DeliveryReceipts
 from agentdeck.web.static_files import stylesheet as compiled_css
 
 
@@ -395,31 +391,6 @@ async def test_session_history_load_expands_cards(tmp_path):
     assert expanded_list.count('data-session-key="') == 76  # 75 roots + one child row
     assert 'data-history-limit="80"' in expanded_list
     assert "Load older" not in expanded_list
-
-
-def test_session_card_preview_is_utf8_bounded_and_marks_truncation():
-    from agentdeck.inject import QueuedMessage
-    from agentdeck.web.render import (
-        SESSION_CARD_PREVIEW_BYTES,
-        card_preview,
-        session_queue_summaries,
-    )
-
-    preview = card_preview("🙂<&" * 2_000)
-    assert preview.endswith("…")
-    assert len(preview.encode("utf-8")) <= SESSION_CARD_PREVIEW_BYTES
-
-    class StubInjector:
-        def status(self, _key):
-            return InjectionStatus(
-                "running", items=(QueuedMessage(1, "q" * 5_000),)
-            )
-
-    summaries = session_queue_summaries(
-        [Session("key", "account", "id", SessionStatus.LIVE)], StubInjector()
-    )
-    assert summaries["key"]["text"].endswith("…")
-    assert len(summaries["key"]["text"].encode("utf-8")) <= SESSION_CARD_PREVIEW_BYTES
 
 
 async def test_healthz(tmp_path):
@@ -7197,42 +7168,6 @@ def test_transcript_user_message_renders_attached_images(tmp_path):
     assert 'class="ev-image"' in image_only
 
 
-def test_transcript_user_message_renders_observed_pending_identity(tmp_path):
-    from types import SimpleNamespace
-
-    from agentdeck.inject import QueuedMessage
-    from agentdeck.models import TranscriptEvent
-    from agentdeck.web.render import render_transcript_events
-
-    app = _app_with_state(tmp_path)
-    event = TranscriptEvent(seq=7, role="user", text="same text")
-    item = QueuedMessage(41, "same text", client_action_id="action-41")
-
-    html = render_transcript_events(
-        app.state.templates,
-        [event],
-        session_key="claude_code:test:sid1",
-        observed_messages={7: item},
-    )
-
-    assert '" data-observed-queue-id="41"' in html
-    assert 'data-observed-action-id="action-41"' in html
-
-    # One line carrying several queued sends names them all (#3931).
-    merged = render_transcript_events(
-        app.state.templates,
-        [event],
-        session_key="claude_code:test:sid1",
-        observed_messages={
-            7: SimpleNamespace(
-                id=41, client_action_id=None, also=((42, "action-42"), (43, None))
-            )
-        },
-    )
-    assert 'data-observed-queue-id="41 42 43"' in merged
-    assert 'data-observed-action-id="action-42"' in merged
-
-
 async def test_transcript_image_is_served_outside_the_html_response(tmp_path):
     app = _app_with_state(tmp_path, with_transcript=True)
     transcript = tmp_path / "projects" / "-tmp" / "sid1.jsonl"
@@ -11186,95 +11121,6 @@ async def test_context_delivery_attention_exposes_its_durable_detail(tmp_path):
     )
 
 
-async def test_context_delivery_resolution_requires_exact_id_choice_and_rationale(
-    tmp_path,
-):
-    app = _app_with_state(tmp_path, with_transcript=True)
-    db = Db(tmp_path / "context-resolution.db")
-    app.state.app_state.budget_db = db
-    row = db.reserve_context_delivery(
-        ContextDelivery(
-            action_id="action",
-            attempt=1,
-            provider_id="claude_code",
-            account_key="claude_code:test",
-            worker_key="agentdeck#1479",
-            delivery_id="poller:d1",
-            request_sha256="a" * 64,
-            chat_id="chat",
-            source_session_key="claude_code:test:sid1",
-            source_session_id="sid1",
-            mode="enforce",
-            proposed_action="none",
-            executed_action="none",
-            reason="below_threshold",
-        )
-    )
-    assert row is not None
-    assert db.mark_uncertain(row.action_id, provider_write_state="unknown")
-    path = "/api/workers/accounts/claude_code/test/context-delivery-resolution"
-    resolution = {
-        "key": "agentdeck#1479",
-        "delivery_id": "poller:d1",
-        "choice": "abandoned",
-        "rationale": "operator cannot establish whether the provider accepted it",
-    }
-
-    # The web route settles the durable worker receipt through the runtime, so
-    # stand in for it with the real receipt fence behind a mock transport.
-    receipts = DeliveryReceipts(
-        {
-            "poller:d1": {
-                "fingerprint": "f" * 64,
-                "session_id": "sid1",
-                "at": 1.0,
-                "delivery_stage": "write_may_have_started",
-                "phase_delivery_id": "poller:d1",
-                "source_session_id": "sid1",
-            }
-        }
-    )
-
-    def runtime_handle(runtime_request):
-        payload = json.loads(runtime_request.content)
-        result = receipts.resolve(
-            payload["delivery_id"],
-            payload["choice"],
-            payload["rationale"],
-            session_id="sid1",
-        )
-        return httpx.Response(
-            200,
-            json={
-                "accepted": result.accepted,
-                "action": result.action,
-                "reason": result.reason,
-                "session_id": result.session_id,
-            },
-        )
-
-    app.state.runtime_http = AsyncClient(
-        transport=httpx.MockTransport(runtime_handle), base_url="http://runtime"
-    )
-
-    async with _client(app) as client:
-        missing = await client.put(path, json={**resolution, "delivery_id": "wrong"})
-        invalid = await client.put(path, json={**resolution, "choice": "resend"})
-        first = await client.put(path, json=resolution)
-        replay = await client.put(path, json=resolution)
-        conflict = await client.put(path, json={**resolution, "choice": "accepted"})
-
-    assert missing.status_code == 404
-    assert invalid.status_code == 422
-    assert first.status_code == replay.status_code == 200
-    resolved = first.json()["context_delivery"]
-    assert resolved["status"] == "completed"
-    assert resolved["resolution_choice"] == "abandoned"
-    assert conflict.status_code == 409
-    await app.state.runtime_http.aclose()
-    db.close()
-
-
 async def test_unknown_session_cannot_report_attention(tmp_path):
     app = _app_with_state(tmp_path)
     async with _client(app) as client:
@@ -14428,48 +14274,6 @@ async def test_two_leg_chat_is_one_scroll_with_an_inline_switch_event(tmp_path):
         # Only the current leg is a live tail.
         assert f'sse-connect="/events/sessions/{current_key}/story?page=1"' in html
         assert f"/events/sessions/{old_key}" not in html
-
-
-async def test_a_rollover_seam_says_it_was_a_rollover(tmp_path):
-    """The seam a context rollover made must not read as an account move (#1667).
-
-    A rollover replaces the provider session, usually on the same account, and
-    leaves the chain the same "new leg" a real account move leaves. Only the
-    frozen delivery row tells them apart, so the row is what the seam reads.
-    """
-    app, chat, old_key, current_key = _chained_chat_app(tmp_path)
-    # The fixture's own deck has no delivery ledger; this seam is read from one.
-    db = Db(tmp_path / "deliveries.sqlite3")
-    app.state.db = app.state.app_state.db = db
-    db.reserve_context_delivery(
-        ContextDelivery(
-            action_id="act-rollover",
-            attempt=1,
-            provider_id="claude_code",
-            account_key="claude_code:test",
-            worker_key="worker-1",
-            delivery_id="del-rollover",
-            request_sha256="a" * 64,
-            chat_id=chat.chat_id,
-            source_session_key=old_key,
-            source_session_id="sid1",
-            mode="enforce",
-            proposed_action="rollover",
-            executed_action="rollover",
-            reason="threshold",
-            target_session_key=current_key,
-        )
-    )
-
-    async with _client(app) as client:
-        page = await client.get(f"/chats/{chat.chat_id}")
-
-    assert page.status_code == 200
-    seam = page.text[page.text.index('id="chat-switch-1"') :][:900]
-    assert "context rollover" in seam
-    # And the row no longer claims something that did not happen.
-    assert "continued on another account" not in seam
-    assert "the context window had filled up" in seam
 
 
 async def test_a_seam_that_was_not_a_rollover_keeps_the_words_it_had(tmp_path):

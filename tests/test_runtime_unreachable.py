@@ -6,8 +6,6 @@ now, is held; every other refusal stays a refusal.
 
 from types import SimpleNamespace
 
-import httpx
-
 from agentdeck.models import (
     InteractionOption,
     InteractionQuestion,
@@ -77,7 +75,6 @@ def _claude(entry):
     provider = ClaudeCodeProvider()
     client = ClaudeWorkerClient(_account(), on_change=lambda: changes.append("sid"))
     client._owned = {"sid": entry}
-    client._snapshot = b"last read"
     provider._workers[ACCOUNT.key] = client
     return provider, client, changes
 
@@ -116,7 +113,6 @@ def test_forgetting_one_of_two_open_questions_leaves_the_other_under_its_own_id(
     box = provider.pending_interaction(ACCOUNT, session)
     assert [question.id for question in box.questions] == ["q2"]
     assert box.id == open_questions_id(["q2"])
-    assert client._snapshot is None  # the runtime's next read lands, even if it is identical
     assert changes == ["sid"]
 
     provider.forget_held_interaction(ACCOUNT, session, {"q2"})
@@ -142,7 +138,6 @@ def _codex():
     changes = []
     client = CodexRuntimeClient(_account(), on_change=changes.append)
     client._state = {"sid": {"interaction": {"id": "tok-1", "kind": "question", "title": "Pick"}}}
-    client._snapshot = b"last read"
     provider._clients[ACCOUNT.key] = client
     provider._refresh_ok[ACCOUNT.key] = False
     return provider, client, changes
@@ -157,7 +152,6 @@ def test_a_codex_box_outlives_a_failed_refresh_until_its_answer_is_held():
     provider.forget_held_interaction(ACCOUNT, session, ())
 
     assert provider.pending_interaction(ACCOUNT, session) is None
-    assert client._snapshot is None
     assert changes == ["sid"]
 
 
@@ -173,7 +167,6 @@ def test_a_held_answer_to_one_codex_open_question_leaves_the_others_shown():
     box = provider.pending_interaction(ACCOUNT, session)
     assert [question.id for question in box.questions] == ["q2"]
     assert box.id == open_questions_id(["q2"])
-    assert client._snapshot is None
     assert changes == ["sid"]
 
     provider.forget_held_interaction(ACCOUNT, session, {"q2"})
@@ -209,21 +202,3 @@ def test_a_prompt_replayed_under_a_new_id_keeps_its_fingerprint():
         assert asked("tok-1").fingerprint() != changed.fingerprint()
     # When it was asked is not what it asks (#5040).
     assert asked("tok-1", asked_at=5.0).fingerprint() == asked("tok-2").fingerprint()
-
-
-async def test_only_a_lost_connection_marks_a_failed_write_as_unreachable():
-    def transport(error):
-        def handle(_request):
-            raise error
-
-        return httpx.MockTransport(handle)
-
-    account = _account()
-    for error, unreachable in (
-        (httpx.ConnectError("gone"), True),
-        (httpx.ReadTimeout("slow"), False),
-    ):
-        client = CodexRuntimeClient(account, transport=transport(error))
-        result = await client.answer("sid", "tok-1", answers={})
-        assert (result.accepted, result.runtime_unreachable) == (False, unreachable)
-        await client.stop()

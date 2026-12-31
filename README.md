@@ -83,7 +83,6 @@ ln -s ~/agentdeck/systemd/agentdeck.service ~/agentdeck/systemd/agentdeck.socket
   ~/agentdeck/systemd/agentdeck-codex.service ~/agentdeck/systemd/agentdeck-runner.service \
   ~/.config/systemd/user/
 systemctl --user daemon-reload
-uv run agentdeck core use new   # once, with the deck stopped: the runner hands messages to the agents
 systemctl --user enable --now agentdeck.socket agentdeck-codex agentdeck-runner agentdeck
 loginctl enable-linger "$USER"   # keep it running when logged out
 ```

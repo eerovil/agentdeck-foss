@@ -1,4 +1,4 @@
-"""Scheduled sends keep their own outcome when the bounded UI history moves."""
+"""How a scheduled send ends is read from its own message, by its id."""
 
 import asyncio
 from dataclasses import replace
@@ -38,16 +38,11 @@ class _Store:
 
 
 class _Injector:
-    """Mutable queue items, with the same twelve-item presentation window."""
+    """One saved message per id."""
 
-    saves_at_once = False
-
-    def __init__(self, outcome="failed", *, churn=0, previous=None, missing=None):
+    def __init__(self, outcome="failed", *, missing=False):
         self.outcome = outcome
-        self.churn = churn
-        self.previous = previous
         self.missing = missing
-        self.items = []
         self.ids = []
         self.waits = 0
         self.current = None
@@ -55,12 +50,7 @@ class _Injector:
     async def start(self, _account, _session, _provider, _text, **kwargs):
         identity = kwargs["client_action_id"]
         self.ids.append(identity)
-        if self.previous:
-            self.items.append(SimpleNamespace(
-                client_action_id=identity, state=self.previous, reason="older attempt"
-            ))
         self.current = SimpleNamespace(client_action_id=identity, state="queued", reason=None)
-        self.items.append(self.current)
         return SimpleNamespace(accepted=True, reason=None)
 
     def can_queue(self, _key):
@@ -72,17 +62,11 @@ class _Injector:
         await asyncio.sleep(0)
         self.current.state = self.outcome
         self.current.reason = "provider refused" if self.outcome == "failed" else None
-        for index in range(self.churn):
-            self.items.append(SimpleNamespace(
-                client_action_id=f"later-{index}", state="complete", reason=None
-            ))
 
-    def status(self, _key):
-        if self.missing == "status":
+    def find_item(self, _key, action_id):
+        if self.missing or self.current is None or self.current.client_action_id != action_id:
             return None
-        if self.missing == "item":
-            return SimpleNamespace(items=())
-        return SimpleNamespace(items=tuple(self.items[-12:]))
+        return self.current
 
 
 def _setup(injector):
@@ -127,14 +111,11 @@ async def _dispatch(service):
 
 
 @pytest.mark.parametrize("outcome", ["failed", "accepted", "observed", "complete"])
-@pytest.mark.parametrize("churn", [0, 12, 30])
-async def test_own_outcome_survives_ui_history_churn(outcome, churn):
-    injector = _Injector(outcome, churn=churn)
+async def test_a_send_ends_as_its_message_did(outcome):
+    injector = _Injector(outcome)
     service, store, message, delivered = _setup(injector)
     try:
         await _dispatch(service)
-        if churn >= 12:
-            assert all(item.client_action_id != message.id for item in injector.status("").items)
         assert store.rows[message.id].state == ("failed" if outcome == "failed" else "delivered")
         expected_reason = "provider refused" if outcome == "failed" else None
         assert store.rows[message.id].reason == expected_reason
@@ -145,21 +126,8 @@ async def test_own_outcome_survives_ui_history_churn(outcome, churn):
         await service.stop()
 
 
-@pytest.mark.parametrize("previous,outcome", [("accepted", "failed"), ("failed", "complete")])
-async def test_replay_uses_newest_item_with_same_action_id(previous, outcome):
-    injector = _Injector(outcome, previous=previous)
-    service, store, message, delivered = _setup(injector)
-    try:
-        await _dispatch(service)
-        assert store.rows[message.id].state == ("failed" if outcome == "failed" else "delivered")
-        assert bool(delivered) == (outcome != "failed")
-    finally:
-        await service.stop()
-
-
-@pytest.mark.parametrize("missing", ["status", "item"])
-async def test_missing_evidence_stays_dispatching_and_recovers_with_same_id(missing):
-    injector = _Injector("complete", missing=missing)
+async def test_missing_evidence_stays_dispatching_and_recovers_with_same_id():
+    injector = _Injector("complete", missing=True)
     service, store, message, delivered = _setup(injector)
     try:
         await _dispatch(service)
@@ -167,7 +135,7 @@ async def test_missing_evidence_stays_dispatching_and_recovers_with_same_id(miss
         assert delivered == []
         assert injector.waits == 1
         # Recovery reuses the original action ID, never a fresh provider write ID.
-        injector.missing = None
+        injector.missing = False
         await _dispatch(service)
         assert injector.ids == [message.id, message.id]
         assert store.rows[message.id].state == "delivered"
@@ -188,30 +156,12 @@ async def test_unsettled_item_is_not_delivery_evidence(outcome):
         await service.stop()
 
 
-@pytest.mark.parametrize("outcome", ["failed", "complete"])
-async def test_retained_item_survives_entire_status_eviction(outcome):
-    class EvictingInjector(_Injector):
-        async def wait_for_delivery(self, key):
-            await super().wait_for_delivery(key)
-            self.missing = "status"
-
-    injector = EvictingInjector(outcome)
-    service, store, message, delivered = _setup(injector)
-    try:
-        await _dispatch(service)
-        assert injector.status("") is None
-        assert store.rows[message.id].state == ("failed" if outcome == "failed" else "delivered")
-        assert bool(delivered) == (outcome != "failed")
-    finally:
-        await service.stop()
-
-
 async def test_admission_refusal_does_not_wait_or_report_delivery():
     class RefusingInjector(_Injector):
         async def start(self, *_args, **_kwargs):
             return SimpleNamespace(accepted=False, reason="injection disabled")
 
-        def status(self, _key):
+        def find_item(self, _key, _action_id):
             pytest.fail("a refused admission has no delivery item")
 
     injector = RefusingInjector()

@@ -13,7 +13,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -73,14 +73,13 @@ class Fate:
 
 def never_started(conn: sqlite3.Connection, send_id: str) -> bool:
     """Whether nothing was started under ``send_id``, for certain, asked inside the caller's
-    transaction. The new core saves a start before it runs, and takes the id in again only then
-    (``Door._take_in``). False too when it is not the core in use: its silence proves nothing."""
+    transaction. The core saves a start before it runs, and takes the id in again only then
+    (``Door._take_in``)."""
     try:
         return bool(
             conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM core_mode WHERE mode = ?) AND NOT EXISTS"
-                " (SELECT 1 FROM core_sends WHERE id = ? AND state != ?)",
-                (records.NEW, send_id, NOT_SENT),
+                "SELECT NOT EXISTS (SELECT 1 FROM core_sends WHERE id = ? AND state != ?)",
+                (send_id, NOT_SENT),
             ).fetchone()[0]
         )
     except sqlite3.OperationalError as exc:
@@ -229,8 +228,7 @@ class Door:
             "INSERT INTO core_sends (id, chat, sender, kind, text, files, fingerprint, question,"
             " again_of, state, format, created_at, deadline_at, changed_at, options, note_ids)"
             f" SELECT {', '.join('?' * len(row))}"
-            " WHERE EXISTS (SELECT 1 FROM core_mode WHERE mode = 'new')"
-            " AND NOT EXISTS (SELECT 1 FROM core_given_up WHERE id = ?)"
+            " WHERE NOT EXISTS (SELECT 1 FROM core_given_up WHERE id = ?)"
             f" AND {where}",
             (*row, send_id, *where_values),
             1,
@@ -272,8 +270,6 @@ class Door:
         return kept
 
     def _why_not(self, send_id: str, chat: str, kind: str, exc: Exception) -> str:
-        if records.mode(self.saver) != records.NEW:
-            return "The new core is not in use."
         if self.saver.read("SELECT 1 FROM core_given_up WHERE id = ?", (send_id,)):
             return "This message was given up before it arrived. Nothing was sent."
         record = records.chat_by_id(self.saver, chat)
@@ -374,9 +370,9 @@ class Door:
         resting = {name for name, chat in named.items() if chat and chat.working is False}
         return {send.chat: send for send in old if send.chat in resting}
 
-    def waits(self, chat: str) -> list[waits.Wait]:
-        """What the chat waits for. Empty only when the core knows that it is nothing."""
-        return waits.of_chat(self.saver, chat)
+    def waits(self, chats: Collection[str]) -> dict[str, list[waits.Wait]]:
+        """What each chat waits for. Empty only when the core knows that it is nothing."""
+        return waits.of_chats(self.saver, chats)
 
     def dismiss(self, send_id: str) -> Fate:
         """Put away a message the deck can do no more for. One that the agent may still read

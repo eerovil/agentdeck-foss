@@ -57,8 +57,6 @@ class _Store:
 
 
 class _Injector:
-    saves_at_once = False
-
     def __init__(self):
         self.ids = []
         self.items = []
@@ -75,8 +73,8 @@ class _Injector:
     async def wait_for_delivery(self, _session_key):
         pass
 
-    def status(self, _session_key):
-        return SimpleNamespace(items=tuple(self.items))
+    def find_item(self, _session_key, action_id):
+        return next(i for i in reversed(self.items) if i.client_action_id == action_id)
 
 
 async def _wait_for_event(event, timeout=10.0):

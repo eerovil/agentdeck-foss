@@ -1,18 +1,13 @@
 """The runtime's change feed: the web learns *that* runtime state moved (#2865).
 
-The web process used to pull every account's worker snapshot from the persistent runtime
-once a second — about 3.5 MB a second here — only to find, almost every time, that nothing
-had moved. The heavy-command queue, the relations the runtime writes and the delegation
-takeover each kept a timer of their own as well. ADR 0007 replaces all of them with one
-held request.
+The heavy-command queue and the relations the runtime writes each used to be read on a timer
+of their own. ADR 0007 replaces them with one held request.
 
 **The runtime half** (:class:`ChangeFeed`) keeps one change number. Whatever might have
-moved *marks* a :class:`ChangeCheck` — a worker's stdout event, a process exit, a record
-saved, any control request, the job queue saving, a deadline falling due — and the check
-compares a cheap per-key projection of what the web reads against the last one it saw.
-Only a real difference *bumps* the number, so a streaming turn whose ``last_activity_at``
-moves forty times a second costs no fetch at all. ``GET /changes?since=<n>`` is answered
-as soon as the number moves past ``n``, or after :data:`KEEPALIVE_S` with nothing changed
+moved *marks* a :class:`ChangeCheck` — any control request, the job queue saving, a deadline
+falling due — and the check compares a cheap per-key projection of what the web reads against
+the last one it saw. Only a real difference *bumps* the number. ``GET /changes?since=<n>`` is
+answered as soon as the number moves past ``n``, or after :data:`KEEPALIVE_S` with nothing changed
 (which does no work), and names the items that moved.
 
 **The web half** (:class:`RuntimeFeedClient`) holds that one request open, and each
@@ -22,8 +17,8 @@ connection hid. A runtime from before the feed answers 404; then, and while the 
 cannot be reached at all, a subscription falls back to its consumer's old cadence, because
 the runtime restarts later than the web during a deploy (ADR 0007, "Consequences").
 
-Items are ``<kind>`` or ``<kind>:<scope>``; the kinds are :data:`WORKERS`, :data:`JOBS`,
-:data:`RELATIONS` and :data:`RUNS`. Every change the client learns of is
+The items are :data:`JOBS` and :data:`RELATIONS`. (The agents live in the runner, whose news
+comes through the database: ``core/bell.py``.) Every change the client learns of is
 also published on the web's :class:`~agentdeck.events.EventBus` under :data:`RUNTIME_TOPIC`,
 with the frozenset of kinds that moved, for views (the Work overview) that read runtime rows.
 """
@@ -49,11 +44,9 @@ log = logging.getLogger(__name__)
 RUNTIME_TOPIC = "runtime"
 CHANGES_PATH = "/changes"
 
-WORKERS = "workers"
 JOBS = "jobs"
 RELATIONS = "relations"
-RUNS = "runs"
-KINDS = frozenset({WORKERS, JOBS, RELATIONS, RUNS})
+KINDS = frozenset({JOBS, RELATIONS})
 
 # How long the runtime holds a request with nothing to say. It is a keep-alive, not a
 # poll: answering it reads nothing.
@@ -69,11 +62,6 @@ RECONNECT_MAX_S = 5.0
 LEGACY_REPROBE_S = 60.0
 
 ALL: Any = object()  # mark every key of a check
-
-
-def workers_item(provider_id: str, label: str) -> str:
-    """The feed item for one account's keyed workers (and, for Codex, its threads)."""
-    return f"{WORKERS}:{provider_id}:{label}"
 
 
 def kind_of(item: str) -> str:

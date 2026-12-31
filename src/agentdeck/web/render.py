@@ -21,7 +21,7 @@ from ..chat_transcript import chat_event_id
 from ..chat_use import size_level
 from ..deployment import is_deploy_checkout
 from ..git_context import GitContext, PullRequestContext
-from ..inject import InjectionService, is_resendable, unsent_messages
+from ..inject import InjectionService
 from ..meta_chat import hide_brief
 from ..models import (
     BACKGROUND_ACTIVITIES,
@@ -223,7 +223,6 @@ def register_filters(templates: Jinja2Templates) -> None:
     templates.env.filters["card_preview"] = card_preview
     templates.env.filters["display_message"] = display_chat_message
     templates.env.filters["refusal"] = humanize_refusal
-    templates.env.filters["resendable"] = is_resendable
     templates.env.filters["is_deploy_checkout"] = is_deploy_checkout
 
 
@@ -618,7 +617,7 @@ def session_queue_summaries(sessions, injector: InjectionService) -> dict[str, d
         status = injector.status(session.key)
         if status is None:
             continue
-        pending = [item for item in status.items if item.is_pending]
+        pending = status.items
         if pending:
             summaries[session.key] = {
                 "count": len(pending),
@@ -724,8 +723,7 @@ def pending_injection_messages(status) -> list:
     """
     if status is None:
         return []
-    unsent = {item.id for item in unsent_messages(status)}
-    return [item for item in status.items if item.is_pending or item.id in unsent]
+    return list(status.items)
 
 
 #: The values the chats page's Source filter takes: the classification a card's left

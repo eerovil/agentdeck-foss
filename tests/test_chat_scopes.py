@@ -142,36 +142,6 @@ async def test_a_spare_is_claimed_while_it_boots():
     assert seen == [{"k": "tok"}] and host._spare_boots == {}
 
 
-def test_a_codex_chat_claims_only_while_a_turn_or_a_start_runs():
-    """Design review: a stored record, or a thread the app-server merely owns, is idle; a
-    record with no thread and no token is no leg of a chat with one."""
-    from agentdeck.providers.codex.worker import CodexWorkerHost
-
-    rec = lambda sid, tok: SimpleNamespace(session_id=sid, session_token=tok)  # noqa: E731
-    busy_lock = asyncio.Lock()
-    busy_lock._locked = True  # a thread start under way holds its key lock
-    locks = {"start": busy_lock}
-    host = SimpleNamespace(
-        account=SimpleNamespace(key="codex:main"),
-        _records={
-            "idle": rec("t1", "tok-1"),
-            "turn": rec("t2", "tok-2"),
-            "start": rec(None, "tok-3"),
-            "failed": rec(None, "tok-4"),  # a rejected start, kept: not busy
-            "bare": rec(None, None),
-        },
-        _key_locks=locks,
-        _key_lock=lambda key: locks.setdefault(key, asyncio.Lock()),
-        client=SimpleNamespace(owns=lambda t: True, active_turn=lambda t: t == "t2"),
-        _snapshot_rows=lambda records: {key: {"key": key} for key, _rec in records},
-    )
-    units, owners = CodexWorkerHost.scope_claims(host)
-    assert units == set()
-    assert owners == {containers.owner_id("tok-2"), containers.owner_id("tok-3")}
-    legs = CodexWorkerHost.scope_legs(host, ("codex:main:t1",), {containers.owner_id("tok-4")})
-    assert [row["key"] for _o, _l, row in legs] == ["failed", "idle"]
-
-
 # --- the runtime's list ----------------------------------------------------------------------
 
 
@@ -695,62 +665,6 @@ async def test_the_web_tells_the_runtime_of_a_view_and_marks_it_itself_only_with
     # The web's own decision keeps a page whose marker cannot be read.
     monkeypatch.setattr(live_prototype, "LIVE_DIR", tmp_path / "chat%3Ax.json")
     assert await container_sweep.ContainerSweep._viewed_at("chat:x", NOW) == NOW.timestamp()
-
-
-def test_the_runtime_routes_stop_under_the_delivery_lock_and_are_off_on_a_canary(
-    monkeypatch, tmp_path
-):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from agentdeck import runtime
-
-    order = []
-
-    class Deliveries:
-        def hosts(self):
-            return {"h": _Host()}
-
-        async def serialized(self, send):
-            order.append("lock")
-            return await send()
-
-    async def fake_stop(hosts, ledger, request, *, serialized, base, views):
-        assert views.at("chat:x") >= 7.0  # memory, or the marker written just now
-
-        async def check():
-            order.append(("stop", request.unit, request.pids, request.chat_ids))
-
-        await serialized(check)
-        return {"stopped": True}
-
-    monkeypatch.setattr(chat_scopes, "runtime_stop", fake_stop)
-    body = {
-        "unit": UNIT,
-        "owner": OWNER,
-        "pids": [[10, "100"]],
-        "reason": "chat_idle",
-        "chat_ids": ["chat:x"],
-        "keep_if_viewed_after": 1.0,
-    }
-    on, off = FastAPI(), FastAPI()
-    monkeypatch.setattr(live_prototype, "LIVE_DIR", tmp_path / "live")
-    (tmp_path / "live").mkdir()
-    monkeypatch.setattr(time, "time", lambda: 7.0)
-    runtime.chat_scope_routes(on, Deliveries(), ledger=tmp_path, base=lambda: None)
-    viewed = TestClient(on).post("/live-prototypes/viewed", json={"chat_key": "chat:x"})
-    assert viewed.json() == {"recorded": True}
-    runtime.chat_scope_routes(off, Deliveries(), ledger=None, base=lambda: None)
-    assert TestClient(on).post("/chat-scopes/stop", json=body).json() == {"stopped": True}
-    assert order == ["lock", ("stop", UNIT, [(10, "100")], ["chat:x"])]
-    listed = TestClient(on).get("/chat-scopes").json()
-    assert listed["scopes"] == [] and "systemd manager" in listed["error"]
-    order.clear()
-    assert "off" in TestClient(off).post("/chat-scopes/stop", json=body).json()["reason"]
-    assert TestClient(off).get("/chat-scopes").json()["enabled"] is False
-    assert order == []
-    bad = TestClient(on).post("/chat-scopes/stop", json={**body, "unit": "sshd.service"})
-    assert bad.status_code == 422
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="pidfd is Linux")

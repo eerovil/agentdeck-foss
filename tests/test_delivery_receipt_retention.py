@@ -1,6 +1,5 @@
 """Cleanup may discard settled history, never an unfinished delivery fence."""
 
-import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -8,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from agentdeck.providers import delivery
-from agentdeck.providers.delivery import DeliverResult, DeliveryReceipts, SessionDeliveryFence
+from agentdeck.providers.delivery import DeliverResult, DeliveryReceipts
 
 
 @pytest.fixture
@@ -69,17 +68,15 @@ def test_sweep_expires_a_quiet_store_keeps_its_fences_and_waits_an_hour(clock):
 
 
 @pytest.mark.parametrize("kind", ["age", "count"])
-@pytest.mark.parametrize("stage", ["legacy", "prepared", "writing", "identified"])
+@pytest.mark.parametrize("stage", ["legacy", "prepared", "writing"])
 def test_unfinished_receipt_survives_cleanup_and_json_reload(clock, monkeypatch, kind, stage):
     store = {}
     receipts = DeliveryReceipts(store)
     receipts.prepare("pending", "fingerprint", session_id=None)
     if stage != "legacy":
         _stage_historically(store, "pending")
-    if stage in {"writing", "identified"}:
+    if stage == "writing":
         assert receipts.begin_write("pending", "fingerprint", session_id="sid")
-    if stage == "identified":
-        assert receipts.identify_turn("pending", "fingerprint", "turn-1")
     original = deepcopy(store["pending"])
 
     _pressure(receipts, clock, monkeypatch, kind)
@@ -99,9 +96,8 @@ def test_unfinished_receipt_survives_cleanup_and_json_reload(clock, monkeypatch,
 @pytest.mark.parametrize("result", [
     DeliverResult(True, "uncertain", session_id="sid"),
     DeliverResult(False, "rejected", provider_write_state="unknown"),
-    DeliverResult(False, "rejected", retryable_same_delivery=True),
 ])
-def test_finalized_uncertainty_or_same_delivery_retry_is_not_settled_history(
+def test_finalized_uncertainty_is_not_settled_history(
     clock, monkeypatch, kind, result
 ):
     store = {}
@@ -192,26 +188,6 @@ def test_confirmed_staged_success_can_expire(clock):
     assert "done" not in store  # The copied write-stage alone does not mean uncertainty.
 
 
-@pytest.mark.parametrize("choice", ["accepted", "abandoned", "not_written"])
-def test_explicit_phase_resolution_preserves_existing_retry_rules(clock, choice):
-    store = {}
-    receipts = DeliveryReceipts(store)
-    receipts.prepare("pending", "frozen", session_id="sid")
-    _stage_historically(store, "pending", phase_delivery_id="phase")
-    assert receipts.begin_write("pending", "frozen")
-    result = receipts.resolve("pending", choice, "checked source", session_id="sid")
-    assert result.accepted
-    clock[0] += delivery.DELIVERY_RETRY_HORIZON_S + 1
-    receipts.prepare("new", "new", session_id="sid")
-    if choice == "not_written":
-        assert store["pending"]["resolution_choice"] == choice
-        assert receipts.lookup("pending", "frozen", live_session_id="sid") is None
-        conflict = receipts.lookup("pending", "changed", live_session_id="sid")
-        assert conflict.reason == "delivery_id_conflict"
-    else:
-        assert "pending" not in store  # An explicit terminal resolution is settled history.
-
-
 def test_only_explicit_clean_failure_can_forget_unfinished_receipt(clock):
     store = {}
     receipts = DeliveryReceipts(store)
@@ -222,104 +198,3 @@ def test_only_explicit_clean_failure_can_forget_unfinished_receipt(clock):
     assert receipts.lookup("pending", "frozen", live_session_id="sid").action == "uncertain"
     assert receipts.forget("pending", write_started=False)
     assert receipts.lookup("pending", "frozen", live_session_id="sid") is None
-
-
-async def _send(fence, identity, send, *, message="continue", operation="queue"):
-    return await fence.deliver(
-        "test-account", "sid", message, images=[], operation=operation,
-        delivery_id=identity, send=send,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["age", "count"])
-@pytest.mark.parametrize("operation", ["queue", "steer"])
-async def test_session_fence_keeps_uncertain_write_across_cleanup_and_restart(
-    tmp_path, clock, monkeypatch, kind, operation
-):
-    path = tmp_path / "session-deliveries.json"
-    fence = SessionDeliveryFence(path)
-    writes = []
-
-    async def uncertain_send():
-        # The real file must already fence the write before the provider is invoked.
-        receipt = json.loads(path.read_text())["accounts"]["test-account"]["sid"]["original"]
-        assert "action" not in receipt
-        writes.append("original")
-        raise RuntimeError("synthetic lost response after a possible write")
-
-    result = await _send(fence, "original", uncertain_send, operation=operation)
-    assert result.action == "uncertain"
-    if kind == "age":
-        clock[0] += delivery.DELIVERY_RETRY_HORIZON_S + 1
-    else:
-        monkeypatch.setattr(delivery, "DELIVERY_RECEIPT_CAP", 2)
-    fence = SessionDeliveryFence(path)
-
-    async def success():
-        writes.append("later")
-        return SimpleNamespace(accepted=True, reason=None, session_id="sid")
-
-    for index in range(3):
-        clock[0] += 1
-        assert (await _send(fence, f"later-{index}", success, operation=operation)).accepted
-    persisted = json.loads(path.read_text())["accounts"]["test-account"]["sid"]
-    assert "original" in persisted
-    fence = SessionDeliveryFence(path)
-    replay = await _send(fence, "original", success, operation=operation)
-    assert replay.action == "uncertain"
-    conflict = await _send(fence, "original", success, message="different", operation=operation)
-    assert conflict.reason == "delivery_id_conflict"
-    assert writes == ["original", "later", "later", "later"]
-
-
-@pytest.mark.asyncio
-async def test_cancelled_provider_write_remains_fenced_after_expiry_and_restart(tmp_path, clock):
-    path = tmp_path / "session-deliveries.json"
-    fence = SessionDeliveryFence(path)
-    entered = asyncio.Event()
-
-    async def pending_send():
-        entered.set()
-        await asyncio.Future()
-
-    task = asyncio.create_task(_send(fence, "cancelled", pending_send))
-    try:
-        await asyncio.wait_for(entered.wait(), timeout=2)
-    finally:
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    clock[0] += delivery.DELIVERY_RETRY_HORIZON_S + 1
-    writes = []
-
-    async def success():
-        writes.append("sent")
-        return SimpleNamespace(accepted=True, reason=None, session_id="sid")
-
-    assert (await _send(fence, "other", success)).accepted
-    replay = await _send(SessionDeliveryFence(path), "cancelled", success)
-    assert replay.action == "uncertain"
-    assert writes == ["sent"]
-
-
-@pytest.mark.asyncio
-async def test_clean_refusal_can_retry_and_confirmed_success_replays(tmp_path, clock):
-    path = tmp_path / "session-deliveries.json"
-    fence = SessionDeliveryFence(path)
-
-    async def refuse():
-        return SimpleNamespace(accepted=False, reason="nothing written", session_id=None)
-
-    assert not (await _send(fence, "same-id", refuse)).accepted
-    writes = []
-
-    async def success():
-        writes.append("sent")
-        return SimpleNamespace(accepted=True, reason=None, session_id="sid")
-
-    result = await _send(SessionDeliveryFence(path), "same-id", success)
-    replay = await _send(SessionDeliveryFence(path), "same-id", success)
-    assert result == replay
-    assert result.action == "queued"
-    assert writes == ["sent"]

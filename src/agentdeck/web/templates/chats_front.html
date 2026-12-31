@@ -15,9 +15,8 @@
     crowded the project tabs (#5324). Again at the end of the list (#6069); both open the
     form `base.html` holds. #}
 {% if new_work %}<button type="button" class="new-work-open" data-new-work-open aria-haspopup="dialog">＋ New work</button>{% endif %}
-{# The stand-in (#6150, #6336), then the helpers (#6270): one row of round buttons. #}
+{# The helpers (#6270): one row of round buttons. #}
 <nav class="hp-row" aria-label="Helpers">
-  <div id="standin-card" sse-swap="standin-card" hx-swap="innerHTML" data-skip-unchanged>{{ standin_card | safe }}</div>
   <div id="helpers-row" sse-swap="helpers-row" hx-swap="innerHTML" data-skip-unchanged>{{ helpers_row | safe }}</div>
 </nav>
 <section class="front-sec ch-stars" id="chats-starred" aria-label="Starred">

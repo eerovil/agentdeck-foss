@@ -51,18 +51,8 @@ FIXED = (
     "src/agentdeck/__main__.py",
 )
 
-# Where the walk starts: the runtime itself, and the modules its workers run.
-ROOTS = (
-    "src/agentdeck/runtime.py",
-    "src/agentdeck/providers/claude_code/restart.py",
-    "src/agentdeck/providers/claude_code/usage.py",
-    "src/agentdeck/providers/claude_code/worker.py",
-    "src/agentdeck/providers/codex/appserver.py",
-    "src/agentdeck/providers/codex/runtime_client.py",
-    "src/agentdeck/providers/codex/worker.py",
-    "src/agentdeck/providers/delivery.py",
-    "src/agentdeck/providers/usage.py",
-)
+# Where the walk starts.
+ROOTS = ("src/agentdeck/runtime.py",)
 
 
 # Voice mode's speech program: imports none of the deck's code, so its files are listed.

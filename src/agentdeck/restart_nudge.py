@@ -1,13 +1,11 @@
-"""Durable "nudge me after the next runtime restart" registry (issue #453).
+"""Durable "nudge me after the next restart" registry (issue #453).
 
-Restarting the persistent runtime tears down every owned agent process group, so
-a chat that was working when the runtime restarts is simply gone — including the
-chat whose merge triggered the deploy. This registry is how such a chat asks to
-be woken up again:
+The runner (``core/runner.py``) runs the agents, and wakes by itself a chat whose turn its
+restart cut. This registry is how a chat asks to be woken after a restart in any case:
 
 * any agent registers its own AgentDeck session key (through
   ``PUT /api/sessions/<key>/restart-nudge`` or ``agentdeck nudge-on-restart``);
-* the fresh runtime consumes the registry once on boot, delivers one fixed nudge
+* the fresh runner consumes the registry once, delivers one fixed nudge
   per registered session, and clears the file.
 
 The registry is a *set of session keys*, not a queue of messages: one fixed
@@ -16,11 +14,11 @@ everything it finds — a session that cannot be found or refuses delivery is
 logged and dropped rather than retained, so a stale entry can never nudge a chat
 on some unrelated future restart. This replaces the per-session
 ``restart-continue`` markers, which only ever worked for the one Claude session
-that ran ``agentdeck restart-runtime`` itself.
+that restarted the runtime itself.
 
 Full session keys (``claude_code:main:<id>``, ``codex:main:<id>``) are stored
 rather than bare provider session ids: an id alone is ambiguous across providers
-and accounts, and the runtime needs the provider and account to know how to
+and accounts, and the runner needs the provider and account to know how to
 deliver.
 """
 

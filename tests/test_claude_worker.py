@@ -232,7 +232,6 @@ async def test_a_keep_warm_ping_joins_no_turn_and_is_fenced_to_the_chat_it_was_j
         ("guide_fingerprint", "an-older-guide"),
         ("resume_at", "line-9"),
         ("unread_messages", [{"id": "m"}]),
-        ("pending_context_operation", "compact"),
     ]:
         with monkeypatch.context() as patch:
             patch.setattr(rec, field, value)
@@ -487,127 +486,6 @@ async def test_poller_continuation_finds_a_launch_before_the_bounded_scan_window
     assert continued.accepted and continued.action == "queued"
     message = process.stdin.lines[-1]["message"]["content"][0]["text"]
     assert "task IDs: bwait-old" in message
-    await host.stop()
-
-
-async def test_rollover_refuses_outstanding_background_shell_work(tmp_path):
-    host, spawned = _host(tmp_path)
-    first = await host.deliver(
-        "owner/repo#1", "start", cwd=str(tmp_path), delegated=False
-    )
-    process = spawned[0]["process"]
-    process.stdout.emit({"type": "result", "subtype": "success"})
-    await _settle()
-    transcript = tmp_path / "cfg" / "projects" / "project" / "sid-auto-1.jsonl"
-    transcript.parent.mkdir(parents=True)
-    transcript.write_text(
-        json.dumps(
-            {
-                "type": "user",
-                "toolUseResult": {"backgroundTaskId": "background-shell-1"},
-            }
-        )
-        + "\n"
-    )
-
-    rolled = await host.deliver(
-        "owner/repo#1",
-        "handoff",
-        cwd=str(tmp_path),
-        fresh=True,
-        delivery_id="context-rollover",
-        require_idle=True,
-        expected_session_id=first.session_id,
-        context_rollover=True,
-        delegated=False,
-    )
-
-    assert not rolled.accepted and rolled.reason == "active_turn"
-    assert len(spawned) == 1
-    await host.stop()
-
-
-async def test_clean_rollover_spawn_failure_restores_source_record(tmp_path):
-    host, spawned = _host(tmp_path)
-    first = await host.deliver(
-        "issue-1",
-        "first",
-        cwd=str(tmp_path),
-        model="model-a",
-        effort="high",
-        permission_mode="default",
-        delivery_id="one",
-        delegated=False,
-    )
-    spawned[0]["process"].stdout.emit({"type": "result", "subtype": "success"})
-    await _settle()
-
-    async def fail_spawn(*_args, **_kwargs):
-        raise OSError("spawn failed")
-
-    host._process_factory = fail_spawn
-    failed = await host.deliver(
-        "issue-1",
-        "handoff",
-        cwd=str(tmp_path),
-        fresh=True,
-        delivery_id="two",
-        require_idle=True,
-        expected_session_id=first.session_id,
-        context_rollover=True,
-        delegated=False,
-    )
-
-    restored = host._records["issue-1"]
-    assert not failed.accepted and failed.retryable_same_delivery
-    assert failed.successor_created is False
-    assert restored.session_id == first.session_id
-    assert restored.model == "model-a" and restored.effort == "high"
-    assert "one" in restored.deliveries
-    assert restored.pending_context_delivery_id == "two"
-    await host.stop()
-
-
-async def test_rollover_target_retry_ignores_the_frozen_source_timestamp(tmp_path):
-    host, spawned = _host(tmp_path)
-    first = await host.deliver(
-        "issue-1",
-        "first",
-        cwd=str(tmp_path),
-        delivery_id="one",
-        delegated=False,
-    )
-    spawned[0]["process"].stdout.emit({"type": "result", "subtype": "success"})
-    await _settle()
-    spawned[0]["process"].returncode = 0
-    spawned[0]["process"].stdout.queue.put_nowait(b"")
-    await _settle()
-
-    rec = host._records["issue-1"]
-    source_session_id = first.session_id
-    rec.session_id = "target-id"
-    rec.last_result_at = 99.0
-    rec.pending_context_delivery_id = "two"
-    rec.pending_context_operation = "rollover"
-    rec.pending_context_source_session_id = source_session_id
-    host._save_state()
-
-    retried = await host.deliver(
-        "issue-1",
-        "handoff",
-        cwd=str(tmp_path),
-        fresh=True,
-        delivery_id="two",
-        require_idle=True,
-        expected_session_id=source_session_id,
-        expected_last_result_at=12.0,
-        context_rollover=True,
-        delegated=False,
-    )
-
-    assert retried.accepted
-    assert "--resume" in spawned[1]["args"]
-    assert spawned[1]["args"][spawned[1]["args"].index("--resume") + 1] == "target-id"
     await host.stop()
 
 
@@ -1570,28 +1448,6 @@ async def test_a_worker_inside_the_idle_ceiling_is_left_alone(tmp_path):
     await host.stop()
 
 
-async def test_pending_context_survives_collection_park_release_and_forget(tmp_path):
-    host, spawned = _host(tmp_path, max_workers=1, idle_after_s=1.0)
-    await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)
-    await _go_idle(spawned, 0)
-    rec = host._records["issue-1"]
-    rec.pending_context_delivery_id = "context-d2"
-    rec.pending_context_operation = "rollover"
-    rec.pending_context_source_session_id = rec.session_id
-    host._save_state()
-
-    assert await host.collect_idle(now=time.time() + 7200) == []
-    released = await host.release_worker("issue-1")
-    assert not released.accepted and released.reason == "context_operation_pending"
-    parked = await host.park_worker("issue-1")
-    assert parked.accepted
-    forgotten = await host.forget("issue-1")
-    assert not forgotten.accepted
-    assert forgotten.reason == "context_operation_pending"
-    assert host._records["issue-1"].pending_context_delivery_id == "context-d2"
-    await host.stop()
-
-
 async def test_collection_never_takes_a_worker_mid_turn(tmp_path):
     # No result emitted: the turn is still running however long stdout has been
     # quiet. That is what stall_after_s is for, and it ends work somebody started.
@@ -1759,43 +1615,6 @@ async def test_state_persists_across_host_restarts(tmp_path):
         told("primary", "claude_code", reloaded._records["issue-1"].session_token)
     )
     await reloaded.stop()
-
-
-async def test_park_frees_capacity_and_next_delivery_revives(tmp_path):
-    host, spawned = _host(tmp_path, max_workers=1)
-    await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)
-
-    parked = await host.park_worker("issue-1")
-    parked_again = await host.park_worker("issue-1")
-
-    assert parked.accepted and parked.action == "parked"
-    assert parked_again.accepted
-    assert host.snapshot()["live_count"] == 0
-    assert "issue-1" in host.snapshot()["workers"]
-
-    revived = await host.deliver("issue-1", "continue", delegated=False)
-    assert revived.accepted and revived.action == "revived"
-    assert "--resume" in spawned[1]["args"]
-    await host.stop()
-
-
-async def test_park_unknown_key_is_idempotently_accepted(tmp_path):
-    host, _ = _host(tmp_path)
-    result = await host.park_worker("already-gone")
-    assert result.accepted and result.action == "parked"
-
-
-async def test_release_is_idempotent_and_forgets_lineage(tmp_path):
-    host, spawned = _host(tmp_path)
-    await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)
-
-    released = await host.release_worker("issue-1")
-    released_again = await host.release_worker("issue-1")
-
-    assert released.accepted and released.action == "released"
-    assert released_again.accepted and released_again.action == "released"
-    assert spawned[0]["process"].returncode == 0
-    assert "issue-1" not in host.snapshot()["workers"]
 
 
 async def test_worker_command_includes_configured_flags(tmp_path):
@@ -3584,6 +3403,10 @@ def test_a_record_saved_with_the_old_switch_loads_without_it(tmp_path):
                         "permission_mode": "default",
                         "permission_prompts": True,
                         "permission_mode_before_prompts": None,
+                        # As the last version with the old core saved each chat (#6849).
+                        "pending_context_delivery_id": None,
+                        "pending_context_operation": None,
+                        "pending_context_source_session_id": None,
                     },
                     {
                         "key": "off",
@@ -4060,21 +3883,6 @@ async def test_stopping_a_worker_closes_the_turn_marker(tmp_path):
     await host.stop()
 
 
-async def test_parking_a_worker_closes_the_turn_marker(tmp_path):
-    host, spawned = _host(tmp_path)
-    await host.deliver("issue-1", "work it", cwd=str(tmp_path), delegated=False)
-    await _settle()
-
-    assert (await host.park_worker("issue-1")).accepted
-    spawned[0]["process"].stdout.emit(
-        {"type": "result", "subtype": "error_during_execution"}
-    )
-    await _settle()
-
-    assert _turn_open_on_disk(tmp_path) == 0.0
-    await host.stop()
-
-
 async def test_a_new_delivery_after_a_stop_opens_the_turn_again(tmp_path):
     host, _spawned = _host(tmp_path)
     await host.deliver("issue-1", "work it", cwd=str(tmp_path), delegated=False)
@@ -4237,17 +4045,18 @@ async def test_a_write_that_provably_reached_nothing_opens_no_turn(tmp_path):
 # --- lifecycle -> save/load -> boot recovery (#1844 re-review) --------------
 #
 # The marker assertions above stop at the state file. These carry the reloaded
-# snapshot into `find_survivors`, which is what boot actually asks, and they do it
+# snapshot into what boot actually asks, and they do it
 # with **no terminal result** — `_terminate` escalates to SIGKILL and drops the
 # reader, so a final `result` is never guaranteed.
 
 
 def _boot_survivors(host: ClaudeWorkerHost):
-    from agentdeck.revival import find_survivors
-
-    return find_survivors(
-        {("claude_code", "test"): host.snapshot()}, now=time.time(), ttl_s=3600.0
-    )
+    """The chats whose open turn nothing runs, which the core wakes (``ClaudeChats.cut_of``)."""
+    return [
+        key
+        for key, rec in host._records.items()
+        if rec.turn_open_at and not host.has_live_worker(key)
+    ]
 
 
 async def _delivered_host(tmp_path: Path):
@@ -4260,16 +4069,6 @@ async def _delivered_host(tmp_path: Path):
 async def test_a_stopped_worker_is_not_revived_at_boot_without_any_result(tmp_path):
     host, _spawned = await _delivered_host(tmp_path)
     assert await host.stop_worker("issue-1")
-    await host.stop()
-
-    reloaded, _ = _host(tmp_path)
-    assert _boot_survivors(reloaded) == []
-    await reloaded.stop()
-
-
-async def test_a_parked_worker_is_not_revived_at_boot_without_any_result(tmp_path):
-    host, _spawned = await _delivered_host(tmp_path)
-    assert (await host.park_worker("issue-1")).accepted
     await host.stop()
 
     reloaded, _ = _host(tmp_path)
@@ -4315,7 +4114,7 @@ async def test_a_message_sent_after_a_stop_is_revived_at_boot(tmp_path):
     await host.stop()
 
     reloaded, _ = _host(tmp_path)
-    assert [s.reason for s in _boot_survivors(reloaded)] == ["cut_off"]
+    assert _boot_survivors(reloaded) == ["issue-1"]
     await reloaded.stop()
 
 
@@ -4325,38 +4124,8 @@ async def test_a_runtime_shutdown_is_revived_at_boot_without_any_result(tmp_path
     await host.stop()
 
     reloaded, _ = _host(tmp_path)
-    assert [s.reason for s in _boot_survivors(reloaded)] == ["cut_off"]
+    assert _boot_survivors(reloaded) == ["issue-1"]
     await reloaded.stop()
-
-
-async def test_a_record_written_before_the_markers_existed_is_still_revived(tmp_path):
-    """Absent is "nothing deliberate was recorded", not "cancelled": a legacy
-    record with an unanswered delivery must keep the old behaviour."""
-    state_path = tmp_path / "state" / "test.json"
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    now = time.time()
-    state_path.write_text(
-        json.dumps(
-            {
-                "workers": [
-                    {
-                        "key": "issue-1",
-                        "cwd": str(tmp_path),
-                        "session_id": "sid-legacy",
-                        "last_delivery_at": now,
-                        "last_result_at": now - 60,
-                    }
-                ]
-            }
-        )
-    )
-
-    host, _spawned = _host(tmp_path)
-
-    worker = host.snapshot()["workers"]["issue-1"]
-    assert worker["turn_open_at"] == 0.0 and worker["turn_closed_at"] == 0.0
-    assert [s.reason for s in _boot_survivors(host)] == ["cut_off"]
-    await host.stop()
 
 
 async def test_a_legacy_record_that_finished_its_turn_is_left_alone(tmp_path):
@@ -4425,7 +4194,7 @@ async def test_a_drain_failure_after_the_payload_left_keeps_the_open_turn(tmp_pa
     await host.stop()
 
     reloaded, _ = _host(tmp_path)
-    assert [s.reason for s in _boot_survivors(reloaded)] == ["cut_off"]
+    assert _boot_survivors(reloaded) == ["issue-1"]
     await reloaded.stop()
 
 
@@ -4479,7 +4248,7 @@ async def test_a_message_after_a_stop_that_dies_before_init_is_revived(tmp_path)
     assert state["workers"][0]["turn_open_at"] > state["workers"][0]["turn_closed_at"]
 
     reloaded, _ = _host(tmp_path)
-    assert [s.reason for s in _boot_survivors(reloaded)] == ["cut_off"]
+    assert _boot_survivors(reloaded) == ["issue-1"]
     await reloaded.stop()
     await host.stop()
 
@@ -4517,7 +4286,7 @@ async def test_a_message_after_an_interrupt_that_fails_in_drain_is_revived(tmp_p
     await host.stop()
 
     reloaded, _ = _host(tmp_path)
-    assert [s.reason for s in _boot_survivors(reloaded)] == ["cut_off"]
+    assert _boot_survivors(reloaded) == ["issue-1"]
     await reloaded.stop()
 
 
@@ -4723,13 +4492,13 @@ async def test_the_bypass_choice_survives_a_revive(tmp_path):
     await host.stop()
 
 
-async def test_a_parked_worker_records_the_bypass_choice_for_its_next_spawn(tmp_path):
+async def test_a_stopped_worker_records_the_bypass_choice_for_its_next_spawn(tmp_path):
     host, spawned = _host(tmp_path, start_bypassed=True)
     await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)
     proc = spawned[0]["process"]
     proc.stdout.emit({"type": "result", "subtype": "success"})
     await _settle()
-    await host.park_worker("issue-1")
+    await host.stop_worker("issue-1")
 
     result = await host.set_bypass_permissions("issue-1", False)
 
@@ -4885,7 +4654,6 @@ async def test_a_held_worker_finishes_its_turn_and_question_across_a_restart(
     assert await second.reattach() == ["issue-1"]
     live = second._live["issue-1"]
     assert live.turn_active
-    assert second.turns_a_restart_would_cut() == 0, "a held turn outlives a restart"
     assert live.pending_interaction["request_id"] == "q1"
     answered = await second.answer("issue-1", "q1", answers={}, decision="allow")
     assert answered.accepted

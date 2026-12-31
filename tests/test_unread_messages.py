@@ -18,7 +18,6 @@ from worker_harness import claude_host as _host
 from worker_harness import settle as _settle
 
 from agentdeck.providers.claude_code.transcripts import read_messages
-from agentdeck.revival import BACKGROUND, CUT_OFF, revival_message
 
 pytestmark = pytest.mark.anyio
 
@@ -332,41 +331,3 @@ def test_read_messages_ignores_subagents_and_older_lines(tmp_path):
         ("one\n\ntwo", ("one", "two")),
         ("read", ()),
     ]
-
-
-def test_the_revival_message_quotes_the_lost_messages_oldest_first():
-    message = revival_message(
-        CUT_OFF,
-        previous_exit_clean=True,
-        unread=[
-            {"text": "first", "at": time.time(), "images": 0},
-            {"text": "second", "at": time.time(), "images": 2},
-        ],
-    )
-
-    assert message.startswith("The AgentDeck runtime was restarted")
-    assert "2 messages reached you" in message
-    assert message.index("first") < message.index("second")
-    assert "2 images, which could not be kept" in message
-
-
-def test_the_revival_names_messages_it_could_not_keep():
-    message = revival_message(
-        CUT_OFF,
-        previous_exit_clean=True,
-        unread=[{"text": "newest", "at": time.time(), "images": 0}],
-        dropped=3,
-    )
-
-    assert "Up to 3 older messages" in message
-    assert "send those again" in message
-    assert "newest" in message
-    only_dropped = revival_message(CUT_OFF, previous_exit_clean=True, dropped=1)
-    assert "Up to 1 older message sent" in only_dropped
-
-
-def test_a_revival_with_nothing_lost_is_unchanged():
-    assert revival_message(CUT_OFF, previous_exit_clean=True, unread=[]) == revival_message(
-        CUT_OFF, previous_exit_clean=True
-    )
-    assert "reached you" not in revival_message(BACKGROUND, previous_exit_clean=False)

@@ -68,6 +68,31 @@ When the issue's text has a line that starts "Show changes before merge:", or th
 to see the changes before the merge, follow `GET $AGENTDECK_URL/api/guide/show-before-merge`
 before you report Ready.
 
+=== first-short-code
+why: Shortening without checking each cut broke a page even though the checklist score held.
+issue: #6963
+asked: owner
+
+Deliver the whole agreed change in as little readable code as possible. Trace each
+acceptance case through every relevant path, including failures and state changes.
+Reuse existing code. Cut duplication, unnecessary layers and unasked extras.
+Comment in one line only what the code cannot show. Extend existing tests first.
+Test each observable behavior and guard. Keep all required checks and scenarios.
+
+For each PR that changes code, once the change is complete and before final tests
+and the first Ready, start a fresh agent to shorten it. This is a required
+exception to working alone, even for a small change. Wait for its result in the
+same turn. Give it the diff against the base, the agreed requirements and acceptance
+cases. Ask it to return a patch and explain each cut without editing this checkout,
+committing, pushing or starting another agent.
+Both of you must leave guards, fallbacks and assertions intact, even when they
+look redundant. Protect against lost data, leaks, wrong merges and duplicate
+actions. Skip cuts that need new assumptions, cryptic names or crammed lines.
+Inspect each cut against the original before applying it. Check the final diff
+against every case and run the required tests on that version. In the walkthrough
+record code lines before and after and any rejected cuts or gaps. If the second
+agent cannot run, report the blocker before Ready.
+
 === first-waiting
 why: unknown
 issue: unknown

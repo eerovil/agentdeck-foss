@@ -500,7 +500,7 @@ def test_a9_the_page_program_decides_when_the_works_are_built_and_does_the_rest(
     built = []
 
     async def load(app, *, now=None, changed_since=None):
-        built.append((app, changed_since, dict(app.state.app_state.session_sent_at)))
+        built.append((app, changed_since, app.state.app_state.mac_waiting))
         app.state.let_go_works = {"work": 1}
         if len(built) == 3:
             await asyncio.sleep(0.03)  # longer than the limit below
@@ -510,14 +510,16 @@ def test_a9_the_page_program_decides_when_the_works_are_built_and_does_the_rest(
 
     async def test():
         async with pair() as p:
-            p.page_state.session_sent_at[A] = NOW
+            p.page_state.mac_waiting = 3
             works = p.page.state.work_overview
             overview = await works._build(now=NOW, changed_since=NOW)
             # Only there, and with what the page program knew when it asked.
-            assert built == [(p.back, NOW, {A: NOW})]
+            assert built == [(p.back, NOW, 3)]
             assert (overview, p.page.state.let_go_works) == (WorkOverview(), {"work": 1})
             works.overview = overview
-            assert await works._build(now=NOW, changed_since=None) is overview, "the same: not sent"
+            same = await works._build(now=NOW, changed_since=None)
+            assert same == overview, "the same: not sent"
+            assert same is not overview, "Later and a Work's date know a pass by its new object"
             with monkeypatch.context() as slow:
                 slow.setattr(page_copy, "WORKS_ANSWER_S", 0.01)
                 with pytest.raises(NotLive):
@@ -534,12 +536,35 @@ def test_a9_the_page_program_decides_when_the_works_are_built_and_does_the_rest(
     run(test)
 
 
+def test_mark_all_read_works_when_nothing_moved_since_the_page_was_drawn(pair, monkeypatch):
+    async def load(app, *, now=None, changed_since=None):
+        return WorkOverview()
+
+    monkeypatch.setattr(work_view, "load_work_overview", load)
+    read = []
+
+    async def test():
+        async with pair() as p:
+            p.page.state.control_db = SimpleNamespace(
+                note_works_opened=lambda marks: read.append(marks) or True
+            )
+            await p.page.state.work_overview.refresh()
+            assert await work_view.note_works_read(p.page, {"work": NOW})
+            assert read == [{"work": NOW}]
+            await p.die()
+            await until(lambda: p.copy.silent_since is not None)
+            assert not await work_view.note_works_read(p.page, {"work": NOW}), "nobody checked"
+            assert len(read) == 1
+
+    run(test)
+
+
 def test_a_work_is_asked_of_the_background_program_and_a_page_waits_only_so_long(pair, monkeypatch):
     """#6910: with what the page program knew when it asked. While one is late no other is asked."""
     asked, answers = [], asyncio.Event()
 
     async def read(app, ref, *, workspace=False, since=None):
-        asked.append((app, ref, workspace, since, dict(app.state.app_state.session_sent_at)))
+        asked.append((app, ref, workspace, since, app.state.app_state.mac_waiting))
         await answers.wait()
         return "part"
 
@@ -549,9 +574,9 @@ def test_a_work_is_asked_of_the_background_program_and_a_page_waits_only_so_long
     async def test():
         async with pair() as p:
             answers.set()
-            p.page_state.session_sent_at[A] = NOW
+            p.page_state.mac_waiting = 3
             assert await p.copy.work_part(ref, since=5.0) == "part"
-            assert asked == [(p.back, ref, False, 5.0, {A: NOW})]
+            assert asked == [(p.back, ref, False, 5.0, 3)]
             answers.clear()
             monkeypatch.setattr(page_copy, "WORK_ANSWER_S", 0.02)
             with pytest.raises(NotLive):
@@ -602,7 +627,7 @@ def test_a_page_waits_no_longer_on_a_partner_that_does_not_read(pair, monkeypatc
         async with pair() as p:
             page_side[0] = p.copy._peer
             reads.clear()
-            p.page_state.session_sent_at[A] = NOW
+            p.page_state.mac_waiting = 3
             await asyncio.wait_for(held.wait(), 3)
             p.page_state.open_pages = contexts
             monkeypatch.setattr(page_copy, "WORK_ANSWER_S", 0.05)
@@ -803,12 +828,14 @@ def test_a_background_program_that_has_just_started_does_not_empty_the_cards(pai
     run(test)
 
 
-def test_j5_a_message_sent_from_a_page_takes_the_chats_card(pair):
+def test_j5_a_chat_at_work_again_after_a_message_loses_its_card(pair):
     async def test():
         async with pair() as p, looking(p):
             stop(p)
             await until(lambda: cards(p.shown) == [A])
-            p.page_state.session_sent_at[A] = datetime.now(UTC)
+            works = replace(WORKS, turn_open=True, turn_sure=True)
+            p.table.turn(p.back_state.chat_identity_key(A), works)
+            p.scan(session(A, last_activity=NOW, thinking=True))
             p.shown.handle_boss_turn(A)
             await until(lambda: cards(p.shown) == [])
 

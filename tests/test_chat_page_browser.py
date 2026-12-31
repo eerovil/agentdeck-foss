@@ -247,9 +247,19 @@ async def test_p8_a_browser_that_keeps_nothing_still_sends(page):  # noqa: F811
         await tab.locator(BUBBLES, has_text="On its way").wait_for()
 
 
-async def test_p2_p4_the_reader_keeps_the_place(page):  # noqa: F811
+@pytest.mark.parametrize("side", [False, True])
+async def test_p2_p4_the_reader_keeps_the_place(page, monkeypatch, side):  # noqa: F811
     """Higher up nothing moves the lines being read: not new lines, not earlier ones, not the
     keyboard. At the end the newest line stays in view."""
+    if side:
+        from agentdeck.web.chat import starts
+
+        controls = starts.controls
+
+        def started(*args):
+            return controls(*args) | {"is_side": True, "main_key": B}
+
+        monkeypatch.setattr(starts, "controls", started)
     page.write(*(line(f"line {n}\n\nmore of it") for n in range(900)))
     top = """(() => {
       const head = document.querySelector('.session-detail-head').getBoundingClientRect().bottom;
@@ -259,6 +269,7 @@ async def test_p2_p4_the_reader_keeps_the_place(page):  # noqa: F811
     })()"""
     async with _opened(page.app) as tab:
         await _introduced(tab)
+        assert await tab.locator(".side-view-head").is_visible() == side
         assert await tab.evaluate(END) <= 1
         page.write(line("the newest"))
         await tab.locator(".transcript", has_text="the newest").wait_for()
@@ -1170,6 +1181,8 @@ async def test_a_writing_page_opens_over_a_chat_with_a_work(page, monkeypatch, m
     from agentdeck.providers import PROVIDERS
 
     monkeypatch.setattr(PROVIDERS["claude_code"], "fork_refusal", lambda *_: None)
+    if mode == "side":
+        page.write(*(line(f"older {n}") for n in range(900)))
     page.write(line("finished"), line("another", "user"))
     page.state.set_issues(A, (IssueRef("o/r", 1),))
 
@@ -1186,11 +1199,25 @@ async def test_a_writing_page_opens_over_a_chat_with_a_work(page, monkeypatch, m
     async with _opened(page.app) as tab:
         tab.set_default_timeout(5000)
         await shown(tab, False)
+        earlier = tab.locator("[data-chat-earlier]")
+        if mode == "side":
+            assert await earlier.is_visible()
         press = "[data-side-mode=side]" if mode == "side" else "[data-chat-cut]:visible"
         await tab.locator(press).first.tap()
         await shown(tab, True)
         assert f"writing={mode}" in tab.url
         await _shot(tab, f"writing-{mode}")
+        if mode == "side":
+            assert await tab.locator(".side-view-head").is_visible()
+            assert await earlier.is_hidden()
+            await earlier.evaluate("button => button.hidden = true")
+            await _introduced(tab)
+            await tab.locator("[data-chat-earlier]:not([hidden])").wait_for(state="attached")
+            for width in (390, 320, 1280):
+                await tab.set_viewport_size({**PHONE, "width": width})
+                assert await earlier.is_hidden()
+                await _shot(tab, f"empty-side-{width}")
+            await tab.set_viewport_size(PHONE)
         await tab.locator(".side-switch a").first.tap()
         await shown(tab, False)
         await tab.go_back()  # Main was a step of its own, wherever the writing page came from
@@ -1236,3 +1263,28 @@ async def test_a_live_update_keeps_the_box_under_a_work(page):  # noqa: F811
         assert await box.evaluate(
             "x => [x === window.__box, document.activeElement === x, x.value, x.selectionStart]"
         ) == [True, True, "half a thought", 2]
+
+
+@pytest.mark.parametrize("side", [False, True])
+async def test_phone_typing_clears_send(page, monkeypatch, side):  # noqa: F811
+    from agentdeck.providers import PROVIDERS
+
+    monkeypatch.setattr(PROVIDERS["claude_code"], "fork_refusal", lambda *_: None)
+    page.write(line("finished"))
+    async with _opened(page.app, PATH + ("?writing=side" if side else "")) as tab:
+        assert await tab.locator(".chat-writer.side-mode").count() == int(side)
+        await tab.fill(BOX, "A long message that wraps across several lines on my phone. " * 3)
+        await tab.set_viewport_size({"width": 390, "height": 420})
+        await tab.wait_for_selector(".session-detail.keyboard-up")
+        assert await tab.locator(BOX).evaluate("""box => {
+            const send = box.closest('.chat-writer').querySelector('.chat-send');
+            const padding = parseFloat(getComputedStyle(box).paddingRight);
+            const edge = box.getBoundingClientRect().right - padding;
+            if (getComputedStyle(box.closest(".chat-writer")).marginTop !== "4px") return false;
+            return edge < send.getBoundingClientRect().left;
+        }""")
+        await tab.set_viewport_size(PHONE)
+        await tab.wait_for_selector(".session-detail.keyboard-up", state="detached")
+        assert (
+            await tab.locator(BOX).evaluate("box => getComputedStyle(box).paddingRight") == "12px"
+        )

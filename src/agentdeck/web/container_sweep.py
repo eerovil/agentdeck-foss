@@ -241,7 +241,6 @@ class ContainerSweep:
         return containers.Owner(owner.kind, unique, owner.detail) if owner.session_keys else owner
 
     def _chat(self, inputs: _Inputs, key: str) -> containers.ChatFacts:
-        state = self._state
         chat_id = self._chat_id(inputs, key)
         ambiguous = {item.chat_id for item in getattr(inputs.projection, "ambiguous", ())}
         works = tuple(ref.work_id for ref in inputs.projection.works_for_chat(chat_id))
@@ -262,7 +261,6 @@ class ContainerSweep:
         working = bool(verifying) or any(
             s.background_turn
             or s.lifecycle_active
-            or s.revival_due
             or (doing := self._app.state.chat_door.of(s)).word is Word.WORKING
             or not is_known(doing)
             for s in held
@@ -271,8 +269,7 @@ class ContainerSweep:
         for session in held:
             if session.last_activity is None:
                 return containers.ChatFacts(working, None, works, known)
-            sent = state.session_sent_at.get(session.key)
-            lasts.append(max(session.last_activity, sent) if sent else session.last_activity)
+            lasts.append(session.last_activity)
         return containers.ChatFacts(working, max(lasts), works, known)
 
     def _work_closed(self, inputs: _Inputs, work_id: str) -> bool | None:

@@ -1,6 +1,6 @@
 === epics
 why: Follow-ups were filed loose, parts were built in the epic's chat, and lists were made beside the deck's own.
-issue: #4865, #4869, #5030, #5250, #6372, #6434, #6469
+issue: #4865, #4869, #5030, #5250, #6372, #6434, #6469, #6995
 asked: owner
 when: Before you file parts, start experiments for an epic or file an issue tied to one.
 
@@ -61,9 +61,10 @@ when: Before you file parts, start experiments for an epic or file an issue tied
   close all but the oldest of a part filed twice before you start it. File again
   only a part neither list shows.
 - Write hand-over notes into the next part's issue before the part ahead of it can
-  merge: it starts within seconds. When you hold another chat, say exactly what is held
-  and until when. Under a standing go-ahead, file the next part before the running ones
-  finish.
+  merge: it starts within seconds. Write no waiting time into a part's issue unless page
+  `waits` says that wait is needed; then name the event, the reason and the one step that
+  needs it. When you hold another chat, say exactly what is held and until when. Under a
+  standing go-ahead, file the next part before the running ones finish.
 - When a part's Work completes, the deck sends the epic's Work chat one message
   naming the part and how it finished; its result is in the part's closing
   comments. Nothing else is sent: for a merge, a deploy or a part not run as a

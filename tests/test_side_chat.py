@@ -6,7 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 
-from chat_rows import reserve_cut, save
+from chat_rows import reserve_cut, save, tie
 from told_texts import SHELF
 from worker_harness import claude_host, settle
 
@@ -405,10 +405,10 @@ def test_fork_link_is_found_once_the_start_names_its_session(tmp_path):
     # The same press again is the same side chat, never a second one.
     assert reserve_cut(db, "tok-2", "acct:source", 12, "press-1") == "tok-1"
     assert db.chats.start_of(target="acct:side") is None
-    db.record_session_token("tok-1", "acct:side")
+    tie(db, "tok-1", "acct:side")
     assert _cut_from(db, "acct:side") == ("acct:source", 12)
     # A plain chat started under a token of its own is not a side chat.
-    db.record_session_token("tok-3", "acct:plain")
+    tie(db, "tok-3", "acct:plain")
     assert db.chats.start_of(target="acct:plain") is None
     # Releasing never drops a side chat that started; only a start that did not.
     save(db, lambda chats: chats.let_go("tok-1"))

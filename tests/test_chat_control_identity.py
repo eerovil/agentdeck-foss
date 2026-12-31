@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from chat_rows import continue_chat, give_chats, reports, save
+from chat_rows import continue_chat, give_chats, reports, save, tie
 from httpx import ASGITransport, AsyncClient
 
 from agentdeck.app import create_app
@@ -531,7 +531,7 @@ async def test_a_token_bound_key_of_no_configured_account_is_still_unknown(tmp_p
 def test_a_token_bound_key_is_known_from_the_store_before_this_process_adopts_it(tmp_path):
     """The runtime binds the token; the web may read the stored row before following it."""
     db = Db(tmp_path / "budgets.db")
-    db.record_session_token("tok-runtime", UNSCANNED_KEY)
+    tie(db, "tok-runtime", UNSCANNED_KEY)
     state = AppState(budget_db=db)
     state.session_tokens.clear()
 

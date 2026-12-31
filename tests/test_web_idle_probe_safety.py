@@ -10,15 +10,8 @@ from agentdeck import web_idle
         httpx.Response(503, text="runtime is unhealthy"),
         httpx.Response(200, content=b"not-json"),
         httpx.Response(200, json={}),
-        httpx.Response(200, json={"active": "unknown"}),
-        httpx.Response(
-            200,
-            json={
-                "active": False,
-                "live_worker_processes": "unknown",
-                "unfinished_jobs": 0,
-            },
-        ),
+        httpx.Response(200, json={"unfinished_jobs": "unknown"}),
+        httpx.Response(200, json={"unfinished_jobs": True}),
     ],
 )
 async def test_unknown_runtime_activity_keeps_the_web_worker_alive(response):

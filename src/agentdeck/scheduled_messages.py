@@ -1241,31 +1241,14 @@ class ScheduledMessageService:
             **uploads,
             effort=message.effort,
             client_action_id=message.id,
-            allow_over_budget=True,
-            repeat=message.sent_at is not None,
         )
         if not result.accepted:
             # A repeat is refused here, but the first send may have arrived (#5625).
             refused = result.reason or "delivery refused"
             self._fail_mid_send(message, MAYBE_SENT_REASON if message.sent_at else refused)
             return True
-        # start() publishes the new mutable queue item before returning.
-        # Keep it across the wait: status() only shows the last twelve items,
-        # so a busy chat can evict this message before its delivery settles.
-        # A replay may also leave an older item with the same action ID.
-        status = self._injector.status(target.session.key)
-        item = next(
-            (
-                item
-                for item in reversed(status.items if status is not None else ())
-                if item.client_action_id == message.id
-            ),
-            None,
-        )
         await self._injector.wait_for_delivery(target.session.key)
-        # The new core's queue answers with how a message stood: ask again (#6694).
-        if self._injector.saves_at_once:
-            item = self._injector.find_item(target.session.key, message.id)
+        item = self._injector.find_item(target.session.key, message.id)
         if item is None or item.state not in {"accepted", "observed", "complete", "failed"}:
             # Missing evidence is not success or proof that nothing was sent.
             # Leave the row dispatching for recovery under the same stable ID.

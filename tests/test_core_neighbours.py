@@ -1,5 +1,5 @@
-"""What stays in today's program once the new core has the agents (#6694): it reaches a chat only
-through the new core's door, and asks the new core who works where."""
+"""What the runtime does for the chats (#6694): it reaches one only through the core's door, and
+asks the core who works where."""
 
 # ruff: noqa: F811 -- a fixture is an argument by its own name
 from __future__ import annotations
@@ -17,9 +17,8 @@ from test_work_workspace_claims import WORK, CountingHost, checkout  # noqa: F40
 
 from agentdeck import work_workspace_claims as work_claims
 from agentdeck.config import AppConfig
-from agentdeck.core.ownership import without_agents
 from agentdeck.core.records import NOT_SENT, READ, WAITING
-from agentdeck.runtime import create_runtime_app
+from agentdeck.runtime import _tell_chat, create_runtime_app
 from agentdeck.runtime_socket import runner_socket_path, runtime_socket_path
 from agentdeck.saving import Statement, Step
 
@@ -32,36 +31,34 @@ def today(deck, tmp_path):
     config = AppConfig.model_validate(
         {
             "keyed_workers": {"state_dir": str(tmp_path / "keyed")},
-            "restart_nudge": {"file": str(tmp_path / "restart-nudge.json")},
-            "history": {"db_path": str(tmp_path / "today.db")},
+            "history": {"db_path": str(deck.door.database)},
         }
     )
-    return create_runtime_app(without_agents(config), deck.door)
+    return create_runtime_app(config)
 
 
 def tell(today, session_key: str, send_id: str, text: str = "the job ended"):
-    nudges = today.state.restart_nudges
-    return asyncio.run(nudges.deliver_to_session(session_key, message=text, delivery_id=send_id))
+    return _tell_chat(today.state.door, session_key, text, send_id)
 
 
 def test_a_finished_jobs_notice_goes_through_the_door_once(deck, today):
     deck.chat()
     told = [tell(today, "claude_code:test:s-c1", "job-finished:1") for _ in range(2)]
-    assert [answer.accepted for answer in told] == [True, True]
+    assert [answer.delivered for answer in told] == [True, True]
     assert deck.door.send_of("job-finished:1").state == WAITING
     deck.start()
     deck.becomes("job-finished:1", READ)
     assert deck.got("c1") == ["the job ended"]
-    assert tell(today, "claude_code:test:s-c1", "job-finished:1").accepted
+    assert tell(today, "claude_code:test:s-c1", "job-finished:1").delivered
     assert deck.got("c1") == ["the job ended"]
 
 
 def test_a_notice_that_cannot_go_says_why(deck, today):
     deck.chat()
     assert "no chat" in tell(today, "claude_code:test:elsewhere", "n1").reason
-    assert tell(today, "claude_code:test:s-c1", "n2").accepted
+    assert tell(today, "claude_code:test:s-c1", "n2").delivered
     other = tell(today, "claude_code:test:s-c1", "n2", "other words")
-    assert not other.accepted and "another message" in other.reason
+    assert not other.delivered and "another message" in other.reason
     ended = "UPDATE core_sends SET state = 'not sent', reason = 'no' WHERE id = 'n2'"
     deck.door.saver.save(Step((Statement(ended, (), 1),)))
     assert deck.door.send_of("n2").state == NOT_SENT

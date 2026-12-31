@@ -31,7 +31,6 @@ from test_work_ui import (
 
 from agentdeck import work_chats, work_date, work_story, work_waits
 from agentdeck.helpers import Circle
-from agentdeck.standin import Journal
 from agentdeck.web.work_view import _shown_as_new
 from agentdeck.work import WorkRef
 from agentdeck.work_attention import (
@@ -72,7 +71,6 @@ def test_the_front_page_is_the_chats_list_whatever_an_old_address_asks_for(tmp_p
     page = client.get("/").text
     assert 'sse-connect="/events?view=works-chats"' in page
     assert 'id="works-chats"' in page and "/?front=" not in page
-    assert '<a class="hp is-off" href="/standin"' in page  # the stand-in (#6150, #6336)
     assert sorted(_ids(page)) == sorted(work.work_id.lower() for work in (STORE, BAZAAR, DECK))
     # The page shows no owner's name at its foot any more (#5895).
     assert "Eero Vilpponen" not in page
@@ -1070,18 +1068,14 @@ async def test_the_stream_sends_the_rows_and_a_held_one_as_a_stub(tmp_path):
     try:
         first = await pushed(stream)
         assert first.count('class="fr ch-row') == 3
-        # The stand-in's button follows by itself, with no Work changed (#6150).
-        Journal(app.state.control_db).toggle(0, "claude_code:test")
-        app.state.app_state.bus.publish("standin")
-        while "On. No answers yet." not in (card := await asyncio.wait_for(anext(stream), 5)):
-            pass
-        assert card.startswith("event: standin-card\n") and "works-chats" not in card
-        # So does the row of helpers, from the first one to the last (#6270).
+        # The row of helpers follows by itself, from the first one to the last (#6270).
         for circles in ((Circle("time", "Time", "⏳", "working", "", None),), ()):
             app.state.helpers = SimpleNamespace(circles=circles)
             app.state.app_state.bus.publish("helpers")
-            row = await asyncio.wait_for(anext(stream), 5)
-            assert row.startswith("event: helpers-row\n")
+            while not (row := await asyncio.wait_for(anext(stream), 5)).startswith(
+                "event: helpers-row\n"
+            ):
+                assert "works-chats" not in row
             assert ("/helpers/time" in row) == bool(circles)
         # Every row shows its issue number under its face (#5913).
         for work in (DECK, BAZAAR, STORE):

@@ -24,7 +24,7 @@ The author's deck deploys every merge to `master` within two minutes: a systemd 
 (`OnBootSec=90`, `OnUnitInactiveSec=120`) runs a script that fetches, checks the checkout is
 clean and on `master`, fast-forwards, and restarts `agentdeck.service`. It restarts the
 persistent runtime (`agentdeck-codex.service`) only when the change touches it and no
-chat is mid-turn, because a runtime restart interrupts Codex turns. Write it to refuse,
+queued command is running, because the restart can cut one. Write it to refuse,
 and log why, when the checkout is dirty or on another branch.
 
 ## Clean up after the agents

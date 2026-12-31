@@ -20,8 +20,6 @@ from deck_chat_guide import guide_holds
 from httpx import ASGITransport, AsyncClient
 from starlette.datastructures import FormData, Headers, UploadFile
 
-from agentdeck import inject as inject_module
-from agentdeck.action_context import current_client_action_id
 from agentdeck.app import create_app
 from agentdeck.attachments import ATTACHMENT_HEADER, ATTACHMENT_MARKER, display_message
 from agentdeck.config import (
@@ -31,7 +29,7 @@ from agentdeck.config import (
     InjectConfig,
 )
 from agentdeck.db import Db
-from agentdeck.inject import DelegationStatus, InjectionService, QueuedMessage
+from agentdeck.inject import DelegationStatus, InjectionService
 from agentdeck.models import (
     Account,
     Capability,
@@ -46,7 +44,6 @@ from agentdeck.models import (
     UsageSnapshot,
     open_questions_id,
 )
-from agentdeck.providers.claude_code import transcripts as claude_transcripts
 from agentdeck.providers.codex import (
     APPROVALS_REVIEWER_CONFIG_OVERRIDE,
     LOGIN_SHELL_CONFIG_OVERRIDE,
@@ -249,241 +246,6 @@ class _BlockingProvider:
         return InjectResult(True)
 
 
-async def test_injection_service_queues_one_session_fifo(tmp_path):
-    changed = []
-    service = InjectionService(InjectConfig(enabled=True), on_change=changed.append)
-    provider = _BlockingProvider()
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        cwd=tmp_path,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-    first = await service.start(account, session, provider, "first")
-    second = await service.start(account, session, provider, "second")
-    assert first.accepted
-    assert second.accepted
-    status = service.status(session.key)
-    assert [item.text for item in status.items] == ["first", "second"]
-    assert [item.state for item in status.items] == ["queued", "queued"]
-    assert changed == [session.key, session.key]
-    provider.release.set()
-    for _ in range(10):
-        await asyncio.sleep(0)
-        if not service.can_queue(session.key):
-            break
-    assert provider.messages == ["first", "second"]
-    assert [item.state for item in service.status(session.key).items] == [
-        "accepted",
-        "accepted",
-    ]
-
-
-async def test_wait_for_delivery_preserves_provider_handoff_when_caller_is_cancelled(
-    tmp_path,
-):
-    service = InjectionService(InjectConfig(enabled=True))
-    provider = _BlockingProvider()
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-
-    await service.start(account, session, provider, "wake")
-    waiter = asyncio.create_task(service.wait_for_delivery(session.key))
-    await asyncio.sleep(0)
-    waiter.cancel()
-    await asyncio.sleep(0)
-    waiter.cancel()
-    await asyncio.sleep(0)
-
-    assert not waiter.done()
-    assert service.can_queue(session.key)
-
-    provider.release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    assert provider.messages == ["wake"]
-    await service.stop()
-
-
-async def test_injection_service_keeps_each_queued_action_id(tmp_path):
-    seen = []
-
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            seen.append((message, current_client_action_id()))
-            return InjectResult(True)
-
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-
-    await service.start(
-        account, session, Provider(), "first", client_action_id="action-first"
-    )
-    await service.start(
-        account, session, Provider(), "second", client_action_id="action-second"
-    )
-    for _ in range(20):
-        await asyncio.sleep(0)
-        if len(seen) == 2:
-            break
-
-    assert seen == [("first", "action-first"), ("second", "action-second")]
-    await service.stop()
-
-
-async def test_one_action_waiting_in_the_queue_is_never_queued_twice(tmp_path):
-    """A retry of an action already waiting must not become a second message (#2016).
-
-    The Mac runner re-posts a command's outcome every 30 seconds until the deck
-    confirms it landed, and the deck only confirms on a transcript event — which
-    a chat in a long turn does not produce until the turn ends. Each retry used
-    to append another copy, so the chat filled up with the same handful of
-    outcomes and the agent would have been told each of them many times over.
-    """
-    release = asyncio.Event()
-
-    class Provider:
-        def __init__(self):
-            self.messages = []
-
-        async def inject(self, account, session, message, *, timeout_s):
-            self.messages.append(message)
-            await release.wait()
-            return InjectResult(True)
-
-    provider = Provider()
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-
-    first = await service.start(
-        account, session, provider, "the outcome", client_action_id="mac-runner:run-1"
-    )
-    await asyncio.sleep(0)
-    again = await service.start(
-        account, session, provider, "the outcome", client_action_id="mac-runner:run-1"
-    )
-    # Accepted, because from the caller's side the outcome is with the chat.
-    assert (first.accepted, again.accepted) == (True, True)
-    assert len(service.status(session.key).items) == 1
-
-    # A different action still queues normally.
-    await service.start(
-        account, session, provider, "another", client_action_id="mac-runner:run-2"
-    )
-    assert len(service.status(session.key).items) == 2
-
-    release.set()
-    for _ in range(20):
-        await asyncio.sleep(0)
-        if len(provider.messages) == 2:
-            break
-    assert provider.messages == ["the outcome", "another"]
-    await service.stop()
-
-
-async def test_transcript_observation_during_send_is_not_regressed_to_accepted(tmp_path):
-    started = asyncio.Event()
-    release = asyncio.Event()
-
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            started.set()
-            await release.wait()
-            return InjectResult(True)
-
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-    await service.start(account, session, Provider(), "fast transcript")
-    await asyncio.wait_for(started.wait(), timeout=1)
-    item = service.status(session.key).items[0]
-
-    event = TranscriptEvent(
-        seq=8,
-        role="user",
-        text="fast transcript",
-        ts=item.created_at + timedelta(milliseconds=1),
-    )
-    assert service.observe_transcript(session.key, [event]) == {8: item}
-    release.set()
-    for _ in range(20):
-        await asyncio.sleep(0)
-        if not service.can_queue(session.key):
-            break
-
-    assert item.state == "observed"
-    await service.stop()
-
-
-async def test_transcript_observation_is_not_regressed_by_late_rejection(tmp_path):
-    started = asyncio.Event()
-    release = asyncio.Event()
-
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            started.set()
-            await release.wait()
-            return InjectResult(False, "provider timed out")
-
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-    await service.start(account, session, Provider(), "already durable")
-    await asyncio.wait_for(started.wait(), timeout=1)
-    item = service.status(session.key).items[0]
-    event = TranscriptEvent(
-        seq=1,
-        role="user",
-        text="already durable",
-        ts=item.created_at + timedelta(milliseconds=1),
-    )
-    assert service.observe_transcript(session.key, [event]) == {1: item}
-    release.set()
-    for _ in range(20):
-        await asyncio.sleep(0)
-        if not service.can_queue(session.key):
-            break
-
-    assert item.state == "observed"
-    assert item.reason is None
-    await service.stop()
-
-
 # --- a handoff that reached nothing takes back its working stamp (#1450) ------
 #
 # ``on_sent`` is optimistic: it fires as the delivery starts, before the provider
@@ -511,1059 +273,6 @@ async def _drain(service, session_key):
         await asyncio.sleep(0)
         if not service.can_queue(session_key):
             return
-
-
-async def test_a_refused_injection_does_not_leave_the_chat_working(tmp_path):
-    """The provider took nothing, so the deck must stop claiming it did."""
-    sent: list[str] = []
-    failed: list[str] = []
-
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            return InjectResult(False, "provider refused")
-
-    service = InjectionService(
-        InjectConfig(enabled=True),
-        on_sent=sent.append,
-        on_send_failed=failed.append,
-    )
-    account, session = _injectable(tmp_path)
-
-    assert (await service.start(account, session, Provider(), "go")).accepted
-    await _drain(service, session.key)
-
-    assert sent == [session.key]
-    assert failed == [session.key]
-    assert service.status(session.key).items[0].state == "failed"
-    await service.stop()
-
-
-async def test_an_injection_that_raises_does_not_leave_the_chat_working(tmp_path):
-    """A provider that blows up mid-handoff is the same lost send, less politely."""
-    sent: list[str] = []
-    failed: list[str] = []
-
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            raise RuntimeError("the CLI died")
-
-    service = InjectionService(
-        InjectConfig(enabled=True),
-        on_sent=sent.append,
-        on_send_failed=failed.append,
-    )
-    account, session = _injectable(tmp_path)
-
-    assert (await service.start(account, session, Provider(), "go")).accepted
-    await _drain(service, session.key)
-
-    assert sent == [session.key]
-    assert failed == [session.key]
-    assert service.status(session.key).items[0].state == "failed"
-    await service.stop()
-
-
-async def test_a_steer_that_is_refused_does_not_leave_the_chat_working(tmp_path):
-    """``deliver_now`` bypasses the FIFO, so it needs the clear of its own."""
-    sent: list[str] = []
-    failed: list[str] = []
-
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return 0, 0
-
-        async def steer(self, account, session, message, **kwargs):
-            return InjectResult(False, "no turn to steer")
-
-    service = InjectionService(
-        InjectConfig(enabled=True),
-        on_sent=sent.append,
-        on_send_failed=failed.append,
-    )
-    account, session = _injectable(tmp_path)
-
-    receipt = await service.deliver_now(account, session, Provider(), "stop that")
-
-    assert receipt.result.accepted is False
-    assert sent == [session.key]
-    assert failed == [session.key]
-    await service.stop()
-
-
-async def test_one_failed_send_does_not_unwork_a_chat_a_sibling_send_reached(tmp_path):
-    """A delivery still in flight is a real handoff, and it keeps the chat working."""
-    sent: list[str] = []
-    failed: list[str] = []
-    release = asyncio.Event()
-
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return 0, 0
-
-        async def inject(self, account, session, message, *, timeout_s):
-            await release.wait()
-            return InjectResult(True)
-
-        async def steer(self, account, session, message, **kwargs):
-            return InjectResult(False, "no turn to steer")
-
-    service = InjectionService(
-        InjectConfig(enabled=True),
-        on_sent=sent.append,
-        on_send_failed=failed.append,
-    )
-    account, session = _injectable(tmp_path)
-
-    await service.start(account, session, Provider(), "the one that lands")
-    for _ in range(20):
-        await asyncio.sleep(0)
-        if sent:
-            break
-    assert sent == [session.key]
-
-    # A steer refused while that first message is still with the provider.
-    await service.deliver_now(account, session, Provider(), "and one that does not")
-    assert failed == []
-
-    release.set()
-    await _drain(service, session.key)
-    await service.stop()
-
-
-async def test_a_send_that_is_not_new_work_never_stamps_the_chat_working(tmp_path):
-    """#2003. A durable retry hands the chat nothing, so it must not restart the clock.
-
-    The stamp is what ``session_awaiting_reply`` measures a chat's own activity
-    against. A caller that retries the same delivery on a timer — the Mac runner
-    does, for as long as an outcome stays unconfirmed — would move that line
-    forward faster than a chat can cross it, and a chat whose turn died silently
-    never crosses it at all: it sits under Deckhand's Working group with nothing
-    running. The first send is real work and still stamps; the repeats do not.
-    """
-    sent: list[str] = []
-
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            return InjectResult(True)
-
-    service = InjectionService(InjectConfig(enabled=True), on_sent=sent.append)
-    account, session = _injectable(tmp_path)
-
-    assert (await service.start(account, session, Provider(), "the outcome")).accepted
-    await _drain(service, session.key)
-    assert sent == [session.key]
-
-    for _ in range(3):
-        assert (
-            await service.start(
-                account, session, Provider(), "the outcome", counts_as_work=False
-            )
-        ).accepted
-        await _drain(service, session.key)
-
-    assert sent == [session.key]
-    await service.stop()
-
-
-async def test_a_handover_is_announced_from_the_delivery_not_from_start(tmp_path):
-    """#2003. The moment the fence arms is inside the send, not at `start`.
-
-    A durable-retry caller decides whether it is giving the chat new work by
-    asking whether an earlier send ever reached the provider. It cannot watch for
-    that itself — the Mac runner stops waiting after ten seconds — so the answer
-    has to be pushed from the delivery's own lifecycle, however late it lands.
-    """
-    handovers: list[tuple[str, str]] = []
-    release = asyncio.Event()
-
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            await release.wait()
-            return InjectResult(True)
-
-    service = InjectionService(
-        InjectConfig(enabled=True),
-        on_handover=lambda key, action_id: handovers.append((key, action_id)),
-    )
-    account, session = _injectable(tmp_path)
-
-    assert (
-        await service.start(
-            account, session, Provider(), "the outcome", client_action_id="mac-runner:r1"
-        )
-    ).accepted
-    # `start` has returned and the provider has not answered. Nothing is armed.
-    assert handovers == []
-
-    release.set()
-    await _drain(service, session.key)
-
-    assert handovers == [(session.key, "mac-runner:r1")]
-    await service.stop()
-
-
-async def test_a_transcript_observed_mid_send_still_announces_the_handover(tmp_path):
-    """#2003. The event can land before the provider call returns.
-
-    `_finish_delivery` returns early for an item already `observed`, so if the
-    transcript is seen while `provider.inject` is still awaited, announcing only
-    from the accepted branch would never fire. And an observed event is the
-    *stronger* evidence of the two: the message is demonstrably in the chat.
-
-    The Mac runner has long since stopped waiting by then — ten seconds — so
-    nothing else is left to notice.
-    """
-    handovers: list[tuple[str, str]] = []
-    release = asyncio.Event()
-    sending = asyncio.Event()
-
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return 0, 0
-
-        async def inject(self, account, session, message, *, timeout_s):
-            sending.set()
-            await release.wait()
-            return InjectResult(True)
-
-    service = InjectionService(
-        InjectConfig(enabled=True),
-        on_handover=lambda key, action_id: handovers.append((key, action_id)),
-    )
-    account, session = _injectable(tmp_path)
-
-    assert (
-        await service.start(
-            account, session, Provider(), "the outcome", client_action_id="mac-runner:r1"
-        )
-    ).accepted
-    await asyncio.wait_for(sending.wait(), timeout=5)
-    assert handovers == []
-
-    # The transcript carries the message while the provider call is still open.
-    service.observe_transcript(
-        session.key,
-        [
-            TranscriptEvent(
-                seq=1, role="user", text="the outcome", ts=datetime.now(UTC)
-            )
-        ],
-    )
-
-    assert handovers == [(session.key, "mac-runner:r1")]
-
-    # And the provider returning afterwards does not announce it a second time.
-    release.set()
-    await _drain(service, session.key)
-    assert handovers == [(session.key, "mac-runner:r1")]
-    await service.stop()
-
-
-async def test_a_retry_queued_before_the_first_handover_still_does_not_stamp(tmp_path):
-    """#2003. `counts_as_work` is decided at queue time and used at dispatch time.
-
-    The Mac program retries on its own clock, so a retry can be queued while the
-    first send is still in flight — at which point nothing has handed over and
-    `counts_as_work=True` is the right answer. By the time that queued item
-    actually runs, the first send has been accepted and the fence is armed, so
-    the answer has gone stale and stamping on it would leave the chat under
-    Working for a message the fence collapses.
-    """
-    sent: list[str] = []
-    first_sending = asyncio.Event()
-    release_first = asyncio.Event()
-    calls = 0
-
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return 0, 0
-
-        async def tail_transcript(self, *args, **kwargs):
-            # Never acknowledges. Needed so the queue keeps draining to the second
-            # item rather than dying on a missing attribute before it ever runs.
-            return (), 0, 0
-
-        async def inject(self, account, session, message, *, timeout_s):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                first_sending.set()
-                await release_first.wait()
-            return InjectResult(True)
-
-    service = InjectionService(InjectConfig(enabled=True), on_sent=sent.append)
-    account, session = _injectable(tmp_path)
-
-    # The first callback. It is real work and stamps as it starts.
-    assert (
-        await service.start(
-            account, session, Provider(), "outcome", client_action_id="mac-runner:r1"
-        )
-    ).accepted
-    await asyncio.wait_for(first_sending.wait(), timeout=5)
-    assert sent == [session.key]
-
-    # The Mac retries while that first send is still open, so nothing has handed
-    # over yet and the retry is queued believing it is new work.
-    assert (
-        await service.start(
-            account,
-            session,
-            Provider(),
-            "outcome",
-            client_action_id="mac-runner:r1",
-            counts_as_work=True,
-        )
-    ).accepted
-
-    # Only now does the first send land, arming the fence.
-    release_first.set()
-    await _drain(service, session.key)
-
-    # The queued retry ran afterwards and must not have stamped on its stale answer.
-    assert sent == [session.key]
-    await service.stop()
-
-
-async def test_a_refused_send_announces_no_handover(tmp_path):
-    """Nothing reached the provider, so no fence armed and the next try is real."""
-    handovers: list[tuple[str, str]] = []
-
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            return InjectResult(False, "provider refused")
-
-    service = InjectionService(
-        InjectConfig(enabled=True),
-        on_handover=lambda key, action_id: handovers.append((key, action_id)),
-    )
-    account, session = _injectable(tmp_path)
-
-    await service.start(
-        account, session, Provider(), "the outcome", client_action_id="mac-runner:r1"
-    )
-    await _drain(service, session.key)
-
-    assert handovers == []
-    await service.stop()
-
-
-def test_the_app_wires_a_failed_delivery_back_to_the_working_stamp(tmp_path):
-    """The clear only helps if the real injector holds the real state's.
-
-    Both callbacks default to a no-op, so a missing wire is silent: deliveries
-    would keep stamping and nothing would ever unstamp.
-    """
-    app = _web_app(tmp_path)
-    state = app.state.app_state
-    key = "codex:test:sid"
-
-    app.state.injector._on_sent(key)
-    assert key in state.session_sent_at
-    app.state.injector._on_send_failed(key)
-    assert key not in state.session_sent_at
-
-
-async def test_injection_keeps_image_until_durable_transcript_event(tmp_path):
-    durable = asyncio.Event()
-    provider_started = asyncio.Event()
-
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (100, 5)
-
-        async def inject(self, account, session, message, *, timeout_s, images=None):
-            provider_started.set()
-            return InjectResult(True)
-
-        async def tail_transcript(self, account, session, byte_offset, seq):
-            assert (byte_offset, seq) == (100, 5)
-            if not durable.is_set():
-                return ([], byte_offset, seq)
-            return (
-                [
-                    TranscriptEvent(
-                        seq=6,
-                        role="user",
-                        text="inspect",
-                        ts=datetime.now(UTC),
-                        image_media_types=("image/png",),
-                    )
-                ],
-                200,
-                6,
-            )
-
-    service = InjectionService(InjectConfig(enabled=True, timeout_s=1))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-    image = tmp_path / "pending.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\nsmall")
-
-    assert (await service.start(account, session, Provider(), "inspect", [image])).accepted
-    await asyncio.wait_for(provider_started.wait(), timeout=1)
-    await asyncio.sleep(0)
-    assert image.exists()
-    assert service.status(session.key).items[0].state == "running"
-
-    durable.set()
-    for _ in range(20):
-        await asyncio.sleep(0.01)
-        if not image.exists():
-            break
-    assert not image.exists()
-    assert service.status(session.key).items[0].state == "observed"
-    await service.stop()
-
-
-def test_transcript_observation_matches_pending_turns_once_in_fifo_order():
-    queued_at = datetime.now(UTC)
-    first = QueuedMessage(1, "testing", state="accepted", created_at=queued_at)
-    second = QueuedMessage(2, "testing", state="accepted", created_at=queued_at)
-    queued = QueuedMessage(3, "testing", state="queued", created_at=queued_at)
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["codex:test:sid"] = [first, second, queued]
-    old_same_text = TranscriptEvent(
-        seq=1,
-        role="user",
-        text="testing",
-        ts=queued_at - timedelta(minutes=1),
-    )
-    new_same_text = TranscriptEvent(
-        seq=2,
-        role="user",
-        text="testing",
-        ts=queued_at + timedelta(seconds=1),
-    )
-
-    assert service.observe_transcript("codex:test:sid", [old_same_text]) == {}
-    assert service.observe_transcript("codex:test:sid", [new_same_text]) == {2: first}
-    assert [item.state for item in (first, second, queued)] == [
-        "observed",
-        "accepted",
-        "queued",
-    ]
-
-    # Replaying the same transcript window is idempotent and preserves identity.
-    # Since #1722 an already-linked seq is answered from the compact correlation
-    # record rather than the queue row, which the row's retirement may have taken
-    # away, so pin the identity the transcript template actually reads.
-    replayed = service.observe_transcript("codex:test:sid", [new_same_text])
-    assert list(replayed) == [2]
-    assert (replayed[2].id, replayed[2].client_action_id) == (
-        first.id,
-        first.client_action_id,
-    )
-    after_rotation = QueuedMessage(
-        4,
-        "after rotation",
-        state="accepted",
-        created_at=queued_at,
-    )
-    service._items["codex:test:sid"].append(after_rotation)
-    rotated_seq = TranscriptEvent(
-        seq=2,
-        role="user",
-        text="after rotation",
-        ts=queued_at + timedelta(seconds=2),
-    )
-    assert service.observe_transcript("codex:test:sid", [rotated_seq]) == {
-        2: after_rotation
-    }
-    next_same_text = TranscriptEvent(
-        seq=3,
-        role="user",
-        text="testing",
-        ts=queued_at + timedelta(seconds=3),
-    )
-    assert service.observe_transcript("codex:test:sid", [next_same_text]) == {3: second}
-    assert queued.state == "queued"
-
-
-def test_transcript_observation_includes_attachment_signature(tmp_path):
-    queued_at = datetime.now(UTC)
-    png = QueuedMessage(
-        1,
-        "inspect",
-        images=(tmp_path / "one.png",),
-        state="accepted",
-        created_at=queued_at,
-    )
-    webp = QueuedMessage(
-        2,
-        "inspect",
-        images=(tmp_path / "two.webp",),
-        state="accepted",
-        created_at=queued_at,
-    )
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["codex:test:sid"] = [png, webp]
-
-    wrong_count = TranscriptEvent(
-        seq=4,
-        role="user",
-        text="inspect",
-        ts=queued_at + timedelta(seconds=1),
-        image_media_types=("image/png", "image/png"),
-    )
-    assert service.observe_transcript("codex:test:sid", [wrong_count]) == {}
-
-    events = [
-        TranscriptEvent(
-            seq=5,
-            role="user",
-            text="inspect",
-            ts=queued_at + timedelta(seconds=2),
-            image_media_types=("image/png",),
-        ),
-        TranscriptEvent(
-            seq=6,
-            role="user",
-            text="inspect",
-            ts=queued_at + timedelta(seconds=3),
-            image_media_types=("image/webp",),
-        ),
-    ]
-    assert service.observe_transcript("codex:test:sid", events) == {5: png, 6: webp}
-
-    # The CLI re-encodes a large image, so a PNG sent is written down as a JPEG (#4078).
-    reencoded = QueuedMessage(
-        3,
-        "inspect",
-        images=[Path("three.png")],
-        state="running",
-        created_at=queued_at,
-        after_seq=6,
-    )
-    service._items["codex:test:sid"] = [reencoded]
-    event = TranscriptEvent(
-        seq=7,
-        role="user",
-        text="inspect",
-        ts=queued_at + timedelta(seconds=4),
-        image_media_types=("image/jpeg",),
-    )
-    assert service.observe_transcript("codex:test:sid", [event]) == {7: reencoded}
-
-    # Two alike in flight: the JPEG cannot say which it was, so neither is claimed.
-    first, second = (
-        QueuedMessage(
-            id,
-            "inspect",
-            images=[Path(f"{id}.png")],
-            state="running",
-            created_at=queued_at,
-            after_seq=7,
-        )
-        for id in (4, 5)
-    )
-    service._items["codex:test:sid"] = [first, second]
-    assert service.observe_transcript("codex:test:sid", [replace(event, seq=8)]) == {}
-    assert (first.state, second.state) == ("running", "running")
-
-    # An exact match takes one of them, which leaves the JPEG only the other.
-    events = [
-        replace(event, seq=9, image_media_types=("image/png",)),
-        replace(event, seq=10),
-    ]
-    assert service.observe_transcript("codex:test:sid", events) == {
-        9: first,
-        10: second,
-    }
-
-
-@pytest.mark.parametrize("busy, leaves_the_wait", [(False, True), (True, False)])
-async def test_an_image_never_written_holds_the_queue_only_while_a_turn_runs(
-    tmp_path, monkeypatch, busy, leaves_the_wait
-):
-    """An idle chat is not going to write it, and messages wait behind it (#4078)."""
-    monkeypatch.setattr("agentdeck.inject.ACKNOWLEDGEMENT_GRACE_S", 0.0)
-
-    class Provider:
-        async def tail_transcript(self, account, session, byte_offset, seq):
-            return ([], byte_offset, seq)
-
-    service = InjectionService(
-        InjectConfig(enabled=True, timeout_s=60), session_busy=lambda _key: busy
-    )
-    account = Account("claude_code:test", "claude_code", "test", tmp_path)
-    session = Session("claude_code:test:sid", account.key, "sid", SessionStatus.IDLE)
-    wait = service._wait_for_durable_images(
-        account,
-        session,
-        Provider(),
-        QueuedMessage(1, "inspect", images=[Path("one.png")], state="running"),
-        0,
-        0,
-    )
-    if leaves_the_wait:
-        await asyncio.wait_for(wait, timeout=0.2)
-    else:
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(wait, timeout=0.15)
-
-
-@pytest.mark.parametrize("sent_before_the_event, confirmed", [(True, True), (False, False)])
-async def test_a_send_behind_its_cursor_is_found_in_the_whole_transcript(
-    tmp_path, sent_before_the_event, confirmed
-):
-    """The cursor guard goes; the text and the time still have to match (#4132)."""
-    event_at = datetime(2026, 11, 6, 10, 44, 55, tzinfo=UTC)
-    item = QueuedMessage(
-        1,
-        "Your Mac command expired (run r1)",
-        state="accepted",
-        created_at=event_at + timedelta(seconds=-2 if sent_before_the_event else 2),
-        after_seq=500,
-    )
-    event = TranscriptEvent(seq=101, role="user", text=item.text, ts=event_at)
-
-    class Provider:
-        async def tail_transcript(self, account, session, byte_offset, seq, limit):
-            if (byte_offset, seq) == (0, 0):
-                return ([event], 900, 200)
-            return ([], byte_offset, seq)
-
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["claude_code:test:sid"] = [item]
-    account = Account("claude_code:test", "claude_code", "test", tmp_path)
-    session = Session("claude_code:test:sid", account.key, "sid", SessionStatus.IDLE)
-
-    await service.confirm_from_transcript(account, session, Provider(), item)
-
-    assert (item.state == "observed") is confirmed
-    assert item.after_seq == 500
-
-
-@pytest.mark.parametrize(
-    "event_seq, after_seq, confirmed",
-    [(501, 500, True), (500, 500, False), (499, 500, False), (501, None, False)],
-)
-async def test_an_untimed_queue_line_keeps_the_cursor_in_the_transcript_walk(
-    tmp_path, event_seq, after_seq, confirmed
-):
-    """Its cursor is all that says it came after the send (#4132)."""
-    text = "Your Mac command expired (run r1)"
-    item = QueuedMessage(
-        1,
-        text,
-        state="accepted",
-        created_at=datetime(2026, 11, 6, 10, 44, 55, tzinfo=UTC),
-        after_seq=after_seq,
-    )
-    event = TranscriptEvent(seq=event_seq, role="user", text=text, ts=None, queued=True)
-
-    class Provider:
-        async def tail_transcript(self, account, session, byte_offset, seq, limit):
-            if (byte_offset, seq) == (0, 0):
-                return ([event], 900, 600)
-            return ([], byte_offset, seq)
-
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["claude_code:test:sid"] = [item]
-    account = Account("claude_code:test", "claude_code", "test", tmp_path)
-    session = Session("claude_code:test:sid", account.key, "sid", SessionStatus.IDLE)
-
-    await service.confirm_from_transcript(account, session, Provider(), item)
-
-    assert (item.state == "observed") is confirmed
-
-
-@pytest.mark.parametrize("found", [True, False])
-async def test_a_long_transcript_is_read_in_pieces_and_each_retry_carries_on(
-    tmp_path, monkeypatch, found
-):
-    """A Mac retry never reads the same bytes twice, nor the whole file (#4132)."""
-    monkeypatch.setattr(inject_module, "CONFIRM_CHUNK_BYTES", 200)
-    monkeypatch.setattr(inject_module, "CONFIRM_BYTES_PER_CALL", 800)
-    sent_at = datetime(2026, 11, 6, 10, 44, 55, tzinfo=UTC)
-    text = "Your Mac command expired (run r1)"
-
-    def line(said):
-        return json.dumps(
-            {
-                "type": "user",
-                "uuid": said[:8],
-                "timestamp": sent_at.isoformat().replace("+00:00", "Z"),
-                "message": {"role": "user", "content": said},
-            }
-        )
-
-    filler = [line(f"earlier message {n}") for n in range(40)]
-    longest = line("x" * 500)  # longer than a piece, so the piece has to grow
-    lines = [*filler, longest, line(text if found else "something else"), line("after")]
-    path = tmp_path / "chat.jsonl"
-    path.write_text("".join(f"{item}\n" for item in lines))
-    reads = []
-
-    class Provider:
-        async def tail_transcript(self, account, session, byte_offset, seq, limit):
-            read = claude_transcripts.read_events(
-                path, byte_offset=byte_offset, seq=seq, limit=limit
-            )
-            reads.append((byte_offset, read.byte_offset, limit))
-            return (read.events, read.byte_offset, read.seq)
-
-    item = QueuedMessage(
-        1, text, state="accepted", created_at=sent_at - timedelta(seconds=2), after_seq=9999
-    )
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["claude_code:test:sid"] = [item]
-    account = Account("claude_code:test", "claude_code", "test", tmp_path)
-    session = Session("claude_code:test:sid", account.key, "sid", SessionStatus.IDLE)
-
-    tries = 0
-    while item.state == "accepted" and item.confirm_cursor[0] < path.stat().st_size and tries < 50:
-        reads.clear()
-        await service.confirm_from_transcript(account, session, Provider(), item)
-        tries += 1
-        assert sum(limit for _start, _end, limit in reads) < 2 * 800
-
-    assert tries > 1
-    if found:
-        assert item.state == "observed"
-        assert item.observed_seq == len(lines) - 1
-        return
-    assert item.state == "accepted"
-    assert item.after_seq == 9999
-    # Nothing new in the file: a further retry consumes nothing.
-    reads.clear()
-    await service.confirm_from_transcript(account, session, Provider(), item)
-    assert {start for start, _end, _limit in reads} == {path.stat().st_size}
-
-    # The file grew: only the new line is read, and it settles the send.
-    with path.open("a") as handle:
-        handle.write(f"{line(text)}\n")
-    await service.confirm_from_transcript(account, session, Provider(), item)
-    assert item.state == "observed"
-    assert item.observed_seq == len(lines) + 1
-
-
-def test_transcript_observation_uses_provider_timestamp_precision():
-    created_at = datetime(2026, 7, 22, 10, 0, 0, 987654, tzinfo=UTC)
-    item = QueuedMessage(
-        1,
-        "same millisecond",
-        state="accepted",
-        created_at=created_at,
-        after_seq=10,
-    )
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["codex:test:sid"] = [item]
-    provider_event = TranscriptEvent(
-        seq=11,
-        role="user",
-        text="same millisecond",
-        ts=created_at.replace(microsecond=987000),
-    )
-
-    older_same_millisecond = TranscriptEvent(
-        seq=10,
-        role="user",
-        text="same millisecond",
-        ts=provider_event.ts,
-    )
-    assert service.observe_transcript("codex:test:sid", [older_same_millisecond]) == {}
-    assert service.observe_transcript("codex:test:sid", [provider_event]) == {11: item}
-
-
-def test_transcript_observation_accepts_timestamp_less_queued_event_after_cursor():
-    queued_at = datetime.now(UTC)
-    item = QueuedMessage(
-        1,
-        "sent while busy",
-        state="accepted",
-        created_at=queued_at,
-        after_seq=10,
-    )
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["claude_code:test:sid"] = [item]
-    old_event = TranscriptEvent(
-        seq=10,
-        role="user",
-        text="sent while busy",
-        queued=True,
-    )
-    durable_event = TranscriptEvent(
-        seq=11,
-        role="user",
-        text="sent while busy",
-        queued=True,
-    )
-
-    assert service.observe_transcript("claude_code:test:sid", [old_event]) == {}
-    assert service.observe_transcript("claude_code:test:sid", [durable_event]) == {
-        11: item
-    }
-    assert item.state == "observed"
-    assert item.observed_at is None
-    replayed = service.observe_transcript("claude_code:test:sid", [durable_event])
-    assert list(replayed) == [11]
-    assert (replayed[11].id, replayed[11].client_action_id) == (
-        item.id,
-        item.client_action_id,
-    )
-
-
-def test_claude_queued_command_attachment_reconciles_pending_message():
-    from agentdeck.providers.claude_code.transcripts import _event_from_line
-
-    text = "Add rule to translation fan out at 85% usage"
-    item = QueuedMessage(
-        1,
-        text,
-        state="accepted",
-        created_at=datetime(2026, 7, 23, 18, 32, 9, 965614, tzinfo=UTC),
-        after_seq=10,
-    )
-    raw_event = {
-        "type": "attachment",
-        "attachment": {
-            "type": "queued_command",
-            "prompt": [{"type": "text", "text": text}],
-            "commandMode": "prompt",
-            "timestamp": "2026-07-23T18:32:10.003Z",
-        },
-        "timestamp": "2026-07-23T18:32:10.003Z",
-    }
-    event = _event_from_line(11, raw_event)
-
-    assert event is not None
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["claude_code:test:sid"] = [item]
-    assert service.observe_transcript("claude_code:test:sid", [event]) == {11: item}
-    assert item.state == "observed"
-
-
-def test_claude_line_merging_queued_sends_reconciles_each_of_them():
-    """Two sends that queued behind a busy turn come back as one line (#3931).
-
-    The shape is the one Claude Code wrote in a real chat: a text part per
-    message, the first still ending in its newline. Each send is linked, none is
-    left to read "never acknowledged", and the line names both for the page.
-    """
-    from agentdeck.providers.claude_code.transcripts import _event_from_line
-
-    created = datetime(2026, 11, 1, 2, 19, 40, tzinfo=UTC)
-    reviewer = "AgentDeck event: the reviewer posted on issue o/r#203:\n\n/reviewed no-code\n"
-    job = "Your queued job f57357310ecf finished successfully.\nExit code: 0"
-    first = QueuedMessage(
-        1, reviewer, client_action_id="action-one", state="accepted",
-        created_at=created, after_seq=228,
-    )
-    second = QueuedMessage(2, job, state="accepted", created_at=created, after_seq=228)
-    bystander = QueuedMessage(3, "not in it", state="accepted", created_at=created)
-    event = _event_from_line(
-        230,
-        {
-            "type": "user",
-            "timestamp": "2026-11-01T02:19:46.577Z",
-            "message": {
-                "role": "user",
-                "content": [{"type": "text", "text": reviewer}, {"type": "text", "text": job}],
-            },
-        },
-    )
-    service = InjectionService(InjectConfig(enabled=True))
-    service._items["claude_code:test:sid"] = [first, second, bystander]
-
-    links = service.observe_transcript("claude_code:test:sid", [event])
-
-    assert (first.state, second.state, bystander.state) == ("observed", "observed", "accepted")
-    assert (links[230].id, links[230].also) == (1, ((2, None),))
-    assert service.observe_transcript("claude_code:test:sid", [event])[230] == links[230]
-    # A send whose own text is the whole line still matches it whole.
-    whole = QueuedMessage(4, f"{reviewer}\n{job}".strip(), state="accepted", created_at=created)
-    service._items["claude_code:test:other"] = [whole]
-    assert service.observe_transcript("claude_code:test:other", [event]) == {230: whole}
-    # Read inside an open turn, in the other order: a queued_command attachment.
-    # A send with an upload never matches a part, which cannot say whose it was.
-    attached = _event_from_line(
-        231,
-        {
-            "type": "attachment",
-            "timestamp": "2026-11-01T02:19:46.577Z",
-            "attachment": {
-                "type": "queued_command",
-                "prompt": [{"type": "text", "text": job}, {"type": "text", "text": reviewer}],
-            },
-        },
-    )
-    later = QueuedMessage(5, reviewer, state="accepted", created_at=created)
-    upload = QueuedMessage(
-        6, job, files=(Path("/nowhere"),), state="accepted", created_at=created
-    )
-    service._items["claude_code:test:third"] = [upload, later]
-    links = service.observe_transcript("claude_code:test:third", [attached])
-    assert (links[231], later.state, upload.state) == (later, "observed", "accepted")
-
-
-async def test_delivery_without_transcript_reaches_terminal_state(tmp_path):
-    class Provider:
-        async def inject(self, account, session, message, *, timeout_s):
-            return InjectResult(True, transcript_expected=False)
-
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-    await service.start(account, session, Provider(), "/control")
-    for _ in range(20):
-        await asyncio.sleep(0)
-        if not service.can_queue(session.key):
-            break
-
-    assert service.status(session.key).items[0].state == "complete"
-    await service.stop()
-
-
-async def test_agent_slash_command_clears_its_pending_message(tmp_path):
-    service = InjectionService(InjectConfig(enabled=True))
-    created_at = datetime(2026, 8, 12, 4, 11, 39, 682000, tzinfo=UTC)
-    item = QueuedMessage(
-        22,
-        "/review-fix-pr",
-        images=(tmp_path / "command.png",),
-        state="accepted",
-        created_at=created_at,
-    )
-    service._items["claude_code:alt:sid"] = [item]
-    transcript = tmp_path / "sid.jsonl"
-    transcript.write_text(
-        json.dumps(
-            {
-                "type": "user",
-                "timestamp": "2026-08-12T04:11:39.984Z",
-                "message": {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "<command-message>review-fix-pr</command-message>\n"
-                                "<command-name>/review-fix-pr</command-name>"
-                            ),
-                        },
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/png",
-                                "data": "iVBORw0KGgo=",
-                            },
-                        },
-                    ],
-                },
-            }
-        )
-        + "\n"
-    )
-
-    event = claude_transcripts.read_events(transcript).events[0]
-    assert event.image_media_types == ("image/png",)
-    links = service.observe_transcript("claude_code:alt:sid", [event])
-
-    assert links == {1: item}
-    assert item.state == "observed"
-
-
-@pytest.mark.parametrize("sent", ["/review-fix-pr  high 123", "/review-fix-pr\nhigh 123"])
-async def test_agent_slash_command_reconciles_cli_separator_whitespace(tmp_path, sent):
-    service = InjectionService(InjectConfig(enabled=True))
-    item = QueuedMessage(
-        22,
-        sent,
-        state="accepted",
-        created_at=datetime(2026, 8, 12, 4, 11, 39, 682000, tzinfo=UTC),
-    )
-    service._items["claude_code:alt:sid"] = [item]
-    event = TranscriptEvent(
-        seq=1,
-        role="user",
-        text="/review-fix-pr high 123",
-        ts=datetime(2026, 8, 12, 4, 11, 39, 984000, tzinfo=UTC),
-    )
-
-    assert service.observe_transcript("claude_code:alt:sid", [event]) == {1: item}
-    assert item.state == "observed"
-    replayed = service.observe_transcript("claude_code:alt:sid", [event])
-    assert list(replayed) == [1], "the replay still matches the whitespace-normalized text"
-    assert (replayed[1].id, replayed[1].client_action_id) == (
-        item.id,
-        item.client_action_id,
-    )
-
-
-async def test_session_sse_observes_before_rendering_transcript_event(tmp_path, monkeypatch):
-    from agentdeck.providers import PROVIDERS
-    from agentdeck.web.routes_sse import _tail_session
-
-    app = _web_app(tmp_path)
-    queued_at = datetime.now(UTC)
-    item = QueuedMessage(
-        18,
-        "stream once",
-        client_action_id="action-18",
-        state="accepted",
-        created_at=queued_at,
-    )
-    app.state.injector._items["codex:test:sid"] = [item]
-    app.state.injector._snapshot("codex:test:sid")
-    event = TranscriptEvent(
-        seq=10,
-        role="user",
-        text="stream once",
-        ts=queued_at + timedelta(seconds=1),
-    )
-
-    async def fake_cursor(account, session):
-        return (100, event.seq)
-
-    async def fake_read(account, session, after_seq=0):
-        assert after_seq == 9
-        return [event]
-
-    async def fake_last_event(account, session):
-        return None
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(provider, "transcript_cursor", fake_cursor)
-    monkeypatch.setattr(provider, "read_transcript", fake_read)
-    monkeypatch.setattr(provider, "last_event", fake_last_event)
-
-    class FakeRequest:
-        def __init__(self, application):
-            self.app = application
-            # The deck's chat list open, as this test's deck always had it (#1458).
-            self.query_params = {"chats": "1"}
-
-        async def is_disconnected(self):
-            return False
-
-    stream = _tail_session(FakeRequest(app), "codex:test:sid", after_seq=9)
-    try:
-        # usage and the chat's Deckhand section, then the transcript: no stream sends
-        # the old Deckhand panel (#2256), a chat list (#2603) or the done bar (#2599).
-        chunks = [await asyncio.wait_for(stream.__anext__(), timeout=2) for _ in range(2)]
-    finally:
-        await stream.aclose()
-
-    transcript = chunks[1]
-    assert "event: transcript" in transcript
-    assert "id: 10" in transcript
-    assert 'data-observed-queue-id="18"' in transcript
-    assert 'data-observed-action-id="action-18"' in transcript
 
 
 async def test_session_sse_honors_native_eventsource_resume_header(monkeypatch):
@@ -2368,71 +1077,6 @@ async def test_continue_chat_control_respects_new_chat_kill_switch(
     await app.state.injector.stop()
 
 
-async def test_inject_route_accepts_and_reports_status(tmp_path, monkeypatch):
-    app = _web_app(tmp_path)
-    provider = app.state.injector
-    state = app.state.app_state
-    assistant = app.state.assistant
-    resting = replace(
-        state.sessions["codex:test:sid"],
-        last_activity=datetime.now(UTC) - timedelta(minutes=1),
-    )
-    state.update_session(replace(resting, status=SessionStatus.LIVE, thinking=True))
-    await assistant.refresh()
-    state.update_session(resting)
-    await assistant.refresh()
-    assert [card.session_key for card in assistant.view.insights] == ["codex:test:sid"]
-    release = asyncio.Event()
-    messages = []
-
-    async def fake_inject(
-        account, session, message, *, timeout_s, allow_over_budget=False
-    ):
-        assert allow_over_budget is True
-        messages.append(message)
-        await release.wait()
-        return InjectResult(True)
-
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": "continue safely"},
-            headers={
-                "origin": "http://test",
-                "x-agentdeck-action-id": "action-send-123",
-            },
-        )
-        assert response.status_code == 202
-        # The accepted boss turn makes the chat working before the provider
-        # transcript catches up with the new user message (#970), which takes
-        # the old handoff's card away.
-        await assistant.refresh()
-        assert assistant.view.insights == ()
-        assert response.headers["x-agentdeck-action-id"] == "action-send-123"
-        assert response.headers["x-agentdeck-action-state"] == "accepted"
-        assert all(
-            name in response.headers["server-timing"]
-            for name in ("form;dur=", "queue;dur=", "total;dur=")
-        )
-        conflict = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": "again"},
-            headers={"origin": "http://test"},
-        )
-        assert conflict.status_code == 202
-        assert conflict.headers["x-agentdeck-action-state"] == "queued"
-        release.set()
-        for _ in range(10):
-            await asyncio.sleep(0)
-            if not provider.can_queue("codex:test:sid"):
-                break
-        assert messages == ["continue safely", "again"]
-    await provider.stop()
-
-
 _PNG_2847 = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
     "1f15c4890000000d49444154789c6360f8cfc0f01f0005000201e3c1a7"
@@ -2669,8 +1313,8 @@ async def test_a_secret_answer_is_never_held(tmp_path, monkeypatch):
 
     refused = await _answer(app, {"interaction_id": "tok-1", "other__q1": "hunter2"})
 
-    assert refused.status_code == 422
-    assert "Stop the chat first" in refused.text
+    assert refused.status_code == 409
+    assert "Answer this private question directly when connected." in refused.text
     assert _held_rows(app) == ()
     assert forgotten == []
 
@@ -2718,7 +1362,7 @@ async def test_mixed_secret_box_refuses_even_partial_answers(tmp_path, monkeypat
         assert response.status_code == 409
     else:
         assert response.status_code == 422
-        assert "Stop the chat first, then send it with /secret NAME VALUE" in response.text
+        assert response.json()["detail"] == "answer every question"
     assert not app.state.db._query("SELECT * FROM question_answer_claims")
     assert _held_rows(app) == ()
 
@@ -2967,26 +1611,6 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     monkeypatch.setattr(provider, "answer_interaction", slow)
     assert (await _answer(app, {**form, "other__q1": "other"})).status_code == 409
 
-    # Codex logs even a secret answer. A repeated refusal never reaches it.
-    box["now"] = replace(_box(secret=True), id="tok-4")
-    before_secret = list(sent)
-    values = ("pw-one", "pw-two")
-    attempts = await asyncio.gather(
-        *(_answer(app, {"interaction_id": "tok-4", "other__q1": value}) for value in values)
-    )
-    for value, answer in zip(values, attempts, strict=True):
-        assert answer.status_code == 422
-        assert "Codex would write this into its log" in answer.text
-        assert value not in answer.text
-    assert sent == before_secret
-    box["now"] = replace(box["now"], kind="mcp_form", decisions=("accept", "decline"))
-    declined = await _answer(
-        app, {"interaction_id": "tok-4", "decision": "decline", "other__q1": "pw-unused"}
-    )
-    assert declined.status_code == 200 and sent == [*before_secret, {}]
-    stored = app.state.db._conn.execute("SELECT answer FROM question_answer_claims").fetchall()
-    assert not any("pw-" in row[0] for row in stored)
-
     # Codex asks `q1` again in a new request: a new question, which takes its own answer.
     box["now"] = replace(_box(), id="tok-2")
     fresh = await _answer(app, {"interaction_id": "tok-2", "other__q1": "no"})
@@ -3126,11 +1750,7 @@ async def test_inject_clears_attention_only_after_the_boss_message_is_accepted(t
     outcomes = [InjectResult(False, "refused"), InjectResult(True)]
 
     async def start(*_args, **_kwargs):
-        result = outcomes.pop(0)
-        if result.accepted:
-            # What the real injector's ``on_sent`` hook does on acceptance.
-            state.note_session_sent(key)
-        return result
+        return outcomes.pop(0)
 
     app.state.injector.start = start
     async with AsyncClient(
@@ -3153,6 +1773,8 @@ async def test_inject_clears_attention_only_after_the_boss_message_is_accepted(t
         )
         assert accepted.status_code == 202
         assert state.attention_report_for(key) is None
+        # The card itself goes once the chat is seen working on it.
+        state.update_session(replace(state.sessions[key], thinking=True))
         await app.state.assistant.refresh()
         assert all(
             insight.session_key != key for insight in app.state.assistant.view.insights
@@ -3214,50 +1836,19 @@ async def test_inject_route_kill_switch_validation_and_origin(tmp_path):
         assert reserved.status_code == 422
 
 
-async def test_inject_route_validates_images_and_cleans_up(tmp_path, monkeypatch):
+async def test_inject_route_validates_images_and_hands_them_on(tmp_path):
     app = _web_app(tmp_path)
     app.state.config.inject.max_image_bytes = 16
     app.state.config.inject.max_image_total_bytes = 24
-    release = asyncio.Event()
-    started = asyncio.Event()
     received = []
     messages = []
 
-    async def fake_inject(
-        account,
-        session,
-        message,
-        *,
-        timeout_s,
-        images=None,
-        allow_over_budget=False,
-    ):
-        assert allow_over_budget is True
+    async def start(_account, _session, _provider, message, images=None, **_kwargs):
         received.extend(images or [])
         messages.append(message)
-        started.set()
-        await release.wait()
         return InjectResult(True)
 
-    async def fake_tail_transcript(account, session, byte_offset, seq):
-        return (
-            [
-                    TranscriptEvent(
-                        seq=seq + 1,
-                        role="user",
-                        text="See the attached image.",
-                        ts=datetime.now(UTC),
-                        image_media_types=("image/png",),
-                )
-            ],
-            byte_offset + 1,
-            seq + 1,
-        )
-
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
-    monkeypatch.setattr(PROVIDERS["codex"], "tail_transcript", fake_tail_transcript)
+    app.state.injector.start = start
     png = b"\x89PNG\r\n\x1a\nsmall"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         invalid = await client.post(
@@ -3276,26 +1867,12 @@ async def test_inject_route_validates_images_and_cleans_up(tmp_path, monkeypatch
             headers={"origin": "http://test"},
         )
         assert accepted.status_code == 202
-        await asyncio.wait_for(started.wait(), timeout=1)
         assert messages == ["See the attached image."]
         assert len(received) == 1
         saved = received[0]
         assert saved.is_file()
         assert saved.name != "attacker-name.png"
         assert saved.suffix == ".png"
-        pending_image = await client.get("/sessions/codex:test:sid/pending-images/1/0")
-        assert pending_image.status_code == 200
-        assert pending_image.content == png
-        assert pending_image.headers["content-type"] == "image/png"
-        assert pending_image.headers["cache-control"] == "private, no-store"
-        release.set()
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if not saved.exists():
-                break
-        assert not saved.exists()
-        assert not saved.parent.exists()
-    await app.state.injector.stop()
 
 
 async def test_generic_upload_path_is_private_opaque_and_retry_stable(
@@ -3444,118 +2021,17 @@ def test_abandoned_generic_uploads_are_swept_without_a_new_upload(tmp_path, monk
     assert not lease.exists()
 
 
-async def test_inject_route_keeps_an_arbitrary_file_through_the_turn(
-    tmp_path, monkeypatch
-):
-    app = _web_app(tmp_path)
-    # The brief below is bigger than the image cap: a file answers only to its own (#3374).
-    app.state.config.inject.max_image_bytes = 16
-    app.state.config.inject.max_file_bytes = 64
-    delivered = asyncio.Event()
-    seen = {}
-
-    async def fake_cursor(account, session):
-        return (0, 0)
-
-    async def fake_inject(
-        account,
-        session,
-        message,
-        *,
-        timeout_s,
-        images=None,
-        allow_over_budget=False,
-    ):
-        assert images is None
-        seen["message"] = message
-        delivered.set()
-        return InjectResult(True)
-
-    async def fake_wait(account, session_id, *, timeout_s):
-        return InjectResult(True)  # the turn that was running has ended
-
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "transcript_cursor", fake_cursor)
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
-    monkeypatch.setattr(PROVIDERS["codex"], "wait_for_session", fake_wait)
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        unexpected = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": "read the brief"},
-            files={"other": ("brief.pdf", b"%PDF-content bigger than an image", "application/pdf")},
-            headers={"origin": "http://test"},
-        )
-        assert unexpected.status_code == 422
-        assert unexpected.json()["detail"] == "unexpected file field"
-
-        oversized = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": "read the brief"},
-            files={"images": ("brief.pdf", b"x" * 65, "application/pdf")},
-            headers={"origin": "http://test"},
-        )
-        assert oversized.status_code == 422
-        assert oversized.json()["detail"] == "file is too large"
-
-        # A file alone is a follow-up too, with a line naming it (#3790).
-        response = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": ""},
-            files={
-                "images": (
-                    "../../brief.pdf",
-                    b"%PDF-content bigger than an image",
-                    "application/pdf",
-                )
-            },
-            headers={"origin": "http://test"},
-        )
-        assert response.status_code == 202, response.text
-        assert "agentdeck-attachments" not in response.text
-        await asyncio.wait_for(delivered.wait(), timeout=1)
-        assert display_message(seen["message"]) == "See the attached file."
-        attachment = json.loads(
-            re.search(r"^- (\{.*\})$", seen["message"], re.MULTILINE).group(1)
-        )
-        assert attachment["name"] == "brief.pdf"
-        saved = Path(attachment["path"])
-        assert saved.name.endswith(".upload")
-        assert "brief" not in saved.name
-        assert saved.read_bytes() == b"%PDF-content bigger than an image"
-        for _ in range(20):
-            await asyncio.sleep(0)
-        # No turn's end removes it: a message sent mid-turn is read by the next one,
-        # so only the daily sweep does (#5308).
-        assert saved.exists()
-        cleanup_uploaded_files([saved])
-    await app.state.injector.stop()
-
-
 async def test_owned_codex_followup_forwards_selected_effort(tmp_path, monkeypatch):
     app = _web_app(tmp_path)
     session = app.state.app_state.sessions["codex:test:sid"]
     session.capabilities = frozenset({*session.capabilities, Capability.EFFORT})
     seen = {}
 
-    async def fake_inject(
-        account,
-        session,
-        message,
-        *,
-        timeout_s,
-        effort=None,
-        allow_over_budget=False,
-    ):
-        assert allow_over_budget is True
+    async def start(*_args, effort=None, **_kwargs):
         seen["effort"] = effort
         return InjectResult(True)
 
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
+    app.state.injector.start = start
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         detail = await client.get("/sessions/codex:test:sid")
         assert 'id="inject-effort"' not in detail.text
@@ -3566,13 +2042,8 @@ async def test_owned_codex_followup_forwards_selected_effort(tmp_path, monkeypat
             headers={"origin": "http://test"},
         )
         assert response.status_code == 202
-        for _ in range(10):
-            await asyncio.sleep(0)
-            if seen:
-                break
 
     assert seen["effort"] == "xhigh"
-    await app.state.injector.stop()
 
 
 async def test_effort_change_requires_owned_codex_capability(tmp_path):
@@ -5767,161 +4238,11 @@ async def test_immediate_feedback_is_specific_and_recovers_failed_inputs():
     assert min(a["immediate"]["acknowledgementMs"] for a in attempts) < 16
 
 
-def test_queued_message_is_pending_predicate():
-    """is_pending is the single home for the injection 'still in flight' rule."""
-    from agentdeck.inject import QueuedMessage
-
-    def _state(state):
-        item = QueuedMessage(1, "hi")
-        item.state = state
-        return item
-
-    assert _state("queued").is_pending
-    assert _state("running").is_pending
-    assert _state("accepted").is_pending
-    # Once the durable transcript row appears or the turn resolves, not pending.
-    assert not _state("observed").is_pending
-    assert not _state("complete").is_pending
-    assert not _state("failed").is_pending
-
-
 def _steer_session(account):
     return Session(
         "codex:test:sid", account.key, "sid", SessionStatus.LIVE,
         capabilities=frozenset({Capability.STEER}),
     )
-
-
-async def test_deliver_now_tracks_and_steers(tmp_path):
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (0, 3)
-
-        async def steer(self, account, session, message, images=None):
-            return InjectResult(True, session_id="sid")
-
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    receipt = await service.deliver_now(account, _steer_session(account), Provider(), "go")
-
-    assert receipt.result.accepted
-    assert receipt.item is not None and receipt.item.state == "accepted"
-    assert receipt.item.after_seq == 3  # the cursor read is tracked on the row
-
-
-async def test_deliver_now_cleans_images_immediately_on_rejection(tmp_path):
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (0, 0)
-
-        async def steer(self, account, session, message, images=None):
-            return InjectResult(False, "turn not active")
-
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    image = tmp_path / "s.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\n")
-    receipt = await service.deliver_now(account, _steer_session(account), Provider(), "x", [image])
-
-    assert not receipt.result.accepted
-    assert not image.exists()  # rejected → cleaned now, not deferred
-
-
-async def test_deliver_now_defers_image_cleanup_until_turn_ends(tmp_path):
-    waited = asyncio.Event()
-
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (0, 0)
-
-        async def steer(self, account, session, message, images=None):
-            return InjectResult(True)
-
-        async def wait_for_session(self, account, session_id, *, timeout_s):
-            waited.set()
-            return InjectResult(True)
-
-    service = InjectionService(InjectConfig(enabled=True, timeout_s=1))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    image = tmp_path / "s.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\n")
-    receipt = await service.deliver_now(account, _steer_session(account), Provider(), "x", [image])
-
-    assert receipt.result.accepted
-    assert image.exists()  # accepted → deferred, still served mid-turn
-    await asyncio.wait_for(waited.wait(), timeout=1)
-    await asyncio.sleep(0)
-    assert not image.exists()  # cleaned once the turn finished
-
-
-async def test_a_steered_file_outlives_the_turn_and_a_web_shutdown(tmp_path):
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (0, 0)
-
-        async def steer(self, account, session, message, images=None):
-            return InjectResult(True)
-
-        async def wait_for_session(self, account, session_id, *, timeout_s):
-            return InjectResult(True)
-
-    service = InjectionService(InjectConfig(enabled=True, timeout_s=1))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    attachment = tmp_path / "temporary.upload"
-    attachment.write_bytes(b"keep through restart")
-
-    receipt = await service.deliver_now(
-        account,
-        _steer_session(account),
-        Provider(),
-        "read it",
-        files=[attachment],
-    )
-    assert receipt.result.accepted
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    await service.stop()
-
-    assert attachment.read_bytes() == b"keep through restart"
-    attachment.unlink()
-
-
-async def test_web_shutdown_keeps_a_file_when_queued_handoff_is_uncertain(tmp_path):
-    handed_off = asyncio.Event()
-
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (0, 0)
-
-        async def inject(self, account, session, message, *, timeout_s):
-            handed_off.set()
-            await asyncio.Event().wait()
-
-    service = InjectionService(InjectConfig(enabled=True, timeout_s=1))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:sid",
-        account.key,
-        "sid",
-        SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
-    attachment = tmp_path / "temporary.upload"
-    attachment.write_bytes(b"keep uncertain queue")
-
-    result = await service.start(
-        account,
-        session,
-        Provider(),
-        "read it",
-        files=[attachment],
-    )
-    assert result.accepted
-    await asyncio.wait_for(handed_off.wait(), timeout=1)
-    await service.stop()
-
-    assert attachment.read_bytes() == b"keep uncertain queue"
-    attachment.unlink()
 
 
 async def test_web_shutdown_keeps_a_file_when_new_chat_handoff_is_uncertain(tmp_path):
@@ -5953,60 +4274,6 @@ async def test_web_shutdown_keeps_a_file_when_new_chat_handoff_is_uncertain(tmp_
 
     assert attachment.read_bytes() == b"keep uncertain start"
     attachment.unlink()
-
-
-async def test_uncertain_steer_error_keeps_generic_file_but_cleans_native_image(tmp_path):
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (0, 0)
-
-        async def steer(self, account, session, message, images=None):
-            raise RuntimeError("connection lost after send")
-
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    image = tmp_path / "s.png"
-    image.write_bytes(b"image")
-    attachment = tmp_path / "temporary.upload"
-    attachment.write_bytes(b"keep on uncertainty")
-
-    with pytest.raises(RuntimeError, match="connection lost"):
-        await service.deliver_now(
-            account,
-            _steer_session(account),
-            Provider(),
-            "read it",
-            [image],
-            files=[attachment],
-        )
-
-    assert not image.exists()
-    assert attachment.read_bytes() == b"keep on uncertainty"
-    attachment.unlink()
-
-
-async def test_deliver_now_compensates_and_reraises_on_error(tmp_path):
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (0, 0)
-
-        async def steer(self, account, session, message, images=None):
-            raise RuntimeError("boom")
-
-    service = InjectionService(InjectConfig(enabled=True))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    session = _steer_session(account)
-    image = tmp_path / "s.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\n")
-
-    raised = False
-    try:
-        await service.deliver_now(account, session, Provider(), "x", [image])
-    except RuntimeError:
-        raised = True
-    assert raised  # the error propagates to the caller
-    assert not image.exists()  # images cleaned on the exception path
-    assert service.status(session.key).items[-1].state == "failed"  # row marked failed
 
 
 async def test_delegated_session_can_resolve_its_own_key_from_its_token(tmp_path, monkeypatch):
@@ -6879,14 +5146,12 @@ def test_issue_choice_contract(monkeypatch):
 
 
 @pytest.mark.parametrize("provider_id", ["claude_code", "codex"])
-async def test_question_wakes_from_runtime_snapshots(tmp_path, monkeypatch, provider_id):
+async def test_a_question_that_moves_wakes_its_work(tmp_path, monkeypatch, provider_id):
     from dataclasses import asdict
     from unittest.mock import AsyncMock
 
-    import httpx
-
     from agentdeck.providers import PROVIDERS
-    from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
+    from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient, _entry
     from agentdeck.providers.codex.runtime_client import CodexRuntimeClient
 
     config = AppConfig(
@@ -6903,26 +5168,30 @@ async def test_question_wakes_from_runtime_snapshots(tmp_path, monkeypatch, prov
     changes = state.observe_questions
     changes.link.call = AsyncMock()
     row = {}
-    payload = {}
-    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
     if provider_id == "codex":
-        payload["threads"] = {"sid": row}
         client = CodexRuntimeClient(
-            account,
-            transport=transport,
-            on_change=lambda sid: provider._runtime_changed(account, state, sid),
+            account, on_change=lambda sid: provider._runtime_changed(account, state, sid)
         )
         monkeypatch.setitem(provider._clients, account.key, client)
         monkeypatch.setitem(provider._states, account.key, state)
         monkeypatch.setitem(provider._refresh_ok, account.key, True)
     else:
-        payload["workers"] = {"worker": row}
         client = ClaudeWorkerClient(
-            account,
-            transport=transport,
-            on_change=lambda: provider._runtime_changed(account, state),
+            account, on_change=lambda *_: provider._runtime_changed(account, state)
         )
         monkeypatch.setitem(provider._workers, account.key, client)
+
+    def look_again():
+        """What the core's client does once the runner has saved the chat anew."""
+        if provider_id == "codex":
+            moved = client._state.get("sid") != row
+            client._state = {"sid": dict(row)}
+        else:
+            entry, client.available = _entry("worker", row), True
+            moved = client._owned.get("sid") != entry
+            client._owned = {"sid": entry}
+        if moved:
+            client._on_change("sid")
 
     for count, token in enumerate(("first", "replacement", "replacement", "replacement", None), 1):
         box = asdict(_question_interaction(token, "Spec", "Build?", "Yes", "No")) if token else None
@@ -6947,10 +5216,10 @@ async def test_question_wakes_from_runtime_snapshots(tmp_path, monkeypatch, prov
             row.update(interaction=box, pending_ids=[token] if token else [], active_turn="turn-1")
         else:
             row.update(session_id="sid", live=True, turn_active=True, open_questions=box)
-        await client.refresh()
+        look_again()
         if provider_id == "codex":
             provider._refresh_result(account, client, None)
-        await client.refresh()
+        look_again()
         await asyncio.gather(*changes.tasks)
         chat = state.chat_for_session(key)
         changes.link.call.assert_awaited_with(

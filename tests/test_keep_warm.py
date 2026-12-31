@@ -267,10 +267,7 @@ def test_a_pass_that_failed_a_read_or_a_deck_without_the_service_pings_nothing()
 
 
 def test_only_a_message_still_on_its_way_counts_as_queued():
-    def status(*pending):
-        return SimpleNamespace(items=tuple(SimpleNamespace(is_pending=p) for p in pending))
-
+    # The status lists what is not read yet, and may stand with nothing but what was taken away.
     assert not keep_warm.has_pending(None)
-    # A queue keeps its delivered and failed rows: a chat with history is not "queued".
-    assert not keep_warm.has_pending(status(False, False))
-    assert keep_warm.has_pending(status(False, True))
+    assert not keep_warm.has_pending(SimpleNamespace(items=()))
+    assert keep_warm.has_pending(SimpleNamespace(items=(object(),)))

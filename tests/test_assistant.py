@@ -27,7 +27,7 @@ from agentdeck.models import (
     Session,
     SessionStatus,
 )
-from agentdeck.state import WORKING_STAMP_MAX_AGE_S, AppState
+from agentdeck.state import AppState
 
 
 class _StubResolver:
@@ -399,7 +399,7 @@ async def test_a_pending_interaction_card_ends_the_mute_and_still_publishes(
     assert [insight.cause for insight in assistant.view.insights] == ["pending_interaction"]
 
     # Nor does a job it queued, or a helper it started, hide the box of a chat whose own turn
-    # ended; its own running turn, or a message the deck just handed it, still does.
+    # ended; its own running turn still does.
     job = {"id": "j1", "state": "running", "command": ["pytest"], "session_key": session.key,
            "submitted_at": 1.0, "started_at": 1.0}
     state.set_job_queue(build_view([job]))
@@ -414,10 +414,6 @@ async def test_a_pending_interaction_card_ends_the_mute_and_still_publishes(
     await assistant.refresh()
     assert assistant.view.insights == ()
     state.update_session(session)
-    state.session_sent_at[session.key] = datetime.now(UTC)
-    await assistant.refresh()
-    assert assistant.view.insights == ()
-    del state.session_sent_at[session.key]
     await assistant.refresh()
     assert assistant.view.insights
 
@@ -932,126 +928,6 @@ async def test_resuming_work_clears_the_card_without_a_press(tmp_path):
 
     state.update_session(session)
     await assistant.refresh()
-    assert list(_cards(assistant)) == [session.key]
-
-
-async def test_a_deck_delivery_makes_a_chat_working_before_its_transcript_moves(
-    tmp_path,
-):
-    """The deck caused the turn, so it does not wait to read about it.
-
-    Without this the provider scan interval is a window in which a whole turn can
-    start and finish unobserved, losing the card its stop should have raised.
-    """
-    state = AppState()
-    session = _finished(tmp_path)
-    state.update_session(session)
-    assistant = _service(tmp_path, state=state)
-    await assistant.refresh()
-
-    state.note_session_sent(session.key)
-    await assistant.refresh()
-    assert assistant.view.insights == ()  # working, on the deck's own say-so
-
-    state.update_session(
-        replace(session, last_activity=datetime.now(UTC) + timedelta(seconds=1))
-    )
-    await assistant.refresh()
-
-    assert list(_cards(assistant)) == [session.key]
-    assert session.key not in state.session_sent_at
-
-
-async def test_a_chat_that_goes_silent_after_a_delivery_stops_being_working(tmp_path):
-    """#2003, at the root. The working stamp has to expire.
-
-    Every route that leaves a stamp behind — and six separate ones were found on
-    this card, from a callback retry to a web process cancelled mid-send — ends
-    in the same place: a stamp nothing will ever clear, because clearing it takes
-    either the chat acting or a caller handing it back, and a chat whose turn died
-    silently does neither. Unbounded, one such stamp pins the chat under Working
-    with nothing running, and it never becomes a card.
-    """
-    state = AppState()
-    # Quiet since well before the deck wrote to it: any activity after the send
-    # would count as the reply and clear the stamp on its own.
-    session = _finished(
-        tmp_path, last_activity=datetime.now(UTC) - timedelta(seconds=WORKING_STAMP_MAX_AGE_S * 3)
-    )
-    state.update_session(session)
-    assistant = _service(tmp_path, state=state)
-    await assistant.refresh()
-
-    # Handed work, and then total silence — no activity, no progress, ever.
-    state.note_session_sent(session.key)
-    assert state.session_awaiting_reply(state.sessions[session.key]) is True
-    await assistant.refresh()
-    assert assistant.view.insights == ()
-
-    # Still inside the window, so nothing changes.
-    state.session_sent_at[session.key] = datetime.now(UTC) - timedelta(
-        seconds=WORKING_STAMP_MAX_AGE_S - 30
-    )
-    assert state.session_awaiting_reply(state.sessions[session.key]) is True
-
-    # Past it. The chat has done nothing at all since the deck wrote to it, which
-    # is a stuck chat rather than a busy one.
-    state.session_sent_at[session.key] = datetime.now(UTC) - timedelta(
-        seconds=WORKING_STAMP_MAX_AGE_S + 1
-    )
-    assert state.session_awaiting_reply(state.sessions[session.key]) is False
-    # Dropped, not just reported false, so the stop edge is raised once.
-    assert session.key not in state.session_sent_at
-
-    await assistant.refresh()
-    assert list(_cards(assistant)) == [session.key]
-
-
-async def test_a_busy_chat_is_never_cut_off_by_the_working_ceiling(tmp_path):
-    """The ceiling must only ever reach a chat that has produced nothing.
-
-    A chat that is genuinely working moves its own activity past the stamp, which
-    clears it on the next read — long before any ceiling is in sight. If this ever
-    fails, the ceiling has started cutting off live chats, which is worse than the
-    bug it exists for.
-    """
-    state = AppState()
-    session = _finished(tmp_path)
-    state.update_session(session)
-
-    state.session_sent_at[session.key] = datetime.now(UTC) - timedelta(
-        seconds=WORKING_STAMP_MAX_AGE_S * 10
-    )
-    # One sign of life, well after the send.
-    state.update_session(replace(session, last_activity=datetime.now(UTC)))
-
-    assert state.session_awaiting_reply(state.sessions[session.key]) is False
-    assert session.key not in state.session_sent_at
-
-
-async def test_a_delivery_that_reached_nothing_does_not_hold_a_chat_working(tmp_path):
-    """The optimistic stamp has to be taken back, or the chat never cards again.
-
-    ``note_session_sent`` fires before the provider has taken anything, and only
-    the chat's own activity clears it — which a chat the deck failed to reach
-    never produces. Left set, the chat is classified as working for good and the
-    stop that should raise its card is swallowed.
-    """
-    state = AppState()
-    session = _finished(tmp_path)
-    state.update_session(replace(session, thinking=True, status=SessionStatus.LIVE))
-    assistant = _service(tmp_path, state=state)
-    await assistant.refresh()
-
-    # The deck starts handing over, and the provider refuses it.
-    state.note_session_sent(session.key)
-    state.clear_session_sent(session.key)
-    assert state.session_awaiting_reply(session) is False
-
-    # The turn it was already running ends.
-    state.update_session(session)
-    await assistant.refresh()
-
     assert list(_cards(assistant)) == [session.key]
 
 

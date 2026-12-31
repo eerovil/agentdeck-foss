@@ -8,7 +8,6 @@ from pydantic import ValidationError
 
 from agentdeck.config import (
     AppConfig,
-    ContextManagementConfig,
     InjectConfig,
     KeyedWorkersConfig,
     ServerConfig,
@@ -17,10 +16,8 @@ from agentdeck.config import (
 )
 
 
-def test_context_management_is_off_by_default_and_example_observes():
-    assert ContextManagementConfig().mode == "off"
+def test_keep_warm_pings_are_off_in_the_example_too():
     example = load_config(Path(__file__).parents[1] / "config.example.toml")
-    assert example.context_management.mode == "observe"
     # #4737: the keep-warm pings did not pay for themselves, so a deck sends none unless told to.
     assert not example.inject.keep_warm_pings and not InjectConfig().keep_warm_pings
     assert InjectConfig(keep_warm_pings=True).keep_warm_pings

@@ -69,7 +69,7 @@ def main() -> None:
             epilog=(
                 "Commands: job, delegate, chat-read, session-key, bookkeep, artifact, "
                 "research, read, github-account, gh, git-credential, mcp-call, secret-run, "
-                "resolve-context-delivery, deck-request, codex-runtime, core, services, "
+                "deck-request, codex-runtime, core, services, "
                 "restart-runtime, nudge-on-restart. "
                 "For example, use agentdeck job --help to see job options."
             ),
@@ -78,8 +78,6 @@ def main() -> None:
         raise SystemExit(0)
     ensure_local_bin_on_path()
     raise_open_file_limit()
-    if len(sys.argv) > 1 and sys.argv[1] == "resolve-context-delivery":
-        raise SystemExit(_resolve_context_delivery(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "secret-run":
         raise SystemExit(_secret_run(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "job":
@@ -195,11 +193,13 @@ def _serve_web(path: Path, config: AppConfig, listeners: list[socket.socket]) ->
     )
     # Loaded here, not at the top: every other command would wait over half a second for it.
     from .app import create_app
+    from .core.ownership import ready
 
     # Never emit bearer tokens even if something tries to log one.
     install_redaction_filter()
     initialize_error_reporting("web")
 
+    ready(Path(config.history.db_path).expanduser())
     app = create_app(config)
     logging.getLogger(__name__).info(
         "agentdeck starting on %s:%d (%d account(s))",
@@ -232,18 +232,7 @@ def _serve_web(path: Path, config: AppConfig, listeners: list[socket.socket]) ->
 
 
 class _WebServer(uvicorn.Server):
-    """Tell the delivery path a stop has begun, the moment uvicorn learns of it.
-
-    The signal arrives here and nowhere else: uvicorn owns the handler and knows nothing
-    about the app it is serving, so the flag is process-wide rather than app state. It has
-    to be set on the *signal* and not in the lifespan's teardown, because by the time the
-    lifespan is unwinding the connections have already been cancelled — which is the very
-    thing a delivery has to be refused ahead of (#1889).
-    """
-
-    def handle_exit(self, sig, frame) -> None:
-        shutdown.signal_shutdown()
-        super().handle_exit(sig, frame)
+    """Uvicorn's server, with the loop's watchdog and an end for what never ends by itself."""
 
     async def startup(self, sockets=None) -> None:
         await super().startup(sockets)
@@ -393,45 +382,6 @@ def _deck_request(argv: list[str]) -> int:
     if response.status_code >= 400:
         parser.exit(1, f"agentdeck deck-request: {detail}\n")
     print(detail)
-    return 0
-
-
-def _resolve_context_delivery(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(
-        prog="agentdeck resolve-context-delivery",
-        description="Resolve one fenced context delivery without sending provider input.",
-    )
-    parser.add_argument("--provider", required=True)
-    parser.add_argument("--account", required=True, help="configured account label")
-    parser.add_argument("--worker", required=True, help="exact keyed-worker id")
-    parser.add_argument("--delivery-id", required=True)
-    parser.add_argument("--choice", required=True, choices=("accepted", "not_written", "abandoned"))
-    parser.add_argument("--rationale", required=True)
-    args = parser.parse_args(argv)
-    base = os.environ.get("AGENTDECK_URL", "").strip()
-    if not base:
-        parser.exit(1, "agentdeck resolve-context-delivery: AGENTDECK_URL is not set\n")
-    url = urljoin(
-        base + "/",
-        f"api/workers/accounts/{args.provider}/{args.account}/context-delivery-resolution",
-    )
-    try:
-        response = httpx.put(
-            url,
-            json={
-                "key": args.worker,
-                "delivery_id": args.delivery_id,
-                "choice": args.choice,
-                "rationale": args.rationale,
-            },
-            timeout=10.0,
-        )
-        response.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        parser.exit(1, f"agentdeck resolve-context-delivery: {exc.response.text}\n")
-    except httpx.HTTPError as exc:
-        parser.exit(1, f"agentdeck resolve-context-delivery: {exc}\n")
-    print(json.dumps(response.json(), sort_keys=True))
     return 0
 
 
@@ -1306,7 +1256,7 @@ def _job_line(job: dict, command_chars: int = 0) -> str:
 def _codex_runtime(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="agentdeck codex-runtime",
-        description="Run the persistent local Codex control service.",
+        description="Run the deck's jobs, slots and claims service.",
     )
     parser.parse_args(argv)
     logging.basicConfig(
@@ -1318,31 +1268,19 @@ def _codex_runtime(argv: list[str]) -> None:
     from .github_accounts import check_at_start
 
     check_at_start("codex-runtime")
-    from .core.door import Door
-    from .core.ownership import own_agents, without_agents
+    from .core.ownership import ready
     from .runtime import create_runtime_app
-    from .runtime_socket import runner_socket_path
 
+    config = load_config(config_path())
+    ready(Path(config.history.db_path).expanduser())
     socket = runtime_socket_path()
     socket.parent.mkdir(parents=True, exist_ok=True)
     socket.unlink(missing_ok=True)
     # Message copies a killed runtime left. The folder outlives the service, so nothing else would.
     shutil.rmtree(socket.parent / "uploads", ignore_errors=True)
     os.umask(0o077)
-    config = load_config(config_path())
-    door = None
-    # Before anything can join, start or sweep an agent, and until this process ends (#6692).
-    database = Path(config.history.db_path).expanduser()
-    owned = own_agents(database, "old")
-    if owned is None:
-        logging.getLogger(__name__).info("the new core owns the agents; running without them")
-        config = without_agents(config)
-        door = Door(database)
-    else:
-        # Left by a runner that was killed: the permission hook would wait on it for ever.
-        runner_socket_path().unlink(missing_ok=True)
-    logging.getLogger(__name__).info("Codex runtime listening on %s", socket)
-    app = create_runtime_app(config, door)
+    logging.getLogger(__name__).info("runtime listening on %s", socket)
+    app = create_runtime_app(config)
     server = uvicorn.Server(
         uvicorn.Config(app, uds=str(socket), log_level="info", loop=loop_watchdog.EVENT_LOOP)
     )
@@ -1350,7 +1288,6 @@ def _codex_runtime(argv: list[str]) -> None:
 
     def stop(sig, frame) -> None:
         # A held change-feed request would otherwise keep the server waiting (#2865).
-        app.state.runtime.capture_shutdown(app.state.restart_nudges)
         app.state.change_feed.shutdown_soon()
         handle_exit(sig, frame)
 
@@ -1392,10 +1329,9 @@ def _nudge_on_restart(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="agentdeck nudge-on-restart",
         description=(
-            "Ask to be woken up after the next persistent-runtime restart."
-            " A runtime restart (including the unattended deploy's) replaces every"
-            " owned agent process, so register here to be nudged to continue once"
-            " the fresh runtime is up. Registration is a set: registering twice"
+            "Ask to be woken up after the next restart of the runner, the program that"
+            " runs the agents (the unattended deploy's restarts included). A chat whose"
+            " turn the restart cuts is woken without this. Registration is a set: registering twice"
             " is one nudge, and the registry is cleared by the restart it fires on."
         ),
     )
@@ -1423,7 +1359,7 @@ def _nudge_on_restart(argv: list[str]) -> None:
         return
     registry.register(session_key)
     print(
-        f"{session_key} will be nudged to continue after the next runtime restart.",
+        f"{session_key} will be nudged to continue after the next restart of the runner.",
         file=sys.stderr,
     )
 
@@ -1440,12 +1376,9 @@ def _restart_runtime(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="agentdeck restart-runtime",
         description=(
-            "Restart the persistent runtime and continue this session afterward."
-            " Use this instead of `systemctl restart` from inside an agent turn:"
-            " it detaches the restart so the unit's control-group teardown does not"
-            " kill the caller. Nothing has to be registered first — the fresh"
-            " runtime reads which chats the restart cut off and wakes them itself"
-            " (#1547)."
+            "Restart the persistent runtime: jobs, slots and claims. The agents run in the"
+            " runner and go on. Use this instead of `systemctl restart` from inside an"
+            " agent turn: it detaches the restart from the caller."
         ),
     )
     parser.add_argument(
@@ -1466,7 +1399,7 @@ def _restart_runtime(argv: list[str]) -> None:
         )
 
     print(
-        f"Restarting {service}; chats it interrupts are woken by the fresh runtime.",
+        f"Restarting {service}; the agents run elsewhere and go on.",
         file=sys.stderr,
     )
     try:

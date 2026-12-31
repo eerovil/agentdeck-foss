@@ -12,7 +12,7 @@ from starlette.datastructures import FormData, Headers, UploadFile
 
 from agentdeck import attachments, inject
 from agentdeck.config import InjectConfig
-from agentdeck.models import Account, Capability, InjectResult, Session, SessionStatus
+from agentdeck.models import Account, InjectResult
 from agentdeck.web import uploads
 
 
@@ -117,7 +117,6 @@ async def test_failed_upload_cleans_files_already_saved(tmp_path, monkeypatch, i
         await form.close()
 
 
-@pytest.mark.parametrize("send", ["deliver_now", "start", "start_new"])
 @pytest.mark.parametrize(
     ("result", "kept"),
     [
@@ -128,7 +127,7 @@ async def test_failed_upload_cleans_files_already_saved(tmp_path, monkeypatch, i
     ],
 )
 async def test_real_injector_drops_a_refused_file_and_keeps_a_handed_over_one(
-    tmp_path, send, result, kept
+    tmp_path, result, kept
 ):
     directory = tmp_path / "private-upload"
     directory.mkdir()
@@ -146,26 +145,15 @@ async def test_real_injector_drops_a_refused_file_and_keeps_a_handed_over_one(
 
     provider = SimpleNamespace(
         transcript_cursor=cursor,
-        steer=send_to_provider,
-        inject=send_to_provider,
         start_session=send_to_provider,
         can_start_session=lambda account: True,
         wait_for_session=wait_for_session,
     )
     service = inject.InjectionService(InjectConfig(enabled=True, timeout_s=1))
     account = Account("codex:test", "codex", "test", tmp_path)
-    session = Session(
-        "codex:test:cleanup", account.key, "cleanup", SessionStatus.IDLE,
-        capabilities=frozenset({Capability.INJECT}),
-    )
     try:
-        if send == "start_new":
-            await service.start_new(account, provider, tmp_path, "read", files=[path])
-            tasks = service._new_tasks
-        else:
-            await getattr(service, send)(account, session, provider, "read", files=[path])
-            tasks = service._tasks
-        await asyncio.wait_for(asyncio.gather(*tasks.values()), timeout=1)
+        await service.start_new(account, provider, tmp_path, "read", files=[path])
+        await asyncio.wait_for(asyncio.gather(*service._new_tasks.values()), timeout=1)
         # The running turn's end must not remove it: the next turn may read it (#5308).
         assert not service._cleanup_tasks
         assert directory.exists() is kept

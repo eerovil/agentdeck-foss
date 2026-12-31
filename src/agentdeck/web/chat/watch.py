@@ -79,7 +79,7 @@ class Sources:
     chat: Callable[[], Chat | None]
     current: Callable[[], str]  # the chat's session, when the core does not tell
     cursor: Callable[[str], Awaitable[Any]]  # changes when the session's log does
-    standing: Callable[[], Standing | None]  # None: the new core does not run
+    standing: Callable[[], Standing]
     fates: Callable[[Mapping[str, float]], Mapping[str, Any]]
     panels: Callable[[str], dict] = lambda _: {}
     activity: Callable[[str], Awaitable[str]] | None = None  # what a working agent does now

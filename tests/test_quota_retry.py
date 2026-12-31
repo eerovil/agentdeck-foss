@@ -7,7 +7,6 @@ from scan_state import from_scan, retry_for
 
 from agentdeck.chats import Kind
 from agentdeck.db import Db
-from agentdeck.inject import InjectionStatus, QueuedMessage
 from agentdeck.models import Capability, InjectResult, Session, SessionStatus
 from agentdeck.quota_retry import QuotaRetryService
 from agentdeck.scheduled_messages import ScheduledMessageService
@@ -146,8 +145,6 @@ def test_only_scheduled_or_dispatching_quota_rows_are_pending(tmp_path):
 
 
 class _Injector:
-    saves_at_once = False
-
     def __init__(self) -> None:
         self.calls = []
 
@@ -158,12 +155,8 @@ class _Injector:
     async def wait_for_delivery(self, _session_key):
         return None
 
-    def status(self, _session_key):
-        identity = self.calls[-1][2]
-        return InjectionStatus(
-            "accepted",
-            items=(QueuedMessage(1, "retry", client_action_id=identity, state="accepted"),),
-        )
+    def find_item(self, _session_key, action_id):
+        return SimpleNamespace(client_action_id=action_id, state="accepted", detail=None)
 
     def can_queue(self, _session_key):
         return False

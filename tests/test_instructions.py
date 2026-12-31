@@ -361,7 +361,6 @@ def test_session_guide_forbids_polling_github_to_wait_for_every_role():
         assert "Stale or missing there is still not a reason to poll GitHub" in flat
         # The handoff: do the independent work, then end the turn.
         assert "does not depend on it and end the turn with your report" in flat
-        assert "a restart nudge brings you back" in flat
         # #1857: a poller worker read that handoff as permission to end a dispatch
         # with no report at all, so the rule has to say the ending still owes one.
         assert "naming the outstanding check" in flat
@@ -894,6 +893,8 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "Both preserve manual titles" in flat
         assert "under 80 characters" in flat
         assert "/wake-on` before your one read" in flat
+        # #6995: agents held work for days they had picked themselves.
+        assert "Do not wait for a time or day, or put one in a plan or issue" in flat
         # Big files in parts: about 2 % of a big read's lines are quoted later (#4767).
         assert "Read a file over about 10k characters alone, in parts" in flat
         assert "Never merge yourself" in flat
