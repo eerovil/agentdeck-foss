@@ -1,0 +1,15 @@
+=== pr-lists
+why: Seldom needed, so it left the start text, which is at its limit.
+issue: #7025
+asked: unknown
+when: When you remove a pull request from a list, or your chat is in several Works.
+
+A chat in several Works adds `"work_id": "<owner/repo#issue>"` for the Work the
+pull request is for, and passes the same issue as `--work` to a `--verification`
+job and as `work_id` to its Work summary.
+
+Session PUT and DELETE change only the chat list. To remove from
+the chat's and the Work's list use the Work's main chat (encode # as %23):
+`DELETE $AGENTDECK_URL/api/sessions/<session-key>/work/pull-requests?pull=owner/repo%23123`
+
+The deck reads live GitHub state (open, draft, merged) for registered PRs.

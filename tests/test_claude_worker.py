@@ -1339,6 +1339,97 @@ async def test_a_chat_with_nothing_running_is_reclaimed_before_one_with_work(tmp
     await host.stop()
 
 
+async def _full_account(tmp_path, quiet: dict[str, float]):
+    """A host full of chats resting for so many seconds; each ``voice`` one is in its voice
+    hold and each ``working`` one has a background command running."""
+    host, spawned = _host(tmp_path, max_workers=len(quiet))
+    for number, (key, seconds) in enumerate(quiet.items()):
+        await host.deliver(key, "start", cwd=str(tmp_path), delegated=False)
+        await _go_idle(spawned, number)
+        host._records[key].last_delivery_at -= seconds
+        host._live[key].last_event_at -= seconds
+        if "voice" in key:
+            assert await host.wake(key) == "live"
+        if "working" in key:
+            leave_command_running(tmp_path, host._records[key].session_id)
+    return host
+
+
+async def _make_room(host, tmp_path, name: str = "new") -> set[str]:
+    """Start one chat and return the chats closed for it."""
+    before = set(host._live)
+    admitted = await host.deliver(name, "start", cwd=str(tmp_path), delegated=False)
+    assert admitted.accepted
+    return before - set(host._live)
+
+
+@pytest.mark.parametrize(
+    ("working", "voice"), [(83, 154), (494, 385)], ids=["30-Dec-13:00:34", "30-Dec-14:29:38"]
+)
+async def test_a_resting_voice_chat_is_closed_before_a_running_command(tmp_path, working, voice):
+    # #7042: how long each chat had been quiet, from the runner's log.
+    host = await _full_account(tmp_path, {"working": working, "voice": voice})
+
+    assert await _make_room(host, tmp_path) == {"voice"}
+    assert host.owed_lost_background() == []
+    await host.stop()
+
+
+async def test_room_is_made_in_order_of_what_a_chat_loses(tmp_path):
+    host = await _full_account(
+        tmp_path, {"voice-working": 400, "working": 300, "voice": 200, "plain": 100}
+    )
+
+    closed = [await _make_room(host, tmp_path, f"new-{number}") for number in range(4)]
+    assert closed == [{"plain"}, {"voice"}, {"working"}, {"voice-working"}]
+    assert {key for key, _, _ in host.owed_lost_background()} == {"working", "voice-working"}
+    await host.stop()
+
+
+@pytest.mark.parametrize(("since_start", "closed"), [(-1, "working"), (0, "working"), (1, "voice")])
+async def test_a_voice_chat_just_started_is_not_closed_for_a_minute(
+    tmp_path, monkeypatch, since_start, closed
+):
+    host = await _full_account(tmp_path, {"working": 100, "voice": 200})
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    host._live["voice"].woken_at = now - IDLE_RECLAIM_GRACE_S - since_start
+
+    assert await _make_room(host, tmp_path) == {closed}
+    await host.stop()
+
+
+async def test_a_voice_chat_is_an_ordinary_one_once_its_hold_ends(tmp_path):
+    host = await _full_account(tmp_path, {"voice": 100})
+    live, ends = host._live["voice"], host._voice_until["voice"]
+
+    assert [host._is_quiet_idle("voice", live, ends + by) for by in (-1, 0, 1)] == [
+        False,
+        True,
+        True,
+    ]
+    assert host._runs_nothing("voice", live, ends - 1)
+    await host.stop()
+
+
+async def test_a_voice_chat_being_written_to_is_skipped_not_waited_for(tmp_path):
+    host = await _full_account(tmp_path, {"working": 100, "voice": 200})
+
+    async with host._key_lock("voice"):
+        assert await _make_room(host, tmp_path) == {"working"}
+    assert [key for key, _, _ in host.owed_lost_background()] == ["working"]
+    await host.stop()
+
+
+@pytest.mark.parametrize("how", ["past_cap", "spare_running"])
+async def test_a_continue_or_a_lost_work_note_closes_no_voice_chat(tmp_path, how):
+    host = await _full_account(tmp_path, {"voice": 200})
+
+    await host.deliver("next", "go on", cwd=str(tmp_path), delegated=False, **{how: True})
+    assert "voice" in host._live
+    await host.stop()
+
+
 async def test_a_recently_active_turn_is_never_reaped(tmp_path):
     host, spawned = _host(tmp_path, max_workers=1, stall_after_s=100.0)
     await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)

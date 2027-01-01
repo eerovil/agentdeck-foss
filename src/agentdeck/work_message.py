@@ -134,6 +134,14 @@ NOTICE_WAKE_TEXT = (
     "above. Pass it on to the owner in one or two sentences. With no notes above, it came "
     "with another message or comes with a later one: say nothing more now."
 )
+#: Wakes an epic's chat whose part's question was answered (#7035).
+EPIC_WAKE_TEXT = (
+    "AgentDeck: a question of your epic's part was answered, see the deck notes above. Do not"
+    " ask it again. If your own question box still asks it, take it out (page `old-question`)."
+    " If your last reply also asked the owner something that is still open, end your reply with"
+    " only that. Otherwise say in one line what is settled, with no question. Do more only if"
+    " the answer changes the epic's plan."
+)
 #: How many wakes one notice may have: a retry after a wake ended with the note still
 #: waiting stores the next, up to this many (#5333 review).
 MAX_NOTICE_WAKES = 3
@@ -153,8 +161,10 @@ _WAKE_LOST = (
 )
 
 
-def _wake(messages, note_id: str, deck_chat: str, *, rearm: bool) -> str | None:
-    """Store the notice's wake for the deck chat once, and its state; None when it could not
+def wake_for_note(
+    messages, note_id: str, chat_id: str, text: str, *, rearm: bool = False
+) -> str | None:
+    """Store the pending note's wake for its chat once, and its state; None when it could not
     be stored. ``rearm``: the note still waits, so a wake that ended (cancelled because
     another message took the note and was then refused, failed, or sent without it) is
     followed by a new one, a few at most (#5333 review)."""
@@ -163,9 +173,7 @@ def _wake(messages, note_id: str, deck_chat: str, *, rearm: bool) -> str | None:
         wake_id = f"{NOTICE_WAKE_PREFIX}{note_id}" + (f"~{n}" if n else "")
         now = datetime.now(UTC)
         stored = messages.schedule(
-            ScheduledMessage(
-                id=wake_id, chat_id=deck_chat, text=NOTICE_WAKE_TEXT, due_at=now, created_at=now
-            )
+            ScheduledMessage(id=wake_id, chat_id=chat_id, text=text, due_at=now, created_at=now)
         )
         # ``schedule`` hands back an existing row with the same text too, in any state: its
         # state decides whether this wake still stands.
@@ -224,8 +232,8 @@ def owner_quote(said, passable: Callable[[str], str] = str) -> str:
 
 
 def is_notice_wake(text: str) -> bool:
-    """Whether a delivered row's text is a Work notice's wake for the deck chat (#5333)."""
-    return text.startswith(NOTICE_WAKE_TEXT)
+    """Whether a delivered row's text is the deck's wake for a waiting note (#5333, #7035)."""
+    return text.startswith((NOTICE_WAKE_TEXT, EPIC_WAKE_TEXT))
 
 
 def notice_wake_wanted(db, message: ScheduledMessage) -> bool:
@@ -560,7 +568,7 @@ def store_notice(
     if held != "held":
         raise MessageRefused(503, _NOT_STORED)
     taken = messages_db.pending_event_taken(note_id)
-    wake = _wake(messages, note_id, deck_chat, rearm=taken is False)
+    wake = wake_for_note(messages, note_id, deck_chat, NOTICE_WAKE_TEXT, rearm=taken is False)
     if wake is None:
         raise MessageRefused(
             503,

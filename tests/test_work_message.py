@@ -25,7 +25,12 @@ from agentdeck.voice_lines import (
 )
 from agentdeck.web import deps, routes_works
 from agentdeck.work import WorkChatFacts, WorkRef, build_work_projection
-from agentdeck.work_message import CAUTION_NOTE, NOTICE_WAKE_TEXT, reply_names_only
+from agentdeck.work_message import (
+    CAUTION_NOTE,
+    EPIC_WAKE_TEXT,
+    NOTICE_WAKE_TEXT,
+    reply_names_only,
+)
 
 
 class Messages:
@@ -241,8 +246,9 @@ async def test_a_message_is_delivered_to_the_other_chat_and_leaves_its_owner_que
     )
     sent = send(state, service, WorkRef("acme/games", 102), "leg-99", "Make Hiihto 3D.")
     now = datetime.now(UTC)
-    # A Work notice's wake (#5333) is not the owner's words either.
-    service.schedule(ScheduledMessage("work-notice-wake:n", "chat-102", NOTICE_WAKE_TEXT, now, now))
+    # A Work notice's wake (#5333) or an epic's (#7035) is not the owner's words either.
+    for name, text in (("n", NOTICE_WAKE_TEXT), ("e", EPIC_WAKE_TEXT)):
+        service.schedule(ScheduledMessage(f"work-notice-wake:{name}", "chat-102", text, now, now))
     # And a person's message to the same chat, which is a boss turn.
     service.schedule(ScheduledMessage("owner-1", "chat-102", "Go on.", now, now))
     await service.dispatch_due(now)
@@ -254,10 +260,11 @@ async def test_a_message_is_delivered_to_the_other_chat_and_leaves_its_owner_que
     assert key == "claude_code:b:102"
     assert "Make Hiihto 3D." in text and "another agent, not the owner" in text
     assert delivered["work-notice-wake:n"][1] == NOTICE_WAKE_TEXT
+    assert delivered["work-notice-wake:e"][1] == EPIC_WAKE_TEXT
     assert boss_turns == ["claude_code:b:102", "retire claude_code:b:102"], (
         "only the person's message retires the chat's question"
     )
-    assert later == 3
+    assert later == 4
 
     # Nor is the deck chat's message with the owner's answer (#5564 review): the Work's agent
     # decides which question it answers.

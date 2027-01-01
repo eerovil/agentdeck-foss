@@ -285,10 +285,64 @@ async def test_a_refused_call_names_its_reason(slot, spoil, reason):
     before = slot.snapshot()
     session = chat.Session([slot])
     assert (await chat.handle(session, dict(role="begin")))["ready"]
+    slot.before_call()  # the reading is now older than the account's last call
     spoil(slot, lambda **c: write_shared_cache(replace(before, **c), slot.account, slot.cache))
     reply = await chat.handle(session, dict(role="controller", turn=1, parts=["page"]))
-    assert reply == {"error": True, "reason": reason}
+    wait = {} if reason == "no_room" else {"wait": True}
+    assert reply == {"error": True, "reason": reason, **wait}
     await session.close()
+
+
+async def test_a_conversation_outlives_the_end_of_a_limit_window(slot, monkeypatch):
+    out = asyncio.StreamReader()
+    starts = []
+
+    async def start(self):
+        starts.append(self)
+        self.proc = Mock(stdout=out, stdin=Mock(drain=AsyncMock()), wait=AsyncMock(), pid=0)
+
+    monkeypatch.setattr(chat.Conversation, "start", start)
+    monkeypatch.setattr(chat.os, "killpg", Mock())
+    a, b = socket.socketpair()
+    server = asyncio.create_task(chat.serve(b, [slot]))
+    r, w = await asyncio.open_unix_connection(sock=a)
+    answered = dict(type="result", subtype="success", result="{}", usage={})
+    seq = 0
+
+    async def send(role, **more):
+        nonlocal seq
+        seq += 1
+        w.write(json.dumps(dict(more, version=1, seq=seq, role=role)).encode() + b"\n")
+        return json.loads(await asyncio.wait_for(r.readline(), 5))
+
+    before = slot.snapshot()
+
+    def read(age, **change):
+        at = datetime.now(UTC) - timedelta(seconds=age)
+        write_shared_cache(replace(before, fetched_at=at, **change), slot.account, slot.cache)
+
+    assert (await send("begin"))["ready"]
+    out.feed_data(json.dumps(answered).encode() + b"\n")
+    assert (await send("controller", turn=1, parts=["page"]))["answer"] == "{}"
+    called = datetime.now(UTC).timestamp() - 60
+    os.utime(slot.path, (called, called))
+
+    read(90, five_hour_resets_at=datetime.now(UTC) - timedelta(seconds=5))
+    ended = await send("controller", turn=2, parts=["page"])
+    assert (ended["reason"], ended["wait"]) == ("limit_window_ended", True) and slot.lock
+    new = dict(five_hour_pct=0, five_hour_resets_at=None)
+    read(40, **new)  # only 20 s after the last call: it may not count that call yet
+    early = await send("controller", turn=3, parts=["page"])
+    assert (early["reason"], early["wait"]) == ("limit_window_changed", True) and slot.lock
+    read(0, **new)
+    out.feed_data(json.dumps(answered).encode() + b"\n")
+    assert (await send("controller", turn=4, parts=["page"]))["answer"] == "{}"
+    assert len(starts) == 1
+    read(0, five_hour_pct=95)
+    full = await send("controller", turn=5, parts=["page"])
+    assert full["reason"] == "no_room" and "wait" not in full and not slot.lock
+    w.close()
+    await server
 
 
 def _touch(slot):

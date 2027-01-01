@@ -460,6 +460,8 @@ async def _stream(request: Request) -> AsyncIterator[str]:
             yield works
         if view == WORKS_CHATS_VIEW:  # A page drawn just after a start has no helpers yet.
             yield render(HELPERS_TOPIC)
+            if moved := render(MESSAGES):  # Or what came while the tab was hidden stays unseen.
+                yield moved
         if view == POLLERS_VIEW:
             # A change between the page render and this subscription is sent; the keyed swap
             # keeps every row that did not move.

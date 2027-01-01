@@ -19,13 +19,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Protocol
 
-from .parts import History, Line, Part
+from .parts import SEND_S, History, Line, Part
 from .timeline import Entry
 
 log = logging.getLogger(__name__)
 
 QUIET_S = 1.2  # how long a request waits for "no, hold on"
-SEND_S = 30.0
 ASKS = 3
 UPDATE_S = 10.0  # a talk an update cut off is back in about 2 s; after longer it asks
 ASKED_TURNS = 4  # how far back a question may still be what they answer
@@ -539,6 +538,7 @@ class Requests(Part):
         entry.more = {
             "id": f"voice-{uuid.uuid4().hex}",
             "sent": " ".join(e.more.get("sent") or e.text for e in entries),
+            "owners": [e.n for e in entries],
             "read": read,
             "heard": self._heard_reply(entries),
             "answers": self._answers(entries),
@@ -574,6 +574,7 @@ class Requests(Part):
         entry = request.entry
         entry.text = f"{entry.text} {' '.join(e.text for e in entries)}"
         entry.more["sent"] += " " + " ".join(e.more.get("sent") or e.text for e in entries)
+        entry.more.setdefault("owners", []).extend(e.n for e in entries)
         entry.more["read"] += f"; then: {read}"
         entry.more["answers"] = self._answers(entries) or entry.more.get("answers", "")
         entry.more["asked"] = self._asked(entries) or entry.more.get("asked", "")
@@ -799,12 +800,19 @@ class Requests(Part):
             note += ANSWERED.format(question=end_of(question, 300))
         if asked := entry.more.get("asked"):
             note += ASKED_BEFORE.format(question=end_of(asked, 300))
+        if host.early_discussion:
+            entry.more["reference"] = f"[Request reference {entry.more['id']}]"
+            note += " " + entry.more["reference"]
         lines, room = [], CONTEXT - len(note)
-        for line in reversed(host.timeline.unsent()):
+        for line in reversed(host.timeline.unsent(context=host.early_discussion)):
             room -= len(host.line(line)) + 3
             if room < 0:
                 break
             lines.insert(0, line)
+        # A refusal of an overlapping discussion cannot release the request's own words.
+        for line in host.timeline.of("heard"):
+            if line.n in entry.more.get("owners", ()):
+                line.more["requested"] = entry.n
         request.carried = lines
         for line in lines:
             line.more["went"] = entry.n
@@ -819,6 +827,9 @@ class Requests(Part):
         return note
 
     def _give_back(self, request: Request) -> None:
+        for line in self.host.timeline.of("heard"):
+            if line.more.get("requested") == request.n:
+                del line.more["requested"]
         for line in request.carried:
             line.more.pop("went", None)
 

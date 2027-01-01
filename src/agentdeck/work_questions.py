@@ -70,8 +70,17 @@ def render(box: PendingInteraction) -> str:
 
 
 def closed(body: str, box_id: str) -> str:
+    """The same text folded to one line, so closed questions do not fill the issue (#7048)."""
     _, _, questions = body.partition("\n")
-    return f"**Closed**\n{questions}\n<!-- agentdeck-question-closed id={box_id} -->"
+    return (
+        f"<details><summary>Closed question</summary>\n{questions}\n\n</details>\n\n"
+        f"<!-- agentdeck-question-closed id={box_id} -->"
+    )
+
+
+def is_copy(body: str) -> bool:
+    """Whether a comment is a copy of a choice box, open or closed."""
+    return "\n<!-- agentdeck-question id=" in body
 
 
 def unique_object(pairs):

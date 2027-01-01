@@ -475,6 +475,12 @@ class SessionProvider(ABC):
         """
         return None
 
+    def fork_choice(
+        self, account: Account, session: Session, seq: int
+    ) -> tuple[str | None, str | None]:
+        """A reply's cut reference or a specific reason it cannot be used."""
+        return self.fork_ref(account, session, seq), None
+
     def newest_fork_seq(self, account: Account, session: Session) -> int | None:
         """The line of ``session``'s newest reply a side chat can start after, or None.
 

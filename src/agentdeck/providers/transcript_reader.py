@@ -66,6 +66,8 @@ class TranscriptRead:
     model: str | None = None
     # For a message that an earlier read has given: this read began between its two lines.
     ids_before: IdsBefore | None = None
+    fork_after: int = 0
+    error: OSError | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,9 @@ class LineParser:
     def ids_before(self, seq: int, obj: dict) -> IdsBefore | None:
         """The ids this line gives to the message on the line before it."""
         return None
+
+    def discards_history(self, obj: dict) -> bool:
+        return False
 
     def is_turn_boundary(self, obj: dict) -> bool:
         """A raw line that closes the current turn; the tail probe resets here."""
@@ -554,6 +559,7 @@ class TranscriptReader:
         skipped = 0
         model: str | None = None
         ids_before: IdsBefore | None = None
+        fork_after = 0
         try:
             size = path.stat().st_size
             if byte_offset > size:
@@ -562,8 +568,8 @@ class TranscriptReader:
             with path.open("rb") as handle:
                 handle.seek(byte_offset)
                 data = handle.read() if limit is None else handle.read(limit)
-        except OSError:
-            return TranscriptRead(events, byte_offset, seq, skipped)
+        except OSError as exc:
+            return TranscriptRead(events, byte_offset, seq, skipped, error=exc)
         last_newline = data.rfind(b"\n")
         if last_newline == -1:
             return TranscriptRead(events, byte_offset, seq, skipped)
@@ -582,6 +588,8 @@ class TranscriptReader:
                 skipped += 1
                 continue
             try:
+                if self._parser.discards_history(obj):
+                    fork_after = seq
                 model = self._parser.model_from_line(obj) or model
                 event = self._parser.event_from_line(seq, obj)
                 given = self._parser.ids_before(seq, obj)
@@ -600,8 +608,9 @@ class TranscriptReader:
                 events.append(event)
         if skipped:
             log.debug("%s: skipped %d malformed transcript lines", path.name, skipped)
+        byte_offset += len(complete)
         return TranscriptRead(
-            _dedupe_queued(events), byte_offset + len(complete), seq, skipped, model, ids_before
+            _dedupe_queued(events), byte_offset, seq, skipped, model, ids_before, fork_after
         )
 
     def last_event(self, path: Path, *, tail: int = 65536) -> TranscriptEvent | None:

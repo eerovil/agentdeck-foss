@@ -20,7 +20,6 @@ Mixed into ``db.Db``: every method runs under the store's one lock and connectio
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -169,24 +168,18 @@ class QuestionAnswerStore:
             )
         return None, written
 
-    def claimed_answers(
-        self, chat_id: str, question_ids: Iterable[str]
-    ) -> list[tuple[str, str, str]]:
-        """(id, question, answer) of each question claimed under ``question_ids``, oldest
-        first (#5753); of two claims on one question, only the newest. A box of several
-        questions answered at once has one id for them all.
-
-        Raises when the store cannot be read: no rows means nobody answered."""
-        ids = tuple(filter(None, question_ids))
-        marks = ",".join("?" for _ in ids)
-        rows = self._query_or_raise(
-            "SELECT question_id, question, answer FROM question_answer_claims"
-            f" WHERE source != 'pending_form' AND chat_id = ? AND question_id IN ({marks})"
-            " ORDER BY claimed_at, rowid",
-            (chat_id, *ids),
+    def untold_answers(self, since: datetime) -> list[tuple[str, ...]]:
+        """Each answer given after ``since`` that no epic has a note of (#7035), oldest first:
+        (the note's id, chat, question key, question, answer, source, digest). None that waits
+        for confirmation, and none of a box with a secret, which has no question id."""
+        return self._query_or_raise(
+            "SELECT 'epic-answer:' || chat_id || ':' || question_key AS note, chat_id,"
+            " question_key, question, answer, source, answer_digest FROM question_answer_claims"
+            " WHERE claimed_at > ? AND source != 'pending_form' AND question_id != ''"
+            " AND NOT EXISTS (SELECT 1 FROM pending_events WHERE id = note)"
+            " ORDER BY claimed_at, question_answer_claims.rowid",
+            (since.isoformat(),),
         )
-        newest = {(str(name), str(question)): str(answer) for name, question, answer in rows}
-        return [(*question, answer) for question, answer in newest.items()]
 
     def release_answers(self, chat_id: str, answers: dict[str, NewClaim]) -> None:
         """Drop the claims ``claim_answers`` made for an answer the agent refused outright."""

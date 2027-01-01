@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 
 from fastapi.templating import Jinja2Templates
 
-from .. import chat_notes, deck_notices, issue_latest_comment
+from .. import chat_notes, deck_notices, issue_latest_comment, work_questions
 from ..agent_review import is_reviewer_prompt
 from ..attachments import display_message
 from ..chat_transcript import chat_event_id
@@ -1000,12 +1000,19 @@ def render_transcript_events(
     return "".join(parts)
 
 
+# A longer comment starts folded to its first line (#7048).
+LONG_NOTE = 600
+
+
 def render_chat_notes(templates: Jinja2Templates, store, chat_id: str | None) -> str:
     """The chat's notes its agent never sees (#3227), for ``static/chat_notes.js`` to place."""
     if store is None or not chat_id:
         return ""
     notes = []
     for note in store.chat_notes(chat_id):
+        # The chat already shows the question itself (#7048).
+        if work_questions.is_copy(note.body):
+            continue
         try:
             at = datetime.fromisoformat(note.created_at.replace("Z", "+00:00"))
         except ValueError:
@@ -1021,6 +1028,8 @@ def render_chat_notes(templates: Jinja2Templates, store, chat_id: str | None) ->
                 "author": note.author,
                 "body": note.body,
                 "html": html,
+                "long": len(note.body) > LONG_NOTE,
+                "start": note.body.strip().partition("\n")[0].lstrip("#*> ").replace("**", ""),
             }
         )
     return templates.get_template("partials/chat_notes.html").render(notes=notes)

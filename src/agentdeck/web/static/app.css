@@ -2302,6 +2302,7 @@ details.ev.chat-note > summary::-webkit-details-marker { display: none; }
 .chat-note-label a { color: inherit; font-weight: 600; }
 .chat-note-badge { flex: none; font-size: 10px; padding: 0 5px; border-radius: 8px;
   border: 1px dashed var(--muted); color: var(--muted); }
+details.ev.chat-note:not([open]) .chat-note-badge { display: none; }
 details.ev.chat-note > summary .ev-time { margin-left: auto; flex: none; }
 .chat-note-body { margin-top: 6px; font-size: 13px; }
 .chat-note-foot { margin-top: 4px; font-size: 11px; color: var(--muted); }

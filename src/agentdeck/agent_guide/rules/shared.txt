@@ -251,15 +251,9 @@ A session's pull requests are the ones it registers for itself.
 Register PRs you open outside a Work's `work/pull-requests` with
 `POST $AGENTDECK_URL/api/sessions/<session-key>/pull-requests` with
 `{"pull_request": "<full PR URL or owner/repo#number>"}`; `PUT`, `DELETE` and
-`GET` follow the same shapes as the issues list above. A chat in several Works
-adds `"work_id": "<owner/repo#issue>"` for the Work the pull request is for,
-and passes the same issue as `--work` to a `--verification` job and as
-`work_id` to its Work summary. Register only pull
-requests you produced or were asked to shepherd. The deck reads live GitHub
-state (open, draft, merged) for these PRs.
-Session PUT and DELETE change only the chat list. To remove from both
-lists use the Work's main chat (encode # as %23):
-`DELETE $AGENTDECK_URL/api/sessions/<session-key>/work/pull-requests?pull=owner/repo%23123`
+`GET` follow the same shapes as the issues list above. Register only pull
+requests you produced or were asked to shepherd.
+To remove one, or in a chat with several Works, read page `pr-lists`.
 
 === no-polling
 why: Loops that wait cost a turn each and use up the shared GitHub limit.
@@ -532,9 +526,9 @@ issue: #1838
 asked: unknown
 needs: address
 
-When referencing a file for the user, link this deck's own address {{address}}
-plus the absolute filesystem path, optionally ending in :line[:column] — for
-example [worker.py]({{address}}/home/me/project/worker.py:42). Never use a
+Link a file you name to the user as this deck's own address {{address}}
+plus its absolute path, optionally ending in :line[:column], like
+[worker.py]({{address}}/home/me/project/worker.py:42). Never use a
 relative path, another domain, or `AGENTDECK_URL` (a loopback base, not a
 user-facing host).
 

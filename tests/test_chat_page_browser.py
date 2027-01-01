@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import async_playwright
 from test_chat_page import (  # noqa: F401 -- ``page`` and ``codex_log`` are fixtures
+    COMPACTION,
     A,
     B,
     codex_log,
@@ -719,6 +720,57 @@ async def test_q10_changed_question_keeps_old_words_separate(page, monkeypatch):
         await _shot(tab, "details")
 
 
+@pytest.mark.parametrize("pick_first", [True, False])
+async def test_a_choice_and_its_details_go_together(page, monkeypatch, pick_first):  # noqa: F811
+    """#7027: neither clears the other, through a redraw and a reload."""
+    from dataclasses import replace
+
+    from playwright.async_api import expect
+    from test_chat_questions import BOX as question
+    from test_chat_questions import CHOICE
+
+    from agentdeck.models import Capability, InteractionOption
+    from agentdeck.providers import PROVIDERS
+
+    options = (InteractionOption("Red"), InteractionOption("Blue"))
+    first = replace(CHOICE, options=options)
+    free = replace(CHOICE, id="q2", prompt="Anything else?", options=())
+    current = [replace(question, questions=(first, free), dismissible=True)]
+    monkeypatch.setattr(PROVIDERS["claude_code"], "pending_interaction", lambda *_: current[0])
+    session = page.state.sessions[A]
+    page.state.sessions[A] = replace(
+        session, capabilities=session.capabilities | {Capability.INTERACT}
+    )
+    async with _opened(page.app) as tab:
+        await _introduced(tab)
+        pick, text = tab.locator('[name="pick:q1"]').first, tab.locator('[name="text:q1"]')
+        await expect(text).to_have_attribute("placeholder", "Add details or type your own answer…")
+        await expect(tab.locator('[name="text:q2"]')).to_have_attribute(
+            "placeholder", "Type your answer…"
+        )
+        await _shot(tab, "details-hint")
+        steps = [pick.check, lambda: text.fill("but darker")]
+        for step in steps if pick_first else reversed(steps):
+            await step()
+
+        async def both():
+            await expect(pick).to_be_checked()
+            await expect(text).to_have_value("but darker")
+
+        await both()
+        await _shot(tab, "details-given")
+        current[0] = replace(current[0], id="remaining", questions=(first,))
+        await tab.locator('[name="text:q2"]').wait_for(state="detached", timeout=5000)
+        await both()
+        await tab.reload()
+        await both()
+        async with tab.expect_response("**/answers") as reply:
+            await tab.click(".chat-question button[type=submit]")
+        assert (await reply.value).status == 200
+        (press,) = page.app.state.control_db.pending_forms()
+        assert page.pages.door.send_of(press).asked["answers"] == {"q1": ["Red", "but darker"]}
+
+
 async def test_q11_epic_and_child_race_on_restart(page, monkeypatch):  # noqa: F811
     """Two devices. The app, claims, runner restart and provider handover are real.
     The fixture supplies the epic relationship and the CLI that asks the question."""
@@ -769,6 +821,7 @@ async def test_q11_epic_and_child_race_on_restart(page, monkeypatch):  # noqa: F
         second = child.locator("#pending-interaction-slot .chat-question")
         for form in (first, second):
             await form.locator("input[type=radio]").first.check(timeout=4000)
+            await form.locator("input[type=text]").first.fill("but darker")
         async with (
             epic.expect_response("**/answers") as left,
             child.expect_response("**/answers") as right,
@@ -893,6 +946,125 @@ async def test_w5_wake_on_an_open_page(page, monkeypatch, opened_cold):  # noqa:
         assert (await second.value).status == 200
 
 
+@pytest.fixture
+def forkable(monkeypatch):
+    from agentdeck.providers import PROVIDERS
+
+    monkeypatch.setattr(PROVIDERS["claude_code"], "fork_refusal", lambda *_: None)
+
+
+def _plus(tab, text):
+    return tab.locator(".ev.assistant", has_text=text).locator("[data-chat-cut]")
+
+
+@pytest.mark.parametrize(
+    "viewport", [{"width": 320, "height": 640}, PHONE, {"width": 1280, "height": 800}]
+)
+async def test_w7_compacted_chat_opens_newer_reply_twice(page, forkable, viewport):  # noqa: F811
+    page.write(
+        line("Older reply"),
+        line("next", "user"),
+        COMPACTION,
+        line("Newer reply"),
+        line("end", "user"),
+    )
+    async with _opened(page.app, viewport=viewport) as tab:
+        tab.set_default_timeout(4000)
+        for _ in range(2):
+            await _plus(tab, "Newer reply").wait_for()
+            assert await _plus(tab, "Older reply").is_hidden()
+            await _shot(tab, f"compacted-{viewport['width']}")
+            button = _plus(tab, "Newer reply")
+            if viewport["width"] > PHONE["width"]:
+                await button.click()
+            else:
+                await button.tap()
+            await tab.locator("[data-chat-repository]").wait_for()
+            assert await tab.is_editable(BOX)
+            await tab.go_back()
+
+
+async def test_w7_compaction_alone_hides_old_button(page, forkable):  # noqa: F811
+    page.write(line("first"), line("next", "user"))
+    async with _opened(page.app) as tab:
+        tab.set_default_timeout(4000)
+        await _introduced(tab)
+        second = await tab.context.new_page()
+        await second.goto(tab.url)
+        await _plus(tab, "first").wait_for()
+        await _plus(second, "first").wait_for(timeout=4000)
+        page.write(COMPACTION)
+        await _plus(tab, "first").wait_for(state="hidden")
+        await _plus(second, "first").wait_for(state="hidden", timeout=4000)
+        await _introduced(tab)
+        page.write(line("later"), line("end", "user"))
+        await _plus(tab, "later").wait_for()
+        assert await _plus(tab, "first").is_hidden()
+
+
+@pytest.mark.parametrize("rolled_back", [False, True])
+async def test_w7_loaded_earlier_uses_latest_compaction_of_its_session(
+    page,  # noqa: F811
+    forkable,
+    monkeypatch,
+    rolled_back,
+):
+    from agentdeck.providers.claude_code import provider
+    from agentdeck.transcript_rollbacks import HiddenLines
+
+    hidden = HiddenLines()
+    if rolled_back:
+        hidden.add(A, 7, 8)
+    monkeypatch.setattr(provider, "HIDDEN", hidden)
+    page.moves(("", None, A, 0), (A, 3, B, 0), (B, 3, A, 3))
+    page.write(line("independent"), line("next", "user"), session="s-c2")
+    page.write(
+        line("oldest"),
+        line("a", "user"),
+        COMPACTION,
+        line("between"),
+        line("b", "user"),
+        COMPACTION,
+    )
+    page.write(line("removed"), *(line(str(i), "user") for i in range(401)))
+    async with _opened(page.app) as tab:
+        tab.set_default_timeout(6000)
+        await tab.get_by_role("button", name="Load earlier").click()
+        await _plus(tab, "independent").wait_for()
+        assert await _plus(tab, "removed").count() == int(not rolled_back)
+        for text in ("oldest", "between"):
+            await _plus(tab, text).wait_for(state="attached")
+            assert await _plus(tab, text).is_hidden()
+
+
+@pytest.mark.parametrize("by_chat", [True, False])
+async def test_w7_stale_link_explains_shortened_history(page, forkable, by_chat):  # noqa: F811
+    page.write(line("done"), line("next", "user"), COMPACTION)
+    path = f"/chats/{page.chat}" if by_chat else PATH
+    async with _opened(page.app, path + f"?writing=cut&line=2&source={A}") as tab:
+        warning = tab.get_by_role("alert").filter(has_text="history was shortened")
+        assert await warning.is_visible()
+        rect = await warning.bounding_box()
+        assert 0 <= rect["y"] < rect["y"] + rect["height"] <= PHONE["height"]
+        assert await tab.is_visible(BOX)
+        assert not await tab.locator("[data-chat-repository]").count()
+        await _shot(tab, "stale")
+
+
+async def test_w7_compaction_before_submit_keeps_draft(page, forkable):  # noqa: F811
+    page.write(line("done"), line("next", "user"))
+    async with _opened(page.app, PATH + "?writing=cut&line=2") as tab:
+        tab.set_default_timeout(4000)
+        await tab.fill(BOX, "please keep this")
+        page.write(COMPACTION)
+        async with tab.expect_response(MESSAGES) as sent:
+            await tab.locator("[data-chat-box]").dispatch_event("submit")
+        assert (await sent.value).status == 422
+        await tab.locator("[data-chat-says]", has_text="history was shortened").wait_for()
+        assert await tab.input_value(BOX) == "please keep this"
+        assert await tab.is_visible("[data-chat-repository]")
+
+
 async def test_w7_cut_only_finished_replies(page, monkeypatch):  # noqa: F811
     from agentdeck.providers import PROVIDERS
 
@@ -912,7 +1084,7 @@ async def test_w7_cut_only_finished_replies(page, monkeypatch):  # noqa: F811
         await button.click()
         await tab.locator("[data-chat-repository]").wait_for()
         await tab.go_back()
-        monkeypatch.setattr(provider, "fork_ref", lambda *_: None)
+        monkeypatch.setattr(provider, "fork_choice", lambda *_: (None, None))
         await button.click()
         await tab.get_by_text("Choose a finished reply.", exact=True).wait_for()
         assert await tab.is_visible(BOX)

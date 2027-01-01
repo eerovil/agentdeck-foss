@@ -67,6 +67,8 @@ WAKE_SPEECH_TIMEOUT_S = 1.0
 # real calls the detector scored 1.0 as "All right." or "Next up.". Not told where the detector
 # itself was unsure: there it writes the name for other words that only sound like it.
 WAKE_HINT = {"alexa": "Alexa"}
+# Whisper's confidence below which a name it was told to expect may be its own guess (#7033).
+WAKE_GUESSED = -0.9
 # The detector loads a model for a new stream, or starts on its socket's first use.
 DETECTOR_OPEN_TIMEOUT_S = 30.0
 _kept_lock = threading.Lock()
@@ -274,6 +276,7 @@ async def wake_check(
     """Whether the detector (#3476) finds ``word`` in ``audio``, and whether speech goes on
     after it. ``threshold`` is used only for a word that is confirmed, in place of the
     configured one; under the configured one speech recognition is not told what to expect.
+    Told it and unsure of the name, it is asked once more untold, and that answer decides.
 
     A word in ``[speech] wake_confirm`` ("Alexa") also needs speech recognition to hear it in
     the clip (#4372): it woke on kitchen noise at 0.94, where Whisper heard no words at all.
@@ -289,16 +292,21 @@ async def wake_check(
     found = (await _forward(request, path, socket=speech.wake_socket, **wav)).json()
     woken = bool(found.get("woken"))
     if woken and confirmed:
-        ask = [f"only={speech.language}"] if speech.language in LANGUAGES else []
-        ask += [f"hint={WAKE_HINT[word]}"] if word in WAKE_HINT and found["score"] >= clear else []
-        path = "/transcribe" + ("?" + "&".join(ask) if ask else "")
+        only = {"only": speech.language} if speech.language in LANGUAGES else {}
+        hint = {"hint": WAKE_HINT[word]} if word in WAKE_HINT and found["score"] >= clear else {}
+
+        async def hears(ask: dict) -> tuple[bool, float]:
+            heard = (await _forward(request, "/transcribe", params=ask, **wav)).json()
+            # Either recognizer's word for it: Whisper's "Aleksa." lost to "I'll exhaust.".
+            said = f"{heard.get('text') or ''}\n{heard.get('whisper') or ''}"
+            return bool(WAKE_SPOKEN[word].search(said)), heard.get("logprob") or 0.0
+
         try:
-            heard = (await _forward(request, path, **wav)).json()
+            woken, logprob = await hears(only | hint)
+            if woken and hint and logprob < WAKE_GUESSED:
+                woken, _ = await hears(only)
         except HTTPException:
             return False, False
-        # Either recognizer's word for it: Whisper's "Aleksa." lost to "I'll exhaust.".
-        said = f"{heard.get('text') or ''}\n{heard.get('whisper') or ''}"
-        woken = bool(WAKE_SPOKEN[word].search(said))
     elif woken and word in speech.wake_speech:
         woken = await _speech_in(request, audio) is not False
     return woken, bool(found.get("speech_after"))

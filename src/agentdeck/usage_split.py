@@ -55,10 +55,10 @@ FIRST_MESSAGES, FIRST_CHARS = 6, 20_000
 
 @dataclass(frozen=True)
 class Split:
-    """One account's use in one day (0: the last 24 hours) for one Work or kind of chat."""
+    """One account's use in one clock hour for one Work or kind of chat."""
 
     account: str
-    day: int
+    hour: int  # hours since 1970
     project: str
     kind: str
     work: str  # ``owner/repo#n``, or ""
@@ -243,7 +243,7 @@ def split(chats: Iterable[_Chat], now: float, home: Path) -> list[Split]:
             if key in seen:
                 continue
             seen.add(key)
-            row = sums[chat.account, max(0, int((now - at) // DAY_S)), project, kind, work]
+            row = sums[chat.account, int(at // 3600), project, kind, work]
             for i, value in enumerate(final[key]):
                 row[i] += value
     return [Split(*key, tuple(parts)) for key, parts in sums.items()]

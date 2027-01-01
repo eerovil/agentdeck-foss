@@ -8363,6 +8363,7 @@ async def test_an_open_questions_text_is_shown_once(tmp_path, monkeypatch):
              "about printers, drivers, queues, spools, fonts and margins.</details>",
         902: "Something else entirely: measured numbers nobody repeated anywhere.",
         90: plan,  # not linked, though its number starts a linked one's
+        903: "# A long report\n" + "Measured. " * 60,
     }
     for number, body in bodies.items():
         app.state.control_db.save_chat_note(ChatNote(
@@ -8404,8 +8405,23 @@ async def test_an_open_questions_text_is_shown_once(tmp_path, monkeypatch):
         await expect(note(902)).to_have_attribute("open", "")
         await expect(note(90)).to_have_attribute("open", "")
 
+        # A long comment starts folded (#7048), and an edit keeps it as the reader had it.
+        await expect(note(903)).not_to_have_attribute("open", "")
+        await note(903).locator(".ev-time").click()
+        edit = """number => {
+            const source = document.querySelector(`#chat-notes [data-note-id="${number}"]`);
+            const edited = source.cloneNode(true);
+            edited.dataset.noteVersion = 'edited';
+            source.replaceWith(edited);
+        }"""
+        await page.evaluate(edit, 903)
+        await expect(note(903)).to_have_attribute("data-note-version", "edited")
+        await expect(note(903)).to_have_attribute("open", "")
+
         # Opened by the reader, it stays open; answered, the line is back in the history.
-        await note(901).locator(".chat-note-badge").click()
+        await note(901).locator(".ev-time").click()
+        await page.evaluate(edit, 901)
+        await expect(note(901)).to_have_attribute("data-note-version", "edited")
         await page.evaluate("""() => {
             const slot = document.getElementById('pending-interaction-slot');
             window.askedBox = slot.innerHTML;

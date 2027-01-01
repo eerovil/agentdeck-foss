@@ -28,6 +28,7 @@ from ...chats import Chats, Kind
 from ...composer_phrases import composer_phrases
 from ...composer_suggestions import composer_suggestions
 from ...core.door import Door
+from ...epic_answers import tell_epics
 from ...models import Capability
 from ...providers import PROVIDERS
 from ...saving import NotRead, SaveError, Saver, rings
@@ -94,6 +95,7 @@ class ChatPages:
                 )
                 if changed:
                     self._app.state.app_state.sessions_changed(changed)
+                tell_epics(self._app)
             except Exception:
                 log.exception("who sent the messages was not copied; the next turn does it")
 
@@ -240,6 +242,7 @@ async def chat_page(request: Request, session_key: str) -> HTMLResponse:
             ],
             "lines": Markup(lines),
             "more": bool(part and part.more),
+            "fork_after": part.fork_after if part else {},
             "unread": unread,
             "working": standing.working if standing else None,
             "no_contact": bool(standing and standing.session and standing.working is None),
@@ -483,6 +486,7 @@ async def message(request: Request, session_key: str) -> JSONResponse:
             ticket=ticket,
             config=config.inject,
             refusal=provider.user_message_refusal,
+            put=request.app.state.injector.put,
         )
         if text is None:
             return JSONResponse({"state": fate.state, "reason": fate.reason})

@@ -91,21 +91,29 @@ class Timeline:
                 if name in entry.more:
                     entry.more[name] -= frames
 
-    def unsent(self) -> list[Entry]:
+    def unsent(self, *, early: bool = False, context: bool = False) -> list[Entry]:
         """The talk's lines the deck chat has not got: each goes to it once. What it wrote
         itself is none of them, nor what was told of its work, nor what was said before their
         first words."""
+        heard = {
+            e.n
+            for e in self.of("heard")
+            if e.state == "answered" or early and e.state == "waiting" and e.more.get("eligible")
+        }
+        if not heard:
+            return []
+        first = min(heard)
         lines = [
             e
             for e in self.entries
-            if e.text
+            if e.n >= first
+            and e.text
             and "went" not in e.more
-            and (e.kind == "heard" and e.state == "answered" or e.kind == "said")
-            and e.state in SETTLED
+            and "requested" not in e.more
+            and (e.n in heard or e.kind == "said" and e.state in SETTLED)
             and not e.more.get("source", "").startswith(("reply:", "doing:"))
         ]
-        first = next((at for at, e in enumerate(lines) if e.kind == "heard"), len(lines))
-        return lines[first:]
+        return lines if context or any(e.kind == "heard" for e in lines) else []
 
     @staticmethod
     def now() -> str:

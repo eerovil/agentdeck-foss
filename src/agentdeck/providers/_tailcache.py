@@ -15,8 +15,9 @@ deck with many large chats cannot grow the cache with transcript size.
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 from ..models import TokenTotals, TranscriptEvent
@@ -42,6 +43,7 @@ class TailRead:
     model: str | None
     total_events: int
     skipped: int
+    fork_after: int = 0
 
 
 @dataclass
@@ -54,6 +56,7 @@ class _TailState:
     model: str | None
     total_events: int
     skipped: int
+    fork_after: int = 0
     # The model the last line of its own named: the next appended lines ran on it (#5721).
     line_model: str | None = None
 
@@ -66,64 +69,44 @@ class TranscriptTailCache:
     window_size: int
     max_entries: int = 8
     _store: OrderedDict[str, _TailState] = field(default_factory=OrderedDict)
+    _lock: Lock = field(default_factory=Lock)
 
     def read_tail(self, path: Path) -> TailRead:
         key = str(path)
         try:
             stat = path.stat()
         except OSError:
-            self._store.pop(key, None)
-            return self._full_read(key, path)
-        signature = (stat.st_size, stat.st_mtime_ns)
-        state = self._store.get(key)
-        if state is not None:
-            if state.signature == signature:
-                self._store.move_to_end(key)
-                return self._as_read(state)
-            if stat.st_size > state.byte_offset:
-                # Grown: parse only the appended suffix. A same-size or shrunk
-                # file is not an append and falls through to a full reparse.
-                read = self.read_events(
-                    path, byte_offset=state.byte_offset, seq=state.seq
-                )
-                self._advance(state, read, signature)
-                self._store.move_to_end(key)
-                return self._as_read(state)
-            self._store.pop(key, None)
-        return self._full_read(key, path)
-
-    def _full_read(self, key: str, path: Path) -> TailRead:
-        read = self.read_events(path)
-        state = _TailState(
-            signature=(0, 0),
-            byte_offset=0,
-            seq=0,
-            window=[],
-            tokens=TokenTotals(),
-            model=None,
-            total_events=0,
-            skipped=0,
-        )
-        try:
-            stat = path.stat()
-        except OSError:
-            # Unstattable files are served but never cached; the next read
-            # starts over rather than resuming from an unverifiable cursor.
-            self._advance(state, read, None)
+            # A readable file without a reliable stamp can be served but not cached.
+            read = self.read_events(path)
+            state = _TailState((0, 0), 0, 0, [], TokenTotals(), None, 0, 0)
+            self._advance(state, read)
             return self._as_read(state)
-        self._advance(state, read, (stat.st_size, stat.st_mtime_ns))
-        self._store[key] = state
-        self._store.move_to_end(key)
-        while len(self._store) > self.max_entries:
-            self._store.popitem(last=False)
+        signature = (stat.st_size, stat.st_mtime_ns)
+        with self._lock:
+            previous = self._store.get(key)
+            if previous and previous.signature == signature:
+                self._store.move_to_end(key)
+                return self._as_read(previous)
+
+        # Parse outside the lock. Never apply the same suffix twice to a shared window.
+        if previous and stat.st_size > previous.byte_offset:
+            state = replace(previous, signature=signature, window=previous.window.copy())
+            read = self.read_events(path, byte_offset=state.byte_offset, seq=state.seq)
+        else:
+            state = _TailState(signature, 0, 0, [], TokenTotals(), None, 0, 0)
+            read = self.read_events(path)
+        self._advance(state, read)
+        with self._lock:
+            if self._store.get(key) is previous:
+                self._store[key] = state
+                self._store.move_to_end(key)
+                while len(self._store) > self.max_entries:
+                    self._store.popitem(last=False)
         return self._as_read(state)
 
-    def _advance(
-        self,
-        state: _TailState,
-        read: TranscriptRead,
-        signature: tuple[int, int] | None,
-    ) -> None:
+    def _advance(self, state: _TailState, read: TranscriptRead) -> None:
+        if read.error:
+            raise read.error
         new = read.events
         if state.line_model is not None:
             for event in new:
@@ -146,8 +129,7 @@ class TranscriptTailCache:
         state.skipped += read.skipped
         state.byte_offset = read.byte_offset
         state.seq = read.seq
-        if signature is not None:
-            state.signature = signature
+        state.fork_after = read.fork_after or state.fork_after
 
     @staticmethod
     def _as_read(state: _TailState) -> TailRead:
@@ -159,4 +141,5 @@ class TranscriptTailCache:
             model=state.model,
             total_events=state.total_events,
             skipped=state.skipped,
+            fork_after=state.fork_after,
         )

@@ -93,6 +93,15 @@ against every case and run the required tests on that version. In the walkthroug
 record code lines before and after and any rejected cuts or gaps. If the second
 agent cannot run, report the blocker before Ready.
 
+=== first-issue-comments
+why: Each owner message brought another comment of 1,200 to 1,800 characters that repeated the chat.
+issue: #7048
+asked: owner
+
+Post no issue comment for each message from the person. Keep decisions in one comment that
+you edit, a sentence or two each. Put findings into the plan or report they change. Post a
+new comment only when a rule asks for one or someone must act on it, and keep it short.
+
 === first-waiting
 why: unknown
 issue: unknown

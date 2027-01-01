@@ -104,6 +104,7 @@ class Part:
     blocks: tuple[Block, ...]
     first: Place  # every line from here to where the part ends has been read
     more: bool
+    fork_after: dict[str, int]
 
 
 def plan(sessions: Sequence[str], moves: object, current: str) -> Plan:
@@ -349,6 +350,7 @@ class Story:
         number, that a page shows lines of: one of them that now reads as empty is a failed
         read, since a log does not lose its lines."""
         blocks: list[Block] = []
+        fork_after = {}
         number, line = before or (len(told.stretches) - 1, 0)
         cursor = line if before else None
         first: Place = before or (len(told.stretches), 0)
@@ -358,7 +360,8 @@ class Story:
                 cursor = stretch.until + 1
             at_start = True
             if cursor is None or cursor > stretch.after + 1:
-                events, at_start = await self._read(stretch, cursor, stretch.leg in shown)
+                events, at_start, limit = await self._read(stretch, cursor, stretch.leg in shown)
+                fork_after[stretch.session] = max(limit, fork_after.get(stretch.session, 0))
                 blocks[:0] = await asyncio.to_thread(self._draw, chat, number, stretch, events)
                 if not at_start:
                     first = (number, events[0][0].seq)
@@ -369,11 +372,11 @@ class Story:
             number, cursor = number - 1, None
             if len(blocks) >= DETAIL_WINDOW:
                 break
-        return Part(tuple(blocks), first, first > (0, -1))
+        return Part(tuple(blocks), first, first > (0, -1), fork_after)
 
     async def _read(
         self, stretch: Stretch, before: int | None, shown: bool
-    ) -> tuple[list[tuple[TranscriptEvent, bool]], bool]:
+    ) -> tuple[list[tuple[TranscriptEvent, bool]], bool, int]:
         """Lines of the stretch, each with whether it is its session's first message, and
         whether they reach the stretch's start."""
         found = self._find(stretch.session)
@@ -394,7 +397,7 @@ class Story:
             (item, whole and item is opening) for item in detail.events if stretch.has(item.seq)
         ]
         # Fewer than asked for, or some from before the stretch: nothing of it is left above.
-        return lines, whole or len(lines) < len(detail.events) or not lines
+        return lines, whole or len(lines) < len(detail.events) or not lines, detail.fork_after
 
     def _draw(
         self,

@@ -126,6 +126,7 @@ class Talk:
         now: Callable[[], float] = time.monotonic,
     ) -> None:
         self.place, self.ports, self.timeline, self.mind = place, ports, timeline, mind
+        self.early_discussion = place.checked
         self.parts = list(parts)
         for part in self.parts:
             part.host = self
@@ -607,10 +608,29 @@ class Talk:
         self._settle()
 
     def _has_words(self, sound: Sound, pcm: bytes, found: hearing.Words) -> None:
+        if sound.joined and found.plain == " ".join(e.text for e in sound.joined):
+            answer = self.answer
+            written = answer is not None and answer.done and answer.asked == sound.joined
+            if all(
+                e.more.get("asked") == e.text and (written or e.state == "answered")
+                for e in sound.joined
+            ):
+                # The new sound added nothing: no answer would follow for the parts to wait for.
+                self.timeline.remove(sound.entry)
+                self.page(type="status", text="nothing")
+                for part in self.parts:
+                    part.echo(sound.frame)
+                return
         entry = sound.joined[0] if sound.joined else sound.entry
         for other in [*sound.joined, sound.entry]:
             if other is not entry:
                 self.timeline.remove(other)
+        if entry.text != found.plain:
+            entry.more.pop("eligible", None)
+            if any("went" in e.more for e in sound.joined):
+                # Joined speech keeps its page number, but the chat needs the revised words.
+                entry.more.pop("went", None)
+                entry.more["revision"] = sound.entry.n
         entry.text, entry.state = found.plain, "waiting"
         entry.more |= {"marked": found.marked, "sent": found.sent}
         # With its name in the sound it is not heard again together with the next.
@@ -745,6 +765,8 @@ class Talk:
         if self.answer is not None or self.mouth.busy:
             self._stop_voice("They spoke.")
         asked = self.timeline.of("heard", "waiting")
+        for heard in asked:
+            heard.more["asked"] = heard.text  # it may grow before the answer is written
         notes, self.notes = self.notes, []
         so_far = self.so_far(but=asked)
         tells = [text for part in self.parts for text in part.tells(asked)]

@@ -1530,8 +1530,8 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     assert (await _answer(app, {"interaction_id": "tok-1", "other__q1": "yes"})).status_code == 200
     assert sent == [{"q1": ["yes"]}, {"q1": ["yes"]}]
     # #5753: its epic is told the question and the answer from that one claim.
-    chat = state.chat_identity_key(session.key)
-    assert app.state.db.claimed_answers(chat, ["tok-1"]) == [("tok-1", "q1?", "yes")]
+    told = "SELECT question_id, question, answer FROM question_answer_claims"
+    assert app.state.db._query(told) == [("tok-1", "q1?", "yes")]
     assert app.state.db._query("SELECT source FROM question_answer_claims") == [("owner_form",)]
 
     # Replacing the options under the same ID and prompt starts a new question.
@@ -1633,10 +1633,9 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
         assert (await _answer(app, form | first)).status_code == 200
         refused = await _answer(app, form | second)
         assert refused.status_code == 409, refused.text
-        chat = state.chat_identity_key(session.key)
-        names = [f"{session.key}:a"]
+        name = f"{session.key}:a"
         said = "dismissed without an answer" if number == 0 else "yes"
-        assert app.state.db.claimed_answers(chat, names) == [(*names, "a?", said)]
+        assert (name, "a?", said) in app.state.db._query(told)
         with app.state.db._conn:
             app.state.db._conn.execute("DELETE FROM question_answer_claims")
 
@@ -5002,7 +5001,7 @@ async def test_issue_question_round_trip(tmp_path, monkeypatch):
     assert "Closed" not in comments[-1]["body"]
     monkeypatch.setattr(provider, "runtime_unreachable", lambda a, s: False)
     await refresh()
-    assert "Closed" in comments[-2]["body"] and snap.issue_labels
+    assert "Closed question" in comments[-2]["body"] and snap.issue_labels
     # A click first, with the old provider snapshot still visible.
     assert (await _answer(app, {"interaction_id": "b3", "other__spec": "Yes"})).status_code == 200
     answer.update(id="b3", answers={"spec": dict(labels=["Yes"], other="")})

@@ -244,8 +244,9 @@ class _KeyLock(asyncio.Lock):
         self._on_release()
         super().release()
 # How long after voice mode last woke a chat (#4360) its idle process is reclaimed
-# only after every other idle one. Voice mode turning off does not end it: a hold
-# left behind runs out by itself.
+# later: after idle ones with nothing running, but before one with running work if it
+# has none itself (#7042). Voice mode turning off does not end it: a hold left behind
+# runs out by itself.
 VOICE_HOLD_S = 600.0
 
 # How many messages queued behind one running turn a chat's record keeps for
@@ -1115,8 +1116,8 @@ class ClaudeWorkerHost:
         # A spare's key and session token from before its boot until it is kept or failed:
         # a scope stop must see the chat it is for while it boots (#4926).
         self._spare_boots: dict[str, str] = {}
-        # Chats voice mode woke, and until when their idle process is reclaimed last
-        # (#4360). In memory only: a restart loses it with the processes.
+        # Chats voice mode woke, and until when their idle process is reclaimed later
+        # (see VOICE_HOLD_S). In memory only: a restart loses it with the processes.
         self._voice_until: dict[str, float] = {}
         self._load_state()
         # Only what the database lacks: saving every chat's token again at each start kept the
@@ -1325,13 +1326,15 @@ class ClaudeWorkerHost:
         return live is not None and live.process.returncode is None
 
     def _is_quiet_idle(self, key: str, live: _LiveWorker, now: float) -> bool:
-        """Idle with nothing running behind it: no helper agent and no background command.
-        The only process a keep-warm ping may stop to make room (#4752), and the first
-        anything else stops (#6359)."""
+        """Idle with nothing running behind it, and no person talking to it: idle between
+        phrases is still use. The only process a keep-warm ping may stop to make room
+        (#4752), and the first anything else stops (#6359)."""
+        return self._voice_until.get(key, 0.0) <= now and self._runs_nothing(key, live, now)
+
+    def _runs_nothing(self, key: str, live: _LiveWorker, now: float) -> bool:
+        """Idle with no helper agent and no background command, in voice use or not (#7042)."""
         if not self._is_reclaimable_idle(key, live, now):
             return False
-        if self._voice_until.get(key, 0.0) > now:
-            return False  # a person is talking to it: idle between phrases is still use
         rec = self._records.get(key)
         if rec is None:
             return not live.background_agents
@@ -1364,21 +1367,22 @@ class ClaudeWorkerHost:
         """Reclaim one admission slot, or None when every other slot is doing
         real work. Returns the reclaimed key.
 
-        Three passes, safest first. An idle worker with nothing running behind it
-        loses nothing. Next comes any other *idle* worker (alive, no active turn), so
+        Four passes, safest first. An idle worker with nothing running behind it
+        loses nothing. Next comes one in voice use with nothing running: its next phrase
+        only waits for a start (#7042). Then any other *idle* worker (alive, no active turn), so
         a new chat is never blocked by finished-but-resident sessions; background
         work stopped with it is noted, and its chat is told (#6359). Only when there
         is no idle worker do we
         clean up a *stalled* one: a turn that has neither received nor produced
         anything for longer than ``stall_after_s`` and is not waiting on a user
-        decision. Without that second pass a few wedged turns pin the account at
+        decision. Without that last pass a few wedged turns pin the account at
         the cap and every later chat is refused ``at_capacity`` until the runtime
         restarts.
 
         Either way the victim's durable record (incl. ``session_id``) survives,
         so its chat revives on the next delivery.
         """
-        for eligible in (self._is_quiet_idle, self._is_reclaimable_idle):
+        for eligible in (self._is_quiet_idle, self._runs_nothing, self._is_reclaimable_idle):
             evicted = await self._reclaim_slot(
                 self._idle_victims(admit_key, time.time()), eligible, admit_key, "idle"
             )
@@ -1501,9 +1505,9 @@ class ClaudeWorkerHost:
                 self._quiet_for(victim_key, victim, time.time()),
                 admit_key,
             )
-            # A quiet victim was just proven to have nothing running: do not read its
-            # whole transcript again. ``!=``, as each bound method is a new object.
-            if why == "idle" and eligible != self._is_quiet_idle:
+            # The other idle passes just proved nothing runs: do not read the whole
+            # transcript again. ``==``, as each bound method is a new object.
+            if eligible == self._is_reclaimable_idle:
                 self._note_lost_background(victim_key, victim)
             await self._terminate(victim)
             return victim_key

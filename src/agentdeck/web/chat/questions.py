@@ -99,11 +99,12 @@ def read(form, data):
             raise HTTPException(422, "Use the message box for a secret.")
         if not q.secret:
             other = other.strip()
+        too_many = not q.multiselect and len(picks) > 1
         if other:
             picks.append(other)
         if not picks and form.box.kind == "mcp_form":
             continue
-        if not picks or (not q.multiselect and len(picks) > 1):
+        if too_many or not picks:
             raise HTTPException(422, "Give an answer for each question.")
         answers[q.id] = picks
     return decision, answers

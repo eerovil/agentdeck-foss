@@ -1,9 +1,10 @@
 {#- The accounts page's "Accounts by hour" chart in the opened top bar (#5710, the owner's
     ask). The panel is sent again with every host sample, so the bars are one path with no
-    text per hour; the link opens the full chart. -#}
+    text per hour; the link opens the full chart. The Usage page includes it with ``picks``, to
+    pick a period on (static/usage_period.js). -#}
 {% set c = usage_chart() %}
 {% if c %}
-<a class="week-chart usage-chart" href="/accounts#week-chart-title" aria-label="All accounts' weekly use over the last 7 days. Show the full chart">
+{% if picks %}<div class="week-chart usage-chart">{% else %}<a class="week-chart usage-chart" href="/accounts#week-chart-title" aria-label="All accounts' weekly use over the last 7 days. Show the full chart">{% endif %}
   <span class="week-chart-scale"><span>Bars: top = {{ c.bar_top | round(1) }}% per hour</span><span>Line: top = {{ c.line_top | int }}%</span></span>
   <svg viewBox="0 -4 {{ c.width }} {{ c.height + 8 }}" preserveAspectRatio="none" aria-hidden="true">
     {% for d in c.days %}<line class="week-chart-day" x1="{{ d.x }}" x2="{{ d.x }}" y1="-4" y2="{{ c.height }}"></line>{% endfor %}
@@ -14,5 +15,5 @@
     <polyline class="week-chart-line" points="{{ c.line }}"></polyline>
   </svg>
   <span class="week-chart-days" aria-hidden="true">{% for d in c.days if d.label_x is not none %}<span style="left: {{ (d.label_x / c.width * 100) | round(2) }}%">{{ d.label }}</span>{% endfor %}</span>
-</a>
+{% if picks %}</div>{% else %}</a>{% endif %}
 {% endif %}

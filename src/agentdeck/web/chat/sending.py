@@ -155,6 +155,7 @@ def send(
     ticket: IssuedSecret | None,
     config,
     refusal: Callable[[str], str | None],
+    put: Callable[..., Fate],
     heard=None,
 ) -> tuple[Fate, str | None]:
     with attachments.protected(door):
@@ -178,15 +179,7 @@ def send(
         if (words := refusal(text)) is not None:
             raise NotTaken(words)
         try:
-            fate = door.send(
-                id,
-                chat=chat,
-                sender="person",
-                text=text,
-                files=files,
-                images=images,
-                question=signature,
-            )
+            fate = put(session, id, text, files=files, images=images, question=signature)
             if heard:
                 heard()
             return fate, text

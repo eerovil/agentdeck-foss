@@ -53,6 +53,18 @@ SYSTEM = (
 )
 
 
+# Refusals that the next usage reading, about 2 minutes away, may lift. No call was made, so the
+# conversation stays open and the worker may ask again.
+WAITS = {
+    "usage_missing",
+    "usage_read_failed",
+    "usage_old",
+    "five_hour_missing",
+    "limit_window_ended",
+    "limit_window_changed",
+}
+
+
 class Failed(ValueError):
     """An answer that was not given. Its reason goes to the robot's log, so it is a short code
     only: never page text, an answer, a login or an error's own words."""
@@ -159,8 +171,7 @@ class Slot:
             snapshot = self.snapshot()
             if not room(snapshot, datetime.now(UTC)):
                 return False
-            stat = os.fstat(file.fileno())
-            if stat.st_size and snapshot.fetched_at.timestamp() <= stat.st_mtime + 30:
+            if not self.settled(file, snapshot):
                 self.why = "usage_not_renewed"  # the next reading may show room
                 return False
             self.windows = (snapshot.five_hour_resets_at, snapshot.seven_day_resets_at)
@@ -173,16 +184,23 @@ class Slot:
             if self.lock is not file:
                 file.close()
 
+    def settled(self, file, snapshot):
+        """Whether the reading is from well after the account's last call here."""
+        stat = os.fstat(file.fileno())
+        return not stat.st_size or snapshot.fetched_at.timestamp() > stat.st_mtime + 30
+
     def before_call(self):
         snapshot = self.snapshot()
         if not room(snapshot, datetime.now(UTC)):
             raise Failed(self.why)
         short, week = self.windows
-        if week != snapshot.seven_day_resets_at or (
-            short is not None and short != snapshot.five_hour_resets_at
-        ):
+        # In a new limit window the conversation goes on only as a new one could begin.
+        if (
+            week != snapshot.seven_day_resets_at
+            or (short is not None and short != snapshot.five_hour_resets_at)
+        ) and not self.settled(self.lock, snapshot):
             raise Failed("limit_window_changed")
-        self.windows = (snapshot.five_hour_resets_at, week)
+        self.windows = (snapshot.five_hour_resets_at, snapshot.seven_day_resets_at)
         self.used = True
         self.lock.truncate(1)
         os.utime(self.lock.fileno())
@@ -393,7 +411,8 @@ async def handle(session, request):
     try:
         return await session.handle(request)
     except Failed as exc:
-        return {"error": True, "reason": str(exc)}
+        wait = {"wait": True} if str(exc) in WAITS else {}
+        return {"error": True, "reason": str(exc), **wait}
     except (EOFError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return {"error": True, "reason": type(exc).__name__.lower()}
 
@@ -425,7 +444,7 @@ async def serve(sock, slots):
                             return
                         disconnect.cancel()
                     reply = active.result()
-                    if reply.get("error"):
+                    if reply.get("error") and not reply.get("wait"):
                         await session.close()
             except (TimeoutError, EOFError, OSError, ValueError, KeyError, TypeError) as exc:
                 await session.close()

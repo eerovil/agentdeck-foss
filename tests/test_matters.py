@@ -114,6 +114,9 @@ def test_asking_starts_one_agent_and_makes_one_matter(asked):
         client.get(work_href(f"place:{LUNCH}"), follow_redirects=False).headers["location"] == page
     )
     assert "Agent asked" in _tab(client) and "Liisa" not in client.get(page).text
+    # Beside its chat it names the state it was drawn at too, so it is not read twice (#7044).
+    chat = client.get(f"/sessions/{AGENT}").text
+    assert f'&amp;sig={asked.state.db.messages_mark()}"' in chat
 
 
 def test_a_start_that_was_refused_keeps_the_words_and_can_be_asked_again(asked):

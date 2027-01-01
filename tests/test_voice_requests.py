@@ -109,7 +109,8 @@ class DeckChat:
         verdict = self.verdicts.pop(0) if self.verdicts else ""
         if verdict is None:
             raise TimeoutError
-        return verdict or "1 new 2 new 3 new"
+        numbered = text.split("[The deck chat now wrote]\n")[-1].split("\n\n")[0]
+        return verdict or " ".join(f"{n} new" for n in range(1, len(numbered.splitlines()) + 1))
 
     async def in_finnish(self, text):
         self.put.append(text)
@@ -230,6 +231,110 @@ async def test_a_no_that_begins_before_the_answer_is_written_is_asked_with_it(ph
     await phone.play()
     await phone.quiet(2)
     assert not states(phone) and not phone.deck.chat.sent
+
+
+async def heard_again(phone, words, answer, again=None, late=True, then="Selvä."):
+    """A small sound comes while their words are answered, and they are made into words once more
+    with it: ``again``, else the same. ``late``: those come back after the answer is written.
+    ``then``: the answer to them, if they are asked again."""
+    gate = asyncio.Event()
+    await phone.ask(words, (gate, answer))
+    phone.mind.answers.append(then)
+    phone.deck.gate.clear()
+    await phone.speak(again or words, 0.5)
+    for opened in (gate, phone.deck.gate) if late else (phone.deck.gate, gate):
+        opened.set()
+        await phone.settle()
+
+
+@pytest.mark.usefixtures("no_remarks")
+@pytest.mark.parametrize("late", [True, False])
+async def test_the_same_words_heard_again_hold_no_request(phone, late):
+    """#7031, A1, A4."""
+    asked = len(phone.mind.asked)
+    await heard_again(phone, "korjaa se zoomi", FIX, late=late)
+    await phone.play()
+    await phone.quiet(1.75)
+    assert phone.deck.chat.words == ["korjaa se zoomi"]
+    await phone.quiet(10)
+    assert len(phone.deck.chat.sent) == 1 and len(phone.mind.asked) == asked + 1
+    assert phone.said == ["Joo, korjataan se zoomi."]
+
+
+async def test_the_same_words_heard_again_before_an_answer_begins_hold_no_request(phone):
+    """#7031, A3: that answer has no request in it, so their words still wait for it to begin."""
+    await takes(phone)
+    n = phone.talk.timeline.of("request")[0].n
+    await heard_again(phone, "paljonko kello on", f"Kello on kolme.\n>> keep {n}")
+    await phone.play()
+    await phone.quiet(1.75)
+    assert phone.deck.chat.words == ["korjaa se zoomi"]
+
+
+@pytest.mark.parametrize(
+    ("more", "answer", "state"),
+    [
+        ("ei kun älä", ">> withdraw {n}", "withdrawn"),
+        ("ja se toinen", ">> change {n}: Both\nJoo, molemmat.", "sent"),
+    ],
+)
+async def test_words_added_to_answered_ones_still_count(phone, more, answer, state):
+    """#7031, A5, A6."""
+    ask = phone.mind.ask
+
+    def with_number(asked):  # the request has its number only once the first answer is written
+        if requests := phone.talk.timeline.of("request"):
+            phone.mind.answers = [answer.format(n=requests[0].n)]
+        return ask(asked)
+
+    phone.mind.ask = with_number
+    await heard_again(phone, "korjaa se zoomi", FIX, f"korjaa se zoomi {more}")
+    assert phone.mind.asked[-1].words == f"korjaa se zoomi {more}"
+    await phone.play()
+    await phone.quiet(3)
+    assert len(phone.deck.chat.sent) == (state == "sent")
+    assert all(more in words for words in phone.deck.chat.words)
+    assert states(phone) == [state]
+
+
+async def test_a_no_heard_again_before_it_was_asked_about_still_counts(phone):
+    """#7031, A9: a third sound begins before the "no" could be asked about."""
+    gate, words = asyncio.Event(), "korjaa se zoomi ei kun älä"
+    await phone.ask("korjaa se zoomi", (gate, FIX))
+    phone.deck.gate.clear()
+    await phone.speak(words, 0.5)
+    await phone.sound(0.5, 0.9)
+    phone.deck.gate.set()
+    await phone.settle()
+    phone.deck.gate.clear()
+    phone.deck.words.append(words)
+    await phone.sound(0.45)
+    for opened in (gate, phone.deck.gate):
+        opened.set()
+        await phone.settle()
+    assert phone.mind.asked[-1].words == words
+    await phone.play()
+    await phone.quiet(5)
+    assert not phone.deck.chat.sent
+
+
+async def test_the_same_words_heard_again_after_an_empty_answer_are_answered(phone):
+    """#7031, A7."""
+    await heard_again(phone, "korjaa se zoomi", "...", then=FIX)
+    await phone.play()
+    await phone.quiet(1.75)
+    assert phone.deck.chat.words == ["korjaa se zoomi"]
+
+
+async def test_the_same_sentence_said_again_by_itself_is_answered(phone):
+    """#7031, A8."""
+    await takes(phone)
+    asked = len(phone.mind.asked)
+    n = phone.talk.timeline.of("request")[0].n
+    await phone.ask("korjaa se zoomi", f">> keep {n}")
+    assert len(phone.mind.asked) == asked + 1
+    await phone.quiet(2)
+    assert phone.deck.chat.words == ["korjaa se zoomi"]
 
 
 @pytest.mark.usefixtures("no_remarks")
@@ -1050,6 +1155,111 @@ async def test_a_yes_does_not_answer_a_question_left_out(phone):
 # --- reading
 
 
+@pytest.mark.parametrize("prefix", ["💡 ", "💡 IDEA: ", "🔊 ", ""])
+async def test_sonnet_tells_only_the_new_finding_once(phone, prefix):
+    phone.deck.chat.verdicts.append("1 heard 2 new 3 outdated SAY: Vika löytyi zoomista.")
+    await reads(phone, prefix + "Lista on rikki. Vika on zoomissa. Korjaus alkaa.")
+    await phone.play()
+    await phone.quiet(3)
+    assert phone.said == ["Vika löytyi zoomista."]
+    (reply,) = phone.talk.timeline.of("reply", "read")
+    assert reply.more["spoken"] == phone.said[0] and not reply.more["whole"]
+
+
+async def test_a_yes_cannot_approve_sonnets_finding(phone):
+    phone.deck.chat.verdicts.append("1 new SAY: Raportti on valmis.")
+    await reads(phone, "💡 Raportti valmistui.")
+    await phone.play()
+    await takes(phone, "joo", "Selvä.\n>> Yes")
+    await phone.quiet(2)
+    assert phone.said[0] == "Raportti on valmis." and not phone.deck.chat.sent
+
+
+@pytest.mark.parametrize("price", ["new", "heard"])
+async def test_sonnet_cannot_replace_the_question_or_its_terms(phone, price):
+    phone.deck.chat.verdicts.append(f"1 {price} 2 new SAY: Se on ilmainen.")
+    await reads(phone, "🔊 Hinta on sata euroa. Tilataanko?")
+    assert phone.said == ["Hinta on sata euroa.", "Tilataanko?"]
+    await phone.play()
+    await takes(phone, "joo", "Selvä.\n>> Yes, order it")
+    await phone.quiet(2)
+    assert phone.deck.chat.sent[0][2].spoken == "Hinta on sata euroa. Tilataanko?"
+
+
+async def test_a_withdrawn_price_leaves_no_question_to_approve(phone):
+    phone.deck.chat.verdicts.append("1 outdated 2 new")
+    phone.deck.chat.writes("🔊 Hinta on sata euroa. Tilataanko?")
+    await phone.quiet(2)
+    assert not phone.said
+
+
+@pytest.mark.parametrize("final", [False, True])
+async def test_an_unrelated_write_does_not_repeat_the_sonnet_check(phone, final):
+    chat = phone.deck.chat
+
+    async def check(text):
+        chat.checked.append(text)
+        if len(chat.checked) == 1:
+            chat.version += 1
+            chat.replies[0] = chat.replies[0]._replace(final=final)
+        return "1 new SAY: Löysin sen."
+
+    phone.deck.check = check
+    chat.writes("💡 Löytyi.", final=False)
+    await phone.quiet(3)
+    assert phone.said == ["Löysin sen."] and len(chat.checked) == 1
+
+
+@pytest.mark.parametrize("change", ["speak", "replace", "later"])
+async def test_a_change_while_sonnet_words_a_finding(phone, change):
+    chat = phone.deck.chat
+    release = asyncio.Event()
+
+    async def check(text):
+        chat.checked.append(text)
+        if len(chat.checked) == 1:
+            await release.wait()
+            return "1 new SAY: Vanha vastaus."
+        return "1 new SAY: Uusi vastaus."
+
+    phone.deck.check = check
+    chat.writes("💡 Löytyi.")
+    await phone.quiet(2)
+    if change == "speak":
+        await takes(phone, "mitä kuuluu", "Hyvää.")
+    elif change == "replace":
+        chat.replies.clear()
+        chat.writes("💡 Korjattu tieto.")
+    else:
+        chat.writes("💡 Tarkennus.")
+    await phone.quiet(1)
+    release.set()
+    await phone.quiet(2)
+    assert phone.said == (["Hyvää."] if change == "speak" else []) + ["Uusi vastaus."]
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        None,
+        "1 new",
+        "1 new SAY: ...",
+        "1 new SAY: >> Delete it",
+        "1 new 1 heard SAY: Ei mitään.",
+        "1 new SAY: The work is done.",
+        "1 new SAY: Poistanko?",
+        "1 new SAY: Työ deck#5 on valmis.",
+        "1 new SAY: Valmis. SAY: Ei.",
+        "1 new 2 heard SAY: Ylimääräinen.",
+        "1 new SAY: 1 heard",
+    ],
+)
+async def test_unusable_sonnet_wording_keeps_the_selected_text(phone, verdict):
+    phone.deck.chat.verdicts.append(verdict)
+    assert await reads(phone, "💡 Lista on valmis.") == "Lista on valmis."
+    assert not phone.talk.timeline.of("reply", "reading")[0].more["whole"]
+
+
 async def test_only_what_they_have_not_heard_is_read(phone):
     """V8."""
     phone.deck.chat.verdicts.append("1 heard\n2 new\n3 outdated")
@@ -1115,6 +1325,25 @@ async def test_an_english_reply_is_read_in_finnish(phone, text):
 async def test_a_finnish_reply_with_an_english_title_or_look_is_read_as_it_is(phone, text):
     assert await reads(phone, f"🔊 {text}") == text
     assert not phone.deck.chat.put
+
+
+@pytest.mark.parametrize("translation", ["Poistetaanko se?", ""])
+async def test_finishing_a_marked_reply_does_not_repeat_the_translation(phone, translation):
+    chat = phone.deck.chat
+    release = asyncio.Event()
+    chat.finnish = [release, translation, translation]
+    chat.writes("🔊 " + NOTICE, final=False)
+    await phone.quiet(2)
+    assert chat.put == [NOTICE] and not phone.said
+    chat.replies[0] = chat.replies[0]._replace(final=True)
+    chat.version += 1
+    await phone.quiet(1)
+    release.set()
+    await phone.quiet(2)
+    await phone.play()
+    assert chat.put == [NOTICE] and phone.said == [translation or chats.NOT_FINNISH]
+    if translation:
+        assert not phone.talk.timeline.of("reply", "read")[0].more["whole"]
 
 
 async def test_they_speak_while_the_finnish_is_made(phone):
@@ -1213,6 +1442,9 @@ async def test_the_helper_knows_while_an_answer_is_on_its_way(phone):
     assert not thinks(phone)
     chat.working = False
     await phone.quiet(0.75)
+    assert "mitä se tekee" in chat.followed[-1]
+    chat.writes("💡")
+    await phone.quiet(1)
     assert await helper_knows(phone) == chats.IDLE
     chat.lost = True
     await phone.quiet(0.75)
@@ -1584,6 +1816,7 @@ async def test_what_waits_is_offered_once_in_a_quiet_spell(phones, phone):  # no
     await phone.hang_up()
     again = phones(kept=read_file(phone.talk.timeline.path), parts=both)
     again.deck.chat.replies = phone.deck.chat.replies
+    again.deck.chat.written = phone.deck.chat.written
     await again.call()
     waits(again, SEARCH, MAC)
     await small_talk(again, "Ei mulla tästä muuta nyt.")
@@ -1686,7 +1919,8 @@ async def test_after_a_greeting_and_in_the_kitchen_it_says_nothing_of_it(phones,
 
 async def test_a_reading_the_line_cut_is_read_again_whole(phones, phone):  # noqa: F811
     """V10: on the same process and on a new one; one they cut is not."""
-    text = "🔊 Eka asia. Toka asia."
+    phone.deck.chat.verdicts.append("1 new 2 new SAY: Eka asia. Toka asia.")
+    text = "🔊 Ensimmäinen asia. Toinen asia."
     phone.deck.chat.writes(text)
     await phone.quiet(2)
     phone.talk.post("played", n=phone.of("say")[0]["n"])
@@ -1701,6 +1935,7 @@ async def test_a_reading_the_line_cut_is_read_again_whole(phones, phone):  # noq
         await page.call()
         await page.quiet(2)
         assert page.said == ["Eka asia.", "Toka asia."]
+        assert not page.talk.timeline.of("reply", "reading")[-1].more["whole"]
     await page.ask("joo hyvä on", "Selvä.")
     await page.play()
     await page.quiet(3)
@@ -1728,18 +1963,20 @@ async def test_a_reply_none_of_which_was_heard_is_read_after_their_words(phone):
 
 
 async def test_a_note_on_what_they_corrected_is_not_read(phone):
-    """V7: the wrong name never goes alone, and a note on it is dropped, with or without the
-    check."""
+    """V7: a correction while busy goes with the name. Later corrections stop stale replies."""
     chat = phone.deck.chat
+    chat.working = True
     await phone.ask("mitä Kallelle kuuluu", "Katsotaan.")
     await phone.play()
     await phone.quiet(3)
     await phone.ask("ei kun Mallelle", "Ai Mallelle.")
     await phone.play()
     assert not chat.followed
+    chat.working = False
     await phone.quiet(4.5)
     assert "Kallelle" in chat.followed[0] and "Mallelle" in chat.followed[0]
     # Said only once the batch had gone: the reply does not know of it.
+    chat.working = True
     await phone.ask("ei vaan Pallelle", "Pallelle siis.")
     await phone.play()
     chat.verdicts.append("1 outdated")
@@ -1778,6 +2015,392 @@ async def test_a_chat_that_cannot_be_read_is_told_once(phone):
 
 
 # --- the deck chat follows
+
+
+async def early(phone, words="pelaan", answer="Joo."):
+    gate = asyncio.Event()
+    await phone.ask(words, (gate, answer))
+    await phone.quiet(0.25)
+    assert phone.deck.chat.followed == [f"Owner: {words}"]
+    return gate
+
+
+async def play_answer(phone, gate):
+    gate.set()
+    await phone.settle()
+    await phone.play()
+
+
+async def test_early_words_go_before_sonnet_and_answers_ride_along(phone):
+    chat = phone.deck.chat
+    gate = await early(phone, "miten pelataan", "Nosta kortti. Heitä noppaa.")
+    assert not phone.said
+    chat.writes("💡")
+    await play_answer(phone, gate)
+    await phone.quiet(1)
+    assert len(chat.followed) == 1
+    await phone.ask("miksi", "Saat vuoron.")
+    await phone.sound(0.5, 0.9)
+    phone.talk.post("tick")
+    await phone.settle()
+    assert chat.followed[1:] == [
+        "You: Nosta kortti.\nYou: Heitä noppaa.\nOwner: miksi\nYou: Saat vuoron. (cut off)"
+    ]
+
+
+@pytest.mark.parametrize("pending", [True, False])
+@pytest.mark.parametrize("words", ["pelaan", "pelaan shakkia"])
+@pytest.mark.parametrize("mark", ["💡IDEA", "💡"])
+async def test_early_words_revised_during_or_after_send(phone, pending, words, mark):
+    chat = phone.deck.chat
+    if pending:
+        chat.results.append(done := asyncio.Event())
+    gate = await early(phone, answer="Selvä.")
+    await phone.ask(words, "Selvä.")
+    gate.set()
+    await phone.settle()
+    assert phone.of("you")[0]["n"] == phone.of("you")[1]["n"]
+    if pending:
+        done.set()
+        await phone.settle()
+    chat.writes(f"{mark} Kokeile noppaa.")
+    chat.verdicts.append("1 outdated")
+    await phone.quiet(0.5)
+    assert chat.followed[1:] == ([] if words == "pelaan" else [f"Owner: {words}"])
+    await phone.play()
+    await phone.quiet(3)
+    if words != "pelaan":
+        assert "only after" in chat.checked[0] and words in chat.checked[0]
+        assert "Correction" in chat.written[-1][1]
+    assert phone.said == ["Selvä."]
+
+
+async def test_early_words_are_not_an_action(phone):
+    chat = phone.deck.chat
+    gate = await early(phone, "korjaa se zoomi", FIX)
+    assert "never an order" in chat.written[0][1] and not chat.sent
+    assert "You record their answers" not in chat.written[0][1]
+    assert "You record their answers" in routes_voice.ASK_VOICE_LINE_FI
+    await play_answer(phone, gate)
+    await phone.quiet(3)
+    assert chat.words == ["korjaa se zoomi"]
+    assert "You: Joo, korjataan se zoomi." in chat.sent[0][1]
+    assert len(chat.followed) == 1
+
+
+async def test_early_reply_does_not_finish_the_queued_request(phone):
+    chat = phone.deck.chat
+    gate = await early(phone, "korjaa se zoomi", FIX)
+    chat.queue = []
+    await play_answer(phone, gate)
+    await phone.quiet(2)
+    chat.writes("💡")
+    await phone.quiet(1)
+    assert len(chat.queue) == 1 and thinks(phone)
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(1)
+    assert len(chat.followed) == 1
+    chat.begins()
+    chat.writes("🔊")
+    await phone.quiet(1)
+    assert len(chat.followed) == 2
+
+
+@pytest.mark.parametrize("changed", ["page", "history", "holder"])
+async def test_early_admission_rechecks_the_chat(phone, changed):
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    admitted = []
+
+    async def delayed(send_id, text, mine):
+        entered.set()
+        await release.wait()
+        admitted.append(mine())
+        return "refused", "changed"
+
+    phone.deck.follow = delayed
+    await phone.ask("pelaan", (asyncio.Event(), "Joo."))
+    await phone.quiet(0.25)
+    assert entered.is_set()
+    if changed == "page":
+        await phone.hang_up()
+    elif changed == "history":
+        phone.deck.chat.writes("💡")
+    else:
+        phone.talk.timeline.taken = True
+    release.set()
+    await phone.settle()
+    assert admitted == [False]
+
+
+async def test_early_idea_waits_for_playback_and_drops_a_repeat(phone):
+    chat = phone.deck.chat
+    gate = await early(phone, answer="Nosta kortti.")
+    chat.writes("💡IDEA Nosta kortti. Heitä noppaa.")
+    chat.verdicts.append("1 heard 2 new")
+    gate.set()
+    await phone.settle()
+    await phone.quiet(3)
+    assert not chat.checked and phone.said == ["Nosta kortti."]
+    await phone.play()
+    await phone.quiet(3)
+    assert "You: Nosta kortti." in chat.checked[0]
+    assert phone.said == ["Nosta kortti.", "Heitä noppaa."]
+
+
+@pytest.mark.parametrize("first", ["korjaa", "korjaa se zoomi"])
+async def test_early_refusal_cannot_release_words_carried_by_a_request(phone, first):
+    chat = phone.deck.chat
+    release = asyncio.Event()
+
+    async def refuse(send_id, text, mine):
+        chat.followed.append(text.partition("\n\n")[0])
+        await release.wait()
+        return "refused", "busy"
+
+    phone.deck.follow = refuse
+    gate = await early(phone, first, FIX)
+    if first == "korjaa":
+        await takes(phone)
+    else:
+        await play_answer(phone, gate)
+    await phone.quiet(3)
+    assert chat.words == ["korjaa se zoomi"]
+    if first == "korjaa":
+        assert "Owner: korjaa se zoomi" in chat.sent[0][1]
+    release.set()
+    await phone.settle()
+    await phone.quiet(4)
+    assert chat.followed == [f"Owner: {first}"]
+
+
+async def test_early_history_returning_after_disconnect_cannot_send(phone):
+    history = phone.deck.history
+    release = asyncio.Event()
+
+    async def delayed():
+        await release.wait()
+        return await history()
+
+    phone.deck.history = delayed
+    await phone.ask("pelaan", (asyncio.Event(), "Joo."))
+    await phone.quiet(0.25)
+    await phone.hang_up()
+    release.set()
+    await phone.settle()
+    assert not phone.deck.chat.followed
+
+
+async def test_early_send_survives_restart_without_a_repeat(phones, phone):  # noqa: F811
+    phone.deck.chat.results.append(asyncio.Event())
+    await early(phone)
+    back = await updated(phones, phone, answers=["Selvä."])
+    await back.quiet(1)
+    assert not back.deck.chat.followed
+
+
+async def test_a_later_correction_goes_with_the_next_words(phone):
+    chat = phone.deck.chat
+    await phone.ask("montako", "Kaksi.")
+    phone.mind.answers.append("Korjaan, niitä on kolme.")
+    phone.talk.post("facts", facts=Facts(("RUNNING: 3",), frozenset({"running"}), {("r", "x")}))
+    await phone.settle()
+    await phone.play()
+    await phone.quiet(2)
+    assert chat.followed == ["Owner: montako\nYou: Kaksi."]
+    assert phone.said[-1] == "Korjaan, niitä on kolme."
+    chat.writes("💡")
+    await phone.play()
+    await phone.quiet(1)
+    await phone.ask("vieläkö", "Joo.")
+    await phone.quiet(1)
+    assert chat.followed[1:] == ["You: Korjaan, niitä on kolme.\nOwner: vieläkö"]
+    await phone.play()
+    await phone.quiet(1)
+    assert len(chat.followed) == 2
+
+
+async def test_a_cut_exchange_goes_before_the_next_request(phone):
+    await phone.ask("miten pelataan", "Nosta kortti.")
+    phone.talk.post("press")
+    await phone.quiet(0.25)
+    await takes(phone)
+    await phone.quiet(2)
+    assert phone.deck.chat.followed == ["Owner: miten pelataan\nYou: Nosta kortti. (cut off)"]
+    assert phone.deck.chat.words == ["korjaa se zoomi"]
+
+
+@pytest.mark.parametrize("blocked", ["lost", "working"])
+async def test_follow_catches_up_without_a_pause(phone, blocked):
+    chat = phone.deck.chat
+    setattr(chat, blocked, True)
+    await phone.quiet(1)
+    await takes(phone, "ota kortti", "Joo.")
+    await phone.quiet(0.5)
+    await takes(phone, "ei vaan noppa", "Ai noppa.")
+    await phone.quiet(0.5)
+    assert not chat.followed
+    setattr(chat, blocked, False)
+    await phone.quiet(1)
+    assert chat.followed == ["Owner: ota kortti\nYou: Joo.\nOwner: ei vaan noppa\nYou: Ai noppa."]
+    assert "discussion idea" in chats.CHECK_PROMPT
+
+
+async def test_refused_follow_waits_and_unknown_is_not_replayed(phones, phone):  # noqa: F811
+    chat = phone.deck.chat
+    chat.results += [("refused", "busy"), ("unknown", "")]
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(0.25)
+    assert len(chat.followed) == 1
+    part = phone.talk.parts[1]
+    for elapsed, count in [(0, 1), (2.79, 1), (2.8, 2), (2.81, 2)]:
+        part.tick(elapsed, calm=True)
+        await phone.settle()
+        assert len(chat.followed) == count
+    back = await updated(phones, phone)
+    await back.quiet(5)
+    assert not back.deck.chat.followed
+
+
+@pytest.mark.parametrize("label", ["💡IDEA", "💡 IDEA", "💡IDEA:", "💡 IDEA:"])
+async def test_follow_invites_an_idea_but_only_plays_it_in_a_pause(phone, label):
+    chat = phone.deck.chat
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(0.25)
+    assert "one fresh idea" in chat.written[-1][1] and "never an order" in chat.written[-1][1]
+    assert "never claim" in DECK.prompt
+    chat.writes("💡")
+    await phone.quiet(2)
+    assert phone.said == ["Joo."]
+    await takes(phone, "jatkan", "Hyvä.")
+    chat.writes(f"{label} Kokeile kahta noppaa.")
+    await phone.quiet(1)
+    assert phone.said == ["Joo.", "Hyvä."]
+    await phone.quiet(2)
+    assert phone.said[-1] == "Kokeile kahta noppaa."
+
+
+@pytest.mark.parametrize("verdict", ["1 outdated", None])
+async def test_an_old_idea_neither_prompts_the_helper_nor_drowns_out_a_result(phone, verdict):
+    chat = phone.deck.chat
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(0.5)
+    chat.writes("💡 IDEA: Kokeile noppaa.")
+    await phone.quiet(0.75)
+    await takes(phone, "entä sää", "Pilvistä.")
+    assert all("Kokeile noppaa" not in note for note in phone.mind.asked[-1].notes)
+    chat.verdicts.append(verdict)
+    chat.writes("🔊 Haku on korjattu.")
+    await phone.quiet(3)
+    assert any("Discussion idea" in check and "entä sää" in check for check in chat.checked)
+    assert phone.said == ["Joo.", "Pilvistä.", "Haku on korjattu."]
+
+
+async def test_a_partial_idea_check_cannot_restore_an_unchecked_work_name(phone):
+    phone.deck.chat.verdicts.append("2 new")
+    phone.deck.chat.writes("💡IDEA Vika on työssä deck#7. Yhdistetäänkö se?")
+    await phone.quiet(2)
+    assert not phone.said
+
+
+async def test_a_follow_still_sending_is_not_replayed_on_restart(phones, phone):  # noqa: F811
+    chat = phone.deck.chat
+    chat.results.append(done := asyncio.Event())
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(0.5)
+    await takes(phone, "jatkan", "Hyvä.")
+    await phone.quiet(1)
+    assert chat.followed == ["Owner: pelaan\nYou: Joo."]
+    back = await updated(phones, phone)
+    done.set()
+    await back.quiet(1)
+    assert back.deck.chat.followed == ["Owner: jatkan\nYou: Hyvä."]
+
+
+@pytest.mark.parametrize("blocked", ["working", "lost", "changed"])
+async def test_early_words_catch_up_during_a_new_answer(phone, blocked):
+    chat = phone.deck.chat
+    history = chat.history
+
+    async def changed():
+        return (await history())._replace(unchanged=lambda: False)
+
+    if blocked == "changed":
+        phone.deck.history = changed
+    else:
+        setattr(chat, blocked, True)
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(1)
+    await phone.ask("jatkan", (gate := asyncio.Event(), "Hyvä."))
+    await phone.quiet(0.5)
+    assert not chat.followed
+    phone.deck.history = history
+    chat.working = chat.lost = False
+    await phone.quiet(1)
+    assert chat.followed == ["Owner: pelaan\nYou: Joo.\nOwner: jatkan"]
+    await play_answer(phone, gate)
+    await phone.quiet(1)
+    assert len(chat.followed) == 1  # accepted, but no reply yet
+    chat.writes("💡")
+    await phone.quiet(1)
+    assert len(chat.followed) == 1
+
+
+async def test_an_identical_exchange_waiting_in_the_queue_is_still_pending(phone):
+    chat = phone.deck.chat
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(1)
+    chat.writes("💡")
+    chat.queue = []
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(1)
+    await takes(phone, "jatkan", "Hyvä.")
+    await phone.quiet(1)
+    assert len(chat.followed) == 2 and len(chat.queue) == 1
+    chat.begins()
+    chat.writes("💡")
+    await phone.quiet(1)
+    assert chat.followed[2:] == ["Owner: jatkan\nYou: Hyvä."]
+
+
+async def test_no_follow_on_a_failed_save(phone, monkeypatch):
+    await takes(phone, "pelaan", "Joo.")
+    monkeypatch.setattr(phone.talk.timeline, "save", lambda: False)
+    await phone.quiet(1)
+    assert not phone.deck.chat.followed
+    assert phone.talk.timeline.of("batch", "refused")
+
+
+async def test_a_timed_out_follow_releases_the_next_exchange(phone, monkeypatch):
+    chat = phone.deck.chat
+    cancelled = asyncio.Event()
+
+    class Hung(asyncio.Event):
+        async def wait(self):
+            try:
+                await super().wait()
+            finally:
+                cancelled.set()
+
+    chat.results.append(Hung())
+    monkeypatch.setattr(chats, "SEND_S", 0.001)
+    await takes(phone, "pelaan", "Joo.")
+    await phone.quiet(1)
+    await asyncio.wait_for(cancelled.wait(), 1)
+    await phone.settle()
+    assert phone.talk.timeline.of("batch", "lost")
+    await takes(phone, "jatkan", "Hyvä.")
+    await phone.quiet(1)
+    assert chat.followed == ["Owner: pelaan\nYou: Joo.", "Owner: jatkan\nYou: Hyvä."]
+
+
+async def test_kitchen_still_waits_for_quiet_to_follow(kitchen):
+    await takes(kitchen, "pelataan", "Joo.")
+    await kitchen.quiet(3.75)
+    assert not kitchen.deck.chat.followed
+    await kitchen.quiet(1)
+    assert kitchen.deck.chat.followed == ["Family: pelataan\nYou: Joo."]
+    assert chats.FOLLOW_KITCHEN in kitchen.deck.chat.written[-1][1]
 
 
 async def test_each_line_goes_once_and_a_refused_batch_goes_again(phone):
@@ -1992,6 +2615,21 @@ async def test_an_answer_goes_over_talk_that_does_not_stop(kitchen):
     await kitchen.quiet(15)
     assert readings(kitchen) == 1 and kitchen.deck.chat.words == ["imuroi olohuone"]
     assert not kitchen.talk.mouth.over
+
+
+async def test_the_same_words_heard_again_hold_no_answer(kitchen):
+    """#7031, A2: wordless noise goes on in the room."""
+    await kitchen_waits(kitchen)
+    await kitchen.quiet(0.5)
+    kitchen.deck.chat.writes("🔊 Imuri lähti.")
+    kitchen.deck.chat.working = False
+    await heard_again(kitchen, "tarkista se nimi", "Joo, tarkistan nimen.\n>> Check the name")
+    await kitchen.play()
+    for _ in range(3):
+        await kitchen.quiet(3.5)
+        await kitchen.sound(0.5, 0.9)
+    assert kitchen.deck.chat.words == ["imuroi olohuone", "tarkista se nimi"]
+    assert readings(kitchen) == 1
 
 
 async def test_an_english_answer_goes_over_talk_in_finnish(kitchen):

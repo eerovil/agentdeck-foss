@@ -51,12 +51,17 @@
   function place(source, transcript) {
     var notes = Array.prototype.slice.call(source.querySelectorAll(':scope > .chat-note'));
     var wanted = {};
+    var replaced = {};
     notes.forEach(function (note) { wanted[note.dataset.noteId] = note; });
-    // A copy whose note was deleted or edited since goes; an edit is placed again.
+    // A copy whose note was deleted or edited since goes; an edit is placed again,
+    // open or folded as the reader had it.
     Array.prototype.slice.call(transcript.querySelectorAll(':scope > .chat-note'))
       .forEach(function (copy) {
         var note = wanted[copy.dataset.noteId];
-        if (!note || note.dataset.noteVersion !== copy.dataset.noteVersion) copy.remove();
+        if (!note || note.dataset.noteVersion !== copy.dataset.noteVersion) {
+          replaced[copy.dataset.noteId] = copy;
+          copy.remove();
+        }
       });
     notes.forEach(function (note) {
       var id = note.dataset.noteId;
@@ -78,6 +83,12 @@
       var copy = note.cloneNode(true);
       copy.classList.add('ev');
       copy.id = 'chat-note-' + id;
+      var old = replaced[id];
+      if (old) {
+        copy.open = old.open;
+        // asked_once.js folds a card only once, so the new copy keeps its mark.
+        if ('askedFolded' in old.dataset) copy.dataset.askedFolded = '';
+      }
       drawDiagrams(copy);
       transcript.insertBefore(copy, after ? after.nextSibling : (rows[0] || null));
     });

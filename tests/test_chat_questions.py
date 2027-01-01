@@ -170,12 +170,16 @@ def test_q8_navigation_observer(page):  # noqa: F811
     assert "retryForm" not in observer and "client_action_id" not in observer
 
 
-def test_q9_two_pages_one_press(page, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("details", ["", "but darker"])
+def test_q9_two_pages_one_press(page, monkeypatch, details):  # noqa: F811
+    """#7027: a choice and its details are one answer."""
     import re
 
     html = show(page, monkeypatch, BOX)
     key = re.search('data-answer-key="([^"]+)', html)[1]
     data = {"key": key, "decision": "accept", "pick:q1": "Red", "press": "1" * 32}
+    data["text:q1"] = f" {details} "
+    given = ["Red", details] if details else ["Red"]
 
     def send(**change):
         return page.ask("POST", f"/sessions/{A}/answers", data=data | change)
@@ -189,13 +193,38 @@ def test_q9_two_pages_one_press(page, monkeypatch):  # noqa: F811
     first = send()
     assert first.status_code == 200, first.text
     assert send().json() == first.json()
+    assert page.pages.door.send_of("answer:" + "1" * 32).asked["answers"] == {"q1": given}
     assert send(press="2" * 32).status_code == 409
     assert send(**{"pick:q1": "No"}).status_code == 409
+    assert send(**{"text:q1": "but lighter"}).status_code == 409
     assert send(press="3" * 32, **{"pick:q1": "No"}).status_code == 422
-    page.state.note_boss_turn.assert_called_once_with(A, "Which colour?: Red")
+    page.state.note_boss_turn.assert_called_once_with(A, "Which colour?: " + ", ".join(given))
     page.state.note_person_message.assert_called_once_with(A)
     page.app.state.assistant.handle_boss_turn.assert_called_once_with(A)
     assert page.app.state.control_db.pending_forms() == ["answer:" + "1" * 32]
+
+
+@pytest.mark.parametrize(
+    ("picks", "text", "change"),
+    [
+        (["Red", "Blue"], "", {}),
+        (["Red", "Blue"], "but darker", {}),
+        (["Red"], "but darker", {"allow_other": False}),
+        (["Green"], "but darker", {}),
+        (["Red"], "/secret example", {}),
+        ([], " ", {}),
+    ],
+)
+def test_a_one_choice_question_refuses(page, monkeypatch, picks, text, change):  # noqa: F811
+    """#7027: details come with one offered pick, and every other check stays."""
+    import re
+
+    options = (InteractionOption("Red"), InteractionOption("Blue"))
+    box = replace(BOX, questions=(replace(CHOICE, options=options, **change),))
+    key = re.search('data-answer-key="([^"]+)', show(page, monkeypatch, box))[1]
+    data = {"key": key, "decision": "accept", "press": "1" * 32, "pick:q1": picks, "text:q1": text}
+    assert page.ask("POST", f"/sessions/{A}/answers", data=data).status_code == 422
+    assert page.pages.door.send_of("answer:" + "1" * 32) is None
 
 
 @pytest.mark.parametrize("epic", [False, True])
@@ -260,6 +289,7 @@ def test_q3_restart_between_two_pages_and_delivery(page, monkeypatch, epic):  # 
             "decision": "accept",
             "press": str(i) * 32,
             "pick:" + q.id: q.options[0].label,
+            "text:" + q.id: "but darker",
         }
         if epic and i == 1:
             data["step"] = list(target)
@@ -276,7 +306,10 @@ def test_q3_restart_between_two_pages_and_delivery(page, monkeypatch, epic):  # 
     assert not questions.settle(db, core.door)
     clear.assert_called_once_with(page.chat, A, set(question_keys(box).values()))
     until(lambda: (folder / "answers").exists())
-    assert len((folder / "answers").read_text().splitlines()) == 1
+    winner = db.form_outcome(page.chat, list(question_keys(box).values()))
+    assert winner == f"Answered: {q.options[0].label}; but darker"
+    (told,) = (folder / "answers").read_text().splitlines()
+    assert f"{q.options[0].label}, but darker" in told
 
 
 @pytest.mark.parametrize("accepted", [False, True])

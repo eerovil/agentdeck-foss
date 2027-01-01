@@ -732,12 +732,21 @@ async def test_words_being_typed_survive_a_new_message(deck, program, controlled
         await follow_once(str(program.socket), db, hold=0)
         left = ("Google Chat", None, "place:" + free, "claude_code:test:helper")
         db.add_draft(free, *left, "Yes, since noon.", "x")
+        written = asyncio.Event()
+
+        async def late(route):
+            await written.wait()
+            await route.continue_()
+
+        # Its stream opens only after the next message has come (#7044).
+        await page.route("**/events/works/place:**", late)
         await page.goto(base + work_href("place:" + free))
         await box.wait_for()
         await box.fill("My half")
         program.say(free, "Liisa Model", "It does")
         await follow_once(str(program.socket), db, hold=0)
         deck.state.app_state.bus.publish(WORK_INPUTS_TOPIC)
+        written.set()
         await page.locator(".wt-own textarea").wait_for()
         await expect(box).to_have_value("My half")
         await expect(box).to_be_focused()

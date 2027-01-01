@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
@@ -57,15 +58,45 @@ def rise(readings: Iterable[float], before: float | None) -> float:
     return total
 
 
-def meter_rises(db, accounts: Iterable[str], at: datetime) -> dict[tuple[str, int], float]:
-    """Each account's rise in each of the last days, by ``(account, day)``; an account whose
+@dataclass(frozen=True)
+class Period:
+    """Whole clock hours, from ``first`` up to and without ``end``, in hours since 1970."""
+
+    first: int
+    end: int
+
+    def day(self, hour: int) -> int:
+        """Which 24 hours an hour is in, counted back from the end."""
+        return (self.end - 1 - hour) // 24
+
+
+def clock(hour: int) -> str:
+    """An hour since 1970 as date fields and links write it, in this host's time."""
+    return f"{datetime.fromtimestamp(hour * 3600):%Y-%m-%dT%H:%M}"
+
+
+def period(when: float, days: int, start: str, end: str) -> Period:
+    """The hours asked for, kept inside the week that was read; the last ``days`` when none are."""
+    last = int(when // 3600) + 1
+    week = last - DAYS * 24
+    try:
+        first, stop = (datetime.fromisoformat(text).timestamp() / 3600 for text in (start, end))
+    except (ValueError, OverflowError, OSError):
+        return Period(last - days * 24, last)
+    first = min(max(int(first), week), last - 1)
+    return Period(first, max(first + 1, min(-int(-stop // 1), last)))
+
+
+def meter_rises(db, accounts: Iterable[str], over: Period) -> dict[tuple[str, int], float]:
+    """Each account's rise in each day of the period, by ``(account, day)``; an account whose
     meter was never read is absent."""
     found = {}
+    start, end = (datetime.fromtimestamp(h * 3600, UTC) for h in (over.first, over.end))
     for account in accounts:
-        start = at - timedelta(days=DAYS)
         days: dict[int, list[float]] = defaultdict(list)
-        for when, value in db.week_usage_since(account, start, at):
-            days[min(DAYS - 1, (at - when) // timedelta(days=1))].append(value)
+        for when, value in db.week_usage_since(account, start, end):
+            if (hour := int(when.timestamp() // 3600)) < over.end:
+                days[over.day(hour)].append(value)
         last = db.week_usage_before(account, start)
         for day in sorted(days, reverse=True):
             found[account, day] = rise(days[day], last)
@@ -73,19 +104,23 @@ def meter_rises(db, accounts: Iterable[str], at: datetime) -> dict[tuple[str, in
     return found
 
 
-def scaled(rows: Sequence[Split], rises: Mapping[tuple[str, int], float]) -> list[Split]:
-    """The rows in % of one account's week: together they are what the meters rose."""
+def scaled(
+    rows: Iterable[Split], rises: Mapping[tuple[str, int], float], over: Period
+) -> list[Split]:
+    """The period's rows in % of one account's week: together they are what the meters rose."""
+    rows = [row for row in rows if over.first <= row.hour < over.end]
     sums = Counter()
     for row in rows:
-        sums[row.account, row.day] += sum(row.parts)
+        sums[row.account, over.day(row.hour)] += sum(row.parts)
     found = [
-        Split(account, day, "other", NO_CHAT, "", (value, 0.0, 0.0))
+        Split(account, over.first, "other", NO_CHAT, "", (value, 0.0, 0.0))
         for (account, day), value in rises.items()
         if value and not sums[account, day]
     ]
     for row in rows:
-        if total := sums[row.account, row.day]:
-            scale = rises.get((row.account, row.day), 0.0) / total
+        day = over.day(row.hour)
+        if total := sums[row.account, day]:
+            scale = rises.get((row.account, day), 0.0) / total
             found.append(replace(row, parts=tuple(part * scale for part in row.parts)))
     return found
 
@@ -139,14 +174,18 @@ def boxes(shares: Sequence[float], top: float, height: float) -> list[tuple[floa
     return out
 
 
-def figures(rows: Sequence[Split], epics: Mapping[str, str], days: int, project: str) -> dict:
-    """Everything the page shows, in % of the use shown."""
+def biggest(rows: Iterable[Split]) -> list[str]:
+    """The projects with a colour of their own."""
     by_project = Counter()
     for row in rows:
         by_project[row.project] += sum(row.parts)
-    # Named from the whole week, so a colour stays with its project whatever is chosen.
-    named = [name for name, _ in by_project.most_common(NAMED_PROJECTS)]
-    period = [row for row in rows if row.day < days]
+    return [name for name, _ in by_project.most_common(NAMED_PROJECTS)]
+
+
+def figures(
+    period: Sequence[Split], epics: Mapping[str, str], named: list[str], project: str
+) -> dict:
+    """Everything the page shows, in % of the use shown."""
     shown = [row for row in period if not project or row.project == project]
     everything = sum(sum(row.parts) for row in period)
     used = sum(sum(row.parts) for row in shown)
@@ -204,41 +243,52 @@ def figures(rows: Sequence[Split], epics: Mapping[str, str], days: int, project:
     }
 
 
-def _figures(request: Request, when: float, rows: list[Split], days: int, project: str) -> dict:
+def _figures(request: Request, when: float, rows: list[Split], over: Period, project: str) -> dict:
     """Reads the database and the issue cache: call it in a worker thread."""
     app = request.app
     accounts = [account.key for account in get_accounts(request)]
-    at = datetime.fromtimestamp(when, UTC)
-    rises = meter_rises(app.state.control_db, accounts, at)
-    titles, epics = titles_and_epics(app.state.issues, {row.work for row in rows if row.work})
+    week = period(when, DAYS, "", "")
+    rises = meter_rises(app.state.control_db, accounts, week)
+    # Named from the whole week, so a colour stays with its project whatever is chosen.
+    named = biggest(scaled(rows, rises, week))
     metered = {account for account, _ in rises}
-    unmetered = {row.account.split(":")[1] for row in rows if row.account not in metered}
+    if over != week:
+        rises = meter_rises(app.state.control_db, accounts, over)
+    titles, epics = titles_and_epics(app.state.issues, {row.work for row in rows if row.work})
     return {
-        "d": figures(scaled(rows, rises), epics, days, project),
+        "d": figures(scaled(rows, rises, over), epics, named, project),
         "titles": titles,
-        "at": at.astimezone(),
-        "even": len(metered) * 100 * days / DAYS,
-        "left_out": sorted(unmetered),
+        "at": datetime.fromtimestamp(when, UTC).astimezone(),
+        "even": len(metered) * 100 * (over.end - over.first) / (DAYS * 24),
+        "left_out": sorted({r.account.split(":")[1] for r in rows if r.account not in metered}),
     }
 
 
-async def _page(request: Request, template: str, days: int, project: str, reading, **more):
-    days = 1 if days == 1 else DAYS
-    found = await asyncio.to_thread(_figures, request, *reading, days, project) if reading else {}
-    context = {"days": days, "project": project, "kinds": KINDS, **found, **more}
-    return get_templates(request).TemplateResponse(request, template, context)
+async def _page(request: Request, template: str, reading, **more):
+    asked = request.query_params
+    days, project = 1 if asked.get("days") == "1" else DAYS, asked.get("project", "")
+    when = reading[0] if reading else time.time()
+    over = period(when, days, asked.get("from", ""), asked.get("to", ""))
+    chosen = over != period(when, days, "", "")
+    found = await asyncio.to_thread(_figures, request, *reading, over, project) if reading else {}
+    context = {
+        "days": 0 if chosen else days,
+        "over": over,
+        "clock": clock,
+        "asks": f"from={clock(over.first)}&to={clock(over.end)}" if chosen else f"days={days}",
+        "project": project,
+        "kinds": KINDS,
+    }
+    return get_templates(request).TemplateResponse(request, template, context | found | more)
 
 
 @router.get("/usage", response_class=HTMLResponse)
-async def usage(request: Request, days: int = DAYS, project: str = "") -> HTMLResponse:
+async def usage(request: Request) -> HTMLResponse:
     """At once: with the figures when they are at hand, else it asks for them itself."""
-    reading = request.app.state.usage_split.kept()
-    return await _page(request, "usage.html", days, project, reading)
+    return await _page(request, "usage.html", request.app.state.usage_split.kept())
 
 
 @router.get("/partials/usage", response_class=HTMLResponse)
-async def usage_figures(request: Request, days: int = DAYS, project: str = "") -> HTMLResponse:
+async def usage_figures(request: Request) -> HTMLResponse:
     reading = await request.app.state.usage_split.read()
-    return await _page(
-        request, "partials/usage_figures.html", days, project, reading, failed=reading is None
-    )
+    return await _page(request, "partials/usage_figures.html", reading, failed=reading is None)

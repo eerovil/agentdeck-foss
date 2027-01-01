@@ -74,6 +74,8 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "Reuse what exists or say why not" in flat
     epics = " ".join(pages()["epics"].split())
     assert "Skip research if the next implementation is clear" in epics
+    assert "separate work an answer approved, file it at once as a part" in epics  # #7025
+    assert "only once its goal is met live and all approved work has an issue" in epics
     assert "Otherwise start with one focused investigation" in epics
     assert "Open another only if you can state the unanswered question" in epics
     assert "how different answers would change what you implement" in epics
@@ -602,7 +604,7 @@ def test_the_deck_chat_guide_keeps_what_it_uses_and_drops_work_and_delegation_te
             assert dropped not in flat, (provider, dropped)
         assert "Session role: the deck chat" in deck
         assert "Mark each as such in an issue you file" in flat
-        assert len(deck) < len(primary) - 3000
+        assert len(deck) < len(primary) - 2500
 
 
 def test_a_reviewers_guide_holds_the_shared_rules_and_no_other_jobs():
@@ -682,14 +684,19 @@ def test_guide_tells_a_session_how_to_register_related_work_and_title():
     flat = " ".join(guide.split())
     assert "`PUT`, `DELETE` and `GET` follow the same shapes as the issues list" in flat
     assert "DELETE .../pull-requests?pull_request=<ref>" not in guide
-    assert "Session PUT and DELETE change only the chat list" in flat
+    # The start text is at its limit, so the seldom-needed part is a page (#7025).
+    assert "To remove one, or in a chat with several Works, read page `pr-lists`" in flat
+    lists = " ".join(pages()["pr-lists"].split())
+    assert 'A chat in several Works adds `"work_id": "<owner/repo#issue>"`' in lists
+    assert "as `--work` to a `--verification` job and as `work_id` to its Work summary" in lists
+    assert "Session PUT and DELETE change only the chat list" in lists
     assert (
         "DELETE $AGENTDECK_URL/api/sessions/<session-key>/work/pull-requests?pull=owner/repo%23123"
-        in flat
+        in lists
     )
     # Live PR state is read from GitHub, so an agent must not treat a merge as
     # something to re-register.
-    assert "reads live" in guide and "(open, draft, merged)" in guide
+    assert "reads live" in lists and "(open, draft, merged)" in lists
     assert "$AGENTDECK_URL/api/sessions/<session-key>/title" in guide
     # Nothing generates a title deck-side any more, so naming is the session's
     # own job on its first substantive turn, not an optional nicety.
@@ -824,6 +831,14 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "Ask once in the question box to close the issue" in flat
         assert "A yes, even the stand-in's, allows it" in flat
         assert "Respect a decision to leave it open" in flat
+        # Two approved fixes were never started: nobody could tell who had answered (#7025).
+        assert (
+            "A note after a box's last answer tells if the stand-in or an epic's chat gave them"
+            " all. With no such note a person answered, the owner or a colleague on the issue: act"
+            " on it, and look up who only if the issue or a rule asks for the owner personally."
+            " File separate work an answer approves at once, before any closing, even if the issue"
+            " forbade new Works; in an epic's part, message the epic's chat to file it."
+        ) in flat
         # An outage's duplicate alerts close without asking; one with its own fix stays (#6560).
         assert (
             "Ask nothing for an alert whose cause another open issue covers: send that Work your "

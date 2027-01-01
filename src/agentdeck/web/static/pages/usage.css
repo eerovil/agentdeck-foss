@@ -27,3 +27,20 @@
   font-size: 12px; line-height: 1.25; text-decoration: none; }
 .up-map a { border-top: 3px solid var(--c); background: color-mix(in srgb, var(--c) 30%, var(--panel)); }
 .up-map b { display: block; font-size: 13px; }
+/* The period, picked on the top bar's chart. */
+.up-said { margin: 12px 0 4px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.up-pick { position: relative; cursor: crosshair; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.up-pick svg { overflow: hidden; pointer-events: none; }
+.up-pick i { position: absolute; top: -4px; bottom: -4px; background: var(--bg); opacity: .72; pointer-events: none; }
+.up-pick i:first-of-type { left: 0; } .up-pick i:last-of-type { right: 0; }
+.up-pick b { position: absolute; top: -4px; bottom: -4px; width: 28px; margin-left: -14px; cursor: ew-resize; }
+.up-pick b::before { content: ""; position: absolute; top: 0; bottom: 0; left: 13px; width: 2px; background: var(--up-1); }
+.up-pick b::after { content: ""; position: absolute; top: 50%; left: 8px; width: 12px; height: 26px; margin-top: -13px;
+  border-radius: 6px; background: var(--up-1); }
+.up-zoom { margin-top: 12px; }
+.up-zoom svg { height: 110px; }
+.up-hint { margin: 6px 0; font-size: 13px; }
+.up-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 8px 16px; }
+.up-fields label { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+.up-fields input { flex: 1; min-width: 0; }
+.up-old { opacity: .45; }

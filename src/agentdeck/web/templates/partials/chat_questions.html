@@ -29,7 +29,7 @@
       <span><strong>{{ opt.label }} <em data-suggestion{% if pick and pick.option == opt.label %} class="question-advice-mark">epic's pick{% else %}>{% endif %}</em></strong>{% if opt.description %}<small>{{ opt.description }}</small>{% endif %}</span></label>
     {% endfor %}
     {% if q.allow_other or not q.options %}
-    <input class="interaction-other" type="{{ 'password' if q.secret else 'text' }}" name="text:{{ q.id }}" autocomplete="{{ 'new-password' if q.secret else 'off' }}" placeholder="Type your answer…" aria-label="{{ q.header }}">
+    <input class="interaction-other" type="{{ 'password' if q.secret else 'text' }}" name="text:{{ q.id }}" autocomplete="{{ 'new-password' if q.secret else 'off' }}" placeholder="{{ 'Add details or type your own answer…' if q.options else 'Type your answer…' }}" aria-label="{{ q.header }}">
     {% endif %}
   </fieldset>
   {% endfor %}

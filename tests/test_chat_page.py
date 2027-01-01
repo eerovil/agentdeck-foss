@@ -22,6 +22,8 @@ from agentdeck.config import AccountConfig
 from agentdeck.core.records import TAKEN
 from agentdeck.db import Db
 from agentdeck.providers import PROVIDERS
+from agentdeck.providers._tailcache import TranscriptTailCache
+from agentdeck.providers.claude_code.transcripts import fork_ref, read_events
 from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
 from agentdeck.saving import NotSaved, Saver, Statement, Step
 from agentdeck.web.chat import watch as watch_module
@@ -29,6 +31,9 @@ from agentdeck.web.chat.story import FORM, Senders
 
 A, B = "claude_code:test:s-c1", "claude_code:test:s-c2"
 CODEX_CHAT = "01a27a6e-ac84-7b01-957c-e29bf6cffc9b"
+
+
+COMPACTION = {"type": "system", "subtype": "compact_boundary", "isSidechain": False}
 
 
 def line(text: str, role: str = "assistant", **also) -> dict:
@@ -204,6 +209,17 @@ def test_r2_an_old_link_or_choice_opens_the_chat(page, asked):
     answer = page.ask("GET", f"/sessions/{A}{asked}", headers=old)
     assert answer.status_code == 200 and "set-cookie" not in answer.headers
     assert "chat-page" in answer.text and "/static/chat/page.js" in answer.text
+
+
+def test_what_the_person_writes_carries_the_decks_waiting_notes(page):
+    """#7035: an epic's chat reads that a part was answered before the owner's next words."""
+    page.app.state.pending_events.add(page.chat, "epic-answer:x", "It was answered.")
+    for _ in range(2):  # the second is the browser's repeat of the same press
+        assert page.post("note-press-00001", "What next?").status_code == 200
+    assert page.post("note-press-00002", "And then?").status_code == 200
+    first, second = (page.deck.door.send_of(f"note-press-0000{n}") for n in (1, 2))
+    assert (first.text, first.notes) == ("What next?", ["It was answered."])
+    assert (second.text, second.notes) == ("And then?", [])
 
 
 def test_p1_a_chat_that_came_back_reads_in_the_order_it_happened(page):
@@ -803,9 +819,12 @@ def test_w7_continue_from_returning_account_uses_newest_leg(page):
             },
         )
 
+    # #7035: it is the same chat, so it carries the deck's waiting notes.
+    page.app.state.pending_events.add(page.chat, "epic-answer:x", "It was answered.")
     for _ in range(2):
         assert ask(id).status_code == 200
         row = page.deck.door.send_of(id)
+        assert row.notes == ["It was answered."]
         assert row.kind == "start" and row.chat == page.chat
         assert row.asked["session_token"] == id and "first words" in row.text
         assert page.pages.chats.start(id).source == B
@@ -824,6 +843,9 @@ def test_w7_continue_from_returning_account_uses_newest_leg(page):
     assert action(page, id, "close").json()["state"] == "cancelled"
     assert page.pages.chats.start(id) is None
     assert page.run(pressed()) == (False, "/"), "nothing to wait for"
+    assert ask("c" * 32).status_code == 200
+    notes = page.deck.door.send_of("c" * 32).notes
+    assert notes == ["It was answered."], "the closed start gave them back"
 
 
 @pytest.mark.parametrize("deck_chat", [False, True])
@@ -864,11 +886,94 @@ def test_w7_continue_starts_as_todays_page_does(page, monkeypatch, tmp_path, dec
     assert (page.chat in page.state.person_words) is deck_chat
 
 
+def test_w7_history_shortened_before_send(page, monkeypatch):
+    monkeypatch.setattr(PROVIDERS["claude_code"], "fork_refusal", lambda *_: None)
+    page.write(line("done"), line("next", "user"))
+    link = f"/sessions/{A}?writing=cut&line=2"
+    assert "New Work from reply 2" in page.ask("GET", link).text
+
+    def submit(send):
+        return page.ask(
+            "POST",
+            f"/sessions/{A}/messages",
+            json=dict(
+                id=send, text="hello", chat=page.chat, action="cut", source=A, line=2, cut="u-done"
+            ),
+        )
+
+    accepted = "a" * 32
+    assert submit(accepted).status_code == 200
+    page.write(COMPACTION)
+    assert submit(accepted).status_code == 200
+    assert len(page.pages.chats.chat(page.chat).starts) == 1
+    send = "c" * 32
+    response = submit(send)
+    assert response.status_code == 422
+    assert "history was shortened" in response.text
+    assert page.deck.door.send_of(send) is None
+    assert page.pages.chats.start(send) is None
+
+
+def test_w7_marker_during_cold_read_and_failed_append(page, monkeypatch):
+    def append_after_read(path, **cursor):
+        read = read_events(path, **cursor)
+        if not cursor:
+            page.write(COMPACTION)
+        return read
+
+    cache = TranscriptTailCache(append_after_read, 4)
+    path = page.log()
+    assert cache.read_tail(path).total_events == 1
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("read failed")
+
+        patch.setattr(type(path), "open", fail)
+        with pytest.raises(OSError):
+            cache.read_tail(path)
+    assert cache.read_tail(path).fork_after == 2
+
+
+def test_w7_concurrent_reads_count_one_append_once(page):
+    def overlap(path, **cursor):
+        read = read_events(path, **cursor)
+        if cursor:
+            cache.read_events = read_events
+            assert cache.read_tail(path).total_events == 2
+        return read
+
+    cache = TranscriptTailCache(overlap, 4)
+    path = page.log()
+    assert cache.read_tail(path).total_events == 1
+    page.write(line("done"), COMPACTION)
+    assert cache.read_tail(path).total_events == 2
+    assert cache.read_tail(path).fork_after == 3
+
+
+def test_w7_only_complete_main_compaction_limits_forks(page):
+    cache = TranscriptTailCache(read_events, 4)
+    path = page.log()
+    page.write(line("finished"), line("next", "user"))
+
+    with path.open("a") as log:
+        log.write(json.dumps(COMPACTION))
+    assert fork_ref(path, 2) == "u-finished"
+    assert cache.read_tail(path).fork_after == 0
+    with path.open("a") as log:
+        log.write("\n")
+    assert cache.read_tail(path).fork_after == 4
+    assert fork_ref(path, 2) is None
+    page.write(COMPACTION | {"isSidechain": True}, line("<local-command-stdout>x", "user"))
+    assert cache.read_tail(path).fork_after == 4
+    assert fork_ref(path, 2) is None
+
+
 @pytest.mark.parametrize("kind", ["side", "cut"])
 def test_w7_one_fork_from_the_displayed_reply(page, monkeypatch, kind):
     provider = PROVIDERS["claude_code"]
     monkeypatch.setattr(provider, "fork_refusal", lambda *args: None)
-    monkeypatch.setattr(provider, "fork_ref", lambda *args: "finished")
+    monkeypatch.setattr(provider, "fork_choice", lambda *args: ("finished", None))
     monkeypatch.setattr(provider, "newest_fork", lambda *args: (5, "finished"))
     id = "c" * 32
 
@@ -887,9 +992,11 @@ def test_w7_one_fork_from_the_displayed_reply(page, monkeypatch, kind):
             },
         )
 
+    page.app.state.pending_events.add(page.chat, "epic-answer:x", "It was answered.")
     assert ask(id).status_code == 200
     row = page.deck.door.send_of(id)
     assert row.kind == "start" and row.chat != page.chat
+    assert row.notes == [], "another chat: the notes wait for this one's next message"
     assert row.asked["fork"] == ["s-c1", "finished"]
     assert row.asked["delegated"] is False
     assert page.pages.chats.start(id).handed_over
@@ -925,6 +1032,9 @@ def test_w7_one_fork_from_the_displayed_reply(page, monkeypatch, kind):
         assert starts.context(request, page.pages, talk) == ("", None)
     assert ask(id).status_code == 200
     assert len(page.pages.chats.chat(page.chat).starts) == 1
+    if kind == "cut":
+        assert ask("d" * 32).status_code == 200
+        assert page.deck.door.send_of("d" * 32).chat != row.chat
 
 
 def test_w7_close_interrupted_claim_without_dispatch(page):

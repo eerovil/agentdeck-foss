@@ -738,6 +738,9 @@ class _ClaudeLineParser(LineParser):
     def event_from_line(self, seq: int, obj: dict) -> TranscriptEvent | None:
         return _event_from_line(seq, obj)
 
+    def discards_history(self, obj: dict) -> bool:
+        return not obj.get("isSidechain") and _is_compaction(obj)
+
     def is_turn_boundary(self, obj: dict) -> bool:
         # A completed /compact (or other slash command) closes the turn: the
         # agent is idle afterwards, so the open-turn probe must reset here and a
@@ -1607,6 +1610,10 @@ def fork_copy_end(path: Path, cut: str) -> int:
 
 
 def fork_ref(path: Path, seq: int, *, turn_finished: bool = True) -> str | None:
+    return fork_choice(path, seq, turn_finished=turn_finished)[0]
+
+
+def fork_choice(path: Path, seq: int, *, turn_finished: bool) -> tuple[str | None, str | None]:
     """The uuid ``--resume-session-at`` cuts at, when line ``seq`` ends a finished turn.
 
     A side chat copies the history up to and including that line (#2485). It must be
@@ -1617,28 +1624,22 @@ def fork_ref(path: Path, seq: int, *, turn_finished: bool = True) -> str | None:
     after it.
     """
     try:
-        lines = path.read_bytes().splitlines()
+        lines = path.read_bytes().split(b"\n")[:-1]
     except OSError:
-        return None
+        return None, None
     if not 1 <= seq <= len(lines):
-        return None
+        return None, None
     try:
         chosen = json.loads(lines[seq - 1])
     except ValueError:
-        return None
+        return None, None
     if not isinstance(chosen, dict) or chosen.get("type") != "assistant":
-        return None
-    if chosen.get("isSidechain") or chosen.get("isApiErrorMessage"):
-        return None
-    uuid = chosen.get("uuid")
-    message = chosen.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    has_text = isinstance(content, list) and any(
-        isinstance(block, dict) and block.get("type") == "text" and block.get("text")
-        for block in content
-    )
-    if not isinstance(uuid, str) or not uuid or not has_text:
-        return None
+        return None, None
+    if chosen.get("isSidechain") or not _reply_with_text(chosen):
+        return None, None
+    uuid = chosen["uuid"]
+    if not isinstance(uuid, str):
+        return None, None
     answer: str | None = None
     decided = False
     for raw in lines[seq:]:
@@ -1651,11 +1652,11 @@ def fork_ref(path: Path, seq: int, *, turn_finished: bool = True) -> str | None:
         if _is_compaction(obj):
             # A resumed chat starts at its newest compaction; Claude cannot find a cut
             # before it (#4199).
-            return None
+            return None, "Chat history was shortened. Choose a newer reply with ＋ to start a Work."
         if decided:
             continue
         if obj.get("type") == "assistant":
             answer, decided = None, True
         elif _prompt_line(obj):
             answer, decided = uuid, True
-    return answer if decided else (uuid if turn_finished else None)
+    return (answer if decided else (uuid if turn_finished else None)), None

@@ -7,8 +7,10 @@ import asyncio
 import os
 import re
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import Request
 from message_program import made_up
 from test_work_drafts import (  # noqa: F401
     THREAD,
@@ -22,6 +24,8 @@ from test_work_drafts import (  # noqa: F401
 from test_work_threads import ISSUE, OWNER, PRESS
 from test_work_ui import WORK, _client
 
+from agentdeck.web import routes_messages, routes_sse
+from agentdeck.web.routes_works import chat_work_events
 from agentdeck.work import WorkRef
 from agentdeck.work_overview import work_href
 from agentdeck.work_threads import PLACE, follow_once
@@ -284,3 +288,60 @@ async def test_the_tab_in_a_browser(deck, program, width):  # noqa: F811
         assert faults == []
         await browser.close()
     await asyncio.sleep(0)
+
+
+def _asks(app, query: str = "", turns: int = 1):
+    """A browser's request for a stream, gone after ``turns`` looks."""
+    request = Request({"type": "http", "app": app, "query_string": query.encode(), "headers": []})
+    request.is_disconnected = AsyncMock(side_effect=[False] * turns + [True])
+    return request
+
+
+@pytest.mark.parametrize("beside_chat", [False, True])
+@pytest.mark.parametrize(
+    "case", ["came_before_the_stream", "nothing_came", "came_after", "names_no_state"]
+)
+async def test_a_page_hears_of_a_message_since_it_was_drawn(
+    deck,  # noqa: F811
+    program,  # noqa: F811
+    monkeypatch,
+    beside_chat,
+    case,
+):
+    """Also one from before its stream opened, or while its tab was hidden (#7044)."""
+    monkeypatch.setattr(routes_messages, "HEARTBEAT_S", 0.01)
+    db, id = deck.state.db, PLACE + LUNCH
+    program.place(LUNCH, "Shop team")
+
+    async def comes():
+        program.say(LUNCH, "Liisa Model", "Lunch at 11:30?")
+        await follow_once(str(program.socket), db, hold=0)
+        deck.state.app_state.bus.publish("work_inputs")
+
+    page = _client(deck).get(work_href(id)).text
+    sig = re.search(rf'sse-connect="/events{re.escape(work_href(id))}\?sig=(\w+)"', page)[1]
+    if case == "came_before_the_stream":
+        await comes()
+    elif case == "names_no_state":
+        sig = ""
+    request = _asks(deck, turns=3)
+    if beside_chat:
+        stream = chat_work_events(request, id, sig)
+    else:
+        stream = (await routes_messages.ticketless_stream(request, LUNCH, sig=sig)).body_iterator
+    told = [await anext(stream)]
+    if case == "came_after":
+        assert told == [": ping\n\n"]
+        await comes()
+    told += [event async for event in stream]
+    assert sum("event: work-people" in one for one in told) == (case != "nothing_came")
+
+
+@pytest.mark.parametrize("set_up", [True, False])
+async def test_the_front_page_hears_where_the_messages_are_on_connect(deck, set_up):  # noqa: F811
+    """What came while the tab was hidden shows when it is opened again (#7044)."""
+    if not set_up:
+        deck.state.config.messages.socket = ""
+    stream = routes_sse._stream(_asks(deck, "view=works-chats", turns=0))
+    told = [event async for event in stream]
+    assert sum(one.startswith("event: front-messages") for one in told) == set_up

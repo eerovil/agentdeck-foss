@@ -18,10 +18,11 @@ from fastapi import FastAPI
 from fastapi.templating import Jinja2Templates
 from fastapi.testclient import TestClient
 
-from agentdeck import chat_notes
+from agentdeck import chat_notes, work_questions
 from agentdeck.chat_notes import BACKFILL_MARKER, CONSUMER, ChatNotesService
 from agentdeck.db import Db
 from agentdeck.github_webhook_log import Repository, WebhookLog
+from agentdeck.models import InteractionOption, InteractionQuestion, PendingInteraction
 from agentdeck.web import render
 from agentdeck.web.routes_chat_notes import router
 from agentdeck.webhook_tailer import WebhookTailer
@@ -320,6 +321,37 @@ def test_the_card_shows_githubs_rendering_with_images_through_the_deck(root, sto
     )
     assert "&lt;b&gt;raw&lt;/b&gt;" in render.render_chat_notes(templates, store, "chat-1")
     assert render.render_chat_notes(templates, store, "chat-2") == ""
+
+
+def test_the_chat_folds_a_long_comment_and_leaves_out_question_copies(root, store, service):
+    box = PendingInteraction(
+        "b1",
+        "question",
+        "sid",
+        None,
+        "Pick",
+        questions=(InteractionQuestion("q", "Go", "Build it?", (InteractionOption("Yes"),)),),
+    )
+    asked = work_questions.render(box)
+    bodies = {
+        501: "x" * 600,
+        502: "## **The plan** <now>\n" + "x" * 600,
+        503: asked,
+        504: work_questions.closed(asked, "b1"),
+        505: "**Closed**\n" + asked.partition("\n")[2],  # as closed before #7048
+    }
+    for number, body in bodies.items():
+        deliver(root, comment_body(number, body=body))
+    apply_stream(root, service)
+    templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
+    render.register_filters(templates)
+
+    html = render.render_chat_notes(templates, store, "chat-1")
+
+    short, long = html.split("<details")[1:]
+    assert 'data-note-id="501"' in short and " open>" in short.partition("<summary>")[0]
+    assert 'data-note-id="502"' in long and " open>" not in long.partition("<summary>")[0]
+    assert "· The plan &lt;now&gt;</span>" in long and "<p>Rendered 502</p>" in long
 
 
 def test_the_image_route_serves_only_an_image_a_note_shows(

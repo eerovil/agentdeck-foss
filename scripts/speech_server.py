@@ -1131,7 +1131,8 @@ class Speech:
             log.warning("Whisper wrote another language; Parakeet hears this phrase")
             return self.transcribe_parakeet(data, previous, only or heard["language"])
         # A wake check with a hint keeps Whisper's words: only Whisper was told the word to expect.
-        # One without (the detector was unsure) gets a second opinion like any short phrase.
+        # One without (the detector was unsure, or Whisper was with one, #7033) gets a second
+        # opinion like any short phrase.
         short = heard.get("speech_s", 0.0) < SECOND_OPINION_S
         if only == "fi" and heard["text"] and short and not hint:
             return self.second_opinion(heard, data, previous)
@@ -1275,6 +1276,7 @@ class Speech:
             kept = []
             parts = []
             retries = []
+            logprobs = []
             for segment in segments:
                 # The words and Whisper's doubt, so a phantom that got through
                 # can be told apart from speech afterwards (#3439).
@@ -1289,6 +1291,7 @@ class Speech:
                 )
                 if not phantom:
                     kept.append(segment.text.strip())
+                    logprobs.append(segment.avg_logprob)
                     # Cut at the limit, it is a loop or noise, whatever Whisper's doubt.
                     capped = limit is not None and self.whisper.wrote >= limit
                     if capped:
@@ -1309,6 +1312,7 @@ class Speech:
             "seconds": round(time.monotonic() - started, 2),
             "speech_s": round(len(speech) / SAMPLE_RATE, 2),
             "segments": parts,
+            "logprob": min(logprobs, default=None),
             "engine": "whisper",
             # Every kept segment heard only on a retry: ``recognize`` reads and removes it.
             "retried": bool(retries) and all(retries),

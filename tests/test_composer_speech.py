@@ -318,6 +318,7 @@ def _speech_server(socket_path):
         previous = []
         hints = []
         owners = []
+        logprob = -0.2
 
         def transcribe(self, data, previous="", only="", hint="", owner=False, mic=""):
             self.hints.append(hint)
@@ -327,6 +328,8 @@ def _speech_server(socket_path):
             self.previous.append(previous + only.upper())
             # Audio ending in ``A`` says "Alexa" (#4372).
             text = "Alexa, uuni pois." if data.endswith(b"A") else "hei maailma"
+            if data.endswith(b"G") and hint:  # its name, written only because it is expected
+                text = "Alexa."
             # Let go of by its voice it has a score, by its loudness alone none (#5628).
             other = {"text": "joo", "score": 0.1 if data.endswith(b"A") else None}
             whisper = "hei maa ilma"
@@ -335,6 +338,7 @@ def _speech_server(socket_path):
             return {"text": text, "dropped_voice": [other],
                     "language": "fi", "seconds": 0.1, "snr_db": 21.5,
                     "engine": "whisper", "speech_s": 0.84, "whisper": whisper,
+                    "logprob": self.logprob,
                     "segments": [{"text": "hei", "unsure": False},
                                  {"text": "maailma", "unsure": True}, "x", {"text": 3}]}
 
@@ -391,7 +395,7 @@ def _wake_server(socket_path):
         def wake(self, data, threshold, word="jarvis"):
             self.thresholds.append(threshold)
             self.words.append(word)
-            woken = data.rstrip(b"T").endswith((b"J", b"A", b"L"))
+            woken = data.rstrip(b"T").endswith((b"J", b"A", b"L", b"G"))
             return {"woken": woken, "score": 0.9 if woken else 0.05,
                     "speech_after": data.endswith(b"AA")}
 
@@ -506,6 +510,29 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
             assert server.speech.hints[-2:] == ["", ""]
             assert await woke("alexa", b"RIFF..L", 0.5) == (True, False)
             speech.wake_thresholds = {"alexa": 0.9}
+            # Told the name and barely sure of it, recognition is asked again untold (#7033);
+            # surer, or from a service that does not say how sure, one look is enough.
+            for logprob, sound, wakes, asked in (
+                (-0.99, b"RIFF..G", False, ["Alexa", ""]),
+                (-0.99, b"RIFF..AA", True, ["Alexa", ""]),
+                (-0.99, b"RIFF..J", False, ["Alexa"]),
+                (-0.9, b"RIFF..G", True, ["Alexa"]),
+                (None, b"RIFF..G", True, ["Alexa"]),
+            ):
+                server.speech.logprob = logprob
+                server.speech.hints.clear()
+                assert await woke("alexa", sound, 0.5) == (wakes, sound.endswith(b"AA"))
+                assert server.speech.hints == asked
+            # The second look fails: the name was not heard.
+            server.speech.logprob = -0.99
+            once = [routes_speech._forward] * 2 + [
+                mock.AsyncMock(side_effect=routes_speech.HTTPException(503))
+            ]
+            with mock.patch.object(
+                routes_speech, "_forward", lambda *args, **kw: once.pop(0)(*args, **kw)
+            ):
+                assert await woke("alexa", b"RIFF..AA", 0.5) == (False, False)
+            assert once == []
             # The check's 1 s bound, widened: a loaded test host can stall the fake service.
             with mock.patch.object(routes_speech, "WAKE_SPEECH_TIMEOUT_S", THREAD_WAIT_S):
                 assert await woke("jarvis", b"RIFF..J") == (False, False)
@@ -716,6 +743,7 @@ def test_the_speech_service_hears_and_reads_with_its_models(tmp_path):
             [{"text": "Tee issue.", "unsure": False},
              {"text": "Igu su aseto sorriva.", "unsure": True}],
         )
+        assert doubted["logprob"] == -0.73  # its least sure part, for the wake check (#7033)
         # Forced to Finnish, Whisper still wrote Icelandic; Parakeet hears it (#3925).
         heard_segments = [said(" Njóti, þetta var svona.", -0.91)]
         with mock.patch.object(module, "SHORT_SPEECH_S", 0.0):

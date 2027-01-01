@@ -201,6 +201,26 @@ class CoreMessages(InjectionService):
         status = self.status(session_key)
         return status is not None and status.sending
 
+    def waiting_notes(self, session_key: str, send_id: str, text: str, files) -> list[str]:
+        """The notes this send carries, with those of the chat's unsent messages."""
+        for refused in self.door.refused_with_notes(self._chat_of(session_key)):
+            self.release_notes(refused)
+        return self.claim_notes(session_key, send_id, text, files)
+
+    def put(self, session_key: str, send_id: str, text: str, *, images=(), files=(), question=None):
+        """Save a message with the chat's waiting notes in front of it. Blocks."""
+        chat_id = self._chat_of(session_key)
+        notes = self.waiting_notes(session_key, send_id, text, files)
+        try:
+            return self.door.send(
+                send_id, chat=chat_id, sender="person", text=text, images=images, files=files,
+                notes=notes, question=question,
+            )  # fmt: skip
+        except Refused:
+            if self.door.send_of(send_id) is None:
+                self.release_notes(send_id)
+            raise
+
     async def start(
         self, account, session, provider, message, images=None, *, files=None, effort=None,
         client_action_id=None, **also,
@@ -222,23 +242,10 @@ class CoreMessages(InjectionService):
             if not changed.accepted:
                 return changed
         send_id = client_action_id or uuid.uuid4().hex
-
-        def save() -> None:
-            for refused in self.door.refused_with_notes(chat_id):
-                self.release_notes(refused)
-            notes = self.claim_notes(session.key, send_id, message, files or [])
-            try:
-                self.door.send(
-                    send_id, chat=chat_id, sender="person", text=message,
-                    images=images or (), files=files or (), notes=notes,
-                )  # fmt: skip
-            except Refused:
-                if self.door.send_of(send_id) is None:
-                    self.release_notes(send_id)
-                raise
-
         try:
-            await asyncio.to_thread(save)
+            await asyncio.to_thread(
+                self.put, session.key, send_id, message, images=images or (), files=files or ()
+            )
         except Refused as exc:
             return InjectResult(False, str(exc))
         except SaveError as exc:

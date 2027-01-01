@@ -1514,7 +1514,7 @@ async def chat_work_events(
     if work_id.startswith((PLACE, MATTER)):
         from .routes_messages import ticketless_events
 
-        async for event in ticketless_events(request, work_id):
+        async for event in ticketless_events(request, work_id, sig):
             yield event
         return
     ref, _ = _resolve(work_id)

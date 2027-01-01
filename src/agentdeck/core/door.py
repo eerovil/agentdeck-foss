@@ -150,6 +150,7 @@ class Door:
         text: str,
         images: Sequence[Path] = (),
         files: Sequence[Path] = (),
+        notes: Sequence[str] = (),
         also: tuple[Statement, ...] = (),
         **options: Any,
     ) -> Fate:
@@ -170,7 +171,7 @@ class Door:
         )
         return self._take_in(
             send_id, chat=chat, sender=sender, text=text, kind=START, images=images, files=files,
-            options={"account": account, "worker_key": worker_key} | options,
+            notes=notes, options={"account": account, "worker_key": worker_key} | options,
             where="NOT EXISTS (SELECT 1 FROM core_chats WHERE id = ? AND moving_to IS NOT NULL)",
             where_values=(chat,), also=(marks, *also),
         )  # fmt: skip

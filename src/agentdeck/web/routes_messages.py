@@ -244,8 +244,14 @@ def _chat(request: Request, id: str) -> tuple[str, str]:
 
 def _shell(request: Request, id: str) -> dict[str, Any]:
     key, chat_url = _chat(request, id)
-    place = id.removeprefix(PLACE) if id.startswith(PLACE) else ""
-    return {"id": id, "url": work_href(id), "place": place, "chat_key": key, "chat_url": chat_url}
+    return {
+        "id": id,
+        "url": work_href(id),
+        "place": id.removeprefix(PLACE) if id.startswith(PLACE) else "",
+        "chat_key": key,
+        "chat_url": chat_url,
+        "sig": get_control_db(request).messages_mark(),
+    }
 
 
 def chat_page_matter(request: Request, session_key: str) -> dict[str, str] | None:
@@ -262,7 +268,7 @@ def chat_page_matter(request: Request, session_key: str) -> dict[str, str] | Non
     return {
         "html": html,
         "path": shell["url"],
-        "stream_url": f"/events{shell['url']}?work={query}&sig=",
+        "stream_url": f"/events{shell['url']}?work={query}&sig={shell['sig']}",
         "title": "Messages · agentdeck",
     }
 
@@ -288,17 +294,18 @@ async def ticketless_page(request: Request, place: str = "", matter: str = "") -
     return get_templates(request).TemplateResponse(request, "messages.html", _shell(request, id))
 
 
-async def ticketless_events(request: Request, id: str) -> AsyncIterator[str]:
-    """Only that something moved, for the page to read again, and which chat it got."""
+async def ticketless_events(request: Request, id: str, sent: str) -> AsyncIterator[str]:
+    """Only that something moved since ``sent``, the mark the page was drawn at, for the page to
+    read again, and which chat it got."""
     from .routes_works import _open_chat_event
 
-    db, sent, chat = get_control_db(request), None, _chat(request, id)
+    db, chat = get_control_db(request), _chat(request, id)
     with get_state(request).bus.subscribe(WORK_INPUTS_TOPIC, MESSAGES) as sub:
         while not await request.is_disconnected():
             mark, now = db.messages_mark(), _chat(request, id)
             if now[0] and not chat[0]:
                 yield format_sse("work-chat", _open_chat_event(now))
-            if mark != sent and sent is not None or now[0] and not chat[0]:
+            if mark != sent or now[0] and not chat[0]:
                 yield format_sse("work-people", mark)
             sent, chat = mark, now
             try:
@@ -310,10 +317,10 @@ async def ticketless_events(request: Request, id: str) -> AsyncIterator[str]:
 @router.get("/events/works/place:{place:path}")
 @router.get("/events/works/matter:{matter}")
 async def ticketless_stream(
-    request: Request, place: str = "", matter: str = ""
+    request: Request, place: str = "", matter: str = "", sig: str = ""
 ) -> StreamingResponse:
     return StreamingResponse(
-        ticketless_events(request, PLACE + place if place else MATTER + matter),
+        ticketless_events(request, PLACE + place if place else MATTER + matter, sig),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

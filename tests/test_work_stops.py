@@ -940,14 +940,11 @@ async def test_the_top_bar_list_stays_open_through_a_push_and_opening_a_work_cle
     its chat is on screen is marked read by that page (#3289)."""
     import os
     from pathlib import Path
-    from urllib.parse import urlsplit
 
     from conftest import async_playwright
     from playwright.async_api import expect
     from test_web import _live_server
     from test_work_ui import WORK
-
-    from agentdeck.work_overview import work_href
 
     app = _deck(tmp_path, monkeypatch)
     await app.state.work_overview.refresh()  # the first pass: what waits already is seen
@@ -987,14 +984,31 @@ async def test_the_top_bar_list_stays_open_through_a_push_and_opening_a_work_cle
         (row,) = (await app.state.work_overview.current()).front.needs_you
         assert row.card.chat_href.startswith("/chats/")
         await expect(item).to_have_attribute("href", row.card.chat_href)
-        # The chat page then loads the Work's own page beside the chat, and that marks the Work
-        # read once more. A stop made before that lands is rightly not new, so the Work stops
-        # again only once it is answered and the rebuild it asked for is done (#6968).
-        async with page.expect_response(
-            lambda r: urlsplit(r.url).path == work_href(WORK.work_id)
-        ) as shown:
+        # The chat page then loads the Work's own page beside the chat (#6968) and opens its
+        # stream again, naming what that page shows (`sig`, #7045). Each marks the Work read
+        # once more, the stream when the page confirms the lines it brought. A stop made before
+        # that is rightly not new, so the Work stops again only after it and the rebuild it
+        # asked for.
+        reopened, streams = [], set()
+
+        def note_stream(request):
+            if "/events/sessions/" in request.url and "&sig=" in request.url:
+                reopened.append(request)
+            elif reopened and request.url.endswith("/story"):
+                said = request.post_data_json
+                if "shown" in said:  # a stream's first answer
+                    streams.add(said["stream"])
+
+        def confirmed(response):
+            if not response.url.endswith("/story"):
+                return False
+            said = response.request.post_data_json
+            return "receipt" in said and said["stream"] in streams
+
+        page.on("request", note_stream)
+        async with page.expect_response(confirmed) as read:
             await item.click()
-        assert (await shown.value).ok
+        assert (await read.value).ok
         await page.wait_for_url(f"**{row.card.chat_href}")
         await expect(page.locator("#needs-you-slot .needs-you-menu")).to_have_attribute(
             "data-new", "0", timeout=10_000

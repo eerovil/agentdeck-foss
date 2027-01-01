@@ -89,7 +89,7 @@
 </div>
 </div>
 {% include "partials/chat_details.html" %}
-<div class="transcript-stage" data-fork-legs="{{ fork_legs|default([])|tojson|forceescape }}" data-working="{{ working|tojson }}">
+<div class="transcript-stage" data-fork-legs="{{ fork_legs|default([])|tojson|forceescape }}" data-fork-after="{{ fork_after|tojson|forceescape }}" data-working="{{ working|tojson }}">
   <button type="button" class="chat-earlier" data-chat-earlier{% if not more %} hidden{% endif %}>Load earlier</button>
   {% if is_side or writing == "side" %}
   {% set main = main_key or session.key %}
@@ -127,7 +127,7 @@
 <div id="pending-interaction-slot" data-panel="questions">{{ panels.questions|default('')|safe }}</div>
 <div data-closed-answers></div>
 <div data-private-answered role="status"></div>
-{% if writing_problem %}<p role="status">{{ writing_problem }}</p>{% endif %}
+{% if writing_problem %}<p class="chat-trouble" role="alert"><strong>{{ writing_problem }}</strong>{% if can_send %} The box below sends to this chat.{% endif %}</p>{% endif %}
 {% if can_send %}
 {% include "partials/chat_box.html" %}
 {% else %}

@@ -164,6 +164,7 @@
     var stage = detail.querySelector('.transcript-stage');
     var legs = new Set(JSON.parse(stage.dataset.forkLegs));
     var busy = JSON.parse(stage.dataset.working);
+    var limits = JSON.parse(stage.dataset.forkAfter);
     function replyActions() {
       // A later prompt proves the previous turn finished even if the runner is offline.
       var ended = busy === false;
@@ -171,7 +172,9 @@
         if (line.classList.contains('user') && !line.querySelector('.ev-answer')) ended = true;
         if (!line.classList.contains('assistant')) return;
         var cut = line.querySelector('[data-chat-cut]');
-        if (cut) cut.hidden = !form || !ended || !legs.has(line.dataset.eventSessionKey);
+        var source = line.dataset.eventSessionKey;
+        if (cut) cut.hidden = !form || !ended || !legs.has(source) || !trouble.hidden ||
+          !(Number(line.dataset.eventSeq) > limits[source]);
         ended = false;
       });
       if (main) detail.querySelectorAll('[data-chat-return]').forEach(function (b) { b.hidden = false; });
@@ -265,7 +268,7 @@
         if (!reader.apply(news, function () { outbox.settle(proven); })) connectAgain();
       }
       if (news.working !== undefined) busy = news.working;
-      if (news.lines || news.working !== undefined) replyActions();
+      if (news.fork_after) Object.assign(limits, news.fork_after);
       if (news.sends && (!form || !JSON.parse(form.dataset.options).action)) outbox.rows(news.sends);
       if (news.fates) outbox.told(news.fates);
       if (news.more !== undefined) earlier.hidden = !news.more;
@@ -274,6 +277,7 @@
         trouble.textContent = news.trouble;
         trouble.hidden = !news.trouble;
       }
+      if (news.lines || news.fork_after || news.working !== undefined || news.trouble !== undefined) replyActions();
       if (halt && news.turn !== undefined && news.turn !== halt.dataset.chatStop) {
         halt.dataset.chatStop = news.turn;
         halt.hidden = !news.turn;

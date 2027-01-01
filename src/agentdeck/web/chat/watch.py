@@ -65,6 +65,9 @@ class Page:
                 self.queue.get_nowait()
             self.queue.put_nowait(None)
 
+    def limits(self, part: Part) -> None:
+        self.tell_changed(fork_after=self.told.get("fork_after", {}) | part.fork_after)
+
     def tell_changed(self, **fields: Any) -> None:
         news = {key: value for key, value in fields.items() if self.told.get(key) != value}
         if news:
@@ -255,6 +258,7 @@ class Watch:
         following: str | None = None
         while True:
             part = await parts.before(end, legs)
+            page.limits(part)
             first = part.first if oldest is None else max(part.first, oldest)
             blocks = tuple(block for block in part.blocks if block.place >= first)
             self._compare(page, plan, blocks, first, end, following)
@@ -277,6 +281,7 @@ class Watch:
         if end is not None and plan.place(asked) == end:
             while True:
                 part = await parts.before(end, frozenset())
+                page.limits(part)
                 self._compare(page, plan, part.blocks, part.first, end, asked)
                 if part.blocks or not part.more:
                     break

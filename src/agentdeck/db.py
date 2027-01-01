@@ -1034,9 +1034,8 @@ CREATE TABLE IF NOT EXISTS push_needs_you_showing (
     payload TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
--- The sub-issues' questions that asked an epic's chat at the last overview pass (#5753), as a
--- JSON object by relay key (``work_keeper.relayed_questions``): one gone from a later pass
--- was settled. Written only by the Work overview's pass.
+-- Unused since #5829: ``epic_answers`` reads the saved answers instead (#7035). It can go at
+-- the clean-up.
 CREATE TABLE IF NOT EXISTS epic_questions_asking (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     payload TEXT NOT NULL,
@@ -4700,23 +4699,6 @@ class Db(
                 json.dumps({tag: sorted(works) for tag, works in sorted(showing.items())}),
                 datetime.now(UTC).isoformat(),
             ),
-        )
-
-    def load_epic_questions(self) -> dict[str, dict]:
-        """The questions asking an epic's chat at the last pass (#5753). Raises when the
-        store cannot be read: an empty answer would forget them. A spoiled row starts over."""
-        rows = self._query_or_raise("SELECT payload FROM epic_questions_asking WHERE singleton = 1")
-        try:
-            return dict(json.loads(rows[0][0])) if rows else {}
-        except (TypeError, ValueError):
-            return {}
-
-    def save_epic_questions(self, asking: Mapping[str, dict]) -> None:
-        self._write(
-            "INSERT INTO epic_questions_asking(singleton, payload, updated_at) VALUES (1, ?, ?)"
-            " ON CONFLICT(singleton) DO UPDATE SET"
-            " payload=excluded.payload, updated_at=excluded.updated_at",
-            (json.dumps(asking, sort_keys=True), datetime.now(UTC).isoformat()),
         )
 
     # --- merged pull requests of Works, for blockers (#4398) ---

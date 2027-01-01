@@ -215,7 +215,9 @@ async def _full_app(tmp_path, monkeypatch):
     loose = Container("a" * 64, WORD, True, datetime.now(UTC), mounts=(f"/srv/{WORD}",))
     state.container_report = Report(datetime.now(UTC), (Verdict(loose, Owner(UNOWNED)),), (loose,))
     long = f"{WORD}/{WORD}#1".lower()
-    split = Split("claude_code:test", 0, WORD, "Building", long, (1.0, 1.0, 1.0))
+    split = Split(
+        "claude_code:test", int(time.time() // 3600), WORD, "Building", long, (1.0, 1.0, 1.0)
+    )
     app.state.usage_split._kept = (time.time(), [split])
     now = datetime.now(UTC)
     for ago, pct in ((60, 1.0), (30, 9.0)):

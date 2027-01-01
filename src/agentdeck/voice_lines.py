@@ -132,7 +132,11 @@ NEW_WORK = (
 _BEFORE_WALK = _BEFORE_NEW_WORK.replace(_ONLY_IF_IT_FAILS, _ONLY_IF_IT_FAILS + NEW_WORK)
 # It did not say who tells the next matter that waits (#6567).
 _ALONE = "When nothing of that kind is left, write 🔊 alone, as is usual after a plain request. "
-ASK_VOICE_LINE_FI = _BEFORE_WALK.replace(_ALONE, WALK + _ALONE)
+_RECORD = (
+    "You record their answers, and tell what it did not know, such as who asked for something "
+    "and why. "
+)
+ASK_VOICE_LINE_FI = _BEFORE_WALK.replace(_ALONE, WALK + _RECORD + MERGE + _ALONE)
 OLD_VOICE_LINES += (
     _BEFORE_WALK,
     _BEFORE_NEW_WORK,

@@ -199,9 +199,9 @@ async def start(request, pages, asked, signature, chat, session, text, ids):
             line = asked.get("line")
             if not isinstance(line, int) or line < 1:
                 raise NotTaken("Choose a finished reply.")
-            cut = await asyncio.to_thread(provider.fork_ref, account, original, line)
+            cut, reason = await asyncio.to_thread(provider.fork_choice, account, original, line)
             if not cut or asked.get("cut", cut) != cut:
-                raise NotTaken("That reply is no longer available.")
+                raise NotTaken(reason or "That reply is no longer available.")
             if asked.get("repository"):
                 target = new_work.target_for(_new_work_targets(request), asked["repository"])
                 if not target:
@@ -215,6 +215,8 @@ async def start(request, pages, asked, signature, chat, session, text, ids):
         model, effort = provider.fork_settings(account, original)
         options.update(fork=[original.session_id, cut], model=model, effort=effort)
         claim.update(line=line, cut=cut, request=id)
+
+    injector = request.app.state.injector
 
     def save():
         with attachments.protected(door):
@@ -252,6 +254,12 @@ async def start(request, pages, asked, signature, chat, session, text, ids):
             try:
                 if asked.get("deck"):
                     get_db(request).record_deck_chat_start(id, meta_chat.RESET)
+                # Only a Continue is the same chat; a side chat or a cut is another one.
+                notes = (
+                    injector.waiting_notes(session.key, id, words, files)
+                    if kind is Kind.NEXT
+                    else ()
+                )
                 return door.start(
                     id,
                     account=account.key,
@@ -260,6 +268,7 @@ async def start(request, pages, asked, signature, chat, session, text, ids):
                     text=words,
                     images=images,
                     files=files,
+                    notes=notes,
                     also=(
                         chats.hand_over_statement(
                             id, newest_run=(run.work_id, run.run_id) if run else None
@@ -270,6 +279,7 @@ async def start(request, pages, asked, signature, chat, session, text, ids):
             except CoreRefused as exc:
                 if door.send_of(id) is None:
                     chats.let_go(id)
+                    injector.release_notes(id)
                 raise NotTaken(str(exc)) from exc
 
     return await asyncio.to_thread(save)
@@ -321,11 +331,13 @@ def controls(request, pages, chat, active):
     elif mode == "cut":
         line = request.query_params.get("line", "")
         a, current, agent = eligible[source]
-        cut = (
-            agent.fork_ref(a, current, int(line)) if line.isdecimal() and len(line) <= 19 else None
+        cut, reason = (
+            agent.fork_choice(a, current, int(line))
+            if line.isdecimal() and len(line) <= 19
+            else (None, None)
         )
         if not cut:
-            result["writing_problem"] = "Choose a finished reply."
+            result["writing_problem"] = reason or "Choose a finished reply."
         else:
             result.update(
                 shelf=f"{chat}:cut:{source}:{line}",

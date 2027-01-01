@@ -1,6 +1,6 @@
 === epics
 why: Follow-ups were filed loose, parts were built in the epic's chat, and lists were made beside the deck's own.
-issue: #4865, #4869, #5030, #5250, #6372, #6434, #6469, #6995
+issue: #4865, #4869, #5030, #5250, #6372, #6434, #6469, #6995, #7025
 asked: owner
 when: Before you file parts, start experiments for an epic or file an issue tied to one.
 
@@ -69,7 +69,9 @@ when: Before you file parts, start experiments for an epic or file an issue tied
   naming the part and how it finished; its result is in the part's closing
   comments. Nothing else is sent: for a merge, a deploy or a part not run as a
   Work, register your own wake-on (`GET $AGENTDECK_URL/api/guide/waits`).
-- Close the epic only once its goal is met live.
+- When a part tells you of separate work an answer approved, file it at once as a part,
+  even if an issue said earlier to start no further Works.
+- Close the epic only once its goal is met live and all approved work has an issue.
 - Parts target the default branch. Only when the person wants the whole epic to reach
   it at once, gather the parts on the epic's own branch: label the epic
   `epic-branch`, and in each code repository make `epic/<epic number>` from the

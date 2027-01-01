@@ -172,15 +172,7 @@
   }
   document.addEventListener('input', function (event) {
     var item = event.target.closest(selector);
-    if (!item) return;
-    var set = event.target.closest('fieldset');
-    if (event.target.type === 'radio') {
-      var other = set.querySelector('input[type=text]');
-      if (other) other.value = '';
-    } else if (event.target.type === 'text') {
-      set.querySelectorAll('input[type=radio]').forEach(function (el) { el.checked = false; });
-    }
-    save(item);
+    if (item) save(item);
   });
   document.addEventListener('submit', function (event) {
     var form = event.target;

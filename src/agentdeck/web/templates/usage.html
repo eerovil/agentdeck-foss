@@ -9,6 +9,21 @@
   <nav aria-label="Period">
     {% for n, name in ((1, 'Last 24 hours'), (7, 'Last 7 days')) %}<a href="/usage?days={{ n }}{% if project %}&project={{ project | urlencode }}{% endif %}"{% if n == days %} aria-current="page"{% endif %}>{{ name }}</a>{% endfor %}
   </nav>
-  {% include "partials/usage_figures.html" %}
+  {% set c = usage_chart() %}
+  {% if c %}
+  <form class="up-when" data-times="{% set first = (c.bars[0].start.timestamp() // 3600) | int %}{% for h in range(first, first + c.bars | length + 1) %}{{ clock(h) }} {% endfor %}">
+    <p class="up-said" role="status"></p>
+    {% with picks = true %}{% include "partials/usage_chart.html" %}{% endwith %}
+    <div class="up-zoom" hidden></div>
+    <p class="muted up-hint">Press a day, or drag over the hours you want. Drag an edge to adjust it.</p>
+    <div class="up-fields">
+      <label>From <input type="datetime-local" name="from" step="3600" value="{{ clock(over.first) }}"></label>
+      <label>To <input type="datetime-local" name="to" step="3600" value="{{ clock(over.end) }}"></label>
+    </div>
+    {% if project %}<input type="hidden" name="project" value="{{ project }}">{% endif %}
+  </form>
+  <script src="/static/usage_period.js?v={{ asset_ver }}" defer></script>
+  {% endif %}
+  <div class="up-figures">{% include "partials/usage_figures.html" %}</div>
 </section>
 {% endblock %}

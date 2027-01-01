@@ -1361,3 +1361,4 @@ class TranscriptDetail:  # v0.2 — the bundle a session detail page needs
     total_events: int  # count across the whole transcript
     earliest_seq: int  # smallest seq in ``events`` (for "load earlier")
     skipped: int = 0
+    fork_after: int = 0  # last line that discarded earlier history

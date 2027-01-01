@@ -11,6 +11,8 @@ from typing import Any, NamedTuple, Protocol
 
 from .timeline import Entry, Timeline
 
+SEND_S = 30.0
+
 
 class HistoryFailed(Exception):
     """The deck chat's messages cannot be read now."""
@@ -60,6 +62,10 @@ class Host(Protocol):
     #: The one chat this talk belongs to, by its identity, where the place's chat can change
     #: (the kitchen); "" elsewhere. What is said here goes to no other chat.
     chat: str
+
+    early_discussion: bool
+    send: Callable[[dict], None] | None
+    closed: bool
 
     def say(self, text: str, source: str) -> Line | None:
         """Say it after what is already waiting; None when nothing in it can be said. It wakes
@@ -130,7 +136,8 @@ class Part:
         return False
 
     def echo(self, frame: int) -> None:
-        """That speech was the voice's own, or surely somebody else's."""
+        """That speech was the voice's own, or surely somebody else's, or it added no words to
+        what is answered already."""
 
     def tells(self, entries: list[Entry]) -> list[str]:
         """What the quick model must know as it answers the words in ``entries``."""

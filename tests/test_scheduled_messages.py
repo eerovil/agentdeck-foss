@@ -215,14 +215,15 @@ async def test_a_held_answer_goes_to_the_box_once_the_runtime_is_back(tmp_path):
     from agentdeck.models import open_questions_id
 
     # #5753: and that claim holds what the epic is told, a held dismissal's too.
-    assert store.claimed_answers("chat-1", ["tok-1"]) == [("tok-1", "q1?", "yes")]
+    told = "SELECT question_id, question, answer FROM question_answer_claims ORDER BY rowid"
+    assert store._query(told) == [("tok-1", "q1?", "yes")]
     box.live = _asked(open_questions_id(["q2"]), question_ids=("q2",), dismissible=True)
     service.schedule(
         replace(_answer_row(now, box.live, answers={}, decision="dismiss:q2"), id="answer-2")
     )
     await _sweep(service, now)
     assert _row(store, "answer-2").state == "delivered"
-    assert store.claimed_answers("chat-1", ["codex:test:sid:q2"]) == [
+    assert store._query(told)[1:] == [
         ("codex:test:sid:q2", "q2?", "dismissed without an answer")
     ]
     store.close()

@@ -715,11 +715,16 @@ class ClaudeCodeProvider(SessionProvider):
         return model, effort
 
     def fork_ref(self, account: Account, session: Session, seq: int) -> str | None:
+        return self.fork_choice(account, session, seq)[0]
+
+    def fork_choice(
+        self, account: Account, session: Session, seq: int
+    ) -> tuple[str | None, str | None]:
         path = self._transcript_path(account, session)
         if path is None:
-            return None
+            return None, None
         finished = not (session.thinking or session.state_unknown)
-        return transcripts_mod.fork_ref(path, seq, turn_finished=finished)
+        return transcripts_mod.fork_choice(path, seq, turn_finished=finished)
 
     def fork_copy_end(self, account: Account, session: Session, cut: str) -> int:
         path = self._transcript_path(account, session)
@@ -2459,10 +2464,13 @@ class ClaudeCodeProvider(SessionProvider):
                 total_events=tail.total_events,
                 earliest_seq=tail.events[0].seq if tail.events else 0,
                 skipped=tail.skipped,
+                fork_after=tail.fork_after,
             )
         # "Load earlier" needs events before the cached tail; reparse fully. So does a
         # leg a rollback cut (#3474): its newest window may be all removed lines.
         read = transcripts_mod.read_events(path)
+        if read.error:
+            raise read.error
         all_events = HIDDEN.visible(session_key, read.events)
         events = [
             event for event in all_events if before_seq is None or event.seq < before_seq
@@ -2476,4 +2484,5 @@ class ClaudeCodeProvider(SessionProvider):
             total_events=len(all_events),
             earliest_seq=window[0].seq if window else 0,
             skipped=read.skipped,
+            fork_after=read.fork_after,
         )

@@ -52,13 +52,24 @@ asked: unknown
 Open every final reply with its outcome in one plain sentence. It becomes
 the Work's status line.
 
+=== box-answers
+why: Two approved fixes were never started: no agent knew that a person gave the answer, or who files the fix.
+issue: #7025
+asked: unknown
+
+A note after a box's last answer tells if the stand-in or an epic's chat gave them all.
+With no such note a person answered, the owner or a colleague on the issue: act on it, and
+look up who only if the issue or a rule asks for the owner personally.
+File separate work an answer approves at once, before any closing, even if the issue
+forbade new Works; in an epic's part, message the epic's chat to file it.
+
 === persons-turn
 why: A question left only in the reply of a completed Work reached nobody.
 issue: #6598
 asked: unknown
 
-If a turn ends with no wake-on, job or question open, the Work becomes the
-person's turn and shows your last message: say there what to do. On a completed
+If a turn ends with no wake-on, job or question open, it is the person's turn
+and they see your last message: say there what to do. On a completed
 Work a question only in your reply notifies nobody: also
 `PUT $AGENTDECK_URL/api/sessions/<session-key>/person-steps`
 with `{"questions": ["<question>"]}`.

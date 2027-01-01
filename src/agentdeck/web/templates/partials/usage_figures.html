@@ -1,8 +1,8 @@
 {# The Usage page's figures (#6996): ``d`` = routes_usage.figures. Without it, the words shown
    while the chats are read, or once reading them ``failed``. #}
 {% if not d %}
-<div{% if not failed %} hx-get="/partials/usage?days={{ days }}&project={{ project | urlencode }}" hx-trigger="load" hx-swap="outerHTML"{% endif %} role="status">
-  {% if failed %}<p>The chats could not be read. <a href="/usage?days={{ days }}&project={{ project | urlencode }}">Try again</a></p>
+<div{% if not failed %} hx-get="/partials/usage?{{ asks }}&project={{ project | urlencode }}" hx-trigger="load" hx-swap="outerHTML"{% endif %} role="status">
+  {% if failed %}<p>The chats could not be read. <a href="/usage?{{ asks }}&project={{ project | urlencode }}">Try again</a></p>
   {% else %}<p>Reading the week’s chats. This can take half a minute.</p>{% endif %}
 </div>
 {% else %}
@@ -16,14 +16,14 @@
   {% else %}
   {% if project %}
   <p class="up-big"><b>{{ project }}</b> took {{ pc(d.part) }} of all use.</p>
-  <p><a href="/usage?days={{ days }}">Show every project</a></p>
+  <p><a href="/usage?{{ asks }}">Show every project</a></p>
   {% else %}
   <p class="up-big">{% for name, share, _ in d.projects[:2] %}<b>{{ name }}</b> took {{ pc(share) }}{{ ' of all use' if loop.first }}{{ ', ' if not loop.last }}{% endfor %}.</p>
   <p class="muted">All accounts together used {{ d.everything | round | int }}&nbsp;% of one account’s week. Even use would be {{ even | round | int }}&nbsp;%.</p>
   <h2>By project</h2>
   {{ legend(kinds) }}
   {% for name, share, parts in d.projects %}
-  <a class="up-row" href="/usage?days={{ days }}&project={{ name | urlencode }}"><span>{{ name }} <b>{{ pc(share) }}</b></span>
+  <a class="up-row" href="/usage?{{ asks }}&project={{ name | urlencode }}"><span>{{ name }} <b>{{ pc(share) }}</b></span>
     <span class="up-bar" aria-hidden="true">{% for width in parts %}{% if width > 0.3 %}<i class="up-{{ loop.index }}" style="width: {{ width | round(1) }}%" title="{{ kinds[loop.index0] }}"></i>{% endif %}{% endfor %}</span></a>
   {% endfor %}
   {% endif %}
