@@ -122,7 +122,7 @@ async def github(ref, method, path, payload=None):
 
 
 async def reconcile(request, store, *, work_id, session, labelled, copy=False):
-    """``copy``: the issue's repository may show questions. Without it, nothing is posted and
+    """``copy``: the Work's questions may show on its issue. Without it, nothing is posted and
     every copy already there is closed (#5989)."""
     ref = WorkRef.from_work_id(work_id)
     if ref is None:

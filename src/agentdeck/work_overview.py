@@ -42,7 +42,8 @@ from .work_facts import (
     WorkFacts,
     _stamp,
     diffstat,
-    merge_word,
+    output_stage,
+    round_key,
     target_branches,
 )
 from .work_waits import Wait
@@ -688,9 +689,20 @@ class WorkCard:
         return diffstat(self.outputs)
 
     @property
-    def merge_word(self) -> str:
-        """``unmerged``, ``merged`` or "": what its row says about its changes (#4134)."""
-        return merge_word(self.outputs)
+    def stage(self) -> str:
+        """How far its change has got (#7063, ``work_facts.stage``), "" while not known.
+
+        After a reopening only what is new counts: the Controller says when nothing is."""
+        view = self.controller
+        if view is not None and not view.known and not view.not_run:
+            return ""
+        earlier = view.earlier if view is not None else ()
+        new = [output for output in self.outputs if round_key(output) not in earlier]
+        if view is not None and view.has("no pull request", "agent") or not new:
+            if self.outputs or self.earlier_outputs:
+                return "no new PR"
+            return "" if self.unsettled_registered else "no PR"
+        return output_stage(new)
 
     @property
     def targets(self) -> tuple[str, ...]:
@@ -1071,8 +1083,8 @@ class OtherDeckWork:
         return diffstat(self.outputs)
 
     @property
-    def merge_word(self) -> str:
-        return merge_word(self.outputs)
+    def stage(self) -> str:
+        return output_stage(self.outputs)
 
     @property
     def targets(self) -> tuple[str, ...]:

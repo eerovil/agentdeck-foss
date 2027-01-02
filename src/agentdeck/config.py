@@ -627,8 +627,8 @@ class WorkControllerRepository(BaseModel):
     #: agent's own tests are the only ones before merge.
     nightly_tests: bool = False
     #: Copies a Work's open choice box to its issue as a comment, with the ``kysymys`` label
-    #: (#5989). Off by default: a question can quote private chat, and a repository added
-    #: later may be public.
+    #: (#5989), on issues staff filed through the board (#7050). Off by default: a question can
+    #: quote private chat, and a repository added later may be public.
     copy_questions: bool = False
     #: Helps the agent (#5825): after its last merge the deck asks the agent to check it
     #: live, as today for every merged Work, and the Work completes only on a passing result

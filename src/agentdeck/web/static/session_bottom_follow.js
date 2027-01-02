@@ -3,9 +3,6 @@
 
   var NEAR_BOTTOM_PX = 80;
   var activeCleanup = null;
-  // Set by the live chat's init, so another control that deliberately scrolls
-  // away from the end can hand the follow back before it moves.
-  var activeCancelFollow = null;
 
   function init() {
     var transcript = document.querySelector('.transcript');
@@ -70,8 +67,6 @@
     function following() {
       return followingInitial;
     }
-
-    activeCancelFollow = cancelFollow;
 
     function cancelFollow() {
       followingInitial = false;
@@ -233,10 +228,6 @@
     }
   }
 
-  function stopFollowing() {
-    if (activeCancelFollow) activeCancelFollow();
-  }
-
-  window.AgentDeckSessionBottomFollow = { init: init, stopFollowing: stopFollowing };
+  window.AgentDeckSessionBottomFollow = { init: init };
   init();
 })();

@@ -5817,7 +5817,12 @@ async def test_opening_a_chat_lands_on_its_newest_message_before_the_picture_arr
 
 
 @pytest.mark.browser
-async def test_a_button_jumps_up_to_your_latest_message(tmp_path):
+@pytest.mark.parametrize(
+    ("at_the_press", "at_steps"),
+    [(0, 0), (1, 0), (0, 1), (1, 8)],
+    ids=["no-growth", "grows-at-the-press", "grows-at-the-first-step", "keeps-growing"],
+)
+async def test_a_button_jumps_up_to_your_latest_message(tmp_path, at_the_press, at_steps):
     # Issue #1810: after a long answer the reader is parked at the end of it and
     # has to scroll by hand to find where their own question started.
     app = _app_with_a_long_transcript(tmp_path)
@@ -5848,19 +5853,26 @@ async def test_a_button_jumps_up_to_your_latest_message(tmp_path):
 
         button = page.locator("[data-last-user-jump]")
         assert await button.is_visible()
-        await button.click()
-        # A live chat keeps growing while the jump animates. Bottom-follow must
-        # already have let go, or this taller transcript pulls the reader
-        # straight back down to the newest message.
+        # A live chat grows at the press itself or while the jump's first steps are still
+        # close to the end (#7088). Following must already have let go, or the taller
+        # transcript pulls the reader straight back down.
         await page.evaluate(
-            """() => {
-                 const row = document.createElement('div');
-                 row.className = 'ev assistant';
-                 row.style.minHeight = '400px';
-                 row.textContent = 'a later answer';
-                 document.querySelector('.transcript').appendChild(row);
-               }"""
+            """([press, steps]) => {
+                 window.grow = () => {
+                   const row = document.createElement('div');
+                   row.className = 'ev assistant';
+                   row.style.minHeight = '100px';
+                   row.textContent = 'a later answer';
+                   document.querySelector('.transcript').appendChild(row);
+                 };
+                 document.querySelector('[data-last-user-jump]')
+                   .addEventListener('click', () => { if (press-- > 0) grow(); });
+                 document.querySelector('.session-detail')
+                   .addEventListener('scroll', () => { if (steps-- > 0) grow(); });
+               }""",
+            [at_the_press, at_steps],
         )
+        await button.click()
         # Smooth scrolling, so wait for the last user message to settle just
         # under the pinned header rather than reading one frame of the animation.
         await page.wait_for_function(
@@ -5899,6 +5911,25 @@ async def test_a_button_jumps_up_to_your_latest_message(tmp_path):
         )
         # A pixel of slack: the smooth scroll's own last frame, not a jump back.
         assert abs(still_reading - landed["scrollTop"]) <= 2
+
+        # Back at the end the chat follows again, also after a small drag up there.
+        from_end = await page.evaluate(
+            """async () => {
+                 const pane = document.querySelector('.session-detail');
+                 const frames = () => new Promise(resolve =>
+                   requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                 const left = [];
+                 for (const step of [pane.scrollHeight, -20]) {
+                   pane.scrollTop += step;
+                   await frames();
+                   grow();
+                   await frames();
+                   left.push(pane.scrollHeight - pane.clientHeight - pane.scrollTop);
+                 }
+                 return left;
+               }"""
+        )
+        assert max(from_end) <= 4, from_end
         await context.close()
         await browser.close()
 

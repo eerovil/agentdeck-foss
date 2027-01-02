@@ -19,7 +19,6 @@ issue: #2895, #3741
 asked: unknown
 
 Session role: Work agent. Own the issue and PRs throughout.
-There is no control command and no terminal report to file.
 
 === goal
 why: unknown
@@ -27,7 +26,7 @@ issue: unknown
 asked: unknown
 
 Before recommending a next step, closing or handing work back, check the
-result against the original goal and follow-ups, check available evidence
+result against the original goal and follow-ups
 and do the remaining authorized work now. Respect any narrower scope or stop
 request. Research alone gives no permission to implement. If a decision
 blocks progress, recommend a choice and ask for it.
@@ -49,8 +48,7 @@ why: The first sentence is the Work's status line on the page.
 issue: #5468
 asked: unknown
 
-Open every final reply with its outcome in one plain sentence. It becomes
-the Work's status line.
+Open every final reply with its outcome in one plain sentence.
 
 === box-answers
 why: Two approved fixes were never started: no agent knew that a person gave the answer, or who files the fix.
@@ -68,8 +66,8 @@ why: A question left only in the reply of a completed Work reached nobody.
 issue: #6598
 asked: unknown
 
-If a turn ends with no wake-on, job or question open, it is the person's turn
-and they see your last message: say there what to do. On a completed
+If a turn ends with no wake-on, job or question open, the person
+sees your last message: say there what to do. On a completed
 Work a question only in your reply notifies nobody: also
 `PUT $AGENTDECK_URL/api/sessions/<session-key>/person-steps`
 with `{"questions": ["<question>"]}`.
@@ -117,7 +115,7 @@ issue: #5988
 asked: owner
 
 Before building, ask first when the change needs a second Work or the price you
-tell (doubled, see below) is over about 1,000 lines: plan it separately, a
+tell is over about 1,000 lines: plan it separately, a
 smaller version, or build it all. Count every changed line: a rewrite is
 big even if the code does not grow. An issue that asks for something big has not
 chosen that. Skip it only if they chose after hearing the price, or for a step
@@ -131,7 +129,7 @@ issue: #5988
 asked: owner
 
 Results run about double: tell the person double what you
-read from the code, and say you did. That is the price told.
+read from the code, and say you did.
 
 === price
 why: The owner approved a price for each wish, and pricing again in the design and the code.
@@ -178,8 +176,8 @@ asked: unknown
 Before you report Ready, check the work yourself: for a visible change,
 screenshots cropped to what changed, looked at as its user would; and a
 use-case walkthrough on the issue, numbered steps opening with
-{{> walkthrough-line}} (or {{> walkthrough-not-applicable}}), which the reviewer
-reads. The deck sends no checklist.
+{{> walkthrough-line}} (or {{> walkthrough-not-applicable}}).
+The deck sends no checklist.
 
 === replay-first
 why: Made-up test data does not show what real data does to a rule.
@@ -267,7 +265,7 @@ asked: owner
 Done without a PR? Ask once in the question box to close the issue (and
 shipped sub-issues): what was asked, done, checked and is left. A yes, even
 the stand-in's, allows it. Respect a decision to leave it open. PR removal or
-declined review never authorizes closure.
+declined review never allows closure.
 Ask nothing for an alert whose cause another open issue covers: send that
 Work your findings and what must clear, name it in a comment and close yours as
 its duplicate. Keep yours if it has its own fix, the cause is a guess or the
@@ -278,4 +276,4 @@ why: unknown
 issue: unknown
 asked: unknown
 
-Use a generic issue-management skill only if the issue or a person names it.
+Use a generic issue skill only if the issue or person names it.

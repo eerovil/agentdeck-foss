@@ -354,6 +354,24 @@ def test_research_runs_on_the_least_used_fresh_codex_account():
     assert research_account([usage[5]]) is None
 
 
+@pytest.mark.parametrize(
+    ("row", "asks"),
+    [
+        ({"seven_day_pct": 79.9}, True),
+        ({"seven_day_pct": 80.0}, False),
+        ({"seven_day_pct": 3.0, "five_hour_pct": 80.0}, False),
+        ({"seven_day_pct": 3.0, "five_hour_pct": None}, True),
+        ({"seven_day_pct": 3.0, "stale": True}, False),
+        ({"seven_day_pct": None}, False),
+    ],
+)
+def test_a_batch_leaves_the_rest_of_the_account_to_other_chats(row, asks):
+    """issues#2482: a reading that is old or missing gives no permission."""
+    row = {"account_key": "codex:a", "full": "", **row}
+    assert (research_account([row], 80) is not None) is asks
+    assert research_account([row]) == "codex:a"
+
+
 ANSWER = """People like the stuck-session detection.
 
 Sources:

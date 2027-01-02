@@ -34,6 +34,7 @@ from .work_story import (
     YOUR_TURN,
     WorkStatus,
     _needs_you,
+    any_merged,
     close_offered,
     waiting_attention,
 )
@@ -174,7 +175,7 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
         return _controller(card, row_reason, made)
     if story.tone == DONE and card.awaiting_finish:
         # Its issue closed; only a person's Finish lets it go (#2510).
-        return made(ISSUE_CLOSED, "Merged" if _merged_any(card) else "", FINISH, ANSWER)
+        return made(ISSUE_CLOSED, "Merged" if any_merged(card) else "", FINISH, ANSWER)
 
     waiting = waiting_attention(card)
     controlled = _controller_extra(card)
@@ -228,7 +229,3 @@ def _controller(card: WorkCard, row_reason: str, made) -> OperatorAttention:
         # [Help] Already deployed. The agent needs a reply once access is available.
         return made(NEEDS_ANSWER, row_reason, OPEN)
     return made(RELEASE_BLOCKED, row_reason, OPEN)
-
-
-def _merged_any(card: WorkCard) -> bool:
-    return any(output.state == "merged" for output in card.outputs)

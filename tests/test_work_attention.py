@@ -32,14 +32,15 @@ from agentdeck.work_facts import (
     OutputFact,
     Registration,
     diffstat,
-    merge_word,
     new_source_size,
+    output_stage,
     source_size,
+    stage,
     target_branches,
     work_facts,
 )
 from agentdeck.work_overview import OtherDeckWork, WorkAttention, WorkChat, build_work_card
-from agentdeck.work_story import NEEDS_YOU, front_row, work_status
+from agentdeck.work_story import NEEDS_YOU, front_row, shown_stage, work_status
 
 ORG = "eerovil"
 WORK = WorkRef(f"{ORG}/agentdeck", 5)
@@ -504,7 +505,7 @@ def test_a_work_with_only_tests_and_docs_says_so(tmp_path):
     assert work.diffstat == DiffStat(0, 0, 0, 0, 0)
     html = render_work_front(_templates(tmp_path), overview, "inbox")
     assert (
-        '<span class="fr-merge fr-merge-unmerged" data-work-merge="unmerged">unmerged</span> '
+        '<span class="fr-merge" data-work-stage="PR open">PR open</span> '
         '<span class="fr-size" data-work-diffstat>no source change</span>'
     ) in html
 
@@ -512,21 +513,32 @@ def test_a_work_with_only_tests_and_docs_says_so(tmp_path):
 @pytest.mark.parametrize(
     ("states", "word"),
     [
-        (("open",), "unmerged"),
-        (("open", "merged"), "unmerged"),
-        (("merged", "closed", "open"), "unmerged"),
+        (("open",), "PR open"),
+        (("open", "closed"), "PR open"),
+        (("open", "merged"), "1 of 2 merged"),
+        (("merged", "closed", "open", "merged"), "2 of 3 merged"),
         (("merged",), "merged"),
         (("merged", "closed"), "merged"),
-        (("closed",), ""),
+        (("closed", "closed"), "PR closed"),
         (("merged", ""), ""),
+        (("open", ""), ""),
         (("",), ""),
         ((), ""),
     ],
 )
-def test_the_merge_word_never_claims_what_the_deck_does_not_know(states, word):
+def test_the_stage_never_claims_what_the_deck_does_not_know(states, word):
     outputs = [OutputFact(PR, "o/r", 1, "registered", state) for state in states]
 
-    assert merge_word(outputs) == word
+    assert output_stage(outputs) == word
+
+
+def test_a_change_only_in_an_epics_branch_is_not_called_merged():
+    def said(*bases):
+        return stage(("merged", base) for base in bases)
+
+    assert said("epic/12") == said("epic/12", "epic/12") == "merged into the epic"
+    # The epic's own last pull request takes the others to the base.
+    assert said("epic/12", "master") == "merged" == said("epic/new-look")
 
 
 def test_a_row_says_whether_its_changes_are_merged_with_or_without_a_size(tmp_path):
@@ -541,37 +553,37 @@ def test_a_row_says_whether_its_changes_are_merged_with_or_without_a_size(tmp_pa
         overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
         return render_work_front(templates, overview, "inbox")
 
-    tag = '<span class="fr-merge fr-merge-{0}" data-work-merge="{0}">{0}</span>'
+    tag = '<span class="fr-merge" data-work-stage="{0}">{0}</span>'
     size = '<span class="fr-size" data-work-diffstat>'
     reason = '<span class="fr-reason">Held for a person: decide on it</span>'
     # It leads the size, before the reason, so a long reason's ellipsis never cuts it (#5349);
     # and a draft has changes to merge just the same.
     card = html([_row()])
-    assert f"</span> · {tag.format('unmerged')} {size}+40" in card
+    assert f"</span> · {tag.format('PR open')} {size}+40" in card
     assert card.index(size) < card.index(f'<span class="ib-reason"> · {reason}</span>')
-    assert tag.format("unmerged") in html([_row()], draft=True)
+    assert tag.format("PR open") in html([_row()], draft=True)
     # Merged, nothing is left to review: the word alone, no size or diff square (#4195).
     done = html([_row("merged")])
     assert f"</span> · {tag.format('merged')}<" in done
     assert "data-work-diffstat" not in done and "data-work-diff=" not in done
     # Before the size is known the word still shows, and no separator trails it.
-    assert f"</span> · {tag.format('unmerged')}<" in html([_row(sized=False)])
+    assert f"</span> · {tag.format('PR open')}<" in html([_row(sized=False)])
 
     # A merge changes the row's revision, so an open page swaps the word without a reload.
     work = _work(rows={PR.lower(): _row()})
     merged = _work(rows={PR.lower(): _row("merged")})
     assert front_row(work, current=True).revision != front_row(merged, current=True).revision
 
-    # With no pull request the row says nothing, and leaves no stray separator.
+    # One not read yet says nothing, and leaves no stray separator.
     bare = _work(rows={}, blockers=(HELD,))
     overview = WorkOverview(front=front_sections([front_row(bare, current=True)]))
     empty = render_work_front(templates, overview, "inbox")
-    assert "data-work-merge" not in empty and f"{reason}</span>" in empty
+    assert "data-work-stage" not in empty and f"{reason}</span>" in empty
 
 
 def test_another_decks_row_says_it_through_the_shared_macro(tmp_path):
     template = _templates(tmp_path).env.from_string(
-        '{% from "partials/work_macros.html" import size %}{{ size(item) }}'
+        '{% from "partials/work_macros.html" import size %}{{ size(item, item.stage) }}'
     )
     rows = {PR.lower(): _row("merged")}
     item = OtherDeckWork(
@@ -586,7 +598,7 @@ def test_another_decks_row_says_it_through_the_shared_macro(tmp_path):
     )
 
     rendered = template.render(item=item)
-    assert 'data-work-merge="merged"' in rendered and "data-work-diffstat" not in rendered
+    assert 'data-work-stage="merged"' in rendered and "data-work-diffstat" not in rendered
 
 
 def test_the_webhook_write_through_keeps_the_size_gh_pr_view_stores():
@@ -819,3 +831,64 @@ def test_facts_mark_follows_the_facts_and_nothing_else():
 
     assert facts_mark(work) == facts_mark(replace(work, last_activity=later, title="Renamed"))
     assert facts_mark(work) != facts_mark(pushed)
+
+
+def test_every_row_says_how_far_its_change_has_got_beside_who_acts_next():
+    """#7063: two Works that wait alike, and the cases where nothing may be said."""
+    from agentdeck import work_tree
+
+    nothing_new = ("no pull request", WORK.work_id, "agent", "open one")
+    merged = {PR.lower(): _row("merged")}
+    for work, said in (
+        (_work(blockers=(HELD,)), "PR open"),
+        (_work(rows=merged, blockers=(HELD,)), "merged"),
+        (replace(_work(rows={}, blockers=(HELD,)), unsettled_registered=False), "no PR"),
+        # Reopened after a merge: the Controller says nothing new is there.
+        (_work(rows=merged, blockers=(nothing_new,)), "no new PR"),
+    ):
+        assert front_row(work, current=True).stage == said
+
+    # Not known: the Controller is silent, or a pull request its chat named is not read yet.
+    held = _work(rows=merged, blockers=(HELD,))
+    assert replace(held, controller=cv.unknown(cv.UNREACHABLE)).stage == ""
+    assert replace(held, controller=cv.unknown(cv.NOT_RUN)).stage == "merged"
+    assert _work(rows={}, blockers=(HELD,)).stage == ""
+    # The Controller knows of a merge before the cached row does, and of a link not read yet.
+    assert replace(held, unsettled_registered=True).stage == "merged"
+    unread = replace(held.outputs[0], number=8, state="")
+    assert replace(held, outputs=(*held.outputs, unread)).stage == ""
+
+    # Reopened, and a new one is there: only the new round's count, as the Controller says.
+    old, two, three = (f"{WORK.repository}#{n}" for n in (7, 8, 9))
+    for states, earlier, said in (
+        ({old: "MERGED", two: "OPEN"}, [old], "PR open"),
+        ({old: "MERGED", two: "MERGED", three: "OPEN"}, [old], "1 of 2 merged"),
+        ({old: "MERGED", two: ""}, [old], ""),
+        ({old: "MERGED", two: "OPEN"}, [], "1 of 2 merged"),
+    ):
+        pulls = {ref: {"state": state} for ref, state in states.items()}
+        raw = {"status": "working", "links": [*states], "pulls": pulls, "earlier": earlier}
+        facts = _with_controller(work_facts(WORK), cv.parse(raw))
+        work = build_work_card(WORK, issue=None, title="Work", facts=facts)
+        assert work.stage == said and len(work.outputs) == len(states)
+
+    # The status says it already: no agent yet, or finished; and an epic tells of its parts.
+    assert front_row(replace(held, start_label="agent"), current=True).stage == ""
+    row = front_row(held, current=True)
+    assert replace(row, counts=(0, 1)).stage == "" == replace(row, children=(row,)).stage
+    done = replace(held, controller=cv.ControllerView(known=True, status="completed"))
+    into_epic = replace(done, outputs=(replace(done.outputs[0], base="epic/3"),))
+    for work, said in ((done, "Merged"), (into_epic, "Merged into the epic")):
+        finished = front_row(work, current=True)
+        assert (finished.stage, finished.line) == ("", said)
+        # Its Work page too, also while no Finish is recorded (most Works never get one).
+        for open_finish in (False, True):
+            card = replace(work, awaiting_finish=open_finish)
+            assert shown_stage(card, work_status(card)) == ""
+    # A closed issue the Controller never ran still waits for a person's Finish.
+    closed = replace(_work(rows=merged), work_state="done", awaiting_finish=True)
+    assert shown_stage(closed, work_status(closed)) == "merged"
+
+    # An epic's part, on the Work page.
+    line = work_tree.tree_line(WORK, WORK, title="", state="open", row=row, href="#")
+    assert line.stage == "merged"

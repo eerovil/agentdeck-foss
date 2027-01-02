@@ -38,11 +38,17 @@ def roomiest_account(usage: list[dict], provider: str) -> str | None:
     return min(rows, key=used)["account_key"]
 
 
-def research_account(usage: list[dict]) -> str | None:
+def research_account(usage: list[dict], under: float | None = None) -> str | None:
     """The Codex account to research on: the usable one whose fullest window has most room.
 
     An account the deck says is full is skipped, as ``scripts/upstream_upgrade.py`` skips it:
     a delegation there is refused. One whose usage is unknown or stale sorts after
     every known one. ``None`` when no Codex account has room.
+
+    With ``under``, only an account known now to have used less than that percentage of each
+    window: a batch that leaves the rest to other chats.
     """
+    if under is not None:
+        known = [(row, [row[w] for w in _WINDOWS if row.get(w) is not None]) for row in usage]
+        usage = [r for r, used in known if used and not r.get("stale") and max(used) < under]
     return roomiest_account(usage, "codex")

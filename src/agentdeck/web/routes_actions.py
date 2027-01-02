@@ -1318,7 +1318,10 @@ async def _answering_for_owner(
         if child not in open_by:
             closed = closed or name
             continue
-        owner = owner_of_issue(state, parent_ref.repository, parent_ref.number, projection)
+        # The same chat the deck wakes for the question (#7058), never a reviewer's.
+        owner = owner_of_issue(
+            state, parent_ref.repository, parent_ref.number, projection, controller=True
+        )
         if owner is None:
             ownerless = ownerless or name
         elif identity(owner[0]) == answerer:

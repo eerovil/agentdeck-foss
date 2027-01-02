@@ -4839,7 +4839,7 @@ async def test_issue_question_round_trip(tmp_path, monkeypatch):
         main_session=leg.key,
         issue_labels=set(),
         state="started",
-        repo=SimpleNamespace(copy_questions=False),
+        copy_questions=False,
     )
     comments, sent, labels = [], [], []
 
@@ -4877,7 +4877,7 @@ async def test_issue_question_round_trip(tmp_path, monkeypatch):
     )
     await web.sync_questions(snap)
     assert not comments and not labels and not app.state.controller_store.mirrors(snap.work_id)
-    snap.repo.copy_questions = True
+    snap.copy_questions = True
     with pytest.raises(TimeoutError, match="lost reply"):
         await web.sync_questions(snap)
     app.state.controller_store.close()
@@ -5059,9 +5059,9 @@ async def test_issue_question_round_trip(tmp_path, monkeypatch):
     await web.sync_questions(snap)
     assert len(comments) == count and "Closed" not in posted["body"]
     assert "Closed" in comments[-1]["body"] and snap.issue_labels
-    # #5989: the repository no longer copies. The box is still open in the chat, but its copy
+    # #5989, #7050: the Work no longer copies. The box is still open in the chat, but its copy
     # is closed, the label goes, and neither a new box nor a refused or lost post is sent.
-    snap.repo.copy_questions = False
+    snap.copy_questions = False
     await web.sync_questions(snap)
     assert "Closed" in posted["body"] and not snap.issue_labels
     store = app.state.controller_store
@@ -5081,7 +5081,7 @@ async def test_issue_question_round_trip(tmp_path, monkeypatch):
     assert store.attempt(refused)[1].phase == "new" and not snap.issue_labels
     # A caller that does not say copying is allowed gets none.
     monkeypatch.setattr(web, "_post", partial(_without_copy, web._post))
-    snap.repo.copy_questions = True
+    snap.copy_questions = True
     await web.sync_questions(snap)
     assert len(comments) == count + 1 and not snap.issue_labels
     await web.aclose()
@@ -5103,6 +5103,18 @@ def test_issue_choice_contract(monkeypatch):
     for bad in (replace(q, secret=True), replace(q, options=())):
         assert not wire.publishable(replace(box, questions=(q, bad)))
     assert not wire.publishable(replace(box, kind="command_approval"))
+    # #7050: the board's own last footer, not one quoted or written by another tool.
+    by = f"_Filed by a@example.org via {wire.BOARD} MCP._"
+    other = "_Filed by a@example.org via Slack._"
+    for body, on_board in {
+        f"Help\n\n{by}\r\n<!-- x -->": True,
+        f"{other}\n{by}": True,
+        f"{by}\n{other}": False,
+        f"> {by}": False,
+        f"See {wire.BOARD}": False,
+        "": False,
+    }.items():
+        assert wire.filed_on_board(body) is on_board, body
     monkeypatch.setattr(wire, "deck_person", lambda: "person")
     data = dict(
         id="token",

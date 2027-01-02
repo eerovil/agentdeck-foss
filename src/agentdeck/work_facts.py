@@ -26,11 +26,12 @@ graded by the edited lines alone.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .epic_branch import epic_number
 from .issue_context import issue_number_from_branch
 from .work import WorkRef
 from .work_date import WorkDate
@@ -221,17 +222,34 @@ def diffstat(outputs: Sequence[OutputFact]) -> DiffStat | None:
     return DiffStat(*(sum(column) for column in zip(*sizes, strict=True)))
 
 
-def merge_word(outputs: Sequence[OutputFact]) -> str:
-    """``unmerged``, ``merged`` or "" for what a Work's row says about its changes (#4134).
+# Merged into an epic's branch, which is not the base yet (#7063).
+INTO_EPIC = "merged into the epic"
+PR_OPEN = "PR open"
 
-    One open pull request is enough for ``unmerged``, whatever merged before it. ``merged``
-    needs every one to be known as merged, so an unresolved state says nothing rather than
-    a guess. A pull request closed without merging counts for neither, as in ``_counted``.
-    """
-    counted = [output for output in outputs if output.state != CLOSED]
-    if any(output.is_open for output in counted):
-        return "unmerged"
-    return MERGED if counted and all(output.state == MERGED for output in counted) else ""
+
+def stage(pulls: Iterable[tuple[str, str]]) -> str:
+    """How far a Work's change has got, from each pull request's ``(state, base)`` (#7063).
+
+    The one rule for every screen, beside the status, which says who acts next. "" with none,
+    or when any state is not known: never a guess. One closed unmerged counts only when there
+    is no other."""
+    pulls = list(pulls)
+    counted = [(state, base) for state, base in pulls if state != CLOSED]
+    merged = [base for state, base in counted if state == MERGED]
+    if any(not state for state, _ in counted):
+        return ""
+    if not counted:
+        return "PR closed" if pulls else ""
+    if not merged:
+        return PR_OPEN
+    if len(merged) < len(counted):
+        return f"{len(merged)} of {len(counted)} merged"
+    # An epic's own last pull request goes to the base, and takes the others along.
+    return INTO_EPIC if all(epic_number(base) is not None for base in merged) else MERGED
+
+
+def output_stage(outputs: Sequence[OutputFact]) -> str:
+    return stage((output.state, output.base) for output in outputs)
 
 
 DEFAULT_TARGET = "master"

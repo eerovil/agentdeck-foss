@@ -49,11 +49,14 @@
         settle();
         return;
       }
-      if (atEnd()) following = true;
-      else if (pane.scrollTop < lastTop - 1) following = false;
+      if (atEnd()) {
+        // Only on the way down: a jump up starts here too, and its first steps are small.
+        if (pane.scrollTop > lastTop) following = true;
+      } else if (pane.scrollTop < lastTop - 1) following = false;
       lastTop = pane.scrollTop;
       setMark();
     }, {passive: true, signal: signal});
+    pane.addEventListener('agentdeck:leave-end', function () { following = false; }, {signal: signal});
     pane.addEventListener('wheel', function (event) {
       if (event.deltaY < 0 && pane.scrollHeight > pane.clientHeight) following = false;
     }, {passive: true, signal: signal});
@@ -101,7 +104,8 @@
           name = said[1]; print = said[2]; nodes = [];
           sends = sends.concat(said.slice(3).filter(Boolean));
           node.remove();
-        } else if (node.nodeType === Node.ELEMENT_NODE && name) {
+        } else if (node.nodeType === Node.ELEMENT_NODE && name &&
+            !node.matches('.tool-block-summary, .chat-note')) {  // other scripts ran first
           nodes.push(node);
         }
       });
@@ -159,12 +163,15 @@
       for (var index = news.lines.length - 1; index >= 0; index--) {
         var line = news.lines[index], known = blocks.get(line.name);
         if (line.html === undefined && !known) return false;
+        var last = known && known.nodes[known.nodes.length - 1];
+        var stays = last && nextLine(last) === after;
         if (line.html !== undefined) {
           var nodes = made(line.html, known && known.nodes);
+          var spot = stays ? last.nextSibling : after;  // maybe another script's element
           if (known) remove(line.name);
           hold(line.name, line.print, nodes);
-          nodes.forEach(function (node) { transcript.insertBefore(node, after); });
-        } else if (known.nodes.length && nextLine(known.nodes[known.nodes.length - 1]) !== after) {
+          nodes.forEach(function (node) { transcript.insertBefore(node, spot); });
+        } else if (last && !stays) {
           known.nodes.forEach(function (node) { transcript.insertBefore(node, after); });
         }
         after = blocks.get(line.name).nodes[0] || after;

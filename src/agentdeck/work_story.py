@@ -32,6 +32,7 @@ from typing import Any
 from . import wayfinder_map, work_date, work_waits
 from .models import question_parts
 from .triage import CAUSE_UNREAD
+from .work_facts import INTO_EPIC
 from .work_hidden import asked_now
 from .work_overview import (
     HANDOFF_STATES,
@@ -121,13 +122,27 @@ def waiting_attention(card: WorkCard) -> tuple[WorkAttention, ...]:
     return tuple(item for item in card.attention if item.state not in _HANDOFF_STATES)
 
 
-def _merged(card: WorkCard) -> bool:
+def any_merged(card: WorkCard) -> bool:
     return any(output.state == "merged" for output in card.outputs)
 
 
 def all_landed(card: WorkCard) -> bool:
     """Something merged and nothing is still open: the merge step has finished (#2316)."""
-    return _merged(card) and all(output.settled for output in card.outputs)
+    return any_merged(card) and all(output.settled for output in card.outputs)
+
+
+def is_over(card: WorkCard, story: WorkStatus) -> bool:
+    """The Work finished. One whose issue closed waits for a person's Finish, unless the
+    Controller ran it."""
+    view = card.controller
+    ran = view is not None and view.known
+    return story.tone == DONE and (ran or not card.awaiting_finish)
+
+
+def shown_stage(card: WorkCard, story: WorkStatus) -> str:
+    """How far the Work's change has got, beside its status (#7063); "" where that says it
+    already: a finished Work, and an issue no agent works on."""
+    return "" if is_over(card, story) or card.start_label else card.stage
 
 
 def _short(text: str) -> str:
@@ -630,6 +645,12 @@ class FrontRow:
     idle_days: int = 0
 
     @property
+    def stage(self) -> str:
+        """``shown_stage``; an epic's row tells of its parts instead."""
+        epic = self.children or self.counts
+        return "" if epic or self.section == FINISHED else shown_stage(self.card, self.status)
+
+    @property
     def starred(self) -> bool:
         """The row's Work is starred, or one folded into it: such a row is never cut and leads
         its group. ``card.starred`` is the Work's own star, the one its page takes off."""
@@ -896,13 +917,11 @@ def front_row(card: WorkCard, *, current: bool) -> FrontRow:
     """
     story = work_status(card)
     controller = card.controller
-    if story.tone == DONE and (
-        not card.awaiting_finish or (controller is not None and controller.known)
-    ):
+    if is_over(card, story):
         # The section and its mark already say it finished; only a merge adds anything, and
         # never which pull requests (#3720).
-        merged = any(output.state == "merged" for output in card.outputs)
-        reason = "Merged" if merged else ""
+        into_epic = card.stage == INTO_EPIC
+        reason = (INTO_EPIC.capitalize() if into_epic else "Merged") if any_merged(card) else ""
         return FrontRow(card, story, FINISHED, reason)
     reason, action, rank = _needs_you(card, story)
     if rank >= 0:

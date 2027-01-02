@@ -13,6 +13,27 @@
 {%- set agent_note = ctl and ctl.lead and ctl.lead.party != "owner" and status.tone in ("active", "idle")
     and ctl.lead.cause not in ("waiting to check live", "live check failed")
     and status.headline not in ("Blocked", "Waiting") and status.kind != "parked_wait" %}
+{#- An epic's parts (#7054), the same rows under the epic's line and in Sub-issues. Each says its
+    size: every pull request it linked, merged or open (#5958). A caller's rows go on top. #}
+{%- macro part_rows(line, here) %}
+<ul class="wd-parts">
+  {%- if caller is defined %}{{ caller() }}{% endif %}
+  {%- for part in line.listed %}
+  <li class="is-{{ part.kind }}{% if part.finished and not part.needs_you %} is-closed{% endif %}" data-epic-part="{{ part.work_id }}">
+    <a{% if part.work_id != here %} href="{{ part.href }}"{% if part.chat_href %} data-chat-href="{{ part.chat_href }}"{% endif %}{% else %} aria-current="page"{% endif %}><span class="ep-dot is-{{ part.kind }}" aria-hidden="true"></span><span><span class="wd-part-ref">{{ part.label }}</span> {{ part.title }}
+      <small><span class="wd-part-status">{% if part.needs_you %}Needs you · {% endif %}{{ part.status }}{{ read_ago(part.old_since) }}</span>
+        {%- if part.size %} <span class="ep-size" data-part-size><span class="ep-add">+{{ part.size[0] }}</span>/<span class="ep-del">−{{ part.size[1] }}</span> · {{ part.size[2] }} {{ "file" if part.size[2] == 1 else "files" }}</span>
+        {%- endif %}
+        {%- if part.stage %} <span data-part-stage>{{ part.stage }}</span>{% endif %}
+        {%- if part.last %} <time datetime="{{ part.last.isoformat() }}" data-activity-age>{{ part.last | reltime_ago }}</time>{% endif %}</small></span></a>
+    {%- if part.button %}
+    {#- The part's own strongest control, acting on its own Work (#3622). #}
+    <span class="wd-part-action">{{ control(part.card, part.button) }}<span class="work-action-result" aria-live="polite"></span></span>
+    {%- endif %}
+  </li>
+  {%- endfor %}
+</ul>
+{%- endmacro %}
 {%- if section == "epic" %}
 {#- One line on top of an epic's Work and of each part's (#6187): the epic's name, how many
     parts are done and how many need you. A tap lists the parts; one of them, or the epic,
@@ -26,12 +47,9 @@
     <summary><span aria-hidden="true">▤</span><b>{{ name }}</b>
       {%- if line.asks %}<span class="wd-epic-asks">{{ line.asks }}</span>{% endif %}
       {%- if line.done %}<span class="wd-epic-done">{{ line.done }}</span>{% endif %}</summary>
-    <ul>
+    {%- call part_rows(line, card.work_id) %}
       <li><a{% if line.epic %} href="{{ line.epic.href }}"{% if line.epic.chat_href %} data-chat-href="{{ line.epic.chat_href }}"{% endif %}{% else %} aria-current="page"{% endif %}><span aria-hidden="true">▤</span><span>{{ name }}<small>The epic itself</small></span></a></li>
-      {%- for part in line.listed %}
-      <li{% if part.finished and not part.needs_you %} class="is-closed"{% endif %} data-epic-part="{{ part.work_id }}"><a{% if part.work_id != card.work_id %} href="{{ part.href }}"{% if part.chat_href %} data-chat-href="{{ part.chat_href }}"{% endif %}{% else %} aria-current="page"{% endif %}><span class="ep-dot is-{{ part.kind }}" aria-hidden="true"></span><span>{{ part.title }}<small{% if part.needs_you %} class="wd-epic-asks"{% endif %}>{% if part.needs_you %}Needs you · {% endif %}{{ part.status }}{{ read_ago(part.old_since) }}</small></span></a></li>
-      {%- endfor %}
-    </ul>
+    {%- endcall %}
   </details>
   {%- else %}
   <a class="wd-epic-only" href="{{ line.epic.href }}"{% if line.epic.chat_href %} data-chat-href="{{ line.epic.chat_href }}"{% endif %}><span aria-hidden="true">▤</span><b>{{ name }}</b>
@@ -104,7 +122,7 @@
   {%- set total = epic.children | length %}
   <div class="wd-status-head"><span class="wd-mark" aria-hidden="true">{{ "!" if tally.you else status.mark }}</span>{% if tally.you %}{{ tally.you }} {{ "part needs" if tally.you == 1 else "parts need" }} you · {% endif %}{{ tally.done }} of {{ total }} {{ "part" if total == 1 else "parts" }} done
   {%- else %}
-  <div class="wd-status-head"><span class="wd-mark" aria-hidden="true">{{ status.mark }}</span>{{ status.headline }}
+  <div class="wd-status-head"><span class="wd-mark" aria-hidden="true">{{ status.mark }}</span>{{ status.headline }}{% if detail.stage %} <span class="wd-stage" data-wd-stage>{{ detail.stage }}</span>{% endif %}
   {%- endif %}
     {#- Finish on a closed issue whose pull request still reads first (#3187). #}
     {%- set finish = detail.finish_control %}
@@ -290,24 +308,7 @@
   {%- endif %}
   {%- with diagram = tree.diagram, key = detail.card.work_id %}{% include "partials/wayfinder_map.html" %}{% endwith %}
   {%- elif tree.children %}
-  {#- One list, the part whose chat moved last on top, finished ones dimmed in it (owner's
-      layout A, #5958, in place of #4990's fold). Each says its size: every pull request it
-      linked, merged or open. #}
-  <ul class="wd-tree-list">
-    {%- for child in tree.parts %}
-    <li class="wd-tree-item is-{{ child.kind }}{% if child.needs_you %} is-needs-you{% endif %}{% if child.finished and not child.needs_you %} is-closed{% endif %}" data-work-tree-child="{{ child.work_id }}">
-      <a href="{{ child.href }}"><span class="ep-dot is-{{ child.kind }}" aria-hidden="true"></span><span class="wd-tree-ref">{{ child.label }}</span> {{ child.title }}</a>
-      <span class="wd-tree-meta"><span class="wd-tree-status">{% if child.needs_you %}Needs you · {% endif %}{{ child.status }}{{ read_ago(child.old_since) }}</span>
-        {%- if child.size %} <span class="ep-size" data-work-tree-size><span class="ep-add">+{{ child.size[0] }}</span>/<span class="ep-del">−{{ child.size[1] }}</span> · {{ child.size[2] }} {{ "file" if child.size[2] == 1 else "files" }}</span>
-        {%- elif not child.pulls and not child.finished %} <span class="ep-size" data-work-tree-size>no PR yet</span>{% endif %}
-        {%- if child.last %} <time datetime="{{ child.last.isoformat() }}" data-activity-age>{{ child.last | reltime_ago }}</time>{% endif %}</span>
-      {%- if child.button %}
-      {#- The child's own strongest control, acting on its own Work (#3622). #}
-      <span class="wd-tree-action">{{ control(child.card, child.button) }}<span class="work-action-result" aria-live="polite"></span></span>
-      {%- endif %}
-    </li>
-    {%- endfor %}
-  </ul>
+  {{- part_rows(tree.line, card.work_id) }}
   {%- endif %}
 </section>
 {%- endif %}

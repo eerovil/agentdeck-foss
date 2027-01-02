@@ -145,7 +145,7 @@ class HttpWeb:
                 "work_id": snapshot.work_id,
                 "session": snapshot.main_session,
                 "labelled": "kysymys" in snapshot.issue_labels,
-                "copy": snapshot.repo.copy_questions,
+                "copy": snapshot.copy_questions,
             },
             30.0,
         )

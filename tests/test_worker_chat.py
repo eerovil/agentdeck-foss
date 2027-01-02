@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import socket
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,6 +25,100 @@ def slot(tmp_path):
     snapshot = UsageSnapshot(a.key, 3, now + timedelta(hours=3), 5, now + timedelta(days=5), now)
     write_shared_cache(snapshot, a, tmp_path)
     return chat.Slot(a, tmp_path, tmp_path, tmp_path / "deck.db")
+
+
+def reading(slot, **change):
+    s = chat.read_shared_cache(slot.account, slot.cache)
+    write_shared_cache(replace(s, fetched_at=datetime.now(UTC), **change), slot.account, slot.cache)
+
+
+def places(slot, count):
+    return [chat.Slot(slot.account, slot.cache, slot.cache, slot.history) for _ in range(count)]
+
+
+CLOSE = {"five_hour_pct": 85}  # room for a call, but not clear room
+
+
+def test_four_chats_share_an_account_with_clear_room(slot):
+    *four, fifth = places(slot, 5)
+    for s in four:
+        assert s.acquire()  # also right after the others' calls
+        s.before_call()
+    assert not fifth.acquire() and fifth.why == "account_busy"
+    four[1].release()
+    assert fifth.acquire()
+
+
+@pytest.mark.parametrize(
+    ("change", "clear"),
+    [
+        ({"five_hour_pct": 79}, True),
+        ({"five_hour_pct": 80}, False),
+        ({"five_hour_pct": 81}, False),
+        ({"seven_day_pct": 46}, True),  # half the week is gone: 50, less 1, less 2
+        ({"seven_day_pct": 47}, False),
+        ({"seven_day_pct": 48}, False),
+    ],
+)
+def test_where_clear_room_ends(slot, change, clear):
+    now = datetime.now(UTC)
+    half = replace(slot.snapshot(), fetched_at=now, seven_day_resets_at=now + timedelta(days=3.5))
+    assert chat.room(replace(half, **change), now)
+    assert chat.room(replace(half, **change), now, chat.CLEAR) is clear
+
+
+def test_close_to_a_limit_one_chat_waits_for_every_earlier_call(slot):
+    *four, fifth = places(slot, 5)
+    for s in four:
+        assert s.acquire()
+        s.before_call()
+    reading(slot, **CLOSE)
+    four[0].before_call()  # only the first goes on, and nobody joins
+    for s in four[1:]:
+        with pytest.raises(chat.Failed, match="no_room"):
+            s.before_call()
+    assert not fifth.acquire() and fifth.why == "account_busy"
+    for s in four:
+        s.release()
+    now = datetime.now(UTC).timestamp()
+    for path, age in zip(slot.paths, (90, 90, 20, 90), strict=True):
+        os.utime(path, (now - age, now - age))
+    assert not fifth.acquire() and fifth.why == "usage_not_renewed"
+    os.utime(slot.paths[2], (now - 40, now - 40))
+    assert fifth.acquire()
+    fifth.before_call()
+    assert not four[0].acquire() and four[0].why == "account_busy"
+    reading(slot, five_hour_pct=3)
+    assert four[0].acquire()  # clear room again
+
+
+def test_every_running_chat_stops_at_the_limit(slot):
+    four = places(slot, 4)
+    assert all(s.acquire() for s in four)
+    reading(slot, five_hour_pct=90)
+    for s in four:
+        with pytest.raises(chat.Failed, match="no_room"):
+            s.before_call()
+
+
+def test_two_starts_at_once_close_to_a_limit(slot):
+    first, second = places(slot, 2)
+    reading(slot, **CLOSE)
+    settled, answers = first.settled, []
+    # The second starts while the first is still deciding.
+    first.settled = lambda *a: answers.append(second.acquire()) or settled(*a)
+    assert first.acquire() and answers == [False] and second.why == "account_busy"
+
+
+def test_a_killed_helper_frees_its_place(slot):
+    reading(slot, **CLOSE)
+    code = "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,2); print(flush=True); input()"
+    helper = subprocess.Popen([sys.executable, "-c", code, slot.path], stdin=-1, stdout=-1)
+    with helper:
+        helper.stdout.readline()
+        assert not slot.acquire() and slot.why == "account_busy"
+        helper.kill()
+    assert slot.acquire()
 
 
 def test_filters(slot):
@@ -56,6 +152,7 @@ async def test_failed_poll_blocks_admission(slot):
 
 def test_exclusion_settlement_and_reset(slot):
     other = chat.Slot(slot.account, slot.cache, slot.cache, slot.history)
+    reading(slot, **CLOSE)
     assert slot.acquire() and not other.acquire()
     slot.release()
     assert other.acquire()
@@ -81,8 +178,9 @@ async def test_a_refused_begin_says_whether_waiting_a_moment_helps(slot):
     full = Mock(why="no_room", acquire=lambda: False)
     other = chat.Slot(slot.account, slot.cache, slot.cache, slot.history)
     begin = dict(role="begin")
+    reading(slot, **CLOSE)
     assert slot.acquire()
-    refused = {"ready": False, "restart": True}
+    refused = {"ready": False, "restart": True, "web": True}
     for slots in ([full, other], [other, full]):
         reply = await chat.Session(slots).handle(begin)
         assert reply == dict(refused, reason="account_busy")
@@ -114,6 +212,7 @@ async def test_order_and_disconnect(slot, monkeypatch):
             cancelled.set()
 
     monkeypatch.setattr(chat.Conversation, "ask", hang)
+    reading(slot, **CLOSE)
     host, client = socket.socketpair()
     task = asyncio.create_task(chat.serve(host, [slot]))
     r, w = await asyncio.open_unix_connection(sock=client)
@@ -425,3 +524,90 @@ async def test_a_slow_answer_is_named_and_the_next_job_can_begin(slot, monkeypat
 def test_the_usage_folder_outlives_its_service():
     unit = Path(__file__).parents[1] / "systemd/agentdeck-codex.service"
     assert "\nRuntimeDirectoryPreserve=yes\n" in unit.read_text()
+
+
+async def _web_session(slot, monkeypatch, tmp_path, script):
+    """A served conversation whose research command is ``script``, a shell line."""
+    fake = tmp_path / "python"
+    fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\n{script}\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(chat.sys, "executable", str(fake))
+
+    async def ask(self, parts):
+        return {"answer": "{}", "usage": {}}
+
+    monkeypatch.setattr(chat.Conversation, "ask", ask)
+    host, client = socket.socketpair()
+    task = asyncio.create_task(chat.serve(host, [slot]))
+    r, w = await asyncio.open_unix_connection(sock=client)
+    seq = 0
+
+    async def send(role, **more):
+        nonlocal seq
+        seq += 1
+        w.write(json.dumps(dict(more, version=1, seq=seq, role=role)).encode() + b"\n")
+        return json.loads(await asyncio.wait_for(r.readline(), 10))
+
+    assert (await send("begin"))["web"] is True
+    assert (await send("controller", turn=1, parts=["x"]))["answer"] == "{}"
+    return send, w, task
+
+
+def _gone(tmp_path):
+    return not Path(f"/proc/{(tmp_path / 'pid').read_text().strip()}").exists()
+
+
+@pytest.mark.parametrize(
+    ("script", "budget", "reply"),
+    [
+        (
+            'echo "$@"; cat',
+            60,
+            {"answer": "-m agentdeck research --web-only --effort low --under 80\nwhere?"},
+        ),
+        ("sleep 0.2; echo late but in time", 11.5, {"answer": "late but in time"}),
+        ("echo early; exec sleep 30", 10.4, {"answer": "", "reason": "search_too_slow"}),
+        ("sleep 30", 10, {"answer": "", "reason": "search_too_slow"}),
+        ("echo no quota >&2; exit 1", 60, {"answer": "", "reason": "search_failed"}),
+        ("echo half an answer; exit 1", 60, {"answer": "", "reason": "search_failed"}),
+        ("exit 0", 60, {"answer": "", "reason": "search_failed"}),
+    ],
+)
+async def test_a_web_question_never_costs_the_conversation(
+    slot, monkeypatch, tmp_path, script, budget, reply
+):
+    """Under, at and over its time, failed or empty: the next AI question still works."""
+    send, w, task = await _web_session(slot, monkeypatch, tmp_path, script)
+    got = await send("web", question="where?", budget_s=budget)
+    got.pop("seq")
+    assert got == reply
+    if budget > 10:  # else it was stopped before it could write its pid
+        assert _gone(tmp_path)
+    assert (await send("controller", turn=2, parts=["x"]))["answer"] == "{}"
+    w.close()
+    await task
+
+
+async def test_a_robot_that_leaves_ends_its_web_question(slot, monkeypatch, tmp_path):
+    send, w, task = await _web_session(slot, monkeypatch, tmp_path, "sleep 30")
+    asking = asyncio.create_task(send("web", question="where?", budget_s=60))
+    async with asyncio.timeout(5):
+        while not (tmp_path / "pid").exists() or not (tmp_path / "pid").read_text().strip():
+            await asyncio.sleep(0.01)
+    w.close()
+    await asyncio.wait_for(task, 5)
+    assert _gone(tmp_path) and not slot.lock
+    asking.cancel()
+
+
+async def test_a_web_question_needs_no_account(monkeypatch):
+    """A robot searches before it takes a job, also while every account is busy."""
+    monkeypatch.setattr(chat, "web_answer", AsyncMock(return_value={"answer": "the page"}))
+    full = Mock(why="no_room", acquire=lambda: False)
+    reply = await chat.handle(chat.Session([full]), dict(role="web", question="where?"))
+    assert reply == {"answer": "the page"}
+
+
+def test_a_web_question_has_its_own_time_limit():
+    assert chat.answer_s({"role": "web"}) == chat.WEB_S
+    assert chat.answer_s({"role": "web", "budget_s": 60}) == 55

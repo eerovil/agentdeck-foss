@@ -455,7 +455,12 @@
   document.addEventListener('htmx:sseBeforeMessage', function (e) {
     var target = e.target;
     if (!target.hasAttribute || !target.hasAttribute('data-hold-in-use')) return;
-    if (!inUse(target)) { target._agentdeckOwedHtml = null; return; }
+    if (!inUse(target)) {
+      target._agentdeckOwedHtml = null;
+      var parts = target.querySelector('.wd-parts');
+      target._agentdeckPartsTop = parts && parts.scrollTop;
+      return;
+    }
     target._agentdeckOwedHtml = e.detail && e.detail.data;
     e.preventDefault();
   });
@@ -493,7 +498,12 @@
 
   document.addEventListener('DOMContentLoaded', function () { restore(document); });
   if (document.readyState !== 'loading') restore(document);
-  document.addEventListener('htmx:afterSwap', function (e) { restore(e.target); });
+  document.addEventListener('htmx:afterSwap', function (e) {
+    restore(e.target);
+    // An epic's open list of parts stays where it was scrolled (#7054).
+    var parts = e.target._agentdeckPartsTop && e.target.querySelector('.wd-parts');
+    if (parts) parts.scrollTop = e.target._agentdeckPartsTop;
+  });
   document.addEventListener('agentdeck:work-shown', function (e) { restore(e.target); });
 
   function uncertain(xhr) {
@@ -507,7 +517,10 @@
     if (!form || !form.matches || !form.matches('form[data-work-action]')) return;
     // The front page and a Work can sit side by side, each with its own slot (#2290).
     var scope = form.closest('.work-main, .session-sidebar, .session-work-actions') || document;
-    var result = scope.querySelector('.work-action-result');
+    // The form's own slot; if a push replaced it meanwhile, one that no shut list hides (#7054).
+    var own = e.detail.target;
+    var result = own && own.isConnected && own.matches('.work-action-result')
+      ? own : scope.querySelector('.work-action-result:not(.wd-parts *)');
     if (!result || !uncertain(e.detail.xhr)) return;
     result.innerHTML = '';
     var note = document.createElement('p');

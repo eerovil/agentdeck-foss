@@ -1,8 +1,8 @@
 === epics
 why: Follow-ups were filed loose, parts were built in the epic's chat, and lists were made beside the deck's own.
-issue: #4865, #4869, #5030, #5250, #6372, #6434, #6469, #6995, #7025
+issue: #4865, #4869, #5030, #5250, #6372, #6434, #6469, #6995, #7025, #7058
 asked: owner
-when: Before you file parts, start experiments for an epic or file an issue tied to one.
+when: Before you file parts, start experiments for an epic, file an issue tied to one, or tell the person how an epic is going.
 
 - Follow explicit owner directions and respect research-only goals. Skip research if the next implementation is clear. Otherwise start with one focused investigation. Open another only if you can state the unanswered question and how different answers would change what you implement. Before filing parts, group related work and explain why each extra chat and PR is needed. If the goal is unmet, file and start ready implementation parts within the authorized scope as `GET $AGENTDECK_URL/api/guide/epics` says. Leave running parts to their chats. Wait for the fix to finish and measure the live result against the goal before opening more research. Independent implementation can proceed meanwhile.
 - Keep the epic's own chat free, so the person can always talk about the whole there.
@@ -67,8 +67,26 @@ when: Before you file parts, start experiments for an epic or file an issue tied
   standing go-ahead, file the next part before the running ones finish.
 - When a part's Work completes, the deck sends the epic's Work chat one message
   naming the part and how it finished; its result is in the part's closing
-  comments. Nothing else is sent: for a merge, a deploy or a part not run as a
-  Work, register your own wake-on (`GET $AGENTDECK_URL/api/guide/waits`).
+  comments. It also wakes that chat when a part asks the person, merges and goes on, or is
+  reopened, and notes each settled question of a part. The person may run the whole epic
+  from that chat: put a part's question to them there and pass their answer on as the
+  message says. Once your chat has that message, their phone and top bar no longer show the
+  part's question: only you ask it. Nothing else is sent: for a deploy or a part not run as a Work, register
+  your own wake-on (`GET $AGENTDECK_URL/api/guide/waits`).
+- What you remember of the parts is soon old. Each time before you tell the person how the
+  epic is going, answer about a part or plan the next step, read every open part now.
+  List them, then read them all in one call:
+
+  ```
+  gh api --paginate "repos/<owner>/<repo>/issues/<epic>/sub_issues?per_page=100" \
+    -q '.[] | select(.state == "open") | .html_url'
+  curl -s "$AGENTDECK_URL/api/works/<owner>/<repo>/<part>" | jq -c '{ref, title, listed,
+    complete, headline, line, asks: [.questions[].question], last: .last_reply.first_sentence,
+    pulls: [.pull_requests[] | "\(.ref) \(.state)"], next: [.controller.blockers[]?.next_step]}'
+  ```
+
+  Say first what waits for the person, then what is stuck, then what moves. With
+  `complete` or `listed` false, or when the list or a part could not be read, say "unknown", not "fine".
 - When a part tells you of separate work an answer approved, file it at once as a part,
   even if an issue said earlier to start no further Works.
 - Close the epic only once its goal is met live and all approved work has an issue.

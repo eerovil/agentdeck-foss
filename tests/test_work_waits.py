@@ -191,9 +191,28 @@ def test_every_place_counts_an_epics_parts_the_same():
     assert [line.kind for line in lines] == kinds
     line = work_tree.EpicLine(None, lines, None)
     assert line.asks == "1 needs you"  # its Work page
-    # Its list there (#6881): needs you, then working and waiting as GitHub has them, then done.
+    # Its list there (#6881): needs you, working, waiting, done.
     a, h, c, w, j, d = lines
-    assert work_tree.EpicLine(None, (c, h, w, d, j, a), None).listed == (a, h, w, j, c, d)
+    assert work_tree.EpicLine(None, (c, h, w, d, j, a), None).listed == (a, w, h, j, c, d)
+    # No Work yet, or a ticket nobody started, comes after the waiting ones, then a parked
+    # one (#7054); in each group the newest chat first, one with no time known last.
+    def more(number, row):
+        ref = work_view.WorkRef("o/r", number)
+        return work_tree.tree_line(ref, WORK, title="", state="open", row=row, href="#", held=ids)
+
+    status = replace(held.status, kind=work_story.NOT_STARTED)
+    bare, ticket = more(7, None), more(2, replace(held, status=status))
+    parked = more(8, shown(PARKED, parked_label=True)[1])
+    dated = more(9, _part(9, section=IN_PROGRESS, status=replace(
+        waits.status, kind=work_story.PARKED_WAIT)))
+    mixed = (d, parked, bare, h, ticket, j, w, a)
+    assert work_tree.EpicLine(None, (dated, *mixed), None).listed == (
+        a, w, h, j, bare, ticket, dated, parked, d)
+    now = datetime.now(UTC)
+    aged = [replace(line, last=now - timedelta(hours=age)) for age, line in enumerate(mixed)]
+    d, parked, _, h, ticket, j, w, a = aged
+    got = work_tree.WorkTree(children=(bare, *aged[:2], *aged[3:])).line.listed
+    assert got == (a, w, h, j, ticket, bare, parked, d)
     # The epic's own ask is counted once beside its part's.
     both = replace(row, own=replace(own, section=NEEDS_YOU))
     assert len(work_story.asking(both)) == 2

@@ -155,7 +155,7 @@ def test_a_container_suite_from_a_pod_lane_checkout_is_told_to_drop_the_containe
 
     advice = classify.queue_advice(WRAPPED_SUITES[0], str(store))
 
-    assert f"agentdeck job submit --cwd {store} -- pytest <the same test arguments>" in advice
+    assert "submit pytest with the same arguments" in advice
     assert "leave the container out" in advice
 
 
@@ -733,3 +733,58 @@ def test_worker_pythonpath_preserves_an_explicit_current_directory(
     value = install.worker_pythonpath({"PYTHONPATH": os.pathsep})
 
     assert value.split(os.pathsep) == [str(install.guard_dir()), "", ""]
+
+
+def test_pasted_advice_submits_one_unchanged_script(tmp_path, monkeypatch):
+    home = tmp_path / "home with spaces"
+    monkeypatch.setenv("HOME", str(home))
+    cli = home / "agentdeck/.venv/bin/agentdeck"
+    cli.parent.mkdir(parents=True)
+    cli.write_text('#!/bin/sh\nprintf "%s\\0" "$@" >> args\n')
+    cli.chmod(0o755)
+    command = """cd /tmp; ls; uv run pytest -q tests/t.py && echo "$HOME" 'x' > side"""
+    advice = classify.queue_advice(command, str(home))
+    line = advice.split("\n\n")[2].strip()
+    assert shlex.split(line) == [
+        str(cli),
+        "job",
+        "submit",
+        "--cwd",
+        str(home),
+        "--",
+        "bash",
+        "-c",
+        command,
+    ]
+    subprocess.run(["bash", "-c", line], cwd=home, check=True)
+    assert (home / "args").read_bytes().decode().split("\0") == shlex.split(line)[1:] + [""]
+    assert not (home / "side").exists()
+    argv = ["pytest", "", "a b", ";", "$HOME", "&&"]
+    assert classify._submission(shlex.join(argv)) == argv
+    assert classify._submission('pytest -k "not foo"') == ["pytest", "-k", "not foo"]
+    for script in ("pytest | tail", "VAR=x pytest", "pytest > file", 'pytest "$file"'):
+        assert classify._submission(script) == ["bash", "-c", script]
+
+
+@pytest.mark.parametrize(
+    "source, heavy",
+    [
+        ('cat > /tmp/x <<"E"\na (b) && uv run pytest -q tests/a.py\nE\n', False),
+        ("cat <<-A <<'B'\n\tpytest\n\tA\n&& pytest\nB\npytest", True),
+        ("cat <<E\n$(pytest)\nE", True),
+        ("cat <<E\n\\$(pytest)\nE", False),
+        ("cat <<E\n`pytest`\nE", True),
+        ("cat <<'E'\n$(pytest)\nE", False),
+        ("bash <<'E'\npytest\nE", True),
+        ("cat <<'E' | sh\npytest\nE", True),
+        ("pytest; cat <<E\nexample\nE", True),
+        ("echo '<<E'\npytest\nE", True),
+        ("cat <<E'ND'\n&& pytest\nEND", False),
+        ("cat <<E \\\n > file\n&& pytest\nE\npytest", True),
+        ("cat <<<E\npytest\nE", True),
+        ("echo ok # <<E\npytest\nE", True),
+    ],
+)
+def test_heredoc_data_and_commands(source, heavy):
+    assert classify.is_heavy(source) is heavy
+    assert _hook().classify.is_heavy(source) is heavy

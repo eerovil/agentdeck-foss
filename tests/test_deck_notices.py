@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 from fastapi.templating import Jinja2Templates
+from public_copy import shipped
 
-from agentdeck import deck_notices
+from agentdeck import deck_notices, new_work
+from agentdeck.chat_read import continuation_note
 from agentdeck.db import Db
 from agentdeck.jobs import (
     CANCELLED,
@@ -22,8 +24,10 @@ from agentdeck.jobs import (
 from agentdeck.models import TranscriptEvent
 from agentdeck.pending_events import with_notes
 from agentdeck.scheduled_messages import ScheduledMessage
+from agentdeck.voice.chat import FOLLOW
 from agentdeck.voice_lines import VOICE_LINE_FI
 from agentdeck.web.render import register_filters, render_transcript_events
+from agentdeck.web.side_chat import new_work_brief, side_brief
 
 TS = datetime(2026, 10, 16, 14, 23, tzinfo=UTC)
 WAKE = (
@@ -101,7 +105,7 @@ WAKE = (
         (
             "AgentDeck: something new happened to o/r#1. Do a thing.",
             "work-release",
-            "Something new happened to o/r#1",
+            "Something new happened to r#1",
         ),
         (deck_notices.KEEP_WARM_TEXT, "keep-warm", "Cache kept warm"),
         (
@@ -267,3 +271,52 @@ def test_deck_messages_render_as_markers_and_a_persons_own_stay_messages(tmp_pat
     html = render_transcript_events(templates, queued, session_key="k")
     deck, person = html.split('id="event-')[1:]
     assert 'class="ev deck-notice" data-queued' in deck and "data-queued" in person
+
+
+STAND_IN_FILE = "docs/helpers/stand-in/after-answer.md"
+ASKED = "Fold it.\n\nAll of it."
+FIRST = (Path(deck_notices.__file__).parent / "agent_guide/rules/first-message.txt").read_text()
+NOT_FILED = FIRST.split("needs: not-filed\n\n")[1].split("\n\n===")[0]
+
+
+@pytest.mark.parametrize(
+    ("text", "who"),
+    [
+        (
+            NOT_FILED.replace("{{repository}}", "o/r").replace(
+                "{{asked}}", f"{ASKED}\n\n{new_work.marker('p')}"
+            ),
+            "What was asked",
+        ),
+        (new_work_brief(ASKED, "o/r", "agent"), "You"),
+        (side_brief("k") + ASKED, None),
+        (f"{ASKED}\n\n[Discussion reference voice-1]\n\n{FOLLOW}", "Voice talk"),
+        (f"{side_brief('k')}{ASKED}\n\n{FOLLOW}", "Voice talk"),
+        (f"{ASKED}\n\n{continuation_note('k')}", None),
+    ],
+)
+def test_words_are_told_from_the_text_around_them(text, who):
+    """#7061, from what the deck really writes, so a changed wording shows here."""
+    found = deck_notices.unwrap(text)
+    assert (found.words, found.who) == (ASKED, who)
+
+
+@shipped(STAND_IN_FILE)
+def test_words_are_told_from_the_stand_ins_text():
+    tail = (Path(__file__).parents[1] / STAND_IN_FILE).read_text().strip()
+    test_words_are_told_from_the_text_around_them(f"{ASKED}\n\n{tail}", "Your stand-in")
+
+
+@pytest.mark.parametrize(
+    "text", [ASKED, "(Voice conversation) is broken", "Why (From the deck: x)?"]
+)
+def test_words_with_nothing_around_them_stay_as_they_are(text):
+    assert deck_notices.unwrap(text) is None and deck_notices.machine_label(text) is None
+
+
+def test_only_the_decks_and_agents_ids_tell_of_no_person():
+    for person in ("press-000000000001", "voice-8377976e", "kiosk:k:1", "question-answer:1"):
+        assert deck_notices.sent_kind(person) is None
+    assert deck_notices.sent_kind("wc-msg:w:merged:1") == "wc-msg"
+    # Showing it folded gives it no voice line.
+    assert deck_notices.kind_of_record("wc-msg:w:merged:1") is None

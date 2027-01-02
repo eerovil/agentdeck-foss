@@ -56,6 +56,7 @@ from .. import (
 from ..board_watch import BOARD_TOPIC
 from ..chat_notes import TOPIC as CHAT_NOTES_TOPIC
 from ..chat_owners import controller_chat_link, owner_of_issue
+from ..epic_answers import epic_asks, tell_asked
 from ..jobs import WorkRows, rows_for_work
 from ..loop_watchdog import steps_since
 from ..memory_retry import wake_pending as memory_wake_pending
@@ -103,6 +104,7 @@ from ..work_facts import (
     discovery_urls,
     page_text,
     pull_identity,
+    pull_state,
     round_key,
     source_size,
     work_facts,
@@ -157,12 +159,14 @@ from ..work_story import (
     FrontSections,
     MessageTarget,
     WorkStatus,
+    all_landed,
     asking,
     front_row,
     front_sections,
     idle_deadline,
     message_target,
     opening_chat,
+    shown_stage,
     waiting_attention,
     work_status,
 )
@@ -2524,6 +2528,9 @@ class WorkOverview:
     # Each Work's parent Work id, for parents whose issue is read and closed, so a refusal
     # can say the parent is closed (#5136). Not part of equality.
     closed_parents: Mapping[str, str] = field(default_factory=dict, compare=False, repr=False)
+    # The parts whose question the owner gets through their epic's chat only (#5110, #7058).
+    # Compared: the top bar is drawn again when only this moved.
+    epic_asked: frozenset[str] = frozenset()
     # The reads this pass failed, so the refresher asks no Work for a next step from it
     # (#3031). Not part of equality.
     degraded: tuple[str, ...] = field(default=(), compare=False)
@@ -2843,7 +2850,27 @@ def needs_you_menu(overview: WorkOverview | None, seen: Iterable[str] = ()) -> N
     )
 
 
+def _epic_asked(app: Any, overview: WorkOverview, states: Collection[str]) -> frozenset[str]:
+    """``epic_asks`` for this overview; a failure hides nothing."""
+    try:
+        # Not the epic's to ask: a permission, a question with no name yet, a Merge press.
+        other = {
+            row.card.work_id
+            for row in overview.front.needs_you_works
+            if row.attention is None
+            or MERGE in row.attention.actions
+            or not all(i.asks and _question_name(i) for i in waiting_attention(row.card))
+        }
+        identity = app.state.app_state.chat_identity_key
+        stops = [each for each in needs_you_stops(overview, identity) if each.work_id not in other]
+        return epic_asks(app, stops, _can_send(app), states)
+    except Exception:  # noqa: BLE001 -- shown on its own rather than lost
+        logger.warning("the parts an epic asks for could not be read", exc_info=True)
+        return frozenset()
+
+
 def _new_needs_you(overview: WorkOverview, skip: set[str]) -> list[FrontRow]:
+    skip = skip | getattr(overview, "epic_asked", frozenset())
     return sorted(
         (
             row for row in overview.front.needs_you_works
@@ -4040,7 +4067,7 @@ async def _load_work_overview(
             frozenset(listed) - {item.ref.work_id for item in chatless},
         )
     )
-    return overview
+    return replace(overview, epic_asked=_epic_asked(app, overview, {"delivered"}))
 
 
 def open_parents(
@@ -4268,7 +4295,8 @@ class WorkOverviewService:
         question the stand-in may still answer: a pass runs when that time ends (#6417)."""
         wake_on = getattr(self._app.state, "wake_on", None)
         held: dict[str, datetime] = {}
-        if wake_on is not None and self._watched():
+        # An epic's chat hears of its parts' questions with nobody watching too (#7058).
+        if wake_on is not None and (self._watched() or overview.open_parents):
             held = await standin_answers(self._app, overview)
             if self.overview is not overview:
                 return  # a newer pass finished during the read, and tells its own list
@@ -4279,10 +4307,21 @@ class WorkOverviewService:
         identity = getattr(state, "chat_identity_key", None) or (lambda key: key)
         stops = needs_you_stops(overview, identity)
         try:
+            quiet = quiet_turns(overview, datetime.now(UTC)) | held.keys()
+        except Exception:  # noqa: BLE001 -- a wake is never worth a failed pass
+            logger.exception("the questions that wait could not be read; the next pass tries again")
+            return
+        try:
+            tell_asked(self._app, [stop for stop in stops if stop.work_id not in quiet])
+        except Exception:  # noqa: BLE001 -- the next pass tries again
+            logger.exception("an epic's chat was not told of a part's question")
+        try:
             if wake_on is not None:
+                # A wake on its way counts here: the deck chat would ask the same at once.
+                told = _epic_asked(self._app, overview, {"scheduled", "dispatching", "delivered"})
                 wake_on.needs_you(
                     stops,
-                    quiet=quiet_turns(overview, datetime.now(UTC)) | held.keys(),
+                    quiet=quiet | told,
                     complete=not overview.degraded,
                     where=needs_you_where(overview),
                 )
@@ -4816,6 +4855,12 @@ class WorkDetail:
     read_s: float = field(default=0.0, compare=False)
 
     @property
+    def stage(self) -> str:
+        """How far its change has got (#7063); an epic tells of its parts instead."""
+        epic = self.tree is not None and (self.tree.children or self.tree.counts)
+        return "" if epic else shown_stage(self.card, self.status)
+
+    @property
     def asks_about_draft(self) -> bool:
         return self.draft is not None and self.status.summary.startswith(DRAFT_STEP)
 
@@ -4935,8 +4980,7 @@ class WorkDetail:
         if press is None or press.state != "sent" or press.reserved is None:
             return ""
         if press.action == MERGE:
-            outputs = self.card.outputs
-            if any(o.state == "merged" for o in outputs) and all(o.settled for o in outputs):
+            if all_landed(self.card):
                 return "Merge asked; merged"
         return ""
 
@@ -5569,36 +5613,34 @@ async def _work_tree(
             parent_counts = work_tree.sub_issue_counts(found)
             others = await reads.read("sub_issues", parent.repository, parent.number, wait=False)
             siblings = tuple(line_of(item) for item in others or ())
+            if siblings:
+                siblings, _ = await _page_thread(times, _epic_parts, app, siblings, times)
     children: list[work_tree.TreeLine] = []
-    child_refs: list[WorkRef] = []
     items: Sequence[dict] | None = None
     unreadable = False
     if counts is not None:
         items = await reads.read("sub_issues", ref.repository, ref.number)
         unreadable = items is None
         children = [line_of(item) for item in items or ()]
-        child_refs = [
-            WorkRef.from_issue(IssueRef(item["repository"], item["number"])) for item in items or ()
-        ]
     diagram = await _wayfinder_diagram(app, ref, record, items or (), rows, reads=reads)
+    events: tuple = ()
+    if children:
+        children, events = await _page_thread(times, _epic_parts, app, children, times)
     if reads.stale:
         _refresh_tree(app, ref, reads)
-    events: tuple = ()
-    if children and diagram is None:
-        children, events = await _page_thread(times, _epic_parts, app, children, child_refs, times)
     return work_tree.WorkTree(
-        parent_line, tuple(children), counts, unreadable, diagram, events=events,
+        parent_line, tuple(children), counts, unreadable, diagram, events=() if diagram else events,
         siblings=siblings, parent_counts=parent_counts,
     )
 
 
 def _epic_parts(
-    app: Any, children: Sequence[work_tree.TreeLine], refs: Sequence[WorkRef],
-    times: StepTimes | None = None,
+    app: Any, children: Sequence[work_tree.TreeLine], times: StepTimes | None = None,
 ) -> tuple[tuple[work_tree.TreeLine, ...], tuple]:
     """An epic's parts with their newest activity, size and timeline events (#5958), from the
     deck's own records and the pull request cache; no GitHub call. A failed read leaves
     the parts as GitHub listed them."""
+    refs = [WorkRef.from_work_id(child.work_id) for child in children]
     store = getattr(app.state, "control_db", None)
     reader = getattr(store, "epic_part_rows", None)
     if reader is None:
@@ -5622,11 +5664,10 @@ def _epic_parts(
     cached = _cached_pulls(app, [url for url in urls.values() if url], times=times)
     if times:
         times.begin("epic.sizes")
-    sizes = {
-        pull: source_size(cached[url.lower()]) if url and url.lower() in cached else None
-        for pull, url in urls.items()
-    }
-    return work_tree.with_parts(children, refs, rows, sizes)
+    held = {pull: cached.get(url.lower()) if url else None for pull, url in urls.items()}
+    sizes = {pull: source_size(row) if row else None for pull, row in held.items()}
+    states = {p: (pull_state(r), str((r or {}).get("baseRefName") or "")) for p, r in held.items()}
+    return work_tree.with_parts(children, refs, rows, sizes, states)
 
 
 class _TreeReads:

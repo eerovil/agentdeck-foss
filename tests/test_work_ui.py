@@ -5739,7 +5739,7 @@ def test_a_sub_issue_and_its_parent_open_as_works_with_no_agent(tmp_path):
 
     page = client.get(work_href(parent.work_id))
     assert page.status_code == 200
-    assert f'data-work-tree-child="{child.work_id}"' in page.text and "A ticket" in page.text
+    assert f'data-epic-part="{child.work_id}"' in page.text and "A ticket" in page.text
     assert '<a class="back" href="/"' in page.text and "data-parent-work" not in page.text
     ticket = client.get(work_href(child.work_id))
     assert ticket.status_code == 200 and "The map" in ticket.text

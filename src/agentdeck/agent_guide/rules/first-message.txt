@@ -27,9 +27,10 @@ issue: unknown
 asked: unknown
 needs: copied-questions
 
-The deck copies your choice questions to the issue. Shop staff read them and the person who
-filed the issue answers them. Write questions and options in plain words. Leave out customer
-details and never quote private chat.
+If the issue's text ends with a line like `_Filed by <person> via <tool>._`, the deck copies
+your choice questions to the issue. Shop staff read them and the person who filed the issue
+answers them. Write questions and options in plain words. Leave out customer details and
+never quote private chat.
 
 === first-spec-only
 why: The owner decides from the proposal before anything is built.

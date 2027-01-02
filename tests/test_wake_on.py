@@ -2490,6 +2490,10 @@ def test_the_session_guide_offers_the_wait_next_to_the_no_polling_rule():
     assert "The first run comes one interval after you register." in waits
     assert "1 minute when the whole wait is at most 120 minutes, else 5" in waits
     assert "agentdeck job status <id>" in waits
+    # #7068: wake on each result that matters, and do not hold what is ready meanwhile.
+    assert "each new result that could change what you do next, not only on the last" in waits
+    assert "End a trial run when its last item is done, not at a fixed time" in waits
+    assert "still not Ready while a check that could change it runs" in waits
     guide_pattern = "out=$(<read>) || exit 1; grep -q '<what you wait for>' <<<\"$out\""
     assert guide_pattern + " || exit 3" in waits
 

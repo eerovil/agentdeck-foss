@@ -10,7 +10,8 @@ import logging
 import re
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from html import unescape
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +29,8 @@ from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
 from agentdeck.saving import NotSaved, Saver, Statement, Step
 from agentdeck.web.chat import watch as watch_module
 from agentdeck.web.chat.story import FORM, Senders
+from agentdeck.web.side_chat import side_brief
+from agentdeck.work_message import HEADER
 
 A, B = "claude_code:test:s-c1", "claude_code:test:s-c2"
 CODEX_CHAT = "01a27a6e-ac84-7b01-957c-e29bf6cffc9b"
@@ -507,6 +510,97 @@ def test_p9_who_wrote_a_line(page):
         assert expected in [text.replace("&#39;", "'") for text in shown]
 
 
+def read(html: str) -> str:
+    """All that a person can read of a line, folded parts too."""
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", html)).split())
+
+
+STAND_IN = "This answer is from the owner's stand-in, an AI helper, not from the owner. Act on it."
+LOOK = (
+    "🙋 Stand-in: the next look, in the same conversation\n\nWhy now:\n- open questions: one"
+    "\n\nYour folder: /x\n\nEverything else you were told still holds."
+)
+FROM_AGENT = (
+    HEADER.format(target="o/r#1", sender="the chat of o/r#2") + "\n\nUse mGBA.\n\nAct on it."
+)
+
+
+@pytest.mark.parametrize(
+    ("id", "text", "shown"),
+    [
+        # A1: the core saves the deck's own messages as a person's; the id tells.
+        ("wc-msg:w:merged", "AgentDeck: o/r#1 (abc) merged. Check it.", "● Merged r#1"),
+        (
+            "mac-runner:x",
+            "Your Mac command finished (run x, exit 0).",
+            "● Your Mac command finished",
+        ),
+        ("agent-message:x", FROM_AGENT, "● From r#2: Use mGBA. Act on it."),
+        ("press-1", LOOK, "● 🙋 Stand-in · open questions: one"),
+        # F1: a person's words stay theirs, however they begin.
+        ("press-1", "AgentDeck: is slow. " * 60, "AgentDeck: is slow."),
+        ("voice-1", "Review of o/r#1 at abc: what?", "Review of o/r#1 at abc: what?"),
+        # A6, A7: only the words are in the bubble.
+        ("press-1", side_brief("k") + "Why so slow?", "Why so slow?"),
+        ("press-1", f"My answer:\n\nYes\n\n{STAND_IN}", "My answer: Yes"),
+    ],
+)
+def test_automatic_text_of_a_sent_message_is_folded(page, id, text, shown):
+    handed(page.deck, id, "person")
+    page.write(line(text, "user", uuid=f"g-{id}"), session="s-c2")
+    html = [html for name, _, html in page.first_lines() if name.startswith("1.")][-1]
+    folds, _, bubble = html.partition('<div id="event-')
+    if shown.startswith("● "):
+        assert not bubble and 'class="ev deck-notice"' in folds
+        assert read(folds).startswith(shown)
+    else:
+        assert 'class="ev user"' in bubble and "deck-notice-label" not in bubble
+        assert shown in read(bubble) and "stand-in, an AI" not in read(bubble)
+        assert ("deck-notes" in folds) is (id == "press-1" and "slow. A" not in text)
+    # Nothing is taken away: the whole message is behind the tap.
+    assert read(text) in read(html)
+
+
+def test_a_stand_ins_answer_in_the_question_box_is_named_as_its(page):
+    given = {"type": "tool_result", "tool_use_id": "t", "content": "Your questions have been"}
+    result = {"questions": [{"question": "Which?"}], "answers": {"Which?": f"Red\n\n{STAND_IN}"}}
+    page.write(line([given], "user", toolUseResult=result), session="s-c2")
+    html = [html for name, _, html in page.first_lines() if name.startswith("1.")][-1]
+    fold, _, bubble = html.partition('<div id="event-')
+    assert STAND_IN in unescape(fold) and STAND_IN not in unescape(bubble)
+    assert "Your stand-in" in bubble and "<bdi>Red</bdi>" in bubble
+
+
+def test_words_joined_to_automatic_text_stay_in_sight(page):
+    for id in ("press-1", "press-2"):
+        handed(page.deck, id, "person")
+    for text in (f"Yes\n\n{STAND_IN}", LOOK):
+        page.write(
+            line(
+                f"{text}\n\nAnd fix this too.",
+                "user",
+                uuid="g-press-1",
+                mergedSendUuids=["g-press-1", "g-press-2"],
+            ),
+            session="s-c2",
+        )
+    for html in [html for name, _, html in page.first_lines() if name.startswith("1.")][-2:]:
+        assert "<details" not in html and "And fix this too." in html
+
+
+def test_automatic_text_is_folded_without_a_record(page):
+    page.log().write_text("")
+    page.write(
+        line("Describe the architecture. " * 30, "user", cwd=str(page.deck.folder / "c1")),
+        line(FROM_AGENT, "user"),
+        line("Fix it. " * 100, "user"),
+    )
+    first, agent, later = [html for name, _, html in page.first_lines() if name.isdigit()]
+    assert "ev deck-notice" in first and read(first).startswith("● Start text: Describe")
+    assert "ev deck-notice" in agent and read(agent).startswith("● From r#2: Use mGBA.")
+    assert words(later).startswith("Sender not known: Fix it.")
+
+
 def handed(deck, id: str, sender: str) -> None:  # noqa: F811
     """A message that the core gave to an agent under the id ``g-<id>``."""
     deck.door.send(id, chat=deck.name, sender=sender, text=id)
@@ -884,6 +978,23 @@ def test_w7_continue_starts_as_todays_page_does(page, monkeypatch, tmp_path, dec
     assert row.asked["model"] == "sonnet" and row.asked["effort"] == "low"
     assert page.state.person_message_at([page.chat])
     assert (page.chat in page.state.person_words) is deck_chat
+
+
+@pytest.mark.parametrize("quiet_minutes, starts_next", [(59, False), (60, True)])
+def test_words_to_the_deck_chat_go_on_or_start_its_next_part(
+    page, monkeypatch, tmp_path, quiet_minutes, starts_next
+):
+    page.config.meta_chat.cwd = str(tmp_path)
+    page.config.meta_chat.idle_reset_minutes = 60
+    monkeypatch.setattr("agentdeck.meta_chat.is_deck_chat", lambda *_: True)
+    page.deck.start()
+    until(lambda: page.deck.door.chat(page.chat).working is False)
+    quiet_since = datetime.now(UTC) - timedelta(minutes=quiet_minutes)
+    page.state.sessions[A] = replace(page.state.sessions[A], last_activity=quiet_since)
+    asked = dict(id="a" * 32, text="hello", chat=page.chat, deck=True)
+    sent = page.ask("POST", f"/sessions/{A}/messages", json=asked)
+    assert sent.status_code == 200, sent.text
+    assert (page.deck.door.send_of("a" * 32).kind == "start") is starts_next
 
 
 def test_w7_history_shortened_before_send(page, monkeypatch):

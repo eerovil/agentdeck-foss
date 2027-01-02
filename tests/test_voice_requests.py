@@ -17,7 +17,7 @@ from agentdeck.voice import chat as chats
 from agentdeck.voice import requests as asks
 from agentdeck.voice import talk as talks
 from agentdeck.voice.chat import Chat
-from agentdeck.voice.mind import MindFailed, pieces
+from agentdeck.voice.mind import MindFailed, pieces, whole
 from agentdeck.voice.parts import History, HistoryFailed, Reply
 from agentdeck.voice.places import DECK, KITCHEN
 from agentdeck.voice.requests import Requests
@@ -1992,6 +1992,166 @@ async def test_a_note_on_what_they_corrected_is_not_read(phone):
     assert any("Malle palaa maanantaina" in note for note in phone.mind.asked[-1].notes)
 
 
+@pytest.mark.parametrize(
+    "text, verdict, why",
+    [
+        ("💡 Lista on rikki. Vika löytyi.", "1 heard 2 outdated", "heard, outdated"),
+        ("🔊 Hinta on sata euroa. Tilataanko?", "1 outdated 2 new", "outdated"),
+        ("💡IDEA Tee silta. Tehdäänkö se?", "1 new 2 new", "question in an idea"),
+        ("💡IDEA Tee silta.", None, "not checked"),
+        ("💡 Vika löytyi.", "1 new", ""),
+    ],
+)
+async def test_the_log_says_why_something_was_not_read(phone, text, verdict, why):
+    rows = []
+    phone.deck.record = rows.append
+    phone.deck.chat.verdicts.append(verdict)
+    phone.deck.chat.writes(text)
+    await phone.quiet(2)
+    (row,) = [row for row in rows if "left_out" in row]
+    assert row["why"] == why and bool(row["left_out"]) is bool(why)
+
+
+@pytest.mark.parametrize(
+    "words, read",
+    [
+        ("siis miten se jatkuu", True),
+        ("en mä tiedä", True),
+        ("ei, kerro lisää", True),
+        ("ei vaan Pallelle", False),
+        ("ei, kun Pallelle", False),
+        ("eiku Pallelle", False),
+        ("väärin, tarkoitin Pallea", False),
+    ],
+)
+async def test_a_failed_check_drops_only_what_they_clearly_corrected(phone, words, read):
+    """#7079: "siis" threw away the answer to the very question it began, and no row told of it."""
+    chat, rows = phone.deck.chat, []
+    phone.deck.record = rows.append
+    chat.working = True
+    await phone.ask("mitä Kallelle kuuluu", "Katsotaan.")
+    await phone.play()
+    chat.working = False
+    await phone.quiet(1)
+    chat.working = True
+    await phone.ask(words, "No niin.")
+    await phone.play()
+    chat.verdicts.append(None)
+    chat.writes("💡 Kalle on lomalla.")
+    await phone.quiet(2)
+    assert ("Kalle on lomalla." in phone.said) is read
+    (row,) = [row for row in rows if "left_out" in row]
+    left, why = ([], "") if read else (["Kalle on lomalla."], "corrected")
+    assert row == {"reply": "💡 Kalle on lomalla.", "left_out": left, "checked": False, "why": why}
+
+
+async def two_answers(phone):
+    """Both wait when the pause comes, each after the question it answers, and a notice's too."""
+    chat = phone.deck.chat
+    await phone.ask("miten alkuun", "No niin.")
+    await phone.quiet(0.25)
+    chat.writes("💡 Aloita napista.")
+    await phone.play()
+    await phone.quiet(0.25)
+    await phone.ask("miten pidemmälle", "No niin.")
+    await phone.quiet(0.25)
+    chat.writes("💡 Lisää toinen mäntä.")
+    chat._gets("AgentDeck wake-on: merged")
+    chat.writes("💡 Korjaus on julkaistu.")
+    chat.writes("💡IDEA Tee silta.")
+    assert len(chat.followed) == 2
+
+
+async def test_the_answer_to_the_newest_question_is_read_first(phone):
+    """#7079: five waited, and the one they asked for came last, half a minute later."""
+    await two_answers(phone)
+    for _ in range(5):
+        await phone.play()
+        await phone.quiet(2)
+    assert phone.said[-4:] == [
+        "Lisää toinen mäntä.",
+        "Aloita napista.",
+        "Korjaus on julkaistu.",
+        "Tee silta.",
+    ]
+    checked = phone.deck.chat.checked
+    assert "Korjaus on julkaistu. Tee silta." in checked[0] and "Aloita" not in checked[0]
+    assert "Deck chat: Lisää toinen mäntä." in checked[1]
+    state = phone.talk.timeline.state
+    assert not state["ahead"] and state["upto"][1] == phone.deck.chat.replies[-1].seq
+
+
+@pytest.mark.parametrize("older", [False, True])
+async def test_an_older_idea_waits_for_the_answers(phone, older):
+    """Also when one answer alone waits, and when one is left after the newest."""
+    chat = phone.deck.chat
+    await phone.ask("miten alkuun", "No niin.")
+    await phone.quiet(0.25)
+    chat.writes("💡IDEA Tee silta.")
+    if older:
+        chat.writes("💡 Aloita napista.")
+    await phone.play()
+    await phone.quiet(0.25)
+    await phone.ask("miten pidemmälle", "No niin.")
+    await phone.quiet(0.25)
+    chat.writes("💡 Lisää toinen mäntä.")
+    for _ in range(4):
+        await phone.play()
+        await phone.quiet(2)
+    answers = ["Lisää toinen mäntä.", *(["Aloita napista."] if older else [])]
+    assert phone.said == ["No niin.", "No niin.", *answers, "Tee silta."]
+
+
+async def test_an_older_answer_passed_over_is_read_once_after_a_restart(phones, phone):  # noqa: F811
+    await two_answers(phone)
+    await phone.play()
+    await phone.quiet(2)
+    await phone.play()
+    assert phone.said[-1] == "Lisää toinen mäntä." and phone.talk.timeline.state["ahead"]
+    replies, written = phone.deck.chat.replies, phone.deck.chat.written
+    back = await updated(phones, phone)
+    back.deck.chat.replies, back.deck.chat.written = replies, written
+    for _ in range(4):
+        await back.quiet(2)
+        await back.play()
+    assert back.said == ["Aloita napista.", "Korjaus on julkaistu.", "Tee silta."]
+
+
+async def test_a_reply_done_while_the_chat_is_away_passes_no_older_one(phone):
+    await two_answers(phone)
+    await phone.play()
+    await phone.quiet(2)
+    phone.deck.chat.lost = True
+    await phone.quiet(1)
+    await phone.play()
+    phone.deck.chat.lost = False
+    await phone.quiet(3)
+    assert phone.said[-2:] == ["Lisää toinen mäntä.", "Aloita napista."]
+
+
+@pytest.mark.parametrize(
+    "texts, late, answer",
+    [
+        (["1 heard 2 new SAY:", "Vika löytyi."], False, "1 heard 2 new SAY: Vika löytyi."),
+        (["1 heard 2 new SAY:", "Vika"], True, "1 heard 2 new "),
+        (["Lista on"], True, None),
+        ([], True, None),
+    ],
+)
+async def test_verdicts_in_time_count_though_their_wording_is_late(texts, late, answer):
+    async def pieces():
+        for text in texts:
+            yield SimpleNamespace(text=text)
+        if late:
+            await asyncio.Event().wait()
+
+    if answer is None:
+        with pytest.raises(TimeoutError):
+            await whole(pieces(), 0.01)
+    else:
+        assert await whole(pieces(), 0.01) == answer
+
+
 async def test_without_the_check_all_is_read(phone):
     phone.deck.chat.verdicts.append(None)
     assert await reads(phone, "🔊 Lista on valmis.") == "Lista on valmis."
@@ -2289,8 +2449,10 @@ async def test_an_old_idea_neither_prompts_the_helper_nor_drowns_out_a_result(ph
     await phone.quiet(0.75)
     await takes(phone, "entä sää", "Pilvistä.")
     assert all("Kokeile noppaa" not in note for note in phone.mind.asked[-1].notes)
-    chat.verdicts.append(verdict)
+    chat.verdicts += ["1 new", verdict]
     chat.writes("🔊 Haku on korjattu.")
+    await phone.quiet(3)
+    await phone.play()
     await phone.quiet(3)
     assert any("Discussion idea" in check and "entä sää" in check for check in chat.checked)
     assert phone.said == ["Joo.", "Pilvistä.", "Haku on korjattu."]

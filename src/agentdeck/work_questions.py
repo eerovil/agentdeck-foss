@@ -13,6 +13,12 @@ from .question_board import BOARD
 PREFIX = BOARD.lower()
 
 
+def filed_on_board(body: str) -> bool:
+    """Whether staff filed this issue through the board, by the last footer it wrote."""
+    via = re.findall(r"^_Filed by .+? via (.+?)\._[ \t]*\r?$", body, re.MULTILINE)
+    return bool(via) and BOARD in via[-1]
+
+
 def publishable(box: PendingInteraction | None) -> bool:
     return bool(
         box

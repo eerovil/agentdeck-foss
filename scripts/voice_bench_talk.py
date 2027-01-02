@@ -211,8 +211,7 @@ class Stage:
     async def _once(self, prompt: str, text: str, within: float) -> str:
         checker = mind.Mind(lambda: Model.at(self.door, self.model, prompt))
         try:
-            async with asyncio.timeout(within):
-                return " ".join([piece.text async for piece in checker.ask(mind.Ask(text))])
+            return await mind.whole(checker.ask(mind.Ask(text)), within)
         finally:
             await checker.close()
 

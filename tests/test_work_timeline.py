@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -331,17 +332,33 @@ def test_an_epics_parts_read_their_records_and_join_its_timeline(store):
         for ref, state in zip(refs, ("closed", "closed", "open"), strict=True)
     ]
     sizes = {PULL.lower(): (40, 3, 2), f"{REPO}#8": None}
-    found, events = work_tree.with_parts(children, refs, rows, sizes)
+    states = {PULL.lower(): ("open", "master")}
+    found, events = work_tree.with_parts(children, refs, rows, sizes, states)
     by = {child.label: child for child in found}
     # E2: a known size, an uncached one says nothing, and a part with no pull request none.
     assert by["#5"].size == (40, 3, 2) and by["#5"].pulls == 1
     assert by["#7"].size is None and by["#7"].pulls == 1
     assert by["#10"].size is None and by["#10"].pulls == 0
+    # #7054: the deck's own merge record outranks an older cached state.
+    assert by["#5"].stage == by["#7"].stage == "merged" and not by["#10"].stage
+    linked = {"pulls": [(WORK, PULL, at(1), 0), (WORK, f"{REPO}#9", at(1), 0)]}
+    for known, said in (
+        (("open", "open"), "PR open"), (("merged", "open"), "1 of 2 merged"),
+        (("merged", "merged"), "merged"), (("merged", "closed"), "merged"),
+        (("closed", "closed"), "PR closed"), (("merged", ""), ""),
+    ):  # fmt: skip
+        states = {pull: (state, "master")
+                  for pull, state in zip((PULL.lower(), f"{REPO}#9"), known, strict=True)}
+        part = work_tree.with_parts(children, refs, linked, {}, states)[0][0]
+        assert part.stage == said
+        # A part with a front-page row keeps what that row says (#7063).
+        rowed = [replace(child, stage="no new PR") for child in children]
+        assert work_tree.with_parts(rowed, refs, linked, {}, states)[0][0].stage == "no new PR"
     # E1: each part's newest record: #7's old merge, #5's issue comment at 09:20.
     assert by["#7"].last == datetime.fromisoformat(at(40))
     assert by["#5"].last == datetime.fromisoformat(at(30)) and by["#10"].last is None
     tree = work_tree.WorkTree(children=found, counts=(2, 3), events=events)
-    assert [child.label for child in tree.parts] == ["#7", "#5", "#10"]
+    assert [child.label for child in tree.line.listed] == ["#10", "#7", "#5"]
     # E4: the parts' merges, start and completion, marked with each part's number.
     told = sorted((e.at.minute, e.label) for e in events)
     assert told == [
@@ -357,15 +374,15 @@ def test_an_epics_parts_read_their_records_and_join_its_timeline(store):
     detail = WorkDetail(SimpleNamespace(), None, (), (), tree=tree, timeline=mixed)
     assert detail.last_event == own
     # E5: an unreadable read leaves the parts as GitHub listed them.
-    assert work_tree.with_parts(children, refs, None, {}) == (tuple(children), ())
+    assert work_tree.with_parts(children, refs, None, {}, {}) == (tuple(children), ())
     from agentdeck.web import work_view
 
     times = work_view.StepTimes()
     issues = SimpleNamespace(cached_pulls=lambda refs: {})
     app = SimpleNamespace(state=SimpleNamespace(control_db=store, issues=issues))
-    work_view._epic_parts(app, children, refs, times)
+    work_view._epic_parts(app, children, times)
     assert "epic.sql=" in times.summary() and "epic.cache=" in times.summary()
 
     broken = SimpleNamespace(epic_part_rows=lambda parts: (_ for _ in ()).throw(sqlite3.Error()))
     app = SimpleNamespace(state=SimpleNamespace(control_db=broken))
-    assert work_view._epic_parts(app, children, refs) == (tuple(children), ())
+    assert work_view._epic_parts(app, children) == (tuple(children), ())

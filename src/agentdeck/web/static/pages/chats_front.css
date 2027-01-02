@@ -94,6 +94,8 @@
 .ch-plist { margin: 0 4px 10px 26px; padding-left: 14px; border-left: 2px solid var(--line); }
 .ch-part { display: flex; align-items: center; gap: 10px; min-height: 44px; color: var(--fg); text-decoration: none; }
 .ch-pdot { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+.is-waiting > .ring-merged { background: var(--merged); }
+.is-waiting > .ring-open { background: var(--warn); }
 .ch-ptext { flex: 1; min-width: 0; }
 .ch-ptitle, .ch-pline { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ch-ptitle { font-size: 13.5px; }

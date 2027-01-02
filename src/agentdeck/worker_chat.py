@@ -16,6 +16,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,10 +39,13 @@ LIMIT = 16 * 1024 * 1024
 # it says so in ``budget_s``. End 5 s before it does, so that it still hears why.
 ANSWER_S = 85
 SUMMARY_S = 55
+WEB_S = 150  # a web question: trials took 32 to 52 s
+# The robots search thousands of products: other chats keep the rest (issues#2482).
+WEB_UNDER_PCT = "80"
 
 
 def answer_s(request):
-    most = SUMMARY_S if request.get("role") == "summary" else ANSWER_S
+    most = {"summary": SUMMARY_S, "web": WEB_S}.get(request.get("role"), ANSWER_S)
     budget = request.get("budget_s")
     return min(most, max(0, budget - 5)) if type(budget) in (int, float) else most
 
@@ -52,6 +56,12 @@ SYSTEM = (
     '{"name":tool_name,"input":arguments}, no markdown. You cannot execute actions.'
 )
 
+
+CHATS = 4  # per account: three robots and one batch of picture looks
+# Points below both limits that count as clear room. Only the first chat may go on with less, so
+# these cover what the three others use on one reading: on 31 December one robot and all other
+# chats together used at most 3 points of five hours and 1 of the week in 7 minutes (issues#2483).
+CLEAR = {5: 10, 168: 2}
 
 # Refusals that the next usage reading, about 2 minutes away, may lift. No call was made, so the
 # conversation stays open and the worker may ask again.
@@ -73,7 +83,8 @@ class Failed(ValueError):
         super().__init__(reason if re.fullmatch(r"[a-z0-9_]{1,40}", str(reason)) else "unknown")
 
 
-def room(snapshot, now):
+def room(snapshot, now, spare=None):
+    """Whether the reading is under every limit, by ``spare`` points more when given."""
     if (
         not snapshot
         or snapshot.stale
@@ -96,7 +107,8 @@ def room(snapshot, now):
                 continue
             return False
         left = (reset - now).total_seconds() / (hours * 3600)
-        if not 0 < left <= 1 or used >= (90 if hours == 5 else 100 * (1 - left) - 1):
+        most = (90 if hours == 5 else 100 * (1 - left) - 1) - (spare or {}).get(hours, 0)
+        if not 0 < left <= 1 or used >= most:
             return False
     return True
 
@@ -122,13 +134,15 @@ def never_five_hour(history, account_key, now):
 
 
 class Slot:
-    """One conversation per account across processes. A file timestamp survives a kill."""
+    """One of an account's few conversations across processes, the only one when it has no clear
+    room. A kill frees the file lock, and the file's timestamp survives it."""
 
     def __init__(self, account, cache, directory, history):
         self.account, self.cache, self.history = account, cache, history
         self.path = directory / account.key
+        self.paths = [self.path, *(directory / f"{account.key}.{n}" for n in range(2, CHATS + 1))]
         self.lock = None
-        self.windows = None
+        self.windows = self.spare = None
         self.used = False
         self.why = "usage_missing"
 
@@ -165,40 +179,55 @@ class Slot:
         return snapshot
 
     def acquire(self):
-        file = self.path.open("a")
+        snapshot = self.snapshot()
+        now = datetime.now(UTC)
+        if not room(snapshot, now):
+            return False
+        clear = room(snapshot, now, CLEAR)
+        files = []
         try:
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            snapshot = self.snapshot()
-            if not room(snapshot, datetime.now(UTC)):
+            for path in self.paths:
+                file = path.open("a")
+                try:
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    file.close()
+                    if clear:
+                        continue
+                    break
+                files.append(file)
+                if clear:
+                    break
+            if len(files) < (1 if clear else CHATS):
+                self.why = "account_busy"
                 return False
-            if not self.settled(file, snapshot):
+            if not clear and not self.settled(files, snapshot):
                 self.why = "usage_not_renewed"  # the next reading may show room
                 return False
             self.windows = (snapshot.five_hour_resets_at, snapshot.seven_day_resets_at)
-            self.lock = file
+            self.lock = files.pop(0)
+            self.spare = CLEAR if clear and path != self.path else None
             return True
-        except BlockingIOError:
-            self.why = "account_busy"
-            return False
         finally:
-            if self.lock is not file:
+            for file in files:
                 file.close()
 
-    def settled(self, file, snapshot):
-        """Whether the reading is from well after the account's last call here."""
-        stat = os.fstat(file.fileno())
-        return not stat.st_size or snapshot.fetched_at.timestamp() > stat.st_mtime + 30
+    def settled(self, files, snapshot):
+        """Whether the reading is from well after the last call in ``files``."""
+        stats = [os.fstat(file.fileno()) for file in files]
+        called = max((stat.st_mtime for stat in stats if stat.st_size), default=0)
+        return snapshot.fetched_at.timestamp() > called + 30
 
     def before_call(self):
         snapshot = self.snapshot()
-        if not room(snapshot, datetime.now(UTC)):
+        if not room(snapshot, datetime.now(UTC), self.spare):
             raise Failed(self.why)
         short, week = self.windows
         # In a new limit window the conversation goes on only as a new one could begin.
         if (
             week != snapshot.seven_day_resets_at
             or (short is not None and short != snapshot.five_hour_resets_at)
-        ) and not self.settled(self.lock, snapshot):
+        ) and not self.settled([self.lock], snapshot):
             raise Failed("limit_window_changed")
         self.windows = (snapshot.five_hour_resets_at, snapshot.seven_day_resets_at)
         self.used = True
@@ -357,6 +386,35 @@ class Conversation:
             self.folder = None
 
 
+async def web_answer(question, seconds):
+    """What ``agentdeck research`` answers. No answer is never an error here: the robot then
+    uses its browser, and its AI conversation must stay open."""
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "USER") if k in os.environ}
+    if url := os.environ.get("AGENTDECK_URL"):
+        env["AGENTDECK_URL"] = url
+    proc = await asyncio.create_subprocess_exec(
+        *("setpriv", "--pdeathsig", "KILL", sys.executable, "-m", "agentdeck", "research"),
+        *("--web-only", "--effort", "low", "--under", WEB_UNDER_PCT),
+        stdin=-1,
+        stdout=-1,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(question.encode()), seconds)
+    except TimeoutError:
+        return {"answer": "", "reason": "search_too_slow"}
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await proc.wait()
+    text = out.decode("utf-8", "replace").strip()
+    if proc.returncode or not text:
+        return {"answer": "", "reason": "search_failed"}
+    return {"answer": text[:32000]}
+
+
 class Session:
     def __init__(self, slots):
         self.slots = slots
@@ -379,11 +437,16 @@ class Session:
         if role == "begin" and not self.slot:
             self.slot = next((s for s in self.slots if s.acquire()), None)
             if self.slot:
-                return {"ready": True, "restart": True}
+                return {"ready": True, "restart": True, "web": True}
             # The account that may be free soonest names the refusal.
             why = [s.why for s in self.slots]
             soon = [w for w in ("usage_not_renewed", "account_busy") if w in why]
-            return {"ready": False, "restart": True, "reason": (soon + why + ["no_room"])[0]}
+            reason = (soon + why + ["no_room"])[0]
+            return {"ready": False, "restart": True, "web": True, "reason": reason}
+        if role == "web":
+            # Needs no Claude account: a robot searches before it takes a job (issues#2476).
+            # Ends before the whole answer's limit, which would close a conversation.
+            return await web_answer(request["question"], answer_s(request) - 5)
         if not self.slot or role not in MODELS or request["turn"] != self.turn + 1:
             raise ValueError
         if self.turn >= 250:

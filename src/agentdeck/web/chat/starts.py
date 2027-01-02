@@ -446,6 +446,7 @@ def first_deck(request, door, id, signature, text, ids):
 def reset(request, session, record):
     return meta_chat.needs_fresh_leg(
         session,
+        request.app.state.chat_door.of(session),
         busy=record.working is not False,
         now=datetime.now(UTC),
         minutes=get_config(request).meta_chat.idle_reset_minutes,

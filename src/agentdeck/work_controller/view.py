@@ -71,6 +71,8 @@ class ControllerView:
     status: str = ""
     blockers: tuple[Blocker, ...] = ()
     pulls: tuple[Pull, ...] = ()
+    #: The pull requests merged before the Work was reopened, lowercased (#7063).
+    earlier: frozenset[str] = frozenset()
     ready_seq: int | None = None
     why: str = ""
     early_merge: bool = False
@@ -228,6 +230,7 @@ def parse(raw: Any) -> ControllerView:
             status=str(raw.get("status") or ""),
             blockers=blockers,
             pulls=tuple(pulls),
+            earlier=frozenset(str(ref).lower() for ref in raw.get("earlier") or ()),
             early_merge=raw.get("early_merge") is True,
             ready_seq=int(seq) if isinstance(seq, int) and not isinstance(seq, bool) else None,
         )

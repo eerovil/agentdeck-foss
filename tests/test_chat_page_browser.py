@@ -4,6 +4,7 @@ names p1–p12 are those of the issue's "Acceptance v1"."""
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,6 +23,8 @@ from test_chat_page import (  # noqa: F401 -- ``page`` and ``codex_log`` are fix
 )
 from test_core import deck  # noqa: F401 -- a fixture
 from test_web import _live_server
+
+from agentdeck.db import ChatNote
 
 pytestmark = [pytest.mark.browser, pytest.mark.asyncio]
 PHONE = {"width": 390, "height": 780}
@@ -368,6 +371,54 @@ async def test_p1_what_the_reader_opened_stays_open(page):  # noqa: F811
         assert await row.evaluate("node => node.open")
         texts = await _words(tab, ".transcript .ev.assistant .ev-text")
         assert texts == ["before", "after", "and on"]
+
+
+# Draws nothing. A shorter line in its place makes the deck read the log from the start again.
+NOT_YET = {"type": "not-yet", "room": "x" * 2000}
+
+
+def _step(id: str, command: str, **also) -> dict:
+    tool = {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}
+    return line(id, message={"content": [tool]}, **also)
+
+
+async def test_a_step_above_joined_steps_stays(page):  # noqa: F811
+    """#7069: the "▸ 2 steps" line is there before the reader reads the page."""
+    page.write(line("go", "user"), NOT_YET, _step("a", "echo a"), _step("b", "echo b"))
+    async with _opened(page.app) as tab:
+        await _introduced(tab)
+        steps = tab.locator(".transcript .tool-call")
+        assert await steps.count() == 2
+        text = page.log().read_text()
+        for command in ("echo first", "echo z"):
+            added = json.dumps(_step("z", command))
+            page.log().write_text(text.replace(json.dumps(NOT_YET), added))
+            await steps.first.filter(has_text=command).wait_for(timeout=8000)
+            assert await steps.count() == 3
+            assert await tab.locator(".tool-block-summary").count() == 1
+
+
+async def test_a_changed_line_stays_above_its_note_and_steps(page):  # noqa: F811
+    """#7069: what other scripts put below a line keeps its place, and is as the reader left it."""
+    at, later = "2026-12-28T07:45:00Z", {"timestamp": "2026-12-28T07:50:00Z"}
+    steps = _step("a", "echo a", **later), _step("b", "echo b", **later)
+    page.write(line("first words"), *steps, line("done", **later))
+    page.app.state.control_db.save_chat_note(
+        ChatNote("o/r", 901, page.chat, 3, False, "helper", "u", "A note.", None, at, at)
+    )
+    async with _opened(page.app) as tab:
+        await _introduced(tab)
+        below = tab.locator(".transcript > .chat-note + .tool-block-summary")
+        await below.click()
+        note = tab.locator(".transcript > .chat-note")
+        await note.evaluate("node => { node.open = false }")
+        # A shorter log is read from the start again.
+        page.log().write_text(page.log().read_text().replace("first words", "short"))
+        changed = tab.locator(".transcript .ev.assistant .ev-text").first
+        await changed.filter(has_text="short").wait_for(timeout=8000)
+        assert "short" in await note.evaluate("node => node.previousElementSibling.textContent")
+        assert not await note.evaluate("node => node.open")
+        assert await below.get_attribute("aria-expanded") == "true"
 
 
 async def test_p11_back_after_a_notification_shows_the_list(page):  # noqa: F811

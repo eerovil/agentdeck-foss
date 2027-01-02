@@ -2107,6 +2107,12 @@ async def test_d4_the_work_completes_only_on_a_live_check_recorded_after_its_ask
     assert github.count("merge") == 1 and checking_live(controller) == {WORK}
     asks = [m for m in outbox(controller) if m[0].startswith(p.live_check_prefix(WORK))]
     assert len(asks) == 1 and "m" * 40 in asks[0][2] and asks[0][1] == MAIN
+    assert "at most 500 characters" in asks[0][2]
+    from agentdeck.work_resolution import ResolutionError, normalize_live_check
+
+    assert normalize_live_check("verified", "x" * 500)[1] == "x" * 500
+    with pytest.raises(ResolutionError, match="500"):
+        normalize_live_check("verified", "x" * 501)
     assert [e.event for e in controller.store.lifecycle(WORK)] == ["started"]
     assert [b["cause"] for b in controller.view(WORK)["blockers"]] == ["live check pending"]
     record_live(controller, "not_live", "deploy still on the old version")
@@ -3931,6 +3937,10 @@ async def test_a_reopened_issue_continues_the_work_with_a_follow_up_pull(deck, b
     github.checks_by_sha[HEAD2] = {"ci": "success"}
     controller.repos[REPO].standin_hold = hold
     await controller.attach_pull(MAIN, follow)
+    await controller.scan()
+    # The screens count only the new one (#7063).
+    shown = controller.view(WORK)
+    assert (shown["links"], shown["earlier"]) == ([PULL, follow], [PULL])
     assert (await controller.ready(MAIN, {follow: {"head": HEAD2}}, "fixed"))["stored"]
     await settle_tasks()
     second = token_of(controller, p.first_review_intent(WORK, follow))
@@ -4235,6 +4245,7 @@ async def test_e1_a_finished_part_tells_its_epics_chat_once(deck):
     [(chat, text)] = epic_texts(controller)
     assert chat == EPIC_CHAT
     assert ISSUE in text and EPIC in text and f"merged {PULL}" in text
+    assert "the open parts as page `epics` says" in text  # #7058
     again = Controller(controller.store, github, deck[2], controller.repos, clock=lambda: 2000.0)
     await again.note_issue(ISSUE)  # a restart, then a replayed webhook
     await controller.note_issue(ISSUE)
@@ -4928,12 +4939,13 @@ async def test_b3_todays_assignee_rule_decides_the_start(
 
 
 async def test_b3_the_issue_read_takes_its_first_assignee(monkeypatch):
+    from agentdeck.question_board import BOARD
     from agentdeck.work_controller.github import GhGitHub
 
     gh = GhGitHub()
     answers = [
         ({"assignee": {"login": "Other"}}, "other"),
-        ({"assignee": None}, ""),
+        ({"assignee": None, "body": None}, ""),
         ({}, None),  # no field: unknown, never "unassigned"
     ]
     for extra, expected in answers:
@@ -4945,10 +4957,12 @@ async def test_b3_the_issue_read_takes_its_first_assignee(monkeypatch):
         assert (await gh.issue(ISSUE)).assignee == expected
 
     async def closed(repository, *args):
-        return {"state": "closed", "labels": [], "closed_at": "2026-12-22T12:39:35Z"}
+        body = f"Help\n\n_Filed by a@example.org via {BOARD} MCP._"
+        return {"state": "closed", "labels": [], "closed_at": "2026-12-22T12:39:35Z", "body": body}
 
     monkeypatch.setattr(gh, "_read", closed)
-    assert (await gh.issue(ISSUE)).closed_at == "2026-12-22T12:39:35Z"
+    fact = await gh.issue(ISSUE)
+    assert fact.closed_at == "2026-12-22T12:39:35Z" and fact.on_board
 
 
 GADGETS = "acme/gadgets"
@@ -6474,7 +6488,16 @@ async def test_question_sync_on_scan_and_issue_hint_only_for_our_started_work(de
     assert seen == [MAIN]
     controller.store._conn.execute("DELETE FROM work_actions WHERE action_id = 'mirror:old'")
     seen.clear()
+    filed = replace(github.issues[ISSUE], on_board=True)
+    github.issues[ISSUE] = filed
+    await controller.scan()
+    assert seen == []
     controller.repos[REPO] = controller.repos[REPO].model_copy(update={"copy_questions": True})
+    # #7050: nor for an issue not filed on the board.
+    github.issues[ISSUE] = replace(filed, on_board=False)
+    await controller.note_issue(ISSUE)
+    assert seen == []
+    github.issues[ISSUE] = filed
     await runner.call(controller, "questions_changed", {"session_key": "unrelated"})
     assert not controller._waking
     await runner.call(

@@ -1,6 +1,6 @@
 === waits
 why: Wait recipes are long and needed by few chats at a time.
-issue: #4459, #6308, #6995
+issue: #4459, #6308, #6995, #7068
 asked: owner
 when: Before this chat's first wait for an event, a time or a long command.
 
@@ -10,6 +10,14 @@ First see whether you need to wait at all. Before you wait for a time or a day:
   nothing, do not wait. If data already in, a replay of old data or a test tells it now, go
   on now and say what is missing.
 - If only one part needs the wait, finish and deliver the rest.
+- For several tests or trials, let the check wake you on each new result that could change what
+  you do next, not only on the last: it exits 0 when such a result is in that you have not
+  handled yet, and you register it again for the rest. Do not wake for a result that changes
+  nothing. End a trial run when its last item is done, not at a fixed time.
+- What is ready for the person goes to them now, not after the last trial. Ask its question
+  while the trials run (in Claude with the `keep-working` form) and say in it what is still
+  being checked. Prepare what comes after the trial too, such as the walkthrough, pictures and
+  summary. A Work is still not Ready while a check that could change it runs.
 - When a change is easy to undo, ship it by its normal route and watch it, instead of
   holding it for days. Old code stays in git, so removing it needs no trial period.
 - Once the changed path has run live and worked, record the live check. Do not keep the Work

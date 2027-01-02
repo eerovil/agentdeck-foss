@@ -493,17 +493,47 @@ async def test_words_after_a_sound_without_words_are_not_asked_for_again(phone, 
     assert DECK.again not in phone.talk.tell
 
 
-async def test_a_sound_after_the_words_that_answered_is_not_asked_about(phone):
+@pytest.mark.parametrize("when", ["before the sound", "as it is made", "during it", "after it"])
+@pytest.mark.parametrize("answer", ["Selvä.", "Selvä.\n>> Vacuum the living room"])
+async def test_a_sound_after_the_words_that_answered_is_not_asked_about(phone, answer, when):
+    """With a request in the answer, their words count as answered before it is said (#7086)."""
     await phone.ask("mitä tehdään", "Imuroidaanko olohuone?")
     await phone.play()
-    gate = asyncio.Event()
-    await phone.ask("joo", (gate, "Selvä."))
-    await phone.speak("")
+    gate, made, say = asyncio.Event(), asyncio.Event(), phone.deck.say
+
+    async def slow(text):
+        await made.wait()
+        return await say(text)
+
+    if when == "as it is made":
+        phone.deck.say = slow
+    await phone.ask("joo", (gate, answer))
+    if when in ("before the sound", "as it is made"):
+        gate.set()
+        await phone.settle()
+    await phone.sound(0.5, 0.9)
+    if when == "during it":
+        gate.set()
+        await phone.settle()
+    await phone.sound(0.5, 0.9)
+    await phone.sound(0.45)
     gate.set()
+    made.set()
     await phone.settle()
     await phone.play()
     await phone.quiet(3)
     assert phone.said[-1] == "Selvä." and DECK.again not in phone.said
+
+
+async def test_a_second_sound_being_made_out_is_no_words_that_answered(phone):
+    await phone.ask("mitä odottaa", "Poistetaanko se?")
+    await phone.play()
+    phone.deck.gate.clear()
+    await phone.speak("")
+    await phone.sound(0.5, 0.9)
+    phone.deck.gate.set()
+    await phone.settle()
+    assert DECK.again in phone.talk.tell
 
 
 async def test_what_was_lost_after_the_words_is_still_asked_for(phone):
@@ -1622,13 +1652,15 @@ async def test_a_chats_voice_log_shows_its_talks_and_what_the_old_voice_mode_sav
         voice_log.save(folder, key, {"dropped": "Garden.", "why": "echo"})
         note = {"follow": "f", "sent": "Moi, moi.", "how": "refused", "why": "no chat"}
         voice_log.save(folder, key, note)
+        row = {"reply": "🔊 Lista.", "left_out": ["Lista."], "checked": False, "why": "corrected"}
+        voice_log.save(folder, key, row)
         voice_log.save(folder, "codex:test:other", {"heard": "Toinen."})
         page = (await client.get(f"/sessions/{key}/voice-log")).text
         chat = (await client.get(f"/sessions/{key}")).text
-    order = ["refused no chat", "Moi, moi.", "not sent: echo", "Garden."]
+    order = ["corrected", "Not read", "refused no chat", "Moi, moi.", "not sent: echo", "Garden."]
     order += ["Mitä kuuluu?", "Hyvää.", "Check it.", "On it."]
     places = [page.index(text) for text in order]
-    assert places == sorted(places) and page.count("voice-log-phrase") == 5
+    assert places == sorted(places) and page.count("voice-log-phrase") == 6
     assert "Not said." not in page and "Toinen." not in page
     assert f"/sessions/{key}/voice-log" in chat
 

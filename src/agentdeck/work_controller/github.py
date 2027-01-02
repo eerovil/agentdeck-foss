@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from .. import gh_cli
 from ..work_claims import assignee_of
+from ..work_questions import filed_on_board
 from .policy import PullFact
 
 log = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ class IssueFact:
     assignee: str | None = ""
     is_issue: bool = True
     closed_at: str = ""
+    on_board: bool = False
 
 
 def split(ref: str) -> tuple[str, int]:
@@ -119,7 +121,8 @@ class GhGitHub:
         # says nothing about who has the issue, so it is unknown, never "unassigned".
         assignee = assignee_of(data) if "assignee" in data else None
         state, closed_at = str(data["state"]).lower(), str(data.get("closed_at") or "")
-        return IssueFact(state, labels, assignee, "pull_request" not in data, closed_at)
+        on_board = filed_on_board(str(data.get("body") or ""))
+        return IssueFact(state, labels, assignee, "pull_request" not in data, closed_at, on_board)
 
     async def blocked_by(self, issue: str) -> tuple[tuple[str, str], ...] | None:
         repository, number = split(issue)

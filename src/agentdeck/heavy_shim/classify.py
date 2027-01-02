@@ -217,6 +217,75 @@ def _is_heavy(command: str, depth: int) -> bool:
     return False
 
 
+# Match quoted words first so an example inside a quoted argument cannot open
+# a document. Only consume bodies with a known, complete delimiter.
+_SHELL_TOKEN = re.compile(
+    r"""(?<!\S)#[^\n]*|\\\n|\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<!<)<<(?P<tabs>-?)[ \t]*"""
+    r"""(?P<end>(?:'[^'\n]*'|"[^"\n]*"|\\.|[\w.-])+)(?=[\s;&|<>]|$)|\n"""
+)
+
+
+def _command_lines(command: str, depth: int = 0) -> str:
+    """Keep shell input and expansions visible without scanning literal data as code."""
+    if "\n" not in command or depth >= _MAX_UNWRAP_DEPTH:
+        return command
+    output = []
+    pending = []
+    start = pos = 0
+    continued = ""
+    while pos < len(command) and (match := _SHELL_TOKEN.search(command, pos)):
+        pos = match.end()
+        if match[0] == "\\\n":
+            continued += command[start : match.start()]
+            start = pos
+        if match[0].startswith("#"):
+            continued += command[start : match.start()]
+            start = pos
+        if match["end"]:
+            pending.append((match["end"], match["tabs"]))
+        if match[0] != "\n":
+            continue
+        line = continued + command[start : pos - 1]
+        continued = ""
+        output.append(line)
+        for word, tabs in pending:
+            delimiter = shlex.split(word)[0]
+            end = re.compile(("^\\t*" if tabs else "^") + re.escape(delimiter) + "$", re.M)
+            closing = end.search(command, pos)
+            if not closing:
+                return command
+            body = command[pos : closing.start()]
+            if re.search(r"(?:^|[;&|\s/])(?:bash|sh|zsh|dash)\b", line):
+                output.append(_command_lines(body, depth + 1))
+            if word == delimiter:
+                # An unquoted document expands command substitutions even for cat.
+                for expansion in re.finditer(
+                    r"(?<!\\)(?:\$\((.*?)\)|\x60([^\x60]*)\x60)", body, re.S
+                ):
+                    output.append(expansion[1] or expansion[2] or "")
+            pos = closing.end() + 1
+        pending.clear()
+        start = pos
+    output.append(continued + command[start:])
+    return ";".join(output)
+
+
+def _submission(command: str) -> list[str]:
+    """The queue takes argv. Keep shell syntax inside a single script argument."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = []
+    literal = r"""(?:[\w./:=+@%, \t-]|'[^']*'|"[^"$\x60\\]*")+"""
+    if (
+        words
+        and not re.match(r"\w+=", words[0])
+        and (shlex.join(words) == command or re.fullmatch(literal, command))
+    ):
+        return words
+    return ["bash", "-c", command]
+
+
 def _exports_bypass(lines: list[list[str]]) -> bool:
     """Whether a line sets the escape hatch for the commands after it (#6603).
 
@@ -322,7 +391,7 @@ def _segment_lines(command: str) -> list[list[list[str]]]:
     if not command:
         return []
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+        lexer = shlex.shlex(_command_lines(command), posix=True, punctuation_chars=";&|\n")
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         lexer.commenters = ""
@@ -493,13 +562,17 @@ def queue_advice(command: str, cwd: str | None = None) -> str:
             return _WRAPPER_FALLBACK
     if cwd is None:
         cwd = os.getcwd()
+    cli = os.path.expanduser("~/agentdeck/.venv/bin/agentdeck")
+    argv = _submission(command)
+    prefix = [cli, "job", "submit", "--cwd", os.path.abspath(cwd), "--"]
+    submit = shlex.join([*prefix, *argv])
     advice = (
         "This host runs whole test suites through AgentDeck's queue, because several "
         "of them at once take the machine down (issue #1287).\n\n"
-        f"Submit it instead:\n\n    agentdeck job submit --cwd {cwd} -- {command}\n\n"
-        "That returns straight away with a job id. You can carry on with other work or "
-        "end your turn — AgentDeck sends this chat a message when the job finishes, "
-        "with the exit code and the output.\n\n"
+        f"Submit it instead:\n\n    {submit}\n\n"
+        "To link an unbound chat, add --session-token with your token before --. "
+        "Linked chats receive completion messages. Otherwise check the returned job ID. "
+        "If submission times out, check the job list. Do not resubmit if unsure.\n\n"
     )
     lanes = _remote_lanes(cwd)
     if runs_in_container(command) and lanes:
@@ -509,10 +582,9 @@ def queue_advice(command: str, cwd: str | None = None) -> str:
             "This command runs its tests inside a local container, so the queue can only "
             "run it here, on the one local slot. From this checkout a bare pytest runs in "
             "a throwaway cluster pod that already has the container's dependencies and "
-            "services, so leave the container out and submit:\n\n"
-            f"    agentdeck job submit --cwd {cwd} -- pytest <the same test arguments>\n\n"
+            "services, so leave the container out and submit pytest with the same arguments.\n\n"
         )
-    elif _is_pytest(command) and lanes:
+    elif _is_pytest(argv) and lanes:
         # Only pytest has somewhere else to go, only from a checkout a lane accepts, and
         # only to a lane this host has set up — advertising more earns a refusal (#3623).
         advice += (
@@ -585,8 +657,7 @@ def _remote_lanes(cwd: str) -> list[str]:
         directory = parent
 
 
-def _is_pytest(command: str) -> bool:
-    parts = command.split()
+def _is_pytest(parts: list[str]) -> bool:
     if parts[:2] == ["uv", "run"]:
         parts = parts[2:]
     head = parts[0] if parts else ""

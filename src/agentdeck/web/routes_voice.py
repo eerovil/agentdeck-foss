@@ -363,18 +363,18 @@ class DeckPorts:
         )
 
     async def check(self, text: str) -> str:
-        return await self._once(chats.CHECK_PROMPT, text, chats.CHECK_S)
+        # It thinks before it answers, whatever it is told: low effort cuts a third (#7079).
+        return await self._once(chats.CHECK_PROMPT, text, chats.CHECK_S, "--effort", "low")
 
     async def finnish(self, text: str) -> str:
         return await self._once(chats.FINNISH_PROMPT, text, chats.FINNISH_S)
 
-    async def _once(self, prompt: str, text: str, within: float) -> str:
+    async def _once(self, prompt: str, text: str, within: float, *flags: str) -> str:
         """A process of its own for each text: one that is asked again begins to chat."""
         app = self.websocket.app
-        mind = minds.Mind(lambda: _start_mind(app, prompt))
+        mind = minds.Mind(lambda: _start_mind(app, prompt, *flags))
         try:
-            async with asyncio.timeout(within):
-                return " ".join([piece.text async for piece in mind.ask(minds.Ask(text))])
+            return await minds.whole(mind.ask(minds.Ask(text)), within)
         finally:
             _background(_left_running, mind.close())
 
@@ -456,7 +456,7 @@ class DeckPorts:
             del _talks[self.place.key]
 
 
-async def _start_mind(app, prompt: str) -> asyncio.subprocess.Process | None:
+async def _start_mind(app, prompt: str, *flags: str) -> asyncio.subprocess.Process | None:
     binary = shutil.which("claude")
     account = guess.account_with_room(app)
     if binary is None or account is None:
@@ -465,6 +465,7 @@ async def _start_mind(app, prompt: str) -> asyncio.subprocess.Process | None:
     try:
         return await asyncio.create_subprocess_exec(
             *minds.command(binary, prompt),
+            *flags,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,

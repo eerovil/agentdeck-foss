@@ -67,6 +67,21 @@ def pieces(buffer: str, end: bool = False) -> tuple[list[Sentence | Wish], str]:
     return found, buffer
 
 
+async def whole(answer: AsyncIterator[Sentence | Wish], within: float) -> str:
+    """The answer, without its SAY: when only that is late: what comes before it is whole."""
+    said: list[str] = []
+    try:
+        async with asyncio.timeout(within):
+            async for piece in answer:
+                said.append(piece.text)
+    except TimeoutError:
+        verdicts, late, _ = " ".join(said).partition("SAY:")
+        if not late:
+            raise
+        return verdicts
+    return " ".join(said)
+
+
 class Mind:
     """One question at a time; the next one waits until the one before has ended."""
 

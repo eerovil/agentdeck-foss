@@ -19,7 +19,7 @@ from functools import cached_property
 
 from .work_actions import ActionButton
 from .work_attention import ISSUE_CLOSED, NEEDS_ANSWER, START, UNSTARTED
-from .work_facts import MERGED
+from .work_facts import INTO_EPIC, MERGED, PR_OPEN
 from .work_overview import WorkCard
 from .work_story import (
     FINISHED,
@@ -79,6 +79,11 @@ class ChatPart:
     kind: str
     href: str
     chat_href: str
+    stage: str = ""  # on a waiting one: its dot's colour and tooltip
+
+    @property
+    def ring(self) -> str:
+        return ring_of(self.stage)
 
 
 @dataclass(frozen=True)
@@ -96,6 +101,7 @@ class ChatRow:
     foot: str
     at: datetime | None  # the row's place in the list and the time it shows
     unread: bool = False
+    stage: str = ""  # on a waiting one: its face's colour and tooltip
     # The newest thing that makes it unread: "Mark all read" reads up to this, no further.
     newest: datetime | None = None
     # Needs you only: what the stop sound tells a new stop by (``work_stop_sound.js``).
@@ -120,6 +126,10 @@ class ChatRow:
     old_since: datetime | None = None
 
     @property
+    def ring(self) -> str:
+        return ring_of(self.stage)
+
+    @property
     def open_parts(self) -> int:
         return sum(count for kind, count in self.tally if kind != "done")
 
@@ -138,7 +148,7 @@ class ChatRow:
     def star_revision(self) -> str:
         """Its face in the strip above the list, which shows less: a reply does not redraw it."""
         return "s-" + self._revision(
-            ["work_id", "project", "href", "chat_href", "title", "emoji", "state"]
+            ["work_id", "project", "href", "chat_href", "title", "emoji", "state", "stage"]
         )
 
     def _revision(self, names: list[str]) -> str:
@@ -159,6 +169,14 @@ def state_of(row: FrontRow) -> str:
             return PARK
         return WAIT if row.waits else RUN
     return WAIT
+
+
+def ring_of(stage: str) -> str:
+    """The colour that tells two waiting Works apart (#7063): ``merged``, or ``open`` while any
+    of its pull requests still is. "" for the rest, which wait with nothing to merge."""
+    if stage in {MERGED, INTO_EPIC}:
+        return "merged"
+    return "open" if stage == PR_OPEN or stage.endswith(" merged") else ""
 
 
 def _placed(row: FrontRow, state: str, since: Mapping[str, datetime]) -> datetime | None:
@@ -284,6 +302,7 @@ def _folder(row: FrontRow) -> tuple[tuple[tuple[str, int], ...], list[ChatPart]]
             label=f"{'' if repository == home else repository.rpartition('/')[2]}#{number}",
             title=part.card.title,
             line="Working" if kind == "working" else label or line,
+            stage=part.stage if kind == "waiting" else "",
             kind=kind,
             href=part.card.href,
             chat_href=part.card.chat_href,
@@ -362,6 +381,7 @@ def chat_row(
         emoji=card.emoji,
         title=row.map.title if row.map is not None else card.title,
         state=state,
+        stage=row.stage if state in {WAIT, PARK} else "",
         label=label,
         line=line,
         foot=_foot(row, state),

@@ -1683,6 +1683,13 @@ def _research(argv: list[str]) -> int:
         " instead of starting a chat that can read files",
     )
     parser.add_argument("--account", help="Codex account key; default: the least-used one")
+    parser.add_argument(
+        "--under",
+        type=float,
+        metavar="PCT",
+        help="ask only on an account known to have used less than this percentage of its"
+        " limits, for a batch that must leave room for other chats",
+    )
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), default="medium")
     parser.add_argument(
         "--parent-session-token",
@@ -1706,7 +1713,7 @@ def _research(argv: list[str]) -> int:
         try:
             usage = httpx.get(urljoin(args.url.rstrip("/") + "/", "api/usage"), timeout=10.0)
             usage.raise_for_status()
-            account = research_account(usage.json().get("usage") or [])
+            account = research_account(usage.json().get("usage") or [], args.under)
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
             parser.exit(1, f"agentdeck research: could not read the deck's accounts: {exc}\n")
         if account is None:

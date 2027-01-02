@@ -45,10 +45,7 @@
       if (!target) return;
       // Without this the next transcript update would scroll straight back to
       // the newest message and undo the jump.
-      if (window.AgentDeckSessionBottomFollow &&
-          AgentDeckSessionBottomFollow.stopFollowing) {
-        AgentDeckSessionBottomFollow.stopFollowing();
-      }
+      transcript.dispatchEvent(new CustomEvent('agentdeck:leave-end', {bubbles: true}));
       // Scroll the pane itself, never scrollIntoView. On mobile the chat sits
       // inside overflow:hidden ancestors and is translated a full viewport
       // aside while the chat list is open, so scrollIntoView scrolls those

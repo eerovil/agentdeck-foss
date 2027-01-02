@@ -74,8 +74,8 @@ def _rows(line: dict, spoken: str | None) -> tuple[str, list[tuple[str, str]]]:
         why = " ".join(str(line[name]) for name in ("how", "why") if line.get(name))
         return "" if why == "sent" else why, [("Sent", line.get("sent") or "nothing")]
     if "left_out" in line:  # a reply of the chat, and what of it they knew already
-        left = " ".join(line["left_out"])
-        return "", [("Chat", line.get("reply")), *([("Not read", left)] if left else [])]
+        left = [("Not read", " ".join(line["left_out"]))] if line["left_out"] else []
+        return line.get("why", ""), [("Chat", line.get("reply")), *left]
     if "finnish" in line:  # an English one, as it was read
         return "", [("In Finnish", line["finnish"] or "could not be made, so not read")]
     if "heard" in line and "outcome" not in line:

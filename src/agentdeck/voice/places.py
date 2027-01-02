@@ -202,7 +202,11 @@ last time. Then on the last line:
 >> what they want, in English, complete
 The system then tells them what becomes of it. Never answer a question with only that you do not \
 know, and never ask whether to look it up: write the line. Never say yourself that something is \
-done, sent or passed on. When you are not sure that they asked, ask them."""
+done, sent or passed on. When you are not sure that they asked, ask them.
+The system also keeps notes of what the family likes and has asked it to remember. So when they \
+clearly ask for something by a name you do not know, such as a band, do not ask what it is: write \
+the line, with the name as you heard it. The same when they say that you remember it or that it \
+is in your notes. When the words make no sense as a request, still ask."""
 
 KITCHEN = Place(
     key="kitchen",

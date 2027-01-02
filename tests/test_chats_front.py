@@ -399,6 +399,45 @@ def test_a_merge_leads_stopped_chats_but_never_a_real_request(tmp_path):
         check(parent_ready, "Ready for merge")
 
 
+@pytest.mark.parametrize(
+    ("pulls", "ring", "words"),
+    [
+        ((("merged", "master"),), "merged", " · merged"),
+        ((("merged", "epic/9"),), "merged", " · merged into the epic"),
+        ((("open", "master"),), "open", " · PR open"),
+        ((("merged", "master"), ("open", "master")), "open", " · 1 of 2 merged"),
+        ((("merged", "master"), ("", "")), "", ""),  # one not read yet: never a guess
+        ((("closed", "master"),), "", " · PR closed"),
+        ((), "", " · no PR"),
+    ],
+)
+def test_a_waiting_work_is_coloured_by_how_far_its_change_has_got(tmp_path, pulls, ring, words):
+    """Two Works that both wait, one merged and one not, look different (#7063)."""
+    outputs = tuple(
+        OutputFact(f"https://github.com/o/r/pull/{n}", "o/r", n, "registered", state, base=base)
+        for n, (state, base) in enumerate(pulls, 7)
+    )
+    waits = _waiting(2, outputs=outputs)
+    row = work_chats.chat_row(waits)
+    before = work_chats.chat_row(_waiting(2))
+    for name in ("revision", "star_revision"):  # so a merge redraws the row on an open page
+        assert (getattr(row, name) != getattr(before, name)) == bool(outputs)
+    html = _app(tmp_path).state.templates.get_template("partials/chat_rows.html").module
+    drawn, star = str(html.row(row, row.revision)), str(html.star(row, row.star_revision))
+    for face in (drawn, star):
+        assert f'class="ch-face ch-wait{f" ring-{ring}" if ring else ""}"' in face
+    assert f'title="{row.source}{words}"' in drawn and f'title="{row.title}{words}"' in star
+    # In an epic's folder its dot says it, and the epic's own face never does.
+    epic = _epic((waits,), (0, 1), outputs=outputs)
+    assert (epic.ring, epic.parts[0].ring) == ("", ring)
+    dot = f'class="ch-pdot{f" ring-{ring}" if ring else ""}"'
+    folder = str(html.row(epic, epic.revision))
+    assert dot in folder and (f'title="{words[3:]}"' in folder) == bool(words)
+    # Who acts next wins: a Work that works, asks or is finished keeps its own colour.
+    for section, category in ((IN_PROGRESS, ""), (NEEDS_YOU, NEEDS_ANSWER), (FINISHED, "")):
+        assert work_chats.chat_row(_row(2, section, category, card={"outputs": outputs})).ring == ""
+
+
 def test_a_ticket_held_by_another_waits_in_its_maps_folder():
     held, works = _row(2, NEEDS_YOU, UNSTARTED), _row(3)
     row = _epic((held, works), (0, 2), labels=("wayfinder:map",))

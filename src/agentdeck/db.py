@@ -2553,7 +2553,7 @@ class Db(
 
         A person's held send carries a ``hold_reason``; the deck's own messages never do,
         but for a batch of them sent as one (#5228), whose hold reason names its leg, and
-        their ID prefix names the sender (``deck_notices.DECK_KINDS``).
+        their ID prefix names the sender (``deck_notices.sent_kind``).
         """
         wanted = sorted({text for text in texts if text})
         found: dict[str, list[tuple[str, datetime | None]]] = {}
@@ -5198,6 +5198,20 @@ class Db(
         except sqlite3.Error:
             return None
         return tuple(rows[0]) if rows else None
+
+    def part_moves(self, since: datetime, until: datetime) -> list[tuple[str, str, str]]:
+        """What moved between the two times, for its epic (#7058): (message id, work_id, pull)
+        for each merge of a Work that goes on, and with no pull for each reopened Work."""
+        between = (since.isoformat(), until.isoformat())
+        return self._query_or_raise(
+            "SELECT 'epic-wake:' || action_id, work_id, json_extract(result, '$.pull')"
+            " FROM work_actions a WHERE action = 'wc_merge' AND outcome = 'done'"
+            " AND settled_at > ? AND settled_at <= ? AND NOT EXISTS (SELECT 1 FROM work_lifecycle l"
+            " WHERE l.work_id = a.work_id AND l.event = 'completed' AND l.at >= a.settled_at)"
+            " UNION ALL SELECT 'epic-wake:reopened:' || seq, work_id, '' FROM work_lifecycle"
+            " WHERE event = 'reopened' AND at > ? AND at <= ?",
+            between * 2,
+        )
 
     def epic_part_rows(self, parts: Sequence[tuple[str, str, int]]) -> dict[str, list]:
         """What an epic's page shows of its parts (#5958), in indexed reads: ``pulls``

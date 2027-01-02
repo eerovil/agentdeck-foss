@@ -687,6 +687,8 @@ class Talk:
         said = self.timeline.of("said")
         if not said or "?" not in said[-1].text or said[-1].text == self.place.again:
             return False
+        if any(entry.n > said[-1].n for entry in self.timeline.of("heard", "answered")):
+            return False  # the answer to those words may not have been said yet (#7086)
         # By the clock on the wall: the question may be from before a deploy.
         return at - said[-1].more.get("over", said[-1].at) < ASKED_S
 

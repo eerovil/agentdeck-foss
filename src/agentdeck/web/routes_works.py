@@ -953,7 +953,8 @@ async def works_needs_you(
 
     ``?max_age_hours=24`` keeps only the Works that started waiting in that many hours
     (#4996) and adds ``older``, how many it left out; without it every Work is listed.
-    A Work whose question the stand-in is answering is left out (#6417).
+    A Work whose question the stand-in is answering is left out (#6417), as is an epic's part
+    whose question its epic's chat asks (#7058).
     """
     # Not above ten years: a larger one cannot be subtracted from now.
     if max_age_hours is not None and not 0 < max_age_hours <= 87600:
@@ -970,7 +971,7 @@ async def works_needs_you(
         repo,
         finish=finish,
         since=since,
-        skip=await standin_answers(request.app, overview),
+        skip={*await standin_answers(request.app, overview), *overview.epic_asked},
     )
     body: dict[str, Any] = {"count": len(rows), "works": rows}
     if since is not None:

@@ -1919,9 +1919,9 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 
 /* The chats front page (#5763, `chats_front.html`): every Work a row like a messenger's. Its
    rows are `.fr` rows, so a tap, a swipe and the desktop columns work on them. */
-.ch-list, .ch-stars, .ch-bar { --ask: #58a6ff; --run: #3fb950; --try: #a371f7; }
+.ch-list, .ch-stars, .ch-bar { --ask: #58a6ff; --run: #3fb950; --merged: #a371f7; }
 @media (prefers-color-scheme: light) {
-  .ch-list, .ch-stars, .ch-bar { --ask: #0b6bcb; --run: #1a7f37; --try: #7c3aed; }
+  .ch-list, .ch-stars, .ch-bar { --ask: #0b6bcb; --run: #1a7f37; --merged: #7c3aed; }
 }
 .ch-chips { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding: 6px 0; scrollbar-width: none; }
 .ch-chips::-webkit-scrollbar { display: none; }
@@ -1934,6 +1934,8 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   box-sizing: border-box; border: 2px solid transparent; border-radius: 50%; background: var(--panel2); font-size: 25px; }
 .ch-face.ch-run { border-color: var(--run); }
 .ch-face:is(.ch-ask, .ch-stuck) { border-color: var(--ask); }
+.ch-face.ring-merged { border-color: var(--merged); }
+.ch-face.ring-open { border-color: var(--warn); }
 .ch-time { flex: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .ch-typing { color: var(--run); font-weight: 600; }
 .ch-typing i { display: inline-block; width: 4px; height: 4px; margin-left: 2px; border-radius: 50%;
@@ -2080,8 +2082,9 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .fr-headline { color: var(--fg); }
 .fr-source { white-space: nowrap; }
 .fr-size, .fr-target, .fr-staging, .fr-merge { white-space: nowrap; }
-/* Whether a Work's changes are merged (#4134): only what still needs merging stands out. */
-.fr-merge-unmerged { color: var(--warn); }
+/* How far a Work's change has got (#7063): only what still needs merging stands out (#4134). */
+.fr-merge:is([data-work-stage="PR open"], [data-work-stage*=" of "]) { color: var(--warn); }
+.wd-stage { white-space: nowrap; color: var(--muted); font-weight: 400; letter-spacing: 0; text-transform: none; }
 /* The diff square before a Work's title (#3617): colour by the lines in edited files. */
 .fr-diff { display: inline-flex; margin-right: .4em; vertical-align: -2px; color: var(--live); }
 .fr-diff svg { width: 14px; height: 14px; }

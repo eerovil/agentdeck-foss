@@ -49,7 +49,7 @@
         the reason, which its panel mostly says, and keeps the size (#5349). #}
     <span class="ib-line">{{ last_known(item.old_since) }}<span class="fr-source">{{ ref(item) }}</span>
       {%- if item.lead %} · <span class="fr-headline">{{ item.headline }}</span>{% endif %}
-      {%- if card.staging %} · <span class="fr-staging" data-work-staging>ready to test</span>{% endif %}{{ size(card, lead=true) }}
+      {%- if card.staging %} · <span class="fr-staging" data-work-staging>ready to test</span>{% endif %}{{ size(card, item.stage) }}
       {%- if asked or item.line %}<span class="ib-reason"> · <span class="fr-reason{% if asked %} fr-asks{% endif %}">{{ item.display_line }}</span></span>{% endif %}</span>
   </a>
   {%- if item.progress %}

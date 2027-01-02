@@ -617,6 +617,35 @@ async def test_an_epics_line_opens_its_other_parts_in_place(tmp_path, width):
         await app.state.work_overview.refresh()
         await page.locator(f"{over} .wd-title", has_text="Renamed under the list").wait_for()
         assert await fold.get_attribute("open") is not None
+        # A press with no answer says so at the button pressed, never in another part's row.
+        await page.route("**/no-answer", lambda route: route.abort())
+        await page.evaluate("""over => {
+          const form = `<form data-work-action hx-post="/no-answer"
+            hx-target="next .work-action-result"><button>Press</button></form>`;
+          const parts = document.querySelectorAll(`${over} .wd-epic [data-epic-part]`);
+          parts.forEach(part => part.insertAdjacentHTML(
+            'beforeend', form + '<span class="work-action-result"></span>'));
+          const status = document.querySelector(`${over} #work-sec-status`);
+          status.insertAdjacentHTML('beforeend', form);
+          [...parts, status].forEach(part => htmx.process(part));
+        }""", over)
+        for spot, slot in (
+            ("#work-sec-status", "#work-answer"),
+            (".wd-epic li:last-child", ".wd-epic li:last-child .work-action-result"),
+        ):
+            await page.locator(f"{over} {spot} button", has_text="Press").dispatch_event("click")
+            await page.locator(f"{over} {slot} [data-wd-receipt]").wait_for()
+            assert await page.locator(f"{over} [data-wd-receipt]").count() == 1
+            await page.locator(f"{over} {slot}").evaluate("slot => slot.replaceChildren()")
+        # The list stays where it was scrolled when one of its parts changes (#7054).
+        await page.add_style_tag(content=".wd-epic .wd-parts { max-height: 70px !important }")
+        scrolled = fold.locator(".wd-parts")
+        await scrolled.evaluate("list => { list.scrollTop = 40 }")
+        (await app.state.issues.sub_issues("", EPIC.number))[1]["title"] = "Search it all"
+        app.state.control_db.set_work_title(ui.WORK.work_id, "Renamed again")
+        await app.state.work_overview.refresh()
+        await fold.locator("li", has_text="Search it all").wait_for(state="attached")
+        assert await scrolled.evaluate("list => list.scrollTop") == 40
         if phone:
             await page.evaluate("AgentDeckWorkDock.resize('low')")
         await fold.locator(f'[data-epic-part="{ui.OTHER.work_id}"] a').click()
@@ -633,6 +662,12 @@ async def test_an_epics_line_opens_its_other_parts_in_place(tmp_path, width):
             await page.locator(f'.session-detail[data-session-key="{WORKER}"]').wait_for()
         else:
             await work(EPIC).wait_for()  # on a computer Back from a part is its epic (#3691)
+            # The same rows under Sub-issues open in place too (#7054).
+            await page.locator(f'{over} .wd-tree [data-epic-part="{ui.OTHER.work_id}"] a').click()
+            await work(ui.OTHER).wait_for()
+            assert await page.evaluate("window.__same") is True
+            await page.go_back()
+            await work(EPIC).wait_for()
 
         await fold.locator("summary").click()
         await fold.locator(f'[data-epic-part="{UNSTARTED.work_id}"] a').click()

@@ -283,6 +283,9 @@ class Snapshot:
     issue_labels: frozenset[str] | None = None
     question_sync: bool = False
     has_mirrors: bool = False
+    #: Its questions are copied to the issue: the repository allows it and staff filed the
+    #: issue on the board (#7050).
+    copy_questions: bool = False
     #: The issue's first assignee (``""`` for nobody) and whether that makes it this deck's
     #: under today's rule (``work_claims``); ``None`` when it could not be read.
     issue_assignee: str = ""
@@ -561,8 +564,8 @@ def decide(s: Snapshot) -> Decision:
         and s.main_session
         and s.question_sync
         and s.issue_labels is not None
-        # Off for this repository, only copies already posted are tidied away (#5989).
-        and (s.has_mirrors or (s.repo.copy_questions and s.issue_ours and s.state != "completed"))
+        # Off for this Work, only copies already posted are tidied away (#5989).
+        and (s.has_mirrors or (s.copy_questions and s.issue_ours and s.state != "completed"))
     ):
         return replace(decision, actions=(*decision.actions, SyncQuestions()))
     return decision
@@ -1070,13 +1073,20 @@ NO_PULL_STEP = (
 )
 
 
+def earlier_merges(s: Snapshot) -> frozenset[str]:
+    """The pull requests earlier completions counted, while the Work is reopened (#7063)."""
+    if not s.lifecycle or s.lifecycle[-1].event != "reopened":
+        return frozenset()
+    done = [e for e in s.lifecycle if e.event == "completed"]
+    return frozenset(pull for e in done for pull in e.detail.get("merges") or {})
+
+
 def _reopened_without_pull(s: Snapshot) -> bool:
     """The Work was reopened and has no new pull request since: none joined, or only earlier
     completions' merges are left after a removal (#6493), and none that had closed unmerged is
     open again, or merged since (#6109)."""
     last = s.lifecycle[-1] if s.lifecycle else None
-    done = [e for e in s.lifecycle if e.event == "completed"]
-    counted = {pull for e in done for pull in e.detail.get("merges") or {}}
+    counted = earlier_merges(s)
     return (
         last is not None
         and last.event == "reopened"
@@ -1689,8 +1699,8 @@ def _tell_epic(s: Snapshot, answer: _Answer) -> None:
         answer,
         epic_intent(s.work_id, done.seq),
         f"Part {s.issue} of your epic {epic} finished: its Work completed ({how}). Read its"
-        f" closing comments on {s.issue} for the result, then measure against the epic's goal"
-        " and file or start the next part if one is needed.",
+        f" closing comments on {s.issue} for the result and the open parts as page `epics` says,"
+        " then measure against the epic's goal and file or start the next part if one is needed.",
         to_work=work_id_of(epic),
     )
 

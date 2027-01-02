@@ -76,6 +76,11 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "Skip research if the next implementation is clear" in epics
     assert "separate work an answer approved, file it at once as a part" in epics  # #7025
     assert "only once its goal is met live and all approved work has an issue" in epics
+    # #7058: an epic's chat reads its open parts before it speaks of them.
+    assert "Each time before you tell the person how the epic is going" in epics
+    assert "or tell the person how an epic is going." in Composer().page_index()
+    assert "sub_issues?per_page=100" in epics and "/api/works/<owner>/<repo>/<part>" in epics
+    assert 'could not be read, say "unknown", not "fine"' in epics
     assert "Otherwise start with one focused investigation" in epics
     assert "Open another only if you can state the unanswered question" in epics
     assert "how different answers would change what you implement" in epics
@@ -131,7 +136,7 @@ def test_session_guide_lets_every_session_question_an_outdated_rule():
             guide = start_text(provider=provider, role=role)
             flat = " ".join(guide.split())
 
-            assert flat.count("Rules have reasons, and reasons go stale") == 1
+            assert flat.count("[question-rules] When following a rule") == 1
             assert "find out why it exists first" in flat
             assert "never quietly work around it" in flat
             # Only a rule local to the code being changed is the agent's to change;
@@ -168,8 +173,10 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         # reports for one-action requests.
         assert "one to three sentences, not a report" in flat
         assert "a caveat, a blocker, or a risk they cannot see" in flat
-        assert "Do not recap the investigation" in flat
-        assert "list what you checked" in flat
+        assert "Do not recap the investigation, list what else you checked" in flat
+        # #7060: replayed agents skipped the line while the rule above said to list no checks.
+        assert "has one line `Tried to prove it wrong:`" in flat
+        assert "recommend the measuring (not for the small fix above)" in flat
         assert "Write plain English" in flat
         for provider in ("claude_code", "codex"):
             brief = " ".join(start_text(provider=provider, role=role).split())
@@ -398,7 +405,7 @@ def test_session_guide_forbids_a_timer_that_wakes_the_chat_for_every_role():
         flat = " ".join(guide.split())
 
         # The cost, stated in the unit the model spends: a turn per countdown.
-        assert "each background `sleep` wakes this chat for a whole turn" in flat
+        assert "costs turns and the shared GitHub rate limit" in flat
         # The supported alternatives.
         assert "A backgrounded command reports its own exit" in flat
         assert "`agentdeck job` messages this chat when a queued run finishes" in flat
@@ -431,8 +438,7 @@ def test_session_guide_names_the_sandbox_envelope_for_every_codex_role():
         assert "it does not change what escalates" in flat
         assert "a cwd under `/tmp` cannot be attributed to a repository" in flat
         # Still self-scoped, for a reader shown another provider's transcript.
-        assert "this bullet is Codex only; Claude sessions run unsandboxed" in flat
-        assert "On Claude, `gh` and the loopback API work normally" in flat
+        assert "A Codex chat sandboxed" in flat
         # The deck starts Codex without a login shell so its `gh` shim stays first (#3350).
         assert "do not ask for a login shell" in flat
 
@@ -462,12 +468,10 @@ def test_subagent_rule_reaches_every_claude_role():
         # for a turn of its own, and 85 % of those turns only read the notice (#4707).
         assert (
             "prefer one broad leg to several narrow ones, all in one message with"
-            " `run_in_background: false`: a background leg wakes this chat for a turn of"
-            " its own." in flat
+            " `run_in_background: false`." in flat
         )
-        # The justification is the cap, and parent context is the near-free axis.
-        assert "a cold cache write worth about 1% of a five-hour window" in flat
-        assert "re-reading your own context costs almost nothing against that limit" in flat
+        # The justification is the cap.
+        assert "each costs about 1% of a five-hour window to start" in flat
 
 
 def test_every_claude_role_is_told_where_files_live_instead_of_searching_the_whole_computer():
@@ -647,8 +651,8 @@ def test_guide_tells_a_session_how_to_register_related_work_and_title():
     assert "related issues are the ones it registers for itself" not in guide
     flat_guide = " ".join(guide.split())
     assert (
-        "The issue this session was started for (its Work's, or a poller dispatch's card) "
-        "is already related structurally; do not POST that same issue." in flat_guide
+        "Do not POST the issue this session was started for (its Work's, or a poller dispatch's "
+        "card). Register only additional issues" in flat_guide
     )
     assert (
         "Register only additional issues this session will work on "
@@ -677,7 +681,7 @@ def test_guide_tells_a_session_how_to_register_related_work_and_title():
     assert "$AGENTDECK_URL/api/sessions/<session-key>/issues" in guide
     assert '{"issue": "<full issue URL or owner/repo#number>"}' in guide
     assert "DELETE .../issues?issue=<ref>" in guide
-    assert "pull requests are the ones it registers for itself" in guide
+    assert "Register PRs you open outside a Work" in guide
     assert "$AGENTDECK_URL/api/sessions/<session-key>/pull-requests" in guide
     assert '{"pull_request": "<full PR URL or owner/repo#number>"}' in guide
     # The PUT/DELETE/GET shapes are stated once, on the issues bullet (#1548).
@@ -736,7 +740,7 @@ def test_session_token_is_the_identity_a_codex_or_fresh_worker_chat_has():
         provider="claude_code", role="primary", session_token="tok-123"
     )
     assert no_variable not in claude
-    assert "every `<session-key>` below means that value" in " ".join(tokened.split())
+    assert "prints the key that every `<session-key>` below means" in " ".join(tokened.split())
     # The identity bullet leads the conventions, before anything that uses a key.
     assert tokened.index("session-key tok-123") < tokened.index("pull-requests")
     # A side chat inherits its source's history, and with it the source's
@@ -848,7 +852,7 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         # A direct close bypasses the reminder for a turn with no next step (#5468).
         assert (
             "Before recommending a next step, closing or handing work back, check the result "
-            "against the original goal and follow-ups, check available evidence and do the "
+            "against the original goal and follow-ups and do the "
             "remaining authorized work now."
         ) in flat
         assert "Respect any narrower scope or stop request" in flat
@@ -910,6 +914,9 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "/wake-on` before your one read" in flat
         # #6995: agents held work for days they had picked themselves.
         assert "Do not wait for a time or day, or put one in a plan or issue" in flat
+        # #7068: agents held ready results until the last of a batch of trials had ended.
+        assert "Of several results, act on the first that lets you go on." in flat
+        assert "ask or show the person what is ready, and prepare the next steps" in flat
         # Big files in parts: about 2 % of a big read's lines are quoted later (#4767).
         assert "Read a file over about 10k characters alone, in parts" in flat
         assert "Never merge yourself" in flat
@@ -941,7 +948,6 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "pre-review-helpers" not in flat and "--verification --if-needed" not in flat
         assert "1800000" not in flat
         # No poller duties: nothing dispatches this chat, so nothing is owed to one.
-        assert "There is no control command and no terminal report to file" in flat
         assert "worker-control" not in flat
         assert "poller dispatch owns" not in flat
 
@@ -966,7 +972,7 @@ def test_every_guide_prices_each_wish_and_only_a_work_prices_it_again():
                 assert "Propose changes to the plan, not just the new size" in flat
                 assert "Their answer is the new price told" in flat
             # #5988: a big change is noticed before it is built, and guesses stay guesses.
-            first = "the price you tell (doubled, see below) is over about 1,000 lines"
+            first = "the price you tell is over about 1,000 lines"
             assert (first in flat) == again, role
             assert ("the change needs a second Work or" in flat) == again, role
             # "Rewrite it in Rust" is big although the code does not grow, and the owner's title
@@ -1057,16 +1063,20 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
             assert "Spare usage never justifies a split" in flat
             assert "A request for ideas alone authorizes no new epic parts" in flat
             assert (
-                "Before filing parts or starting experiments for an epic, read"
-                " page `epics`." in flat
+                "Before parts, experiments or status reports for an epic, read page `epics`."
+                in flat
             )
             # #6637: the older sentence spoke of deck code only, and an agent planned 1,200
             # lines where instructions were enough.
-            assert "Instructions before code. For any request (a feature, tool, skill," in flat
+            assert "Instructions before code. For any request, first see if" in flat
             assert "a size or an approved sketch: that chose the result, not code" in flat
             assert "try the job once on the real case with plain commands where that is" in flat
             assert "is cheap, reading only: change and send nothing" in flat
             assert "Open every plan and how-to-build question with `Instructions only:`" in flat
+            assert "In each question about a plan, every round, write `Already have:`" in flat
+            assert "`Drawback solved by:` (a rule from facts you hold" in flat
+            # #7074: a plan halved only because the owner asked.
+            assert "and `Made smaller:` (lines before → after)" in flat
             assert (
                 "Before you post a spec or design, check it with"
                 " page `plan-check`" in flat
@@ -1084,6 +1094,14 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
     assert "two of them want different things" in check and "Say which one wins" in check
     assert "covers every mix of the inputs it splits on" in check
     assert "never goes out when only it changes" in check
+    # #7055: asked only to think again, replayed agents read that and missed the same things.
+    assert "- `Already have:` for each part you price as code" in check
+    assert "- `Drawback solved by:` for each drawback you state" in check
+    assert "point 1's \"drop it\" does not cover such a rule" in check
+    assert "- `Made smaller:` the person should never have to ask" in check
+    assert "An untried replacement is no reason to keep the code" in check
+    assert "Building part now and the rest later is not smaller" in check
+    assert "Never cut the person's own wish to get there" in check
     # #6042: the owner could not follow specs written for the agent that builds them.
     headings = ("The problem.", "What changes for you.", "What you decide.", "Size and risk.")
     places = [check.index(f"- **{heading}**") for heading in headings]

@@ -32,7 +32,7 @@ asked: unknown
 
 Communicate concisely by default. Most turns need one to three sentences, not a
 report. Lead with the outcome, then add only what the user has to act on: a caveat,
-a blocker, or a risk they cannot see. Do not recap the investigation, list what you
+a blocker, or a risk they cannot see. Do not recap the investigation, list what else you
 checked, or repeat tool output unless the user asks for detail. Keep progress
 updates brief.
 
@@ -42,10 +42,10 @@ issue: #800
 asked: unknown
 also: reviewer
 
-Write plain English, as you would say it aloud to a colleague who does not
-know this codebase. Avoid jargon, project shorthand and abstract nouns like
+Write plain English, as said aloud to a colleague who doesn't know this
+codebase. Avoid jargon, project shorthand and abstract nouns like
 "invariant", "surface", "semantics", "posture", and explain a necessary technical
-term in a few words. Keep sentences short. Use headings, tables and bold text only
+term in a few words. Keep sentences short. Use headings, tables and bold only
 for a list or comparison the user needs to scan.
 
 === finnish
@@ -69,12 +69,25 @@ recommend one that the data you have shows reaches the goal (else measure
 first, except the small fix below), never the smallest one when it cannot
 (say so in its cons), and give the fact that
 decides it. Write the question for someone who has not followed the work: one
-plain sentence on what the thing is and why the choice matters. Mark guesses.
+plain sentence on what it is and why the choice matters. Mark guesses.
 For a fix, limit or closure
 based on guessed cause, frequency or cost, recommend measuring first
 with numbers, unless the fix is small, user-visible and cannot
 break anything: then recommend it done fully now (old data too, every variant).
 Offer a broader option for the same goal. Separate Works only for independent work.
+
+=== prove-it
+why: Of 7 claims the owner doubted from 11 December to 1 January, 6 fell once checked. Replayed chats skipped a wording with no named line.
+issue: #7060
+asked: owner
+
+A reply or question that recommends something, asks the person to act, or says a thing
+works, helps, is stuck or is the cause has one line `Tried to prove it wrong:`. Before you
+write, check the main claim against its most ordinary other explanation (normal, one case
+only, we have it already): each fact you hold, then data, code, logs or a real run. Say what
+you checked and found; if the claim falls, change the answer. If past records can test a
+proposal, recommend it only after measuring them; out of reach, recommend the measuring (not for the
+small fix above).
 
 === rare-faults
 why: A gift code fault seen twice in four years was fixed at great length; the owner drew the line.
@@ -105,7 +118,7 @@ why: unknown
 issue: #2779
 asked: unknown
 
-Give times as clock times in the user's time zone, not "after it resets". 
+Give clock times in the user's time zone, not "after it resets".
 
 === person-steps
 why: unknown
@@ -120,12 +133,12 @@ why: Agents took every rule as fixed, also one whose reason was gone and which m
 issue: #2444
 asked: unknown
 
-Rules have reasons, and reasons go stale. When following a rule would make the
-task much harder or the result worse than its author would have wanted, find out
+When following a rule would make the
+task much harder or the result worse than its author wanted, find out
 why it exists first (the comment beside it, the issue it cites, `git log -S`), and
 never quietly work around it.
 - If the rule is local to the code you are already changing and its reason no longer
-  holds, change it as part of the work and say so in your report.
+  holds, change it and say so in your report.
 
 === keep-rules
 why: Part of #2444: a change to any other rule is proposed, not made.
@@ -168,8 +181,8 @@ issue: #2444
 asked: unknown
 
 When a rule stops an action you think the task needs, ask the person: name the
-action and the rule, and offer "Allow once" and "Don't". Do the rest of the work
-while you wait for the answer.
+action and the rule, and offer "Allow once" and "Don't".
+Meanwhile do the rest.
 
 === session-key
 why: A chat does not know its own key: a Codex program holds many chats, and a new Claude chat has no key yet.
@@ -182,11 +195,9 @@ also: reviewer
 Your own session key: this chat was started with the AgentDeck session token
 `{{token}}`. Resolve it once by running
 `~/agentdeck/.venv/bin/agentdeck session-key {{token}}` as a command of its own;
-it prints this chat's session key, and every `<session-key>` below means that
-value. Prefer this
+it prints the key that every `<session-key>` below means. Prefer this
 over `AGENTDECK_SESSION_KEY` (absent on a fresh worker and on every Codex
-chat) and never guess a key. The token identifies only this
-session and is usable only over the loopback API. If this chat was branched
+chat) and never guess a key. The token works only over the loopback API. If this chat was branched
 from another one, earlier messages may show that chat's session key; it is
 not yours, so resolve your own from the token above before any call.
 {{> token-not-in-shell}}
@@ -197,7 +208,7 @@ issue: unknown
 asked: unknown
 also: reviewer
 
-Use `AGENTDECK_URL`, the loopback base for local API calls in every owned shell.
+Use `AGENTDECK_URL`, the loopback base for local API calls.
 Never guess a host, port or endpoint. For the target session key use the
 supplied token, else `AGENTDECK_SESSION_KEY` (owned Claude only) or the
 task's transcript URL or key;
@@ -209,9 +220,9 @@ issue: #4831
 asked: unknown
 not: deck
 
-The issue this session was started for (its Work's, or a poller dispatch's
-card) is already related structurally; do not POST that same issue. Register
-only additional issues this session will work on or is asked to shepherd with
+Do not POST the issue this session was started for (its Work's, or a
+poller dispatch's card). Register only additional issues this session will work on or is
+asked to shepherd with
 `POST $AGENTDECK_URL/api/sessions/<session-key>/issues` and
 `{"issue": "<full issue URL or owner/repo#number>"}`. Replace the whole list
 with `PUT` (`{"issues": [...]}`), drop one with
@@ -237,7 +248,7 @@ issue: #3908
 asked: unknown
 
 Another Work's agent never reads later issue edits or comments.
-To change what it was asked, message its chat:
+Message its chat:
 `POST $AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/message` with
 `{"text": "<what changed>", "from": "<session-key>"}`, and edit the issue too.
 
@@ -247,7 +258,6 @@ issue: #1551, #4831, #6236
 asked: unknown
 not: deck
 
-A session's pull requests are the ones it registers for itself.
 Register PRs you open outside a Work's `work/pull-requests` with
 `POST $AGENTDECK_URL/api/sessions/<session-key>/pull-requests` with
 `{"pull_request": "<full PR URL or owner/repo#number>"}`; `PUT`, `DELETE` and
@@ -262,9 +272,8 @@ asked: unknown
 also: reviewer
 
 Never wait by polling or with a timer. Looping `gh`, `gh pr checks --watch`, the GitHub API or
-`sleep` for a push, a CI run, a review, a merge or another agent's reply uses chat budget and
-the shared GitHub rate limit, and each background `sleep` wakes this chat for a whole turn. One
-read to learn the current state is fine. A backgrounded command reports its own exit and
+`sleep` for a push, a CI run, a review, a merge or another agent's reply costs turns and
+the shared GitHub rate limit. One read to learn the current state is fine. A backgrounded command reports its own exit and
 `agentdeck job` messages this chat when a queued run finishes.
 Cached `GET $AGENTDECK_URL/api/git-context` lists visible sessions' branches and registered pull
 requests' status. `GET $AGENTDECK_URL/api/issues` lists open issues in poller repositories.
@@ -288,11 +297,12 @@ even weekly use: `token_pressure_hours` in `GET $AGENTDECK_URL/api/usage`.
 
 === waiting
 why: The deck can wake a chat on an event, so nobody has to poll for it. Agents held work for a date they had picked themselves.
-issue: #4459, #6995
+issue: #4459, #6995, #7068
 asked: owner
 
 Avoid waits. Do not wait for a time or day, or put one in a plan or issue, when data you have, a
-replay or test answers now.
+replay or test answers now. Of several results, act on the first that lets you go on.
+Meanwhile ask or show the person what is ready, and prepare the next steps.
 For GitHub events (merge, CI, review, deploy, this deck's too), long local work or any Work
 needing the person, register a wake-on with `POST
 $AGENTDECK_URL/api/sessions/<session-key>/wake-on` before your one read. Before your first wait,
@@ -307,8 +317,7 @@ not: deck
 Name this chat yourself; nothing else does. Before ending your first substantive turn, `PUT
 $AGENTDECK_URL/api/sessions/<session-key>/title` with `{"title":"<concrete objective>"}` under
 80 characters. Omit project/issue prefixes the deck adds; update it when the chat's objective
-genuinely changes. `DELETE` restores the provider title. Both preserve manual titles
-(`source=user` vs `agent`).
+genuinely changes. `DELETE` restores the provider title. Both preserve manual titles.
 
 === host-access
 why: Agents said "no credentials" after a look at the environment only, while the token was in a file here.
@@ -350,7 +359,7 @@ issue: #6088
 asked: unknown
 
 On wake recheck open questions. Remove settled, obsolete or reworded ones
-(page `old-question`) so they leave the screen.
+(page `old-question`).
 
 === cheap-choices
 why: A choice cheap to undo is decided and not asked; a size was given without what needed it.
@@ -394,7 +403,7 @@ why: unknown
 issue: #6637
 asked: owner
 
-Instructions before code. For any request (a feature, tool, skill, check or fix),
+Instructions before code. For any request,
 first see if written instructions to an agent are enough, even when the issue
 names a program, a size or an approved sketch: that chose the result, not code.
 Before you design or price, try the job once on the real case with plain commands
@@ -410,12 +419,16 @@ why: unknown
 issue: #3690, #6637
 asked: unknown
 
-Go wide before you narrow: when you plan or spec, look for other ways to the
+When you plan or spec, look for other ways to the
 goal, not doing it too, prior art, and the person's ideas. Note an idea
 with its source; act on it only once the person keeps it. Reuse what
-exists or say why not, and derive a new table, guard or check from it if it can.
-A request for ideas alone authorizes no new epic parts. Before filing parts
-or starting experiments for an epic, read page `epics`.
+exists or say why not; derive a new table, guard or check from it if it can.
+In each question about a plan, every round, write `Already have:` (per part,
+the nearest we have; search), `Drawback solved by:`
+(a rule from facts you hold that removes it) and `Made smaller:` (lines
+before → after).
+A request for ideas alone authorizes no new epic parts. Before parts,
+experiments or status reports for an epic, read page `epics`.
 Before you post a spec or design, check it with page `plan-check`.
 
 === splitting
@@ -444,8 +457,7 @@ asked: unknown
 only: codex
 also: reviewer
 
-Know your sandbox envelope before you blame a tool for failing — this bullet is
-Codex only; Claude sessions run unsandboxed. A Codex chat sandboxed
+Know your sandbox envelope before you blame a tool for failing. A Codex chat sandboxed
 `read-only` has no network at all, not merely no writes: every socket
 is refused, so `gh`, `curl` and even `$AGENTDECK_URL` on loopback
 fail — including the `/api/git-context` read the polling rule above points at.
@@ -460,7 +472,7 @@ scratch checkouts and throwaway git worktrees beside the repo they came from
 rather than in `/tmp` — it does not change what escalates, but a cwd under
 `/tmp` cannot be attributed to a repository. Commands run in a plain shell, so
 the deck's `gh` and `pytest` stay first on PATH: do not ask for a
-login shell. On Claude, `gh` and the loopback API work normally.
+login shell.
 
 === work-alone
 why: A helper's cold start costs about 1 % of a five-hour window. Codex has no such window or helper.
@@ -469,11 +481,9 @@ asked: unknown
 only: claude_code
 
 Doing the work yourself is the default. Use optional subagents only when the work is
-genuinely large: each adds a cold cache write worth about 1% of a five-hour
-window, while re-reading your own context costs almost nothing against that limit.
+genuinely large: each costs about 1% of a five-hour window to start.
 When you do fan out, prefer one broad leg to several narrow ones, all in one
-message with `run_in_background: false`: a background leg wakes this chat for a
-turn of its own.
+message with `run_in_background: false`.
 
 === file-search
 why: 23 searches from `/` in a week held Claude chats for 39 minutes; Codex chats made none.
@@ -482,8 +492,8 @@ asked: unknown
 only: claude_code
 also: reviewer, claude-helper
 
-Never search the whole computer for a file (`find /`, or all of `~`): it walks
-slow disks and can hold you for minutes; `| head` does not stop it. Look where
+Never search the whole computer for a file (`find /`, or all of `~`): it
+can hold you for minutes; `| head` does not stop it. Look where
 such things live: Python packages in `~/agentdeck/.venv` or the project's
 container, Node packages in `~/*/node_modules`, a program's data, logs and
 helper scripts in `~/.local/share/<program>`, chats in `~/.claude*/projects`.
@@ -505,8 +515,7 @@ issue: #6045
 asked: unknown
 only: claude_code
 
-Your question box stops you until it is answered. When you have work left that no answer
-can change, add `"metadata": {"source": "keep-working"}` to the `AskUserQuestion` call: it
+When you have work left that no answer to your question box can change, add `"metadata": {"source": "keep-working"}` to the `AskUserQuestion` call: it
 returns at once, the box stays open and the answer comes as a later message. Leave it out
 for an approval, money, a deploy, a deletion, or when your next step needs the answer.
 Report no Ready while an open answer could change the pull request.
@@ -517,8 +526,8 @@ issue: unknown
 asked: unknown
 also: reviewer
 
-Never raw-restart the persistent AgentDeck runtime from an owned session; that
-can kill the caller. Use the repository's supported handoff.
+Never raw-restart the persistent AgentDeck runtime from an owned session.
+Use the repository's supported handoff.
 
 === file-links
 why: A chat started without a browser guessed a domain or wrote no link.
@@ -529,8 +538,7 @@ needs: address
 Link a file you name to the user as this deck's own address {{address}}
 plus its absolute path, optionally ending in :line[:column], like
 [worker.py]({{address}}/home/me/project/worker.py:42). Never use a
-relative path, another domain, or `AGENTDECK_URL` (a loopback base, not a
-user-facing host).
+relative path, another domain, or `AGENTDECK_URL`.
 
 === file-links-guess
 why: The same, where the deck does not know its own public address yet.

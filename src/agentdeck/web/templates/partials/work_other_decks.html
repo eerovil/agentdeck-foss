@@ -20,7 +20,7 @@
       <span class="fr-mark" aria-hidden="true"></span>
       <a class="fr-body" href="{{ item.href }}" title="{{ item.ref.repository }}#{{ item.ref.number }}">
         <span class="fr-title">{{ diff_icon(item) }}{{ item.title or (item.ref.repository ~ "#" ~ item.ref.number) }}</span>
-        <span class="fr-line"><span class="fr-what"><span class="fr-headline">{{ status.headline if status else "Working" }}</span> on {{ item.whose }}{{ size(item) }}</span>
+        <span class="fr-line"><span class="fr-what"><span class="fr-headline">{{ status.headline if status else "Working" }}</span> on {{ item.whose }}{{ size(item, item.stage) }}</span>
           <span class="fr-when">{%- if item.updated %}<time class="fr-age" datetime="{{ item.updated.isoformat() }}" data-activity-age>{{ item.updated | reltime_ago }}</time>{% endif %}<span class="fr-source fr-ref">{{ item.ref.repository.split("/")[-1] }}#{{ item.ref.number }}</span></span>
         </span>
       </a>

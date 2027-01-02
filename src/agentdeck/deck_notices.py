@@ -5,22 +5,26 @@ the "ended without a next step" reminder and the start brief all arrive as user 
 transcript shows each as one small grey marker that opens to the full text, so the owner can
 read what happened without wading through the deck's instructions to its agent.
 
-A message is the deck's when its delivery record says so: every one of these is sent through
-``scheduled_messages`` under an ID whose prefix names who sent it (``DECK_KINDS``), and a
-person's own held send carries a ``hold_reason`` instead. The text prefix is only the
-fallback, for a message whose record is gone or that predates one.
+On the chat page the words come first, whatever a record says: those only a program writes
+(``machine_label``), and a person's words inside a program's text (``unwrap``). Then the ID the
+message was sent under, in ``scheduled_messages`` or the core's sends: every ``name:`` prefix but
+a person's (``sent_kind``), so a new kind of message needs no list. A person's own held send
+carries a ``hold_reason`` instead. The text prefix is the fallback, for a message whose record is
+gone or that predates one.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from .note_text import without_notes
 from .voice_lines import without_voice_line
 
-#: ``scheduled_messages`` ID prefixes the deck writes for its own messages to a chat.
+#: ID prefixes of the deck's messages that get the voice line (``kind_of_record``). What is
+#: shown as the deck's is told by ``sent_kind``.
 DECK_KINDS = frozenset(
     {
         "wake-on",
@@ -36,6 +40,8 @@ DECK_KINDS = frozenset(
         "work-notice-wake",
         # A sub-issue's question the person answered themself, told to its epic (#5753).
         "epic-answer",
+        # A part asked the owner, merged or was reopened, told to its epic (#7058).
+        "epic-wake",
     }
 )
 
@@ -77,6 +83,116 @@ _JOB_RE = re.compile(
 #: Spawned rather than scheduled, so it has no ``scheduled_messages`` row; a side chat's
 #: context line ahead of a person's own text does not carry the brief and stays theirs.
 _START_RE = re.compile(r"Context: Work for \S+#\d+[^\n]*\n\nThis chat is the Work for this issue\.")
+
+#: ID prefixes that carry a person's words. Every other ``name:`` ID is the deck's or an agent's,
+#: and a bare one (a page's press, ``voice-…``) is a person's (#7061).
+_PERSONS_IDS = frozenset({"answer", "kiosk", "question-answer"})
+
+#: Whole messages that only a program writes, and their line, whatever the record says of the
+#: sender: a helper's look is saved as a person's (#7061).
+_MACHINE = (
+    (
+        r"(\S+ [^\n:]+): (?:a new look|the next look, in the same conversation)"
+        r"\n\nWhy now:\n- ([^\n]+).*?\nYour folder: ",
+        r"\1 · \2",
+    ),
+    (r"You are the Work agent for \S+#\d+\. ", "Work started"),
+    (r"You are AgentDeck's \w+ reviewer\. The deck started you ", "Review started"),
+    (
+        r"Continue the work from the earlier part of this AgentDeck chat\. ",
+        "Continued from the earlier chat",
+    ),
+    (
+        r"The AgentDeck runtime was restarted while your turn was running, ",
+        "Continued after a restart",
+    ),
+    (
+        r"Your previous turn failed before it finished: this account had reached ",
+        "Continued after a usage limit or a lost connection",
+    ),
+    (
+        r"AgentDeck stopped your previous turn because this chat used more memory ",
+        "Continued after running out of memory",
+    ),
+    (
+        r"AgentDeck now runs \S+#\d+ with its Work Controller\. ",
+        "Work handed over to the deck",
+    ),
+    (r"AgentDeck presentation request for \S+#\d+\. ", "Show changes was opened"),
+)
+
+_INSTRUCTIONS = "Whole message, with the deck's instructions"
+
+
+@dataclass(frozen=True)
+class Wrapped:
+    """A person's words, or an answer, inside text that a program put around them (#7061)."""
+
+    words: str
+    label: str  # of the fold that holds the whole message
+    who: str | None  # who wrote the words, when the text itself tells it
+
+
+#: The text a program puts around words, each with its fold's label and who wrote the
+#: words, which are the pattern's one group.
+_AROUND = (
+    (
+        r"You are the Work agent for a new Work in .*?What was asked, as the issue will say:"
+        r"\n\n(.+?)\n\n<!-- agentdeck-new-work .*",
+        _INSTRUCTIONS,
+        "What was asked",
+    ),
+    (
+        r"Start new work from here: .*?\n\nThe work, in my words:\n(.+?)"
+        r"\n\n- Write the issue from this conversation .*",
+        _INSTRUCTIONS,
+        "You",
+    ),
+    (r"\(From the deck: .*?\)\n\n(.+)", _INSTRUCTIONS, None),
+    (
+        r"(.+?)(?:\n\n\[Discussion reference [^\n]*)?"
+        r"\s+\((?:Voice conversation, followed: |Perheen puhekeskustelu\. ).*",
+        _INSTRUCTIONS,
+        "Voice talk",
+    ),
+    (
+        r"(.+?)\n\n(?:This answer is from the owner's stand-in, an AI helper, "
+        r"|Automatic stand-in reply without owner approval\. ).*",
+        "Whole answer, with the stand-in's instructions",
+        "Your stand-in",
+    ),
+    (
+        r"(.+?)\n\nContinue the work from the earlier part of this AgentDeck chat\. .*",
+        _INSTRUCTIONS,
+        None,
+    ),
+)
+
+
+def unwrap(text: str) -> Wrapped | None:
+    """The words in ``text`` without what a program put around them; None when nothing was."""
+    found = None
+    for pattern, label, who in _AROUND:
+        if m := re.fullmatch(pattern, text, re.DOTALL):
+            text = m[1].strip()
+            found = Wrapped(text, found.label if found else label, who or (found and found.who))
+    return found
+
+
+def machine_label(text: str) -> str | None:
+    """The line of a message that only a program writes, by its words alone."""
+    for pattern, line in _MACHINE:
+        if m := re.match(pattern, text, re.DOTALL):
+            return _clip(m.expand(line))
+    return None
+
+
+def sent_kind(send_id: str) -> str | None:
+    """The ID prefix of a message that no person wrote. For showing only: ``kind_of_record``
+    also decides which messages get the voice line."""
+    kind, colon, _ = send_id.partition(":")
+    return kind if colon and kind not in _PERSONS_IDS else None
+
 
 _LABEL_MAX = 72
 
@@ -144,7 +260,7 @@ def notice_kind(
         return None
     # The notes in front of a message say nothing about who sent it (#4618).
     text = without_voice_line(without_notes(text))
-    sent = [(kind_of_record(rid), at) for rid, at in records.get(text, ())]
+    sent = [(sent_kind(rid), at) for rid, at in records.get(text, ())]
     sent = [(kind, at) for kind, at in sent if kind is not None]
     if sent:
         for kind, at in sent:
@@ -203,14 +319,23 @@ def label(text: str, kind: str) -> str:
         return "Turn ended without a next step"
     if kind == "epic-answer":
         return "A step's question was answered"
+    if kind == "epic-wake":
+        return "A part of the epic moved"
     if kind == "work-handover":
         return "Work handed over to the deck"
     if kind == "keep-warm":
         return "Cache kept warm"
     text = without_routine(text)
+    if m := re.match(
+        r"AgentDeck message for this Work \(.+?\) from ([^,(]+).*?:\n\n(.+)", text, re.S
+    ):
+        sender = re.sub(_REF, _short, m[1].strip()).removeprefix("the chat of ")
+        return _clip(f"From {sender}: {m[2]}")
     if kind == "batch" and (m := re.match(r"AgentDeck: (\d+) deck messages", text)):
         return f"{m.group(1)} deck messages together"
-    body = text.split(": ", 1)[1] if ": " in text[:40] else text
+    if kind == "start":
+        return _clip(f"Start text: {text}")
+    body = text.split(": ", 1)[1] if re.match(r"AgentDeck[^:\n]{0,30}: ", text) else text
     first = body.split("\n", 1)[0]
     if kind == "wake-on":
         if m := re.match(rf"pull request {_REF} was merged", first):
@@ -245,13 +370,17 @@ def label(text: str, kind: str) -> str:
             return _clip(
                 f"{m.group(1)[:1].upper()}{m.group(1)[1:]} commented on {m.group(3)}#{m.group(4)}"
             )
-    if kind == "work-release":
+    if kind in {"work-release", "wc-msg"}:
+        if m := re.match(r"The Work cannot merge yet: ([^(.\n]+)", first):
+            return _clip(f"Cannot merge yet · {m[1].strip()}")
+        if m := re.match(rf"Review of {_REF} at \w+: ([\w-]+)\.", text):
+            return f"Review: {m[4]} · {_short(m)}"
         if m := re.match(rf"the review of {_REF}.*? passed", first):
             chat = re.search(rf"\(review chat {_REF}\)", first)
             return f"Review passed · {_short(chat) if chat else _short(m)}"
         if m := re.match(rf"the deck's reviewer asks for changes on {_REF}", first):
             return f"Review asks for changes · {_short(m)}"
-        if re.match(rf"{_REF}(?:, {_REF})* merged\.", first):
+        if re.match(rf"{_REF}(?: \(\w+\))?(?:, {_REF}(?: \(\w+\))?)* merged\.", first):
             return _clip(f"Merged {_refs(first.split(' merged.', 1)[0])}")
         for pattern, words in (
             (r"was behind its base, so the deck merged", "Base merged in"),
@@ -263,5 +392,6 @@ def label(text: str, kind: str) -> str:
         ):
             if re.search(pattern, first) and (m := re.search(_REF, first)):
                 return f"{words} · {_short(m)}"
+    first = re.sub(_REF, _short, first)
     sentence = re.split(r"(?<=[.:])\s", first, maxsplit=1)[0].rstrip(".:")
     return _clip(sentence[:1].upper() + sentence[1:])

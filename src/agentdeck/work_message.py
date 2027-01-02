@@ -288,11 +288,11 @@ def _answered(state, asked: Mapping[str, Any]) -> str:
     """The line before an answer that says which question it answers: the chat may ask
     something else by the time it reads this. It quotes the question's own words: its ``ref``
     would name nothing once the question closed (#5535 review 15)."""
-    words = _passable(state, asked["chat_id"], asked["question"])
+    words = passable(state, asked["chat_id"], asked["question"])
     return f'The answer to your question "{words}":' if words else "The answer to your question:"
 
 
-def _passable(state, chat_id: str, quoted: str) -> str:
+def passable(state, chat_id: str, quoted: str) -> str:
     """Words the deck quotes to a chat: as they are, or in lower case when its provider would
     drop the whole message for them ("Stuck?", #5535 reviews 14 and 16)."""
     return quoted if message_refusal(state, chat_id, quoted) is None else quoted.lower()
@@ -432,7 +432,7 @@ def send(
     if owner_words is not None:
         header = HEADER.format(target=target, sender=DECK_SENDER.format(key=sender_key))
         header = header.replace(", another agent, not the owner:", OWNER_ANSWER_END)
-        header += "\n\n" + owner_quote(owner_words, lambda reply: _passable(state, chat_id, reply))
+        header += "\n\n" + owner_quote(owner_words, lambda reply: passable(state, chat_id, reply))
         footer = OWNER_FOOTER.format(key=sender_key, message_id=key)
     elif from_deck_chat:
         header = HEADER.format(target=target, sender=DECK_SENDER.format(key=sender_key))

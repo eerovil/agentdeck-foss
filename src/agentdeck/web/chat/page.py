@@ -28,7 +28,7 @@ from ...chats import Chats, Kind
 from ...composer_phrases import composer_phrases
 from ...composer_suggestions import composer_suggestions
 from ...core.door import Door
-from ...epic_answers import tell_epics
+from ...epic_answers import tell_epics, tell_moved
 from ...models import Capability
 from ...providers import PROVIDERS
 from ...saving import NotRead, SaveError, Saver, rings
@@ -96,6 +96,7 @@ class ChatPages:
                 if changed:
                     self._app.state.app_state.sessions_changed(changed)
                 tell_epics(self._app)
+                tell_moved(self._app)
             except Exception:
                 log.exception("who sent the messages was not copied; the next turn does it")
 

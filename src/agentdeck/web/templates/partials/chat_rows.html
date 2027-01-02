@@ -4,9 +4,10 @@
    An epic (#6122) is a folder: a stacked face, a bar, and its open sub-issues behind a button. #}
 {%- from "partials/work_actions.html" import control -%}
 {%- from "partials/work_macros.html" import last_known -%}
+{#- A ring is a colour only, so the tooltips say the stage in words (#7063). -#}
 {%- macro face(item) -%}
 {%- set badge = {"ask": "?", "stuck": "?", "done": "✓", "tidy": "✓"}.get(item.state, "") -%}
-<span class="ch-face ch-{{ item.state }}" aria-hidden="true">{{ item.emoji or "▫️" }}{% if badge %}<span class="ch-badge">{{ badge }}</span>{% endif %}</span>
+<span class="ch-face ch-{{ item.state }}{% if item.ring %} ring-{{ item.ring }}{% endif %}" aria-hidden="true">{{ item.emoji or "▫️" }}{% if badge %}<span class="ch-badge">{{ badge }}</span>{% endif %}</span>
 {%- endmacro -%}
 {%- macro chat(item, older=false) -%}
 {#- The chat a phone opens (#2512); an older row opens its Work page there too (#4289). -#}
@@ -20,7 +21,7 @@
   <summary class="ch-open" aria-label="{{ item.open_parts }} open {{ "part" if item.open_parts == 1 else "parts" }}">{{ item.open_parts }}<span class="ch-chev" aria-hidden="true">›</span></summary>
   <div class="ch-plist">
     {%- for part in item.parts %}
-    <a class="ch-part is-{{ part.kind }}" href="{{ part.href }}" data-ch-part="{{ part.work_id }}"{{ chat(part) }}><i class="ch-pdot" aria-hidden="true"></i>
+    <a class="ch-part is-{{ part.kind }}" href="{{ part.href }}" data-ch-part="{{ part.work_id }}"{% if part.stage %} title="{{ part.stage }}"{% endif %}{{ chat(part) }}><i class="ch-pdot{% if part.ring %} ring-{{ part.ring }}{% endif %}" aria-hidden="true"></i>
       <span class="ch-ptext"><span class="ch-ptitle">{{ part.title }}</span><span class="ch-pline">{{ part.label }}{% if part.line %} · {{ part.line }}{% endif %}</span></span></a>
     {%- endfor %}
     {%- if item.rest %}<span class="ch-rest">{{ item.rest }}</span>{% endif %}
@@ -40,7 +41,7 @@
          {%- if item.stopped_at %} data-work-stopped="{{ item.stopped_at.isoformat() }}"{% endif %}
          {%- if item.unseen %} data-work-unseen="{{ item.stopped_at.isoformat() if item.stopped_at else '' }}"{% endif %}
          {%- if item.category %} data-op-category="{{ item.category }}"{% endif %}>
-  <a class="fr-body ch-body" href="{{ item.href }}" title="{{ item.source }}"{{ chat(item, older) }}>
+  <a class="fr-body ch-body" href="{{ item.href }}" title="{{ item.source }}{% if item.stage %} · {{ item.stage }}{% endif %}"{{ chat(item, older) }}>
     {#- The issue number under the face, always (#5913): the owner tells Works by it. -#}
     {%- set number = item.source.rpartition("#")[2] if "#" in item.source else "" %}
     <span class="ch-lead">{{ face(item) }}{% if number %}<span class="ch-num">#{{ number }}</span>{% endif %}</span>
@@ -72,7 +73,7 @@
 {%- macro star(item, revision) -%}
 <article class="fr ch-star" data-work-id="{{ item.work_id }}" data-work-rev="{{ revision }}"
          {%- if item.project %} data-work-project="{{ item.project }}"{% endif %}>
-  <a class="fr-body ch-star-body" href="{{ item.href }}" title="{{ item.title }}"{{ chat(item) }}>
+  <a class="fr-body ch-star-body" href="{{ item.href }}" title="{{ item.title }}{% if item.stage %} · {{ item.stage }}{% endif %}"{{ chat(item) }}>
     {{ face(item) }}<small class="fr-title">{{ item.title }}</small>
   </a>
 </article>

@@ -456,6 +456,9 @@ class Controller:
             issue_state=issue_fact.state if issue_fact else None,
             has_mirrors=bool(self.questions_enabled and started and self.store.mirrors(work_id)),
             question_sync=bool(self.questions_enabled and issue_fact and issue_fact.is_issue),
+            copy_questions=bool(
+                repo and repo.copy_questions and issue_fact and issue_fact.on_board
+            ),
             issue_labels=issue_fact.labels if issue_fact else None,
             issue_assignee=assignee or "",
             issue_ours=ours,
@@ -1725,6 +1728,8 @@ def _facts(s: p.Snapshot) -> dict:
         "pulls": {k: (vars(v) if v is not None else None) for k, v in s.pulls.items()},
         # The Work's pull requests are its links, read or not (#5826).
         "links": [link.pull for link in s.links],
+        # Those of a reopened Work's earlier rounds: its stage leaves them out (#7063).
+        "earlier": sorted(p.earlier_merges(s)),
         # The Ready a Merge press on the page approves (#5826).
         "ready_seq": s.ready.seq if s.ready is not None else None,
     }

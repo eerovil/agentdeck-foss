@@ -949,7 +949,7 @@
 
   function rowChat(event) {
     if (!mobile.matches) return null;
-    var link = event.target.closest('.fr a[data-chat-href], .phone-work .wd-epic a[data-chat-href]');
+    var link = event.target.closest('.fr a[data-chat-href], .phone-work :is(.wd-epic, .wd-parts) a[data-chat-href]');
     if (!link || !isPlainClick(event, link) || !link.closest('main')) return null;
     var path = rowChatPath(link);
     return path && {link: link, path: path};
@@ -957,13 +957,13 @@
 
   document.addEventListener('click', function (event) {
     // The list of an epic's parts is done with once one is picked: Back finds it shut.
-    var part = event.target.closest('.wd-epic li a');
+    var part = event.target.closest('.wd-epic li > a');
     if (part && isPlainClick(event, part)) part.closest('details').querySelector('summary').click();
     var chat = rowChat(event);
     if (chat) {
       event.preventDefault();
       // From one part of an epic to another the chat keeps its size.
-      var fromPart = chat.link.closest('.wd-epic');
+      var fromPart = chat.link.matches('.wd-epic-only, .wd-parts li > a');
       if (fromPart) chat.link.setAttribute('aria-busy', 'true');
       openSession(chat.link, chat.path, true, {size: fromPart ? AgentDeckWorkDock.size() : 'full'});
       return;
@@ -979,7 +979,7 @@
       return;
     }
     if (workLink && !mobile.matches && isPlainClick(event, workLink) &&
-        (workLink.closest('.front-columns > .session-sidebar, .front-columns > .work-column .wd-epic') ||
+        (workLink.closest('.front-columns > .session-sidebar, .front-columns > .work-column :is(.wd-epic, .wd-parts)') ||
          (document.body.classList.contains('front-page') &&
           !document.querySelector('.session-layout') && workLink.closest('main')))) {
       var workUrl = new URL(workLink.href, location.href);

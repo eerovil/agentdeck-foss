@@ -12,6 +12,20 @@
 {%- if action_ids %} data-observed-action-id="{{ action_ids | join(' ') }}"{% endif -%}
 {%- endif -%}
 {%- endset -%}
+{#- The whole message as the agent got it, when its bubble shows only the words inside the
+    instructions a program put around them (#7061). -#}
+{%- set wrapped = wrapped | default(none) -%}
+{%- set whole_message -%}
+{%- if wrapped %}
+<details class="deck-notes">
+  <summary>
+    <span class="deck-notice-dot" aria-hidden="true">●</span>
+    <span class="deck-notice-label">{{ wrapped.label }}</span>
+  </summary>
+  <div class="ev-text">{{ e.answer or (e.text | display_message) }}</div>
+</details>
+{% endif -%}
+{%- endset -%}
 {%- if e.subagent_status -%}
 <details class="ev tool subagent-update {{ e.subagent_status | replace(' ', '-') }}">
   <summary>
@@ -64,7 +78,7 @@
   {% endfor %}{% if e.text %}<div class="ev-text">{{ e.text | display_message }}</div>{% endif %}
 </details>
 {%- elif e.answer -%}
-<div id="event-{{ event_id }}" class="ev user{% if e.subagent %} sub{% endif %}" data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
+{{ whole_message }}<div id="event-{{ event_id }}" class="ev user{% if e.subagent %} sub{% endif %}" data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
   <div class="ev-head">
     <span class="ev-role">{{ written_by | default(none) or 'you' }}</span>
     <span class="ev-head-meta">
@@ -72,7 +86,7 @@
     </span>
   </div>
   {% if e.text %}<div class="ev-text">{{ e.text | display_message }}</div>{% endif %}
-  <div class="ev-text ev-answer" title="your answer to the agent's question"><bdi>{{ e.answer | display_message }}</bdi></div>
+  <div class="ev-text ev-answer" title="your answer to the agent's question"><bdi>{{ (wrapped.words if wrapped else e.answer) | display_message }}</bdi></div>
 </div>
 {%- elif e.role == 'tool' or (not e.text and not e.question and not e.tool_name and not e.image_media_types) -%}
 {%- else -%}
@@ -90,7 +104,7 @@
   {% endfor %}
 </details>
 {% endif -%}
-<div id="event-{{ event_id }}" class="ev {{ e.role }}{% if e.failed %} failed{% endif %}{% if e.subagent %} sub{% endif %}"{% if e.queued %} data-queued{% endif %} data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
+{{ whole_message }}<div id="event-{{ event_id }}" class="ev {{ e.role }}{% if e.failed %} failed{% endif %}{% if e.subagent %} sub{% endif %}"{% if e.queued %} data-queued{% endif %} data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
   <div class="ev-head">
     <span class="ev-role{% if written_by | default(none) and named %} ev-from{% endif %}">{{ written_by | default(none) or e.role }}{% if e.subagent %} · {{ e.subagent }}{% endif %}</span>
     <span class="ev-head-meta">
@@ -104,7 +118,7 @@
       {%- endif %}
     </span>
   </div>
-  {% set shown = e.text | display_message(keep_notes=not (deck_notes | default([])), keep_routine=e.role != 'user') %}{% if shown %}<div class="ev-text">{{ shown }}</div>{% endif %}
+  {% set shown = (wrapped.words if wrapped else e.text) | display_message(keep_notes=not (deck_notes | default([])), keep_routine=e.role != 'user') %}{% if shown %}<div class="ev-text">{{ shown }}</div>{% endif %}
   {% if e.image_media_types %}
   <div class="ev-images" aria-label="{{ e.image_media_types | length }} attached image{% if e.image_media_types | length != 1 %}s{% endif %}">
     {% for media_type in e.image_media_types %}<img class="ev-image" src="/sessions/{{ session_key }}/transcript-images/{{ e.seq }}/{{ loop.index0 }}" alt="Attached image {{ loop.index }}" loading="lazy">{% endfor %}

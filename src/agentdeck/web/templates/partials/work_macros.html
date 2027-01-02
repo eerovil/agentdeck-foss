@@ -1,14 +1,13 @@
 {#- A Work's size and diff icon, shared by your own rows (`work_front.html`) and another
     deck's rows and page (#3855), which read the same `diffstat` and `targets`. #}
-{%- macro size(card, lead=true) -%}
+{%- macro size(card, word) -%}
 {#- The Work's pull requests' size, and their target only when it is not master (#2236).
-    Source files only: tests, docs and non-code files are left out (#2331). Whether those
-    changes are merged leads it (#4134), in a span of its own: it shows with no size too. Only
+    Source files only: tests, docs and non-code files are left out (#2331). `word`, how far the
+    change has got (#7063), leads it in a span of its own: it shows with no size too. Only
     open pull requests count, so a merged Work shows the word alone (#4195). -#}
 {%- set stat = card.diffstat -%}
-{%- set word = card.merge_word -%}
-{%- if word %}{% if lead %} · {% endif %}<span class="fr-merge fr-merge-{{ word }}" data-work-merge="{{ word }}">{{ word }}</span>{% endif -%}
-{%- if stat %}{% if word %} {% elif lead %} · {% endif %}<span class="fr-size" data-work-diffstat>{% if stat.files %}+{{ stat.additions }}/&minus;{{ stat.deletions }} · {{ stat.files }} {{ "file" if stat.files == 1 else "files" }}{% if stat.new_files %} ({{ stat.new_files }} new){% endif %}{% else %}no source change{% endif %}</span>{% endif -%}
+{%- if word %} · <span class="fr-merge" data-work-stage="{{ word }}">{{ word }}</span>{% endif -%}
+{%- if stat %}{% if word %} {% else %} · {% endif %}<span class="fr-size" data-work-diffstat>{% if stat.files %}+{{ stat.additions }}/&minus;{{ stat.deletions }} · {{ stat.files }} {{ "file" if stat.files == 1 else "files" }}{% if stat.new_files %} ({{ stat.new_files }} new){% endif %}{% else %}no source change{% endif %}</span>{% endif -%}
 {%- if card.targets %} · <span class="fr-target" data-work-target>into {{ card.targets | join(", ") }}</span>{% endif -%}
 {%- endmacro -%}
 {%- macro use_dot(use) -%}

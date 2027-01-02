@@ -1407,7 +1407,7 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     section = dict(render_work_sections(templates, detail))["tree"]
     assert "Part of" in section and "#9 The map" in section
     assert "Sub-issues" in section and "1/2 issues closed" in section
-    assert 'data-work-tree-child="github_issue:eerovil/agentdeck#11"' in section
+    assert 'data-epic-part="github_issue:eerovil/agentdeck#11"' in section
     assert "Needs you · " in section and "store#5" in section and "Closed" in section
     # One list, newest chat first, the closed child dimmed in it, not folded (owner, #5958).
     assert "data-work-tree-finished" not in section and "<details" not in section
@@ -1440,23 +1440,23 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     assert 'class="wd-epic-only"' in alone and "The map" in alone and "<details" not in alone
     assert line(None).strip() == "" == line(replace(part, parent=None)).strip()
     assert section.index("#11") < section.index("store#5")
-    assert 'is-done is-closed" data-work-tree-child="github_issue:eerovil/store#5"' in section
-    # E1: a part with a newer chat moves above, one with no time known stays last.
+    assert 'is-done is-closed" data-epic-part="github_issue:eerovil/store#5"' in section
+    # E1: the one that needs you first and the closed one last, whichever moved last (#7054).
     now = datetime.now(UTC)
     newer = replace(tree.children[1], last=now)
     older = replace(tree.children[0], last=now - timedelta(hours=1))
     unknown = work_tree.tree_line(WorkRef("eerovil/agentdeck", 14), home, title="Unknown",
                                   state="open", row=None, href="#")
     ordered = replace(tree, children=(older, unknown, newer))
-    assert [c.label for c in ordered.parts] == ["store#5", "#11", "#14"]
-    # E2: each part's size; a part with no pull request says so, a closed one says nothing.
+    assert [c.label for c in ordered.line.listed] == ["#11", "#14", "store#5"]
+    # E2: each part's size; how far its change has got, when known.
     sized = replace(ordered, children=(
-        replace(newer, size=(128, 2, 3), pulls=1), replace(older, size=None),
+        replace(newer, size=(128, 2, 3), pulls=1, stage="PR open"), replace(older, size=None),
         unknown,
     ))
     section = dict(render_work_sections(templates, replace(detail, tree=sized)))["tree"]
     assert "+128</span>/<span class=\"ep-del\">−2</span> · 3 files" in section
-    assert section.count("no PR yet") == 1 and section.index("no PR yet") > section.index("#14")
+    assert section.count("data-part-stage>PR open<") == 1  # #7054, #7063
     assert 'datetime="' in section
     # E3: the epic's status card counts its parts instead of saying "no pull request".
     from agentdeck.work_controller.view import Blocker, ControllerView
@@ -1569,7 +1569,7 @@ async def test_a_maps_work_page_draws_its_tickets_from_cached_reads():
     assert (
         "Map" in section
         and "1/3 issues closed" in section
-        and "data-work-tree-child" not in section
+        and "data-epic-part" not in section
     )
     assert 'href="/works/github_issue:eerovil%2Fagentdeck%2312"' in section
     assert section.count("data-wm-box") == 5 and "wm-box wm-fog" in section

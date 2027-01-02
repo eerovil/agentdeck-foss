@@ -24,7 +24,7 @@ from agentdeck.models import (
 from agentdeck.question_answer_store import Advice, NewClaim
 from agentdeck.standin import LEFT, Changed, Journal, big_choice
 from agentdeck.web import standin as ui
-from agentdeck.web import standin_helper
+from agentdeck.web import standin_helper, work_view
 from agentdeck.web.work_view import (
     WorkOverview,
     WorkOverviewService,
@@ -422,14 +422,18 @@ async def test_deck_chat_hears_only_what_the_stand_in_leaves(tmp_path, monkeypat
     )
     row.actor = row.card
     overview = SimpleNamespace(
-        front=SimpleNamespace(needs_you_works=[row], needs_you=[row]), cards=(), degraded=False
-    )
-    told = []
+        front=SimpleNamespace(needs_you_works=[row], needs_you=[row]), cards=(), degraded=False,
+        open_parents={WORK: "github_issue:acme/widgets#1"},
+    )  # fmt: skip
+    told, epic_told = [], []
+    monkeypatch.setattr(work_view, "tell_asked", lambda _app, stops: epic_told.extend(stops))
 
     async def deck_chat_hears():
         """What one Works pass tells the deck chat, and whether its list names the Work."""
         told.clear()
+        epic_told.clear()
         await service._wake_needs_you(overview)
+        assert epic_told == told  # #7058 A7: an epic's chat waits for the stand-in too
         listed, _ = needs_you_rows(overview, skip=await standin_answers(app, overview))
         assert bool(told) == bool(listed)
         assert (service._standin_until is None) == bool(told)

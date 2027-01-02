@@ -1,6 +1,6 @@
 === plan-check
 why: About 1 in 6 real review findings over 20 Works was written into the plan before any code.
-issue: #5384, #5956, #6010, #6042
+issue: #5384, #5956, #6010, #6042, #7055, #7074
 asked: owner
 when: Before you post a spec or a design.
 
@@ -45,6 +45,30 @@ against each point below and fix the plan itself:
 5. Change checks. Where the plan compares old and new to decide whether to
    send, redraw or save, list every field the result shows or uses: a field
    left out of that comparison never goes out when only it changes.
+6. Three lines in every question about the plan, later rounds too. Find the
+   answers first, by searching; "nothing found" is an answer, a guess is not.
+   - `Already have:` for each part you price as code, the command, tool or page
+     we have that does it or comes nearest. Search the commands and code of every
+     project the plan touches, AgentDeck's own too, for what the part does, and
+     price only what is left.
+   - `Drawback solved by:` for each drawback you state, the simplest rule that
+     removes it using facts you already hold (look again at the raw results, not
+     at your summary of them). Build it into the option you recommend and call it
+     yours; point 1's "drop it" does not cover such a rule.
+   - `Made smaller:` the person should never have to ask "how can we make it
+     less code?". When the plan is written and priced, and before they see it,
+     answer that question about it as if they had asked, and bring them the
+     smaller plan. Take every part over about 100 lines, largest first, and
+     name what could replace its code: an agent or AI step told what to do, one
+     simple rule instead of many cases, a line or link on a page we have, or
+     removing the cause. Expect to lose about half. An untried replacement is no
+     reason to keep the code: try it now, or put it in your pick with the try as
+     its first step and the price if it fails. Building part now and the rest
+     later is not smaller. Write the whole plan's lines before and after and what
+     replaced what; "before" is a price you really had, and if nothing could go,
+     say what you tried. Never cut the person's own wish to get there: keep it
+     in your pick, and offer the plan without it as an option with its price and
+     what they lose.
 
 Write each answer into the plan where it applies; a point that does not apply
 needs no line.

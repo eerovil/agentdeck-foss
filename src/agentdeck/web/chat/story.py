@@ -40,13 +40,14 @@ from ...saving import (
 from ...scheduled_messages import SCHEDULED_BATCH_PREFIX
 from ...voice_lines import without_voice_line
 from ...work_message import HEADER
-from ..render import render_leg_switch
+from ..render import display_chat_message, render_leg_switch
 
 YOU = "You"
 AGENT = "Another agent"
 START = "Start text"
 OUTSIDE = "Written outside the deck"
 UNKNOWN = "Sender not known"
+LONG_START = 600  # a longer first message that no record tells of is a program's brief
 _FROM_AGENT = HEADER.split("{", 1)[0]
 _COPIED_AT_ONCE = 200
 
@@ -256,6 +257,7 @@ class _Writer:
     words: str
     notice: str | None = None  # the one-line label of a message the deck sent
     sends: tuple[str, ...] = ()
+    wrapped: deck_notices.Wrapped | None = None
 
 
 def _sent_near(sent: Iterable[tuple[str, datetime | None]], at: datetime | None) -> bool:
@@ -282,27 +284,41 @@ def _writer(
     message = split_notes(text)[1]
     deck, person = records_
     rows = [known[id] for id in dict.fromkeys(event.message_ids) if id in known]
+    sends = tuple(send for send, _ in rows)
+    wrapped = None
+    # Several messages joined into one line may end in a person's words: those stay in sight.
+    if len(set(event.message_ids)) < 2:
+        wrapped = deck_notices.unwrap(event.answer or message)
+        if wrapped and wrapped.who:
+            return _Writer(wrapped.who, None, sends, wrapped)
+        if label := deck_notices.machine_label(message):
+            return _Writer("", label, sends)
     kind = deck_notices.notice_kind(text, deck, event.ts)
     if rows:
-        sends = tuple(send for send, _ in rows)
-        senders = {sender for _, sender in rows}
+        # The core saves the deck's own messages as a person's; their id tells (#7061).
+        senders = {"deck" if deck_notices.sent_kind(send) else sender for send, sender in rows}
+        kind = kind or next(filter(None, map(deck_notices.sent_kind, sends)), None)
         if senders == {"deck"}:
             return _Writer("", deck_notices.label(message, kind or "work-release"), sends)
         named = {{"person": YOU, "deck": "the deck"}.get(name, AGENT) for name in senders}
-        return _Writer(" and ".join(sorted(named, key=lambda name: name != YOU)), None, sends)
+        return _Writer(
+            " and ".join(sorted(named, key=lambda name: name != YOU)), None, sends, wrapped
+        )
     if kind:
         return _Writer("", deck_notices.label(message, kind))
     if _sent_near(person.get(without_voice_line(without_notes(text)), ()), event.ts):
-        return _Writer(YOU)
+        return _Writer(YOU, wrapped=wrapped)
     if event.answer:
         return _Writer(YOU)
     if message.startswith(_FROM_AGENT):
-        return _Writer(AGENT)
+        return _Writer("", deck_notices.label(message, "agent-message"))
     if event.by_program:
         return _Writer("")
     if event.typed_outside:
         return _Writer(OUTSIDE)
-    return _Writer(START if first else UNKNOWN)
+    if first and not wrapped and len(display_chat_message(message)) > LONG_START:
+        return _Writer("", deck_notices.label(message, "start"))
+    return _Writer(START if first else UNKNOWN, wrapped=wrapped)
 
 
 # Reading and drawing
@@ -440,6 +456,7 @@ class Story:
             observed_message=None,
             deck_label=writer.notice,
             deck_notes=notes if not event.subagent and not event.answer else [],
+            wrapped=writer.wrapped,
             written_by=writer.words,
             # Shown on the line; the person's own bubble says enough.
             chat_writing=True,

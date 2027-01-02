@@ -54,6 +54,7 @@ from .work_attention import (
     OperatorAttention,
 )
 from .work_hidden import LATER
+from .work_story import any_merged
 
 # Presses of the retired Work release, router and spec gate (#5829): Merge when ready and its
 # Withdraw (#3320), Ship now, fix later (#4212) and the final review's choices (#5670). Only
@@ -398,7 +399,7 @@ def buttons(
     for action in attention.actions:
         if action in WRITES:
             confirm = CONFIRMS.get(action, "")
-            merged = any(output.state == "merged" for output in card.outputs)
+            merged = any_merged(card)
             quiet = False
             if action == CLOSE:
                 # Its merges are done (#4631): closing is the suggested step, and reopening

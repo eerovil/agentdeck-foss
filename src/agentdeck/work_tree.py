@@ -23,10 +23,13 @@ from typing import Any
 from . import wayfinder_map, work_timeline
 from .models import IssueRef
 from .work import WorkRef
+from .work_facts import MERGED, stage
 from .work_story import (
     FINISHED,
     IN_PROGRESS,
     NEEDS_YOU,
+    NOT_STARTED,
+    PARKED_WAIT,
     PART_DONE,
     PART_WAITING,
     PART_WORKING,
@@ -460,9 +463,14 @@ class TreeLine:
     # when its chat last moved, and the size of every pull request it linked, merged or open:
     # (additions, deletions, files), None while any of them is not in the cache.
     kind: str = "waiting"
+    # Its group in the lists of parts (#7054): an index into ``_PLACES``.
+    place: int = 0
     last: datetime | None = None
     size: tuple[int, int, int] | None = None
     pulls: int = 0
+    # How far its change has got (``work_facts.stage``, #7063), as its front-page row says it;
+    # None without a row, until ``with_parts`` reads it from the records.
+    stage: str | None = None
     # Its Work's chat, as its front-page row names it, for opening both in place (#6187).
     chat_href: str = ""
     # When its state was read, while the Work Controller does not answer (#6699).
@@ -485,10 +493,9 @@ class EpicLine:
 
     @property
     def listed(self) -> tuple[TreeLine, ...]:
-        """The parts that need the owner first and the done ones last (owner, #6881), each
-        group in GitHub's order. Working and waiting are one group: a part changes between
-        them often, and an open list must not move under a finger for that."""
-        return tuple(sorted(self.parts, key=lambda p: (p.kind == PART_DONE) - p.needs_you))
+        """The parts by ``_PLACES`` (owner, #6881, #7054), in each group the one whose chat
+        moved last on top (owner, #5958) and those with no time known last."""
+        return tuple(sorted(self.parts, key=lambda part: (part.place, _newest_first(part))))
 
     @property
     def asks(self) -> str:
@@ -533,14 +540,6 @@ class WorkTree:
         return _issues_closed(self.counts)
 
     @property
-    def parts(self) -> tuple[TreeLine, ...]:
-        """The sub-issues in one list, the one whose chat moved last on top (owner, #5958);
-        finished ones stay in it, dimmed, in place of #4990's fold. One with no time known
-        keeps GitHub's order, after those with one."""
-        known = sorted((c for c in self.children if c.last is not None), key=_newest_first)
-        return (*known, *(c for c in self.children if c.last is None))
-
-    @property
     def tally(self) -> dict[str, int]:
         """How many parts are of each kind, for the epic's status card (#5958)."""
         found = dict.fromkeys(("you", "working", "waiting", "done"), 0)
@@ -561,6 +560,9 @@ class WorkTree:
             sum(c.size[2] for c in sized),
             sum(c.pulls for c in sized),
         )
+
+
+_PLACES = (PART_YOU, PART_WORKING, PART_WAITING, NOT_STARTED, PARKED_WAIT, PART_DONE)
 
 
 def _newest_first(child: TreeLine) -> float:
@@ -614,6 +616,12 @@ def tree_line(
         finished = closed
         kind = PART_DONE if closed else PART_WAITING
         pulls, size = 0, None
+    place = kind
+    if kind == PART_WAITING:
+        if row is None or row.status.kind == NOT_STARTED:
+            place = NOT_STARTED
+        elif row.parked or row.card.parked_label:  # put off to a day, or by the label
+            place = PARKED_WAIT
     return TreeLine(
         work_id=ref.work_id,
         href=href,
@@ -626,9 +634,11 @@ def tree_line(
         card=row.card if button is not None else None,
         button=button,
         kind=kind,
+        place=_PLACES.index(place),
         last=last,
         size=size,
         pulls=pulls,
+        stage=row.stage if row is not None else None,
         chat_href=row.card.chat_href if row is not None else "",
         old_since=row.old_since if row is not None else None,
     )
@@ -639,12 +649,14 @@ def with_parts(
     refs: Sequence[WorkRef],
     rows: Mapping[str, Sequence[tuple]] | None,
     sizes: Mapping[str, tuple[int, int, int] | None],
+    states: Mapping[str, tuple[str, str]],
 ) -> tuple[tuple[TreeLine, ...], tuple[work_timeline.Event, ...]]:
     """An epic's parts with their newest activity, size and timeline events (#5958).
 
     ``rows`` is ``Db.epic_part_rows`` (None when it could not be read: the parts stay as
-    they are); ``sizes`` maps a lowercased ``owner/repo#n`` to its cached source size. A part
-    keeps its front-page row's last activity; one without a row takes its newest record."""
+    they are); ``sizes`` and ``states`` map a lowercased ``owner/repo#n`` to its cached source
+    size and ``(state, base)``. A part keeps its front-page row's last activity and stage; one
+    without a row takes them from its records."""
     if rows is None:
         return tuple(children), ()
     when = work_timeline._when
@@ -713,7 +725,15 @@ def with_parts(
             if all(item is not None for item in known)
             else None
         )
-        found.append(replace(child, last=last, size=size, pulls=len(named)))
+        said = child.stage
+        if said is None:
+            known_pulls = [states.get(pull.lower(), ("", "")) for pull in named]
+            # The deck's own record of a merge outranks an older copy of GitHub's state.
+            said = stage(
+                (MERGED if (child.work_id, pull.lower()) in merged else state, base)
+                for pull, (state, base) in zip(named, known_pulls, strict=True)
+            )
+        found.append(replace(child, last=last, size=size, pulls=len(named), stage=said))
     return tuple(found), tuple(events)
 
 

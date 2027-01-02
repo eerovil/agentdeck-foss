@@ -2,8 +2,9 @@
 what they have heard already, and it is given the talk's lines to follow.
 
 A reply being read is an entry on the timeline ("reply"): reading -> read, cut (by them, and
-not read again) or lost (the line's fault, and read again). ``upto`` in the talk's file marks
-the last reply that is done with; it moves only when a reading has ended."""
+not read again) or lost (the line's fault, and read again). In the talk's file
+``upto`` marks the reply up to which all are done with, and ``ahead`` holds those done with
+before older ones; both change only when a reading has ended or a reply is dropped."""
 
 from __future__ import annotations
 
@@ -225,10 +226,8 @@ ENGLISH = frozenset(
     "ready".split()
 )
 
-#: Words with which people put something right.
-CORRECTS = frozenset(
-    "ei eikä eiku eikun en enkä vaan väärin väärä tarkoitin tarkoitan tarkotin siis".split()
-)
+#: Words with which people put something right; "siis", "en" and a bare "ei" are everyday (#7079).
+CORRECTS = re.compile(r"\b(ei\W*(kun?|vaan)|väär(in|ä)|tarkoi?t(in|an))\b", re.I)
 
 
 def audible(text: str) -> str:
@@ -322,7 +321,8 @@ class Telling:
 class Ports(Protocol):
     async def history(self) -> History: ...
     async def check(self, text: str) -> str:
-        """The answer of a model told ``CHECK_PROMPT``; raises when there is none in time."""
+        """The answer of a model told ``CHECK_PROMPT``, without its SAY: when only that is late;
+        raises when there is none in time."""
 
     async def finnish(self, text: str) -> str:
         """The answer of a model told ``FINNISH_PROMPT``; raises when there is none in time."""
@@ -373,6 +373,7 @@ class Chat(Part):
         for entry in self.host.timeline.of("batch", "trying"):
             entry.state = "lost"
         self.host.timeline.state.setdefault("upto", ["", -1, self.host.timeline.now()])
+        self.host.timeline.state.setdefault("ahead", [])  # done with before older ones
         self.host.timeline.state.setdefault("over", self.host.timeline.position)
         self.host.timeline.state.setdefault("offered", [])
 
@@ -470,8 +471,19 @@ class Chat(Part):
         self._done(entry.more["leg"], entry.more["seq"], entry.more["at"])
 
     def _done(self, leg: str, seq: int, at: str) -> None:
-        self.host.timeline.state["upto"] = [leg, seq, at]
+        self.host.timeline.state["ahead"].append([leg, seq, at])
+        self._advance()
         self.host.save()
+
+    def _advance(self) -> None:
+        """Move ``upto`` past what is done with, once no older reply waits."""
+        state = self.host.timeline.state
+        if self.history is None or not state["ahead"]:
+            return
+        here = self.history.leg
+        leg, seq, at = last = max(state["ahead"], key=lambda done: (done[0] == here, done[1]))
+        if not any(r.seq < seq if here == leg else r.at < at for r in self._unread()):
+            state["upto"], state["ahead"] = last, []
 
     # --- time
 
@@ -531,15 +543,19 @@ class Chat(Part):
         waits = self.asked_at is not None and now - self.asked_at < ANSWER_S and not resting
         return not waits and not self.host.timeline.of("request", "settling", "asking")
 
-    def _asked_for(self, reply: Reply) -> bool:
-        """Whether it answers a request, and not lines the chat only follows."""
+    def _answers(self, reply: Reply) -> tuple[int, str]:
+        """The place and kind of the last message of this talk before it."""
         timeline, last = self.host.timeline, (-1, "")
         for entry in (*timeline.of("request"), *timeline.of("batch")):
-            words = entry.more.get("sent")
+            words = entry.more.get("reference") or entry.more.get("sent")
             for seq, text in self.history.written:
                 if words and words in text and seq < reply.seq:
                     last = max(last, (seq, entry.kind))
-        return last[1] == "request" and bool(to_read(reply))
+        return last
+
+    def _asked_for(self, reply: Reply) -> bool:
+        """Whether it answers a request, and not lines the chat only follows."""
+        return self._answers(reply)[1] == "request" and bool(to_read(reply))
 
     def _read_over(self, reply: Reply) -> None:
         """Read it though people talk: as it is, for the quick model would answer them too."""
@@ -653,6 +669,7 @@ class Chat(Part):
         self.looking = False
         if isinstance(found, History):
             self.history, self.lost_at, self.told_lost = found, None, False
+            self._advance()
             # Send on fresh history even during speech. Only playback needs a pause.
             if self.checked and not self.refused and self.look_at:
                 self._follow(asked_at)
@@ -668,17 +685,32 @@ class Chat(Part):
     # --- reading
 
     def _unread(self) -> list[Reply]:
-        """Those with something to do about them, oldest first."""
+        """Those with something to do about them: first what answers their newest words that have
+        an answer, where replies are checked, and then oldest first."""
         if self.history is None:
             return []
-        leg, seq, at = self.host.timeline.state["upto"]
+        state, here = self.host.timeline.state, self.history.leg
+        leg, seq, at = state["upto"]
+        ahead = [(done[1] if done[0] == here else done[2]) for done in state["ahead"]]
         after = [
             r
             for r in self.history.replies
-            if (r.seq > seq if self.history.leg == leg else r.at > at)
+            if (r.seq > seq if here == leg else r.at > at)
+            and r.seq not in ahead
+            and r.at not in ahead
         ]
         # Once readable, a marked paragraph is final for both translation and narration.
-        return [reply._replace(final=True) for reply in after if to_read(reply) is not None]
+        unread = [reply._replace(final=True) for reply in after if to_read(reply) is not None]
+        told = [r for r in unread if to_read(r) and not discussion_idea(r)]
+        if self.checked and told:
+            first = max(told, key=self._answered)
+            unread.sort(key=lambda r: r != first)
+        return unread
+
+    def _answered(self, reply: Reply) -> int:
+        """The place of their words it answers; -1 when it answers somebody else's message."""
+        place = self._answers(reply)[0]
+        return -1 if any(place < seq < reply.seq for seq, _ in self.history.written) else place
 
     def _text(self, reply: Reply) -> str | None:
         """What is read of it, in Finnish; None while that is being made."""
@@ -706,11 +738,12 @@ class Chat(Part):
         unread = self._unread()
         if not unread:
             return None
-        later = " ".join(filter(None, map(to_read, unread[1:])))[:1500]
-        return Reading(self.history.leg, unread[0], self.host.timeline.position, later)
+        first = unread[0]
+        later = " ".join(filter(None, (to_read(r) for r in unread if r.seq > first.seq)))[:1500]
+        return Reading(self.history.leg, first, self.host.timeline.position, later)
 
     def _take(self, reading: Reading) -> None:
-        """The next step with the oldest reply that waits: it is dropped, checked or read."""
+        """The next step with the first reply that waits: it is dropped, checked or read."""
         leg, reply = reading.leg, reading.reply
         if self.checked and not self.history.unchanged():
             return  # the next history refresh will show what changed
@@ -826,6 +859,8 @@ class Chat(Part):
             if not self.history.unchanged():
                 return
             self._done(self.history.leg, reply.seq, reply.at)
+            row = {"reply": reply.text, "left_out": sentences, "checked": False, "why": "corrected"}
+            self.ports.record(row)
             # Never told aloud: that there is an unread reply helps nobody (#6567).
             self.host.note(
                 "The deck chat wrote this, not read to them as they had corrected the matter. Tell "
@@ -846,7 +881,11 @@ class Chat(Part):
             else:
                 kept.update(context)
         left = [text for n, text in enumerate(sentences, 1) if n not in kept]
-        self.ports.record({"reply": reply.text, "left_out": left, "checked": bool(marks)})
+        why = {marks.get(n, "not checked") for n in numbers if n not in kept} - {"new"}
+        if left and not why:
+            why = {"question in an idea"}
+        row = {"reply": reply.text, "left_out": left, "checked": bool(marks)}
+        self.ports.record(row | {"why": ", ".join(sorted(why))})
         whole = bool(questions) and len(kept) == len(sentences)
         selected = [sentences[n - 1] for n in sorted(kept)]
         spoken = points(audible(wording))
@@ -867,8 +906,7 @@ class Chat(Part):
 
     def _corrected(self, reply: Reply) -> bool:
         """Whether they may have put right what the message this reply answers was about."""
-        said = [re.findall(r"\w+", entry.text.casefold()) for entry in self._since(reply)]
-        return any(CORRECTS.intersection(words) for words in said)
+        return any(CORRECTS.search(entry.text) for entry in self._since(reply))
 
     # --- the deck chat follows the talk
 
